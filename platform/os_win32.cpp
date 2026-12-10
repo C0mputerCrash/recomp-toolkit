@@ -233,6 +233,14 @@ void *os_dlopen(const char *path) {
         remember_dlerror();
     return m;
 }
+void *os_dlopen_system(const char *name) {
+    if (!name || strpbrk(name, "/\\:"))
+        return nullptr;
+    HMODULE m = LoadLibraryExW(widen(name).c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m)
+        remember_dlerror();
+    return m;
+}
 void *os_dlopen_noload(const char *path) {
     return GetModuleHandleW(widen(path).c_str());
 }

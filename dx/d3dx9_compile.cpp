@@ -1,4 +1,5 @@
 #include "com.h"
+#include "../platform/os.h"
 #include "../runtime/guest.h"
 #include "../runtime/memory.h"
 #include "d3dx9effect_shim.h"
@@ -181,6 +182,87 @@ bool compiler_outputs(X86 *c, uint32_t out, uint32_t errors) {
 bool valid_compiler_flags(uint32_t flags) {
     constexpr uint32_t matrix_order = kPackMatrixRowMajor | kPackMatrixColumnMajor;
     return !(flags & ~kD3dxCompileFlags) && (flags & matrix_order) != matrix_order;
+}
+
+template <typename Method> Method d3dx_native_method(void *object, unsigned slot) {
+    return reinterpret_cast<Method>((*static_cast<void ***>(object))[slot]);
+}
+
+void release_d3dx_native(void *object) {
+    d3dx_native_method<uint32_t (*)(void *)>(object, 2)(object);
+}
+
+using NativeD3dxObject = std::unique_ptr<void, decltype(&release_d3dx_native)>;
+using NativeFxCreate = int32_t (*)(const void *, uint32_t, const void *, void *, uint32_t, void **,
+                                   void **);
+
+NativeFxCreate native_effect_compiler() {
+    static const auto create = [] {
+        void *module = os_dlopen_system("d3dx9_40.dll");
+        if (!module)
+            return NativeFxCreate{};
+        auto fn = reinterpret_cast<NativeFxCreate>(os_dlsym(module, "D3DXCreateEffectCompiler"));
+        if (!fn)
+            os_dlclose(module);
+        return fn;
+    }();
+    return create;
+}
+
+const char *native_blob_data(void *blob) {
+    return d3dx_native_method<const char *(*)(void *)>(blob, 3)(blob);
+}
+
+uint32_t native_blob_size(void *blob) {
+    return d3dx_native_method<uint32_t (*)(void *)>(blob, 4)(blob);
+}
+
+void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *data, uint32_t size,
+                           const char *messages) {
+    uint32_t view = d3dx_make_buffer(data, size);
+    if (!view) {
+        com_ret(c, kEOutOfMemory);
+        return;
+    }
+    if (messages && *messages)
+        error_buffer(errors, messages);
+    wr32(out, view);
+    com_ret(c, 0);
+}
+
+void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &source, uint32_t flags,
+                           uint32_t out, uint32_t errors) {
+    if (source.size() > std::numeric_limits<uint32_t>::max()) {
+        com_ret(c, kEInvalidArg);
+        return;
+    }
+    void *raw_compiler = nullptr, *raw_messages = nullptr, *raw_bytecode = nullptr;
+    int32_t result = create(source.data(), uint32_t(source.size()), nullptr, nullptr, flags,
+                            &raw_compiler, &raw_messages);
+    NativeD3dxObject compiler(raw_compiler, release_d3dx_native);
+    NativeD3dxObject parse_messages(raw_messages, release_d3dx_native);
+    raw_messages = nullptr;
+    if (result >= 0 && compiler) {
+        constexpr unsigned compile_effect_slot = 59;
+        using Compile = int32_t (*)(void *, uint32_t, void **, void **);
+        result = d3dx_native_method<Compile>(compiler.get(), compile_effect_slot)(
+            compiler.get(), flags, &raw_bytecode, &raw_messages);
+    }
+    NativeD3dxObject compile_messages(raw_messages, release_d3dx_native);
+    NativeD3dxObject bytecode(raw_bytecode, release_d3dx_native);
+    void *messages = compile_messages ? compile_messages.get() : parse_messages.get();
+    std::string diagnostics;
+    if (messages && native_blob_size(messages))
+        diagnostics.assign(native_blob_data(messages), native_blob_size(messages));
+    if (result < 0 || !bytecode || !native_blob_size(bytecode.get())) {
+        const char *message =
+            diagnostics.empty() ? "D3DX9: no effect bytecode" : diagnostics.c_str();
+        LOGW("ID3DXEffectCompiler::CompileEffect: %s", message);
+        fail(c, result < 0 ? uint32_t(result) : kEFail, errors, message);
+        return;
+    }
+    write_effect_bytecode(c, out, errors, native_blob_data(bytecode.get()),
+                          native_blob_size(bytecode.get()), diagnostics.c_str());
 }
 } // namespace
 
@@ -387,6 +469,10 @@ void EfxCompiler_CompileEffect(X86 *c) {
         fail(c, kEInvalidArg, errors, "ID3DXEffectCompiler::CompileEffect: unsupported flags");
         return;
     }
+    if (auto create = native_effect_compiler()) {
+        compile_native_effect(create, c, compiler.source, flags, out, errors);
+        return;
+    }
 
     vkd3d_shader_compile_option options[] = {
         {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_2_1},
@@ -423,14 +509,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
         fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
         return;
     }
-    uint32_t view = d3dx_make_buffer(compiled.code.code, uint32_t(compiled.code.size));
-    if (!view) {
-        com_ret(c, kEOutOfMemory);
-        return;
-    }
-    if (compiled.messages && *compiled.messages)
-        error_buffer(errors, compiled.messages);
-    wr32(out, view);
-    com_ret(c, 0);
+    write_effect_bytecode(c, out, errors, compiled.code.code, uint32_t(compiled.code.size),
+                          compiled.messages);
 }
 #endif

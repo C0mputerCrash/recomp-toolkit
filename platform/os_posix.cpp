@@ -190,6 +190,9 @@ void os_vm_release(void *p, size_t bytes) {
 void *os_dlopen(const char *path) {
     return dlopen(path, RTLD_NOW | RTLD_LOCAL);
 }
+void *os_dlopen_system(const char *) {
+    return nullptr;
+}
 void *os_dlopen_noload(const char *path) {
     return dlopen(path, RTLD_NOLOAD | RTLD_LOCAL);
 }

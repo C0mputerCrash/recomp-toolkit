@@ -47,6 +47,8 @@ void os_vm_release(void *p, size_t bytes);
 // Plugins.
 // ---------------------------------------------------------------------------
 void *os_dlopen(const char *path);
+// Open a Windows system DLL by basename. Returns NULL on other platforms.
+void *os_dlopen_system(const char *name);
 void *os_dlopen_noload(const char *path); // a handle only if already loaded
 void *os_dlsym(void *handle, const char *name);
 int os_dlclose(void *handle);          // 0 on success
