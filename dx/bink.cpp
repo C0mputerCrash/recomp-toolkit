@@ -11,6 +11,8 @@
 #include "../platform/os.h"
 
 #include <algorithm>
+#include <cstring>
+#include <vector>
 #include <cmath>
 #include <errno.h>
 #include <string.h>
@@ -825,6 +827,10 @@ void BinkCopyToBufferRect(X86 *c) {
     uint32_t dst_x = arg(c, 4), dst_y = arg(c, 5);
     uint32_t src_x = arg(c, 6), src_y = arg(c, 7), src_w = arg(c, 8), src_h = arg(c, 9);
     uint32_t flags = arg(c, 10);
+    if (flags & 0x70000000) {
+        video_error("unsupported BinkCopyToBufferRect scaling mode");
+        return;
+    }
     uint32_t type = flags & 0xff;
     if (type == 1) // BINKSURFACE24
         type = VIDEO_BGR24;
@@ -856,14 +862,16 @@ void BinkCopyToBufferRect(X86 *c) {
     }
     int64_t start = dst_buf + first_row + xbytes;
     uint32_t blit_start = host_millis();
+    std::vector<uint8_t> scratch((size_t)(fw * bpp));
     for (uint32_t row = 0; row < copy_h; ++row) {
         uint32_t sy = src_y + row;
         uint8_t *dest = g_mem + start + row * pitch;
         video_frame_convert_row(
-            dest, p->frame->data[0] + (ptrdiff_t)sy * p->frame->linesize[0] + src_x,
-            p->frame->data[1] + (ptrdiff_t)(sy / 2) * p->frame->linesize[1] + src_x / 2,
-            p->frame->data[2] + (ptrdiff_t)(sy / 2) * p->frame->linesize[2] + src_x / 2, copy_w,
+            scratch.data(), p->frame->data[0] + (ptrdiff_t)sy * p->frame->linesize[0],
+            p->frame->data[1] + (ptrdiff_t)(sy / 2) * p->frame->linesize[1],
+            p->frame->data[2] + (ptrdiff_t)(sy / 2) * p->frame->linesize[2], fw,
             (VideoSurfaceType)type);
+        memcpy(dest, scratch.data() + (size_t)src_x * (size_t)bpp, (size_t)row_bytes);
     }
     p->blit_ms += host_millis() - blit_start;
 }
