@@ -480,7 +480,10 @@ fn profile_function<T>(enabled: bool, phase: &str, addr: Addr, work: impl FnOnce
     let result = work();
     let elapsed = started.elapsed();
     if elapsed >= std::time::Duration::from_millis(100) {
-        eprintln!("emit slow {phase} {addr:08x}: {:.3}s", elapsed.as_secs_f64());
+        eprintln!(
+            "emit slow {phase} {addr:08x}: {:.3}s",
+            elapsed.as_secs_f64()
+        );
     }
     result
 }
@@ -642,8 +645,12 @@ fn build_bodies(
             .into_par_iter()
             .map(|item| match item {
                 Err(row) => row,
-                Ok((addr, ir)) => match profile_function(profile_functions, "plan2", addr, || plan_one(&ctx2, &ir)) {
-                    Ok(planned) => profile_function(profile_functions, "emit", addr, || emit_row(&ctx2, addr, &ir, &planned)),
+                Ok((addr, ir)) => match profile_function(profile_functions, "plan2", addr, || {
+                    plan_one(&ctx2, &ir)
+                }) {
+                    Ok(planned) => profile_function(profile_functions, "emit", addr, || {
+                        emit_row(&ctx2, addr, &ir, &planned)
+                    }),
                     Err(error) => error_row(&ctx2, addr, &ir, &error),
                 },
             })
@@ -689,7 +696,9 @@ fn build_bodies(
                     )
                 })
             } else {
-                profile_function(profile_functions, "retained-plan", addr, || plan_one(&ctx, &ir))
+                profile_function(profile_functions, "retained-plan", addr, || {
+                    plan_one(&ctx, &ir)
+                })
             };
             match planned {
                 Ok(planned) => Prepared::Retained {
