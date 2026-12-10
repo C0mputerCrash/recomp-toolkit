@@ -1068,10 +1068,6 @@ void Dev_Clear(X86 *c) {
     }
     com_ret(c, D8_ERR_INVALIDCALL);
 }
-static std::map<const ComObj *, std::map<uint32_t, std::array<float, 16>>> &d8_transforms() {
-    static std::map<const ComObj *, std::map<uint32_t, std::array<float, 16>>> transforms;
-    return transforms;
-}
 void Dev_SetTransform(X86 *c) {
     ComObj *dev = d8_dev(c);
     uint32_t matrix = arg(c, 2);
@@ -1081,29 +1077,28 @@ void Dev_SetTransform(X86 *c) {
         auto status =
             recomp::d3d::set_transform(*dev->d3d8_device->value, arg(c, 1),
                                        rust::Slice<const float>(value.data(), value.size()));
-        if (d3d_bridge_ok(status))
-            d8_transforms()[dev][arg(c, 1)] = value;
         com_ret(c, bridge_result(c, status));
         return;
     }
     com_ret(c, D8_ERR_INVALIDCALL);
 }
-// The renderer keeps the transforms it draws with; this copy answers
-// GetTransform with exactly what the guest last set. Unset states read as
-// identity, D3D8's default for every transform.
+void Dev_ResourceManagerDiscardBytes(X86 *c) {
+    ComObj *dev = d8_dev(c);
+    com_ret(c, dev && dev->d3d8_device ? D8_OK : D8_ERR_INVALIDCALL);
+}
 void Dev_GetTransform(X86 *c) {
     ComObj *dev = d8_dev(c);
     uint32_t matrix = arg(c, 2);
-    if (!dev || !matrix || !gm_valid(matrix, 64)) {
-        com_ret(c, D8_ERR_INVALIDCALL);
+    if (dev && dev->d3d8_device && matrix && gm_valid(matrix, 64)) {
+        std::array<float, 16> value{};
+        auto status = recomp::d3d::get_transform(*dev->d3d8_device->value, arg(c, 1),
+                                                 rust::Slice<float>(value.data(), value.size()));
+        if (d3d_bridge_ok(status))
+            memcpy(gm_ptr(matrix), value.data(), 64);
+        com_ret(c, bridge_result(c, status));
         return;
     }
-    std::array<float, 16> value{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    auto &known = d8_transforms()[dev];
-    if (auto found = known.find(arg(c, 1)); found != known.end())
-        value = found->second;
-    memcpy(gm_ptr(matrix), value.data(), 64);
-    com_ret(c, D8_OK);
+    com_ret(c, D8_ERR_INVALIDCALL);
 }
 void Dev_SetViewport(X86 *c) {
     ComObj *dev = d8_dev(c);
@@ -1247,6 +1242,31 @@ void Dev_SetTextureStageState(X86 *c) {
         auto status = recomp::d3d::set_texture_stage_state(*dev->d3d8_device->value, arg(c, 1),
                                                            arg(c, 2), arg(c, 3));
         com_ret(c, bridge_result(c, status));
+        return;
+    }
+    com_ret(c, D8_ERR_INVALIDCALL);
+}
+void Dev_GetRenderState(X86 *c) {
+    ComObj *dev = d8_dev(c);
+    uint32_t out = arg(c, 2);
+    if (dev && dev->d3d8_device && out && gm_valid(out, 4)) {
+        auto result = recomp::d3d::get_render_state(*dev->d3d8_device->value, arg(c, 1));
+        if (d3d_bridge_ok(result.status))
+            wr32(out, result.value);
+        com_ret(c, bridge_result(c, result.status));
+        return;
+    }
+    com_ret(c, D8_ERR_INVALIDCALL);
+}
+void Dev_GetTextureStageState(X86 *c) {
+    ComObj *dev = d8_dev(c);
+    uint32_t out = arg(c, 3);
+    if (dev && dev->d3d8_device && out && gm_valid(out, 4)) {
+        auto result =
+            recomp::d3d::get_texture_stage_state(*dev->d3d8_device->value, arg(c, 1), arg(c, 2));
+        if (d3d_bridge_ok(result.status))
+            wr32(out, result.value);
+        com_ret(c, bridge_result(c, result.status));
         return;
     }
     com_ret(c, D8_ERR_INVALIDCALL);
