@@ -590,9 +590,15 @@ fn build_bodies(
     };
     let profile = std::env::var_os("RK_PROFILE_EMIT").is_some();
     let phase_started = std::time::Instant::now();
+    let min_len = std::env::var("RK_EMIT_MIN_LEN")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
     if !settings.direct_variants && stack_return_report.is_none() {
         let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool), BodyRow>> = sources
             .into_par_iter()
+        .with_min_len(min_len)
             .map(|(addr, ir)| {
                 let Some(ir) = ir else {
                     return Err((addr, trap_body(program, addr, None), None, None));
@@ -626,6 +632,7 @@ fn build_bodies(
         let second_started = std::time::Instant::now();
         let phase2: Vec<BodyRow> = deferred
             .into_par_iter()
+        .with_min_len(min_len)
             .map(|item| match item {
                 Err(row) => row,
                 Ok((addr, ir)) => match plan_one(&ctx2, &ir) {
@@ -654,6 +661,7 @@ fn build_bodies(
     let planning_started = std::time::Instant::now();
     let prepared: Vec<Prepared> = sources
         .into_par_iter()
+        .with_min_len(min_len)
         .map(|(addr, ir)| {
             let Some(ir) = ir else {
                 return Prepared::Emitted((addr, trap_body(program, addr, None), None, None));
@@ -734,6 +742,7 @@ fn build_bodies(
     let second_started = std::time::Instant::now();
     let phase2: Vec<(Vec<BodyRow>, Vec<Body>)> = retained
         .into_par_iter()
+        .with_min_len(min_len)
         .map(|item| -> Result<(Vec<BodyRow>, Vec<Body>)> {
             match item {
                 Err(row) => Ok((vec![row], Vec::new())),
