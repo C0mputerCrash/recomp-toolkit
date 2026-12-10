@@ -1810,18 +1810,6 @@ void k_GetSystemDirectoryA(X86 *c) {
     set_eax(c, len);
 }
 
-void k_GetWindowsDirectoryA(X86 *c) {
-    static const char dir[] = "C:\\Windows";
-    uint32_t buf = arg(c, 0), size = arg(c, 1);
-    uint32_t len = sizeof dir - 1;
-    if (!buf || size <= len) {
-        set_eax(c, len + 1);
-        return;
-    }
-    memcpy(g_mem + buf, dir, len + 1);
-    set_eax(c, len);
-}
-
 void k_lstrcmpiA(X86 *c) {
     std::string a = gm_str(arg(c, 0)), b = gm_str(arg(c, 1));
     const unsigned char *pa = (const unsigned char *)a.c_str();
@@ -5285,40 +5273,6 @@ void create_file_named(X86 *c, const std::string &name) {
     set_eax(c, open_file(name, arg(c, 1), arg(c, 4), arg(c, 5)));
 }
 
-// OpenFile is the Win16-era API: an OFSTRUCT receives the path and error code,
-// and OF_EXIST opens the file only to close it again.
-void k_OpenFile(X86 *c) {
-    const std::string name = gm_str(arg(c, 0));
-    uint32_t ofs = arg(c, 1), style = arg(c, 2);
-    const uint32_t OF_CREATE = 0x1000, OF_EXIST = 0x4000;
-    if (style & ~(3u | 0x70u | OF_CREATE | OF_EXIST)) {
-        LOGW("OpenFile(%s): style %04x is unsupported", name.c_str(), style);
-        fflush(stderr);
-        abort();
-    }
-    static const uint32_t access[] = {0x80000000u, 0x40000000u, 0xc0000000u, 0x80000000u};
-    uint32_t h = open_file(name, access[style & 3], style & OF_CREATE ? 2 : 3, 0);
-    if (ofs && gm_valid(ofs, 136)) {
-        wr8(ofs, 136);
-        wr8(ofs + 1, 1);
-        wr16(ofs + 2, h == INVALID_HANDLE_VALUE_ ? (uint16_t)ERROR_FILE_NOT_FOUND_ : 0);
-        size_t n = std::min<size_t>(name.size(), 127);
-        for (size_t i = 0; i < n; i++)
-            wr8(ofs + 8 + (uint32_t)i, (uint8_t)name[i]);
-        wr8(ofs + 8 + (uint32_t)n, 0);
-    }
-    if (h != INVALID_HANDLE_VALUE_ && (style & OF_EXIST)) {
-        os_fd_close(handles()[h].fd);
-        handles().erase(h);
-    }
-    set_eax(c, h);
-}
-
-void k__lclose(X86 *c) {
-    k_CloseHandle(c);
-    set_eax(c, c->r[R_EAX] ? 0 : 0xffffffffu);
-}
-
 void get_file_attributes_named(X86 *c, const std::string &name) {
     std::string host = win32_host_path(name);
     OsStat st{};
@@ -6267,8 +6221,6 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "UnmapViewOfFile", 1, k_UnmapViewOfFile},
     // files
     {"KERNEL32.dll", "CreateFileA", 7, k_CreateFileA},
-    {"KERNEL32.dll", "OpenFile", 3, k_OpenFile},
-    {"KERNEL32.dll", "_lclose", 1, k__lclose},
     {"KERNEL32.dll", "ReadFile", 5, k_ReadFile},
     {"KERNEL32.dll", "WriteFile", 5, k_WriteFile},
     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
@@ -6487,7 +6439,6 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetUserDefaultLangID", 0, k_GetUserDefaultLangID},
     {"KERNEL32.dll", "GetSystemDefaultLCID", 0, k_GetUserDefaultLCID},
     {"KERNEL32.dll", "GetSystemDefaultLangID", 0, k_GetUserDefaultLangID},
-    {"KERNEL32.dll", "GetWindowsDirectoryA", 2, k_GetWindowsDirectoryA},
     {"KERNEL32.dll", "lstrcmpiA", 2, k_lstrcmpiA},
     {"KERNEL32.dll", "AllocConsole", 0, k_AllocConsole},
     {"KERNEL32.dll", "IsValidCodePage", 1, k_IsValidCodePage},
