@@ -406,9 +406,141 @@ uint32_t loader_tls_block_for_thread(uint32_t tls_array) {
     return block;
 }
 
+// ---------------------------------------------------------------------------
+// System modules as files
+// ---------------------------------------------------------------------------
+// A DLL the runtime serves through its import tables (d3d9.dll, d3dx9_40.dll,
+// mss32.dll) is not a file on the host. A game may ask the file system whether
+// such a module is installed before it uses it: one opens
+// C:\Windows\System32\d3d9.dll, treats a failed open as "no Direct3D" and
+// quits. Answering reads of the virtual system directory with a placeholder PE
+// keeps that probe consistent with the module handles the loader hands out.
+// Nothing goes into the game directory: the placeholder lives in the host temp
+// directory, is written once per name and is reused by later runs.
+namespace {
+
+constexpr size_t kPlaceholderDllSize = 0x400;
+
+// A PE32 DLL with one empty .text section and the DLL characteristic, so the
+// headers an installer-style probe may inspect (MZ, PE\0\0, DLL flag) are well
+// formed. There are no exports: the runtime, not this file, serves the module.
+void build_placeholder_dll(uint8_t *image) {
+    memset(image, 0, kPlaceholderDllSize);
+    auto w16 = [image](size_t off, uint16_t v) {
+        image[off] = (uint8_t)v;
+        image[off + 1] = (uint8_t)(v >> 8);
+    };
+    auto w32 = [image](size_t off, uint32_t v) {
+        image[off] = (uint8_t)v;
+        image[off + 1] = (uint8_t)(v >> 8);
+        image[off + 2] = (uint8_t)(v >> 16);
+        image[off + 3] = (uint8_t)(v >> 24);
+    };
+    image[0] = 'M';
+    image[1] = 'Z';
+    w32(0x3c, 0x40); // e_lfanew
+    image[0x40] = 'P';
+    image[0x41] = 'E';
+    // COFF header at 0x44.
+    w16(0x44 + 0, 0x014c); // IMAGE_FILE_MACHINE_I386
+    w16(0x44 + 2, 1);      // one section
+    w16(0x44 + 16, 0x00e0);
+    w16(0x44 + 18, 0x2102); // EXECUTABLE_IMAGE | 32BIT_MACHINE | DLL
+    // Optional header at 0x58.
+    const size_t opt = 0x58;
+    w16(opt + 0, 0x010b); // PE32
+    image[opt + 2] = 8;   // linker version
+    w32(opt + 4, 0x200);  // SizeOfCode
+    w32(opt + 20, 0x1000);
+    w32(opt + 24, 0x1000);
+    w32(opt + 28, 0x10000000);
+    w32(opt + 32, 0x1000); // SectionAlignment
+    w32(opt + 36, 0x200);  // FileAlignment
+    w16(opt + 40, 4);      // OS version
+    w16(opt + 48, 4);      // subsystem version
+    w32(opt + 56, 0x2000);
+    w32(opt + 60, 0x200); // SizeOfHeaders
+    w16(opt + 68, 3);     // WINDOWS_CUI
+    w32(opt + 72, 0x100000);
+    w32(opt + 76, 0x1000);
+    w32(opt + 80, 0x100000);
+    w32(opt + 84, 0x1000);
+    w32(opt + 92, 16); // NumberOfRvaAndSizes
+    // Section header at 0x138.
+    const size_t sec = opt + 0xe0;
+    memcpy(image + sec, ".text", 5);
+    w32(sec + 8, 1);
+    w32(sec + 12, 0x1000);
+    w32(sec + 16, 0x200);
+    w32(sec + 20, 0x200);
+    w32(sec + 36, 0x60000020); // CODE | EXECUTE | READ
+}
+
+// The host file backing `module` (a lowercase DLL name), or empty when the
+// temp directory cannot hold it. One placeholder per name per process.
+std::string placeholder_host_file(const std::string &module) {
+    static std::mutex lock;
+    static std::map<std::string, std::string> hosts;
+    std::lock_guard<std::mutex> guard(lock);
+    auto it = hosts.find(module);
+    if (it != hosts.end())
+        return it->second;
+    uint8_t image[kPlaceholderDllSize];
+    build_placeholder_dll(image);
+    std::string dir = std::string(os_temp_dir()) + "/recomp-system32";
+    OsStat st{};
+    if (os_stat(dir.c_str(), &st) != 0 || !st.is_dir)
+        os_mkdir(dir.c_str());
+    std::string host = dir + "/" + module;
+    if (os_stat(host.c_str(), &st) != 0 || st.size != kPlaceholderDllSize) {
+        std::string temp = host + ".tmp";
+        int fd = os_fd_open(temp.c_str(), OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC);
+        bool ok = fd >= 0;
+        size_t off = 0;
+        while (ok && off < kPlaceholderDllSize) {
+            int64_t n = os_fd_write(fd, image + off, kPlaceholderDllSize - off);
+            if (n <= 0)
+                ok = false;
+            else
+                off += (size_t)n;
+        }
+        if (fd >= 0 && os_fd_close(fd) != 0)
+            ok = false;
+        if (!ok || os_rename(temp.c_str(), host.c_str()) != 0) {
+            if (!ok)
+                os_unlink(temp.c_str());
+            return {};
+        }
+    }
+    hosts[module] = host;
+    return host;
+}
+
+// "Windows/System32/<module>" -- the virtual system directory, for one DLL the
+// runtime serves. Other paths fall through to the normal "not found".
+bool served_system_module_read(const std::string &relative_path, std::string &host) {
+    size_t first = relative_path.find('/');
+    if (first == std::string::npos)
+        return false;
+    size_t second = relative_path.find('/', first + 1);
+    if (second == std::string::npos || relative_path.find('/', second + 1) != std::string::npos)
+        return false;
+    if (lower(relative_path.substr(0, first)) != "windows" ||
+        lower(relative_path.substr(first + 1, second - first - 1)) != "system32")
+        return false;
+    std::string module = lower(relative_path.substr(second + 1));
+    if (module.find(".dll") == std::string::npos || !imports_has_dll(module.c_str()))
+        return false;
+    host = placeholder_host_file(module);
+    return !host.empty();
+}
+
+} // namespace
+
 void win32_init(const std::string &game_dir) {
     kernel32_wide_reset();
     win_path_init(game_dir);
+    vfs_set_missing_read(served_system_module_read);
     g_last_error = 0;
     g_exited = false;
     g_exit_code = 0;

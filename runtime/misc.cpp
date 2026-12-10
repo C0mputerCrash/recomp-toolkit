@@ -3433,6 +3433,48 @@ void v_VerQueryValueW(X86 *c) {
     version_query(c, true);
 }
 
+// PSAPI: the process is the host process and it has exactly one module, the
+// game image the loader mapped. A crash reporter that enumerates modules sees
+// that one and no more; it can name itself and read aggregate counters.
+void p_EnumProcesses(X86 *c) {
+    uint32_t ids = arg(c, 0), bytes = arg(c, 1), written = arg(c, 2);
+    uint32_t n = bytes >= 4 && ids && gm_valid(ids, 4) ? 1 : 0;
+    if (n)
+        wr32(ids, (uint32_t)os_process_id());
+    if (written && gm_valid(written, 4))
+        wr32(written, n * 4);
+    set_eax(c, 1);
+}
+void p_EnumProcessModules(X86 *c) {
+    uint32_t out = arg(c, 1), bytes = arg(c, 2), needed = arg(c, 3);
+    uint32_t n = bytes >= 4 && out && gm_valid(out, 4) ? 1 : 0;
+    if (n)
+        wr32(out, loader_image_base());
+    if (needed && gm_valid(needed, 4))
+        wr32(needed, 4);
+    set_eax(c, 1);
+}
+void p_GetModuleBaseNameA(X86 *c) {
+    uint32_t buf = arg(c, 2), size = arg(c, 3);
+    std::string name = loader_exe_name();
+    if (!buf || !size || !gm_valid(buf, size)) {
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, gm_put_str(buf, name.c_str(), size));
+}
+void p_GetProcessMemoryInfo(X86 *c) {
+    uint32_t out = arg(c, 1), size = arg(c, 2);
+    if (!out || size < 4 || !gm_valid(out, std::min<uint32_t>(size, 44))) {
+        set_eax(c, 0);
+        return;
+    }
+    for (uint32_t off = 4; off + 4 <= size && off < 44; off += 4)
+        wr32(out + off, 0);
+    wr32(out, size < 40 ? size : 40u);
+    set_eax(c, 1);
+}
+
 // mciGetErrorStringA(error, buffer, length): the one MCI answer given above.
 void m_mciGetErrorStringA(X86 *c) {
     uint32_t buf = arg(c, 1), len = arg(c, 2);
@@ -3743,6 +3785,9 @@ const ImportShim g_misc_shims[] = {
     {"SHELL32.dll", "ShellExecuteExA", 1, s_ShellExecuteExA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPath<false>},
     {"SHELL32.dll", "SHGetSpecialFolderPathW", 4, s_SHGetSpecialFolderPath<true>},
+    // XP's real SHGetFolderPathA export lives in SHELL32.dll; SHFOLDER.dll is
+    // the downlevel backport older installers still ask for.
+    {"SHELL32.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"SHLWAPI.dll", "SHGetValueA", 6, s_SHGetValueA},
     {"SHLWAPI.dll", "SHSetValueA", 6, s_SHSetValueA},
@@ -3898,6 +3943,10 @@ const ImportShim g_misc_shims[] = {
     {"VERSION.dll", "GetFileVersionInfoSizeW", 2, v_GetFileVersionInfoSizeW},
     {"VERSION.dll", "GetFileVersionInfoW", 4, v_GetFileVersionInfoW},
     {"VERSION.dll", "VerQueryValueW", 4, v_VerQueryValueW},
+    {"PSAPI.DLL", "EnumProcesses", 3, p_EnumProcesses},
+    {"PSAPI.DLL", "EnumProcessModules", 4, p_EnumProcessModules},
+    {"PSAPI.DLL", "GetModuleBaseNameA", 4, p_GetModuleBaseNameA},
+    {"PSAPI.DLL", "GetProcessMemoryInfo", 3, p_GetProcessMemoryInfo},
     {"WINMM.dll", "auxGetDevCapsA", 3, m_auxGetDevCapsA},
     {"WINMM.dll", "auxGetVolume", 2, m_auxGetVolume},
     {"WINMM.dll", "auxSetVolume", 2, m_auxSetVolume},

@@ -10,6 +10,7 @@ std::string g_root = ".";
 bool g_case_insensitive = true;
 VfsResolve g_resolve = nullptr;
 VfsList g_list = nullptr;
+VfsMissingRead g_missing_read = nullptr;
 void (*g_cache_hook)() = nullptr;
 std::map<std::string, std::map<std::string, std::string>> g_cache;
 std::mutex g_alias_lock;
@@ -91,6 +92,9 @@ void vfs_set_file_ops(VfsResolve resolve, VfsList list) {
     g_list = list;
     vfs_invalidate_cache();
 }
+void vfs_set_missing_read(VfsMissingRead resolve) {
+    g_missing_read = resolve;
+}
 void vfs_set_cache_hook(void (*hook)()) {
     g_cache_hook = hook;
 }
@@ -114,7 +118,13 @@ std::string vfs_resolve(const VfsPath &path, int op) {
         if (op != VFS_READ && op != VFS_LIST)
             return {};
     }
-    return resolve_root(path, op == VFS_WRITE || op == VFS_RENAME_DST);
+    std::string found = resolve_root(path, op == VFS_WRITE || op == VFS_RENAME_DST);
+    if (found.empty() && op == VFS_READ && g_missing_read) {
+        std::string host;
+        if (g_missing_read(rel, host) && !host.empty())
+            return host;
+    }
+    return found;
 }
 bool vfs_resolve_writable(const VfsPath &path, char *out, size_t size) {
     return g_resolve && g_resolve(relative(path).c_str(), VFS_WRITE, out, size);

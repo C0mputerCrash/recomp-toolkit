@@ -7,12 +7,18 @@ using VfsPath = std::vector<std::string>;
 using VfsEmit = void (*)(void *, const char *, const char *);
 using VfsResolve = int (*)(const char *, int, char *, size_t);
 using VfsList = void (*)(const char *, VfsEmit, void *);
+// Answers a READ the overlay and the game directory cannot: a file the guest
+// never shipped, such as a placeholder for a system DLL the runtime provides.
+// Receives the '/' separated relative guest path; true with `host` set answers
+// the read.
+using VfsMissingRead = bool (*)(const std::string &, std::string &);
 
 enum VfsOp { VFS_READ, VFS_WRITE, VFS_DELETE, VFS_RENAME_SRC, VFS_RENAME_DST, VFS_LIST };
 
 void vfs_init(const std::string &root, bool case_insensitive);
 const std::string &vfs_root();
 void vfs_set_file_ops(VfsResolve resolve, VfsList list);
+void vfs_set_missing_read(VfsMissingRead resolve);
 void vfs_set_cache_hook(void (*hook)());
 void vfs_invalidate_cache();
 std::string vfs_resolve(const VfsPath &path, int op);

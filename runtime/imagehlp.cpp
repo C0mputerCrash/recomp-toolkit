@@ -41,6 +41,16 @@ void i_StackWalk(X86 *c) {
 void i_SymGetSymFromAddr(X86 *c) {
     set_eax(c, 0); // no symbol name
 }
+// ImageLoad maps a module for the caller's own walker. The hosts' images are
+// already mapped by the loader and their section table is not exposed as a
+// LOADED_IMAGE, so the documented failure (NULL) is the honest answer.
+void i_ImageLoad(X86 *c) {
+    log_once("imagehlp:ImageLoad", "IMAGEHLP.dll!ImageLoad: no LOADED_IMAGE for guest modules");
+    set_eax(c, 0);
+}
+void i_ImageUnload(X86 *c) {
+    set_eax(c, 1);
+}
 } // namespace
 
 const ImportShim g_imagehlp_shims[] = {
@@ -52,6 +62,8 @@ const ImportShim g_imagehlp_shims[] = {
     {"IMAGEHLP.dll", "SymFunctionTableAccess", 2, i_SymFunctionTableAccess},
     {"IMAGEHLP.dll", "StackWalk", 9, i_StackWalk},
     {"IMAGEHLP.dll", "SymGetSymFromAddr", 4, i_SymGetSymFromAddr},
+    {"IMAGEHLP.dll", "ImageLoad", 2, i_ImageLoad},
+    {"IMAGEHLP.dll", "ImageUnload", 1, i_ImageUnload},
 };
 const size_t g_imagehlp_shim_count = sizeof(g_imagehlp_shims) / sizeof(g_imagehlp_shims[0]);
 

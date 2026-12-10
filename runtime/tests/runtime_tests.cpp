@@ -1916,6 +1916,29 @@ static void test_misc_shims(X86 *c) {
           "GetSystemDirectoryA");
     check(call_import(c, "KERNEL32.dll", "GetSystemDirectoryA", {sysdir, 4}) == 20,
           "GetSystemDirectoryA reports the size needed when the buffer is short");
+
+    // A DLL the runtime serves through its import tables is a file in the
+    // virtual System32, so a game's own "is Direct3D installed?" open agrees
+    // with the module handles LoadLibrary hands out. Names outside System32
+    // and modules the runtime does not serve stay missing.
+    uint32_t served = put_str("C:\\Windows\\System32\\kernel32.dll");
+    uint32_t attrs = call_import(c, "KERNEL32.dll", "GetFileAttributesA", {served});
+    check(attrs != 0xffffffffu && (attrs & 0x10u) == 0,
+          "GetFileAttributesA sees a served module in the virtual System32 (0x%x)", attrs);
+    uint32_t placeholder =
+        call_import(c, "KERNEL32.dll", "CreateFileA", {served, 0x80000000u, 1u, 0u, 3u, 0x80u, 0u});
+    if (check(placeholder != 0xffffffffu, "CreateFileA opens the served module's placeholder")) {
+        uint32_t buf = scratch_block(8), got = scratch_block(4);
+        call_import(c, "KERNEL32.dll", "ReadFile", {placeholder, buf, 2u, got, 0u});
+        check(rd32(got) == 2 && rd16(buf) == 0x5a4d, "the placeholder starts with an MZ header");
+        call_import(c, "KERNEL32.dll", "CloseHandle", {placeholder});
+    }
+    uint32_t unknown = put_str("C:\\Windows\\System32\\recomp-not-a-module.dll");
+    check(call_import(c, "KERNEL32.dll", "GetFileAttributesA", {unknown}) == 0xffffffffu,
+          "a DLL the runtime does not serve stays missing");
+    uint32_t outside = put_str("C:\\Windows\\kernel32.dll");
+    check(call_import(c, "KERNEL32.dll", "GetFileAttributesA", {outside}) == 0xffffffffu,
+          "only the system directory serves module files");
 }
 
 // The guest's local-IP probe is gethostname -> gethostbyname -> inet_ntoa. It

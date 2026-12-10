@@ -977,6 +977,8 @@ void imports_init() {
     msimg32_register();
     extern void imagehlp_register();
     imagehlp_register();
+    extern void advapi32_crypto_register();
+    advapi32_crypto_register();
 }
 
 bool imports_bind(const std::vector<PeImportModule> &modules, bool strict, uint32_t &patched,
