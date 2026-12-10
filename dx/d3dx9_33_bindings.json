@@ -100,7 +100,18 @@
     "interface": "ID3DXEffectCompiler",
     "table": "g_effect_compiler",
     "iid": "IID_ID3DXEffectCompiler_",
-    "handlers": {}
+    "handlers": {
+      "QueryInterface": "com_QueryInterface",
+      "AddRef": "com_AddRef",
+      "Release": "com_Release",
+      "CompileEffect": "EfxCompiler_CompileEffect"
+    },
+    "flag_on": {
+      "QueryInterface": "native",
+      "AddRef": "native",
+      "Release": "native",
+      "CompileEffect": "native"
+    }
   },
   {
     "interface": "ID3DXEffect",

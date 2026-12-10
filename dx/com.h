@@ -251,6 +251,7 @@ enum ComKind : uint16_t {
     K_D3DXEFFECTPOOL, // the D3DX effect pool a game shares between effects
     K_D3DXEFFECT,     // one effect loaded from the executable's resources
     K_D3DXCONSTANTTABLE,
+    K_D3DXEFFECTCOMPILER,
     K_D3D9TEXTURE, // a 2D texture and its levels
     K_D3D9CUBETEXTURE,
     K_D3D9VOLUMETEXTURE,
@@ -302,6 +303,7 @@ struct D3d9HostResource;
 struct D3dxConstantTableHost;
 struct D3dxEffectHost;
 struct D3dxEffectPoolHost;
+struct D3dxEffectCompilerHost;
 
 // ---------------------------------------------------------------------------
 // The host-side object. One fat struct rather than a class hierarchy: these
@@ -532,6 +534,7 @@ struct ComObj {
     uint32_t d3dx_ctab_nodes = 0;
     std::shared_ptr<D3dxEffectHost> d3dx_effect;
     std::shared_ptr<D3dxEffectPoolHost> d3dx_effect_pool;
+    std::shared_ptr<D3dxEffectCompilerHost> d3dx_effect_compiler;
 
     std::shared_ptr<D3dHostDevice> d3d8_device;
     std::shared_ptr<D3dHostResource> d3d8_resource;

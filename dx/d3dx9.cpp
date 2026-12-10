@@ -803,10 +803,10 @@ static const ImportShim g_d3dx9_40_exports[] = {
     {"d3dx9_40.dll", "D3DXPlaneFromPoints", 4, X_D3DXPlaneFromPoints},
     {"d3dx9_40.dll", "D3DXPlaneNormalize", 2, X_D3DXPlaneNormalize},
     // Texture/effect/font entry points that d3dx9_40 adds over older versions.
-    // Effects, the effect compiler and D3DX font loading are not implemented yet:
+    // Unsupported texture, effect and font paths
     // they stay named failures so a caller stops at the exact missing feature.
     {"d3dx9_40.dll", "D3DXCreateEffect", 9, imports_unsupported},
-    {"d3dx9_40.dll", "D3DXCreateEffectCompiler", 7, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateEffectCompiler", 7, X_D3DXCreateEffectCompiler},
     {"d3dx9_40.dll", "D3DXCreateTextureFromFileInMemoryEx", 15, imports_unsupported},
     {"d3dx9_40.dll", "D3DXCreateCubeTextureFromFileInMemoryEx", 14, imports_unsupported},
     {"d3dx9_40.dll", "D3DXCreateVolumeTextureFromFileInMemoryEx", 16, imports_unsupported},
@@ -872,6 +872,7 @@ void d3dx9_register() {
     com_bind(IF_D3DXCONSTANTTABLE, K_D3DXCONSTANTTABLE);
     com_bind(IF_D3DXEFFECT33, K_D3DXEFFECT);
     com_bind(IF_D3DXEFFECTPOOL33, K_D3DXEFFECTPOOL);
+    com_bind(IF_D3DXEFFECTCOMPILER, K_D3DXEFFECTCOMPILER);
     com_set_destructor(K_D3DXEFFECT, d3dx_effect_destroy);
     com_set_destructor(K_D3DXEFFECTPOOL, d3dx_effect_pool_destroy);
     com_set_destructor(K_D3DXCONSTANTTABLE, d3dx_ctab_destroy);

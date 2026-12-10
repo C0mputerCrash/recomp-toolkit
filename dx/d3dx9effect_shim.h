@@ -4,6 +4,8 @@
 
 struct X86;
 
+void X_D3DXCreateEffectCompiler(X86 *c);
+void EfxCompiler_CompileEffect(X86 *c);
 void X_D3DXCreateEffectFromFileA(X86 *c);
 void X_D3DX33CreateEffectPool(X86 *c);
 void efx_create(X86 *c, ComObj *dev, uint32_t pool, uint32_t flags, uint32_t out,

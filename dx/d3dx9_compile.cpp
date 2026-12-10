@@ -1,5 +1,7 @@
 #include "com.h"
+#include "../runtime/guest.h"
 #include "../runtime/memory.h"
+#include "d3dx9effect_shim.h"
 #include "d3dx9shader_shim.h"
 #ifndef RECOMP_NULL_HOST
 #include <vkd3d_shader.h>
@@ -8,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <vector>
 
 uint32_t d3dx_make_buffer(const void *data, uint32_t size) {
     uint32_t guest_data = heap_alloc(size ? size : 1, true, 16);
@@ -33,7 +36,18 @@ void X_D3DXCompileShader(X86 *c) {
     LOGW("D3DXCompileShader: unavailable on the null host");
     com_ret(c, 0x80004001);
 }
+void X_D3DXCreateEffectCompiler(X86 *c) {
+    imports_unsupported(c);
+}
+void EfxCompiler_CompileEffect(X86 *c) {
+    imports_unsupported(c);
+}
 #else
+struct D3dxEffectCompilerHost {
+    std::string source;
+    uint32_t flags = 0;
+};
+
 namespace {
 constexpr uint32_t kEFail = 0x80004005;
 constexpr uint32_t kEInvalidArg = 0x80070057;
@@ -77,6 +91,96 @@ void error_buffer(uint32_t output, const char *message) {
 void fail(X86 *c, uint32_t result, uint32_t errors, const char *message) {
     error_buffer(errors, message);
     com_ret(c, result);
+}
+
+struct MacroDefinition {
+    std::string name;
+    std::string definition;
+};
+
+bool read_macros(uint32_t address, std::vector<MacroDefinition> &definitions) {
+    if (!address)
+        return true;
+    for (unsigned i = 0; i < 4096 && gm_valid(address, 8); ++i, address += 8) {
+        uint32_t name = rd32(address);
+        if (!name)
+            return true;
+        auto &macro = definitions.emplace_back();
+        if (!guest_string(name, 65536, macro.name) ||
+            !guest_string(rd32(address + 4), 65536, macro.definition))
+            return false;
+    }
+    return false;
+}
+
+struct EffectIncludes {
+    X86 *cpu;
+    uint32_t object;
+    uint32_t open;
+    uint32_t close;
+};
+
+int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
+                        vkd3d_shader_code *out) {
+    auto *include = static_cast<EffectIncludes *>(opaque);
+    if (!include || !include->open)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    size_t length = std::strlen(filename);
+    if (length >= std::numeric_limits<uint32_t>::max() - 8)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    uint32_t scratch = heap_alloc(8 + uint32_t(length) + 1, true);
+    if (!scratch)
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    gm_put_str(scratch + 8, filename, uint32_t(length) + 1);
+    uint32_t parent_address =
+        parent ? uint32_t(reinterpret_cast<const uint8_t *>(parent) - g_mem) : 0;
+    const uint32_t args[] = {include->object, local ? 0u : 1u, scratch + 8,
+                             parent_address,  scratch,         scratch + 4};
+    uint32_t hr = guest_call(include->cpu, include->open, args, 6);
+    uint32_t data = rd32(scratch), size = rd32(scratch + 4);
+    heap_free(scratch);
+    if (int32_t(hr) < 0)
+        return VKD3D_ERROR;
+    if (!data || !gm_valid(data, size)) {
+        guest_call(include->cpu, include->close, include->object, data);
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    }
+    out->code = gm_ptr(data);
+    out->size = size;
+    return VKD3D_OK;
+}
+
+void effect_include_close(const vkd3d_shader_code *code, void *opaque) {
+    auto *include = static_cast<EffectIncludes *>(opaque);
+    uint32_t data = uint32_t(static_cast<const uint8_t *>(code->code) - g_mem);
+    guest_call(include->cpu, include->close, include->object, data);
+}
+
+struct ShaderOutput {
+    vkd3d_shader_code code{};
+    char *messages = nullptr;
+
+    ~ShaderOutput() {
+        vkd3d_shader_free_shader_code(&code);
+        vkd3d_shader_free_messages(messages);
+    }
+};
+
+bool compiler_outputs(X86 *c, uint32_t out, uint32_t errors) {
+    if (errors && gm_valid(errors, 4))
+        wr32(errors, 0);
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    if (!out || !gm_valid(out, 4) || (errors && !gm_valid(errors, 4)) || out == errors) {
+        com_ret(c, kEPointer);
+        return false;
+    }
+    return true;
+}
+
+bool valid_compiler_flags(uint32_t flags) {
+    constexpr uint32_t matrix_order = kPackMatrixRowMajor | kPackMatrixColumnMajor;
+    return !(flags & ~kD3dxCompileFlags) && (flags & matrix_order) != matrix_order;
 }
 } // namespace
 
@@ -183,5 +287,150 @@ void X_D3DXCompileShader(X86 *c) {
     com_ret(c, 0);
     vkd3d_shader_free_shader_code(&bytecode);
     vkd3d_shader_free_messages(messages);
+}
+
+void X_D3DXCreateEffectCompiler(X86 *c) {
+    uint32_t source = arg(c, 0), size = arg(c, 1), flags = arg(c, 4);
+    uint32_t out = arg(c, 5), errors = arg(c, 6);
+    if (!compiler_outputs(c, out, errors))
+        return;
+    if (!source || !size || !gm_valid(source, size) || !valid_compiler_flags(flags)) {
+        LOGW("D3DXCreateEffectCompiler: invalid source span or unsupported flags %08x", flags);
+        fail(c, kEInvalidArg, errors, "D3DXCreateEffectCompiler: invalid source or flags");
+        return;
+    }
+    std::vector<MacroDefinition> definitions;
+    if (!read_macros(arg(c, 2), definitions)) {
+        fail(c, kEInvalidArg, errors, "D3DXCreateEffectCompiler: invalid macro table");
+        return;
+    }
+    std::vector<vkd3d_shader_macro> macros;
+    macros.reserve(definitions.size());
+    for (const auto &macro : definitions)
+        macros.push_back({macro.name.c_str(), macro.definition.c_str()});
+
+    EffectIncludes include{c, arg(c, 3), 0, 0};
+    if (include.object) {
+        uint32_t vtable = gm_valid(include.object, 4) ? rd32(include.object) : 0;
+        if (!vtable || !gm_valid(vtable, 8) || !(include.open = rd32(vtable)) ||
+            !(include.close = rd32(vtable + 4))) {
+            fail(c, kEInvalidArg, errors, "D3DXCreateEffectCompiler: invalid include handler");
+            return;
+        }
+    }
+
+    vkd3d_shader_preprocess_info preprocess{};
+    preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
+    preprocess.macros = macros.data();
+    preprocess.macro_count = unsigned(macros.size());
+    preprocess.pfn_open_include = effect_include_open;
+    preprocess.pfn_close_include = effect_include_close;
+    preprocess.include_context = &include;
+    vkd3d_shader_compile_info info{};
+    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+    info.next = &preprocess;
+    info.source = {gm_ptr(source), size};
+    info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+    info.target_type = VKD3D_SHADER_TARGET_FX;
+    info.log_level = VKD3D_SHADER_LOG_WARNING;
+    ShaderOutput preprocessed;
+    int result = vkd3d_shader_preprocess(&info, &preprocessed.code, &preprocessed.messages);
+    if (result < 0 || !preprocessed.code.code) {
+        const char *message = preprocessed.messages && *preprocessed.messages
+                                  ? preprocessed.messages
+                                  : "D3DXCreateEffectCompiler: preprocessing failed";
+        LOGW("D3DXCreateEffectCompiler: %s", message);
+        fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
+        return;
+    }
+
+    auto compiler = std::make_shared<D3dxEffectCompilerHost>();
+    compiler->source.assign(static_cast<const char *>(preprocessed.code.code),
+                            preprocessed.code.size);
+    compiler->flags = flags;
+    ComObj *object = com_new(K_D3DXEFFECTCOMPILER);
+    if (!object) {
+        com_ret(c, kEOutOfMemory);
+        return;
+    }
+    object->d3dx_effect_compiler = std::move(compiler);
+    uint32_t view = com_view(object, IF_D3DXEFFECTCOMPILER);
+    if (!view) {
+        com_release(object);
+        com_ret(c, kEOutOfMemory);
+        return;
+    }
+    if (preprocessed.messages && *preprocessed.messages)
+        error_buffer(errors, preprocessed.messages);
+    wr32(out, view);
+    com_ret(c, 0);
+}
+
+void EfxCompiler_CompileEffect(X86 *c) {
+    uint32_t out = arg(c, 2), errors = arg(c, 3);
+    if (!compiler_outputs(c, out, errors))
+        return;
+    const ComObj *object = com_this_arg(c, IF_D3DXEFFECTCOMPILER);
+    if (!object || !object->d3dx_effect_compiler) {
+        com_ret(c, kEInvalidArg);
+        return;
+    }
+    const auto &compiler = *object->d3dx_effect_compiler;
+    uint32_t flags = arg(c, 1);
+    constexpr uint32_t matrix_order = kPackMatrixRowMajor | kPackMatrixColumnMajor;
+    if (flags & matrix_order)
+        flags |= compiler.flags & ~matrix_order;
+    else
+        flags |= compiler.flags;
+    if (!valid_compiler_flags(flags)) {
+        LOGW("ID3DXEffectCompiler::CompileEffect: unsupported flags %08x", flags);
+        fail(c, kEInvalidArg, errors, "ID3DXEffectCompiler::CompileEffect: unsupported flags");
+        return;
+    }
+
+    vkd3d_shader_compile_option options[] = {
+        {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_2_1},
+        {VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_ORDER,
+         unsigned(flags & kPackMatrixRowMajor
+                      ? VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_ROW_MAJOR
+                      : VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_COLUMN_MAJOR)},
+    };
+    vkd3d_shader_preprocess_info preprocess{};
+    preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
+    preprocess.pfn_open_include = effect_include_open;
+    preprocess.pfn_close_include = effect_include_close;
+    vkd3d_shader_hlsl_source_info hlsl{};
+    hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
+    hlsl.next = &preprocess;
+    hlsl.profile = "fx_2_0";
+    vkd3d_shader_compile_info info{};
+    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+    info.next = &hlsl;
+    info.source = {compiler.source.data(), compiler.source.size()};
+    info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+    info.target_type = VKD3D_SHADER_TARGET_FX;
+    info.options = options;
+    info.option_count = std::size(options);
+    info.log_level = VKD3D_SHADER_LOG_WARNING;
+    ShaderOutput compiled;
+    int result = vkd3d_shader_compile(&info, &compiled.code, &compiled.messages);
+    if (result < 0 || !compiled.code.code || !compiled.code.size ||
+        compiled.code.size > std::numeric_limits<uint32_t>::max()) {
+        const char *message = compiled.messages && *compiled.messages
+                                  ? compiled.messages
+                                  : "ID3DXEffectCompiler::CompileEffect: no effect bytecode";
+        LOGW("ID3DXEffectCompiler::CompileEffect: %s", message);
+        fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
+        return;
+    }
+    uint32_t view = d3dx_make_buffer(compiled.code.code, uint32_t(compiled.code.size));
+    if (!view) {
+        com_ret(c, kEOutOfMemory);
+        return;
+    }
+    if (compiled.messages && *compiled.messages)
+        error_buffer(errors, compiled.messages);
+    wr32(out, view);
+    com_ret(c, 0);
 }
 #endif
