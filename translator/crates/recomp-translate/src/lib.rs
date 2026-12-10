@@ -339,7 +339,6 @@ fn emit_row(
     let emit_ctx = ctx.emit_context(ir, None);
     match rk_emit::emit_body(planned, &emit_ctx) {
         Ok((mut body, mut emit_report)) => {
-
             for entry in ctx
                 .program
                 .interior_by_function
@@ -347,7 +346,12 @@ fn emit_row(
                 .into_iter()
                 .flatten()
             {
-                if !planned.ssa.entries.iter().any(|covered| covered.addr == *entry) {
+                if !planned
+                    .ssa
+                    .entries
+                    .iter()
+                    .any(|covered| covered.addr == *entry)
+                {
                     emit_report
                         .fallbacks
                         .insert((*entry, "uncovered entry".to_string()));
