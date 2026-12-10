@@ -361,9 +361,10 @@ impl<'a> Emitter<'a> {
         let mut keep_lane: rk_core::Lookup<ValueId, (ValueId, u8)> = rk_core::Lookup::default();
         let mut keep_group: BTreeMap<ValueId, KeepGroup> = BTreeMap::new();
         for ((_site, field), lanes) in slots {
-            let Some(ids) = lanes.iter().copied().collect::<Option<Vec<_>>>() else {
+            let [Some(a), Some(b), Some(c), Some(d)] = lanes else {
                 continue;
             };
+            let ids = [a, b, c, d];
             let carrier = ids[0];
             let olds = [
                 s.args(ids[0])[1],
