@@ -5894,7 +5894,10 @@ uint32_t win32_command_line() {
         // The CRT skips argv[0] before passing lpCmdLine to WinMain. Quote
         // the executable so whitespace in its path never becomes game args.
         std::string line = "\"" + module_file_name(0) + "\"";
-        if (const char *extra = recomp_env("GUEST_ARGS"); extra && *extra)
+        const char *extra = recomp_env("GUEST_ARGS");
+        if (!extra)
+            extra = RECOMP_GUEST_ARGS_DEFAULT;
+        if (*extra)
             line += std::string(" ") + extra;
         g_cmdline_addr = guest_strdup(line.c_str());
     }

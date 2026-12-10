@@ -735,6 +735,8 @@ def load(game_dir, build_root=None):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    if not isinstance(cfg["setup"].setdefault("guest_args", ""), str):
+        raise ValueError("%s: [setup] guest_args must be a string" % source)
     curated = {}
     globals_path = game_dir / translate.get("globals", "globals.toml")
     if globals_path.is_file():
