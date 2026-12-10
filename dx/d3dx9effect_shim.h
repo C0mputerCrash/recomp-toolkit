@@ -4,6 +4,7 @@
 
 struct X86;
 
+void X_D3DXCreateEffect(X86 *c);
 void X_D3DXCreateEffectCompiler(X86 *c);
 void EfxCompiler_CompileEffect(X86 *c);
 void X_D3DXCreateEffectFromFileA(X86 *c);

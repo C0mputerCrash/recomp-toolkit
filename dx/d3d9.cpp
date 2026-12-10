@@ -742,6 +742,7 @@ void D9_CreateDevice(X86 *c) {
     wr32(present + 52, result.present.presentation_interval);
     dev->width = result.present.width;
     dev->height = result.present.height;
+    dev->d3d9_backbuffer_count = result.present.count ? result.present.count : 1;
     dev->bpp = 32;
     d3d9_sync_virtual_display(c, dev, dev->hwnd);
     com_out_ptr(out, view);
@@ -885,6 +886,7 @@ void Dev_Reset(X86 *c) {
     if (dev->hwnd != device_window)
         win32_uncover_display(c, dev->hwnd);
     dev->hwnd = device_window;
+    dev->d3d9_backbuffer_count = result.present.count ? result.present.count : 1;
     device_discard_implicit_surfaces(dev);
     d3d9_sync_virtual_display(c, dev, dev->hwnd);
     LOGW("d3d9: Reset to %ux%u windowed=%u", request.present.width, request.present.height,
@@ -1650,56 +1652,59 @@ static void d3dx_finish_create(X86 *c, ComObj *dev,
     com_ret(c, D3D_OK9);
 }
 
-static void d3dx_create_from_file_ex(X86 *c, recomp::d3d::D3d9TextureKind kind) {
+// The D3DXCreate{Texture,CubeTexture,VolumeTexture}FromFileInMemoryEx family:
+// same load as the file variant, only the source is a guest buffer. `from_memory`
+// shifts the dimension arguments by one, because memory adds SrcDataSize.
+static void d3dx_create_ex(X86 *c, recomp::d3d::D3d9TextureKind kind, bool from_memory) {
     ComObj *dev = this_device9(c);
-    uint32_t file_addr = arg(c, 1);
+    const uint32_t a = from_memory ? 3 : 2;
     recomp::d3d::D3dxCreateRequest request{};
     request.kind = kind;
     uint32_t out_addr = 0, srcinfo_addr = 0, palette_addr = 0;
     switch (kind) {
     case recomp::d3d::D3d9TextureKind::Texture2D:
-        request.width = arg(c, 2);
-        request.height = arg(c, 3);
-        request.levels = arg(c, 4);
-        request.usage = arg(c, 5);
-        request.format = arg(c, 6);
-        request.pool = arg(c, 7);
-        request.filter = arg(c, 8);
-        request.mip_filter = arg(c, 9);
-        request.color_key = arg(c, 10);
-        srcinfo_addr = arg(c, 11);
-        palette_addr = arg(c, 12);
-        out_addr = arg(c, 13);
+        request.width = arg(c, a);
+        request.height = arg(c, a + 1);
+        request.levels = arg(c, a + 2);
+        request.usage = arg(c, a + 3);
+        request.format = arg(c, a + 4);
+        request.pool = arg(c, a + 5);
+        request.filter = arg(c, a + 6);
+        request.mip_filter = arg(c, a + 7);
+        request.color_key = arg(c, a + 8);
+        srcinfo_addr = arg(c, a + 9);
+        palette_addr = arg(c, a + 10);
+        out_addr = arg(c, a + 11);
         request.depth = 1;
         break;
     case recomp::d3d::D3d9TextureKind::Cube:
-        request.width = request.height = arg(c, 2);
-        request.levels = arg(c, 3);
-        request.usage = arg(c, 4);
-        request.format = arg(c, 5);
-        request.pool = arg(c, 6);
-        request.filter = arg(c, 7);
-        request.mip_filter = arg(c, 8);
-        request.color_key = arg(c, 9);
-        srcinfo_addr = arg(c, 10);
-        palette_addr = arg(c, 11);
-        out_addr = arg(c, 12);
+        request.width = request.height = arg(c, a);
+        request.levels = arg(c, a + 1);
+        request.usage = arg(c, a + 2);
+        request.format = arg(c, a + 3);
+        request.pool = arg(c, a + 4);
+        request.filter = arg(c, a + 5);
+        request.mip_filter = arg(c, a + 6);
+        request.color_key = arg(c, a + 7);
+        srcinfo_addr = arg(c, a + 8);
+        palette_addr = arg(c, a + 9);
+        out_addr = arg(c, a + 10);
         request.depth = 1;
         break;
     case recomp::d3d::D3d9TextureKind::Volume:
-        request.width = arg(c, 2);
-        request.height = arg(c, 3);
-        request.depth = arg(c, 4);
-        request.levels = arg(c, 5);
-        request.usage = arg(c, 6);
-        request.format = arg(c, 7);
-        request.pool = arg(c, 8);
-        request.filter = arg(c, 9);
-        request.mip_filter = arg(c, 10);
-        request.color_key = arg(c, 11);
-        srcinfo_addr = arg(c, 12);
-        palette_addr = arg(c, 13);
-        out_addr = arg(c, 14);
+        request.width = arg(c, a);
+        request.height = arg(c, a + 1);
+        request.depth = arg(c, a + 2);
+        request.levels = arg(c, a + 3);
+        request.usage = arg(c, a + 4);
+        request.format = arg(c, a + 5);
+        request.pool = arg(c, a + 6);
+        request.filter = arg(c, a + 7);
+        request.mip_filter = arg(c, a + 8);
+        request.color_key = arg(c, a + 9);
+        srcinfo_addr = arg(c, a + 10);
+        palette_addr = arg(c, a + 11);
+        out_addr = arg(c, a + 12);
         break;
     default:
         break;
@@ -1717,20 +1722,38 @@ static void d3dx_create_from_file_ex(X86 *c, recomp::d3d::D3d9TextureKind kind) 
         return;
     }
     com_out_ptr(out_addr, 0);
-    if (!file_addr || !gm_valid(file_addr, 1)) {
-        com_ret(c, D3DERR_INVALIDCALL);
-        return;
-    }
-    std::string path = win32_host_path_op(gm_str(file_addr, 1024), WIN32_FILE_READ);
     std::vector<uint8_t> bytes;
-    if (!d3dx_read_file(path, bytes)) {
-        com_ret(c, D3DERR_INVALIDCALL);
-        return;
+    if (from_memory) {
+        uint32_t data_addr = arg(c, 1), size = arg(c, 2);
+        if (!data_addr || !size || !gm_valid(data_addr, size)) {
+            com_ret(c, D3DERR_INVALIDCALL);
+            return;
+        }
+        bytes.assign((const uint8_t *)gm_ptr(data_addr), (const uint8_t *)gm_ptr(data_addr) + size);
+    } else {
+        uint32_t file_addr = arg(c, 1);
+        if (!file_addr || !gm_valid(file_addr, 1)) {
+            com_ret(c, D3DERR_INVALIDCALL);
+            return;
+        }
+        std::string path = win32_host_path_op(gm_str(file_addr, 1024), WIN32_FILE_READ);
+        if (!d3dx_read_file(path, bytes)) {
+            com_ret(c, D3DERR_INVALIDCALL);
+            return;
+        }
     }
     auto resource = std::make_shared<D3d9HostResource>();
     recomp::d3d::D3dxCreateResult result = resource->create_d3dx_texture(
         *dev->d3d9_device, request, rust::Slice<const uint8_t>(bytes.data(), bytes.size()));
     d3dx_finish_create(c, dev, resource, result, kind, out_addr, srcinfo_addr);
+}
+
+static void d3dx_create_from_file_ex(X86 *c, recomp::d3d::D3d9TextureKind kind) {
+    d3dx_create_ex(c, kind, false);
+}
+
+static void d3dx_create_from_memory_ex(X86 *c, recomp::d3d::D3d9TextureKind kind) {
+    d3dx_create_ex(c, kind, true);
 }
 
 static void d3dx_create_from_memory(X86 *c, recomp::d3d::D3d9TextureKind kind) {
@@ -1797,6 +1820,15 @@ void X_D3DXCreateCubeTextureFromFileInMemory(X86 *c) {
 }
 void X_D3DXCreateVolumeTextureFromFileInMemory(X86 *c) {
     d3dx_create_from_memory(c, recomp::d3d::D3d9TextureKind::Volume);
+}
+void X_D3DXCreateTextureFromFileInMemoryEx(X86 *c) {
+    d3dx_create_from_memory_ex(c, recomp::d3d::D3d9TextureKind::Texture2D);
+}
+void X_D3DXCreateCubeTextureFromFileInMemoryEx(X86 *c) {
+    d3dx_create_from_memory_ex(c, recomp::d3d::D3d9TextureKind::Cube);
+}
+void X_D3DXCreateVolumeTextureFromFileInMemoryEx(X86 *c) {
+    d3dx_create_from_memory_ex(c, recomp::d3d::D3d9TextureKind::Volume);
 }
 
 static uint8_t d3dx_fill_byte(float value) {
@@ -4600,11 +4632,19 @@ static void device_discard_implicit_surfaces(ComObj *dev) {
 // (this, iSwapChain, iBackBuffer, Type, ppBackBuffer)
 void Dev_GetBackBuffer(X86 *c) {
     ComObj *dev = this_device9(c);
-    uint32_t out = arg(c, 4);
-    if (!dev || arg(c, 1) || arg(c, 2) || arg(c, 3) || !out || !gm_valid(out, 4)) {
+    uint32_t out = arg(c, 4), index = arg(c, 2);
+    if (!dev || arg(c, 1) || index >= dev->d3d9_backbuffer_count || arg(c, 3) || !out ||
+        !gm_valid(out, 4)) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+    // A flip chain shows the buffer presented last, and the runtime presents a
+    // single implicit one, so every index of the chain answers with it.
+    if (index)
+        log_once("d3d9.GetBackBuffer.alias",
+                 "d3d9: GetBackBuffer(%u) answers with back buffer 0; the runtime keeps one "
+                 "implicit back buffer",
+                 index);
     ComObj *s = dev ? device_backbuffer(dev) : nullptr;
     if (!s || !out) {
         com_ret(c, D3DERR_INVALIDCALL);

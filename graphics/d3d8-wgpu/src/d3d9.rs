@@ -1354,10 +1354,15 @@ fn validate_present_params(
     if present.count == 0 {
         present.count = 1;
     }
-    if present.count > 1 {
-        return Err(RenderError::new(
+    // A flip chain keeps its extra back buffers only to queue finished frames;
+    // what it shows is always the last one presented. The runtime presents one
+    // implicit buffer, so a count above one changes nothing it can observe
+    // except GetBackBuffer(i): the shim answers those with the same surface
+    // (see Dev_GetBackBuffer). D3DSWAPEFFECT_DISCARD allows at most three.
+    if present.count > 3 {
+        return Err(RenderError::invalid(
             "D3DPRESENT_PARAMETERS",
-            "back buffer count greater than one is not implemented",
+            format!("back buffer count {} is beyond the three D3D9 allows", present.count),
         ));
     }
     let fullscreen = present.windowed == 0;

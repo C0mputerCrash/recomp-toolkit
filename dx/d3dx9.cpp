@@ -703,6 +703,26 @@ static bool find_rcdata(uint32_t module, uint32_t name_arg, uint32_t *addr, uint
     return gm_fits(*addr, *size);
 }
 
+// (pDevice, pSrcData, SrcDataLen, pDefines, pInclude, Flags, pPool, ppEffect,
+//  ppCompilationErrors)
+void X_D3DXCreateEffect(X86 *c) {
+    uint32_t device = arg(c, 0), src = arg(c, 1), size = arg(c, 2);
+    uint32_t flags = arg(c, 5), pool = arg(c, 6), out = arg(c, 7), errors = arg(c, 8);
+    if (errors && gm_valid(errors, 4))
+        wr32(errors, 0);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    wr32(out, 0);
+    ComObj *dev = com_this(device);
+    if (!dev || dev->kind != K_D3D9DEVICE || !dev->d3d9_device || !src || !gm_valid(src, size)) {
+        com_ret(c, D3DERR_INVALIDCALLX);
+        return;
+    }
+    efx_create(c, dev, pool, flags, out, (const uint8_t *)gm_ptr(src), size);
+}
+
 // (pDevice, hSrcModule, pSrcResource, pDefines, pInclude, Flags, pPool,
 //  ppEffect, ppCompilationErrors)
 void X_D3DXCreateEffectFromResourceA(X86 *c) {
@@ -802,14 +822,15 @@ static const ImportShim g_d3dx9_40_exports[] = {
     {"d3dx9_40.dll", "D3DXVec2Normalize", 2, X_D3DXVec2Normalize},
     {"d3dx9_40.dll", "D3DXPlaneFromPoints", 4, X_D3DXPlaneFromPoints},
     {"d3dx9_40.dll", "D3DXPlaneNormalize", 2, X_D3DXPlaneNormalize},
-    // Texture/effect/font entry points that d3dx9_40 adds over older versions.
-    // Unsupported texture, effect and font paths
-    // they stay named failures so a caller stops at the exact missing feature.
-    {"d3dx9_40.dll", "D3DXCreateEffect", 9, imports_unsupported},
+    // Texture, effect and font entry points used through d3dx9_40.
+    {"d3dx9_40.dll", "D3DXCreateEffect", 9, X_D3DXCreateEffect},
     {"d3dx9_40.dll", "D3DXCreateEffectCompiler", 7, X_D3DXCreateEffectCompiler},
-    {"d3dx9_40.dll", "D3DXCreateTextureFromFileInMemoryEx", 15, imports_unsupported},
-    {"d3dx9_40.dll", "D3DXCreateCubeTextureFromFileInMemoryEx", 14, imports_unsupported},
-    {"d3dx9_40.dll", "D3DXCreateVolumeTextureFromFileInMemoryEx", 16, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateTextureFromFileInMemoryEx", 15,
+     X_D3DXCreateTextureFromFileInMemoryEx},
+    {"d3dx9_40.dll", "D3DXCreateCubeTextureFromFileInMemoryEx", 14,
+     X_D3DXCreateCubeTextureFromFileInMemoryEx},
+    {"d3dx9_40.dll", "D3DXCreateVolumeTextureFromFileInMemoryEx", 16,
+     X_D3DXCreateVolumeTextureFromFileInMemoryEx},
     {"d3dx9_40.dll", "D3DXCreateFontIndirectW", 3, imports_unsupported},
     // Shared with older d3dx9_* versions; re-keyed for the dll name Anno imports.
     {"d3dx9_40.dll", "D3DXGetImageInfoFromFileInMemory", 3, X_D3DXGetImageInfoFromFileInMemory},
@@ -833,9 +854,12 @@ static const ImportShim g_d3dx9_40_exports[] = {
     {"d3dx9_40.dll", "D3DXVec3TransformCoordArray", 6, X_D3DXVec3TransformCoordArray},
     {"d3dx9_40.dll", "D3DXVec3Normalize", 2, X_D3DXVec3Normalize},
     {"d3dx9_40.dll", "D3DXCheckVersion", 2, X_D3DXCheckVersion},
+    {"d3dx9_40.dll", "D3DXGetVertexShaderProfile", 1, X_D3DXGetVertexShaderProfile},
+    {"d3dx9_40.dll", "D3DXGetPixelShaderProfile", 1, X_D3DXGetPixelShaderProfile},
     {"d3dx9_40.dll", "D3DXDebugMute", 1, X_D3DXDebugMute},
     {"d3dx9_40.dll", "D3DXLoadSurfaceFromSurface", 8, X_D3DXLoadSurfaceFromSurface},
     {"d3dx9_40.dll", "D3DXSaveSurfaceToFileA", 5, X_D3DXSaveSurfaceToFileA},
+    {"d3dx9_40.dll", "D3DXSaveSurfaceToFileInMemory", 5, X_D3DXSaveSurfaceToFileInMemory},
 };
 
 #include "d3dx9_33_interfaces.inc"

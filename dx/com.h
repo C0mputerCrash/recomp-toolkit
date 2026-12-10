@@ -523,6 +523,7 @@ struct ComObj {
     std::vector<uint32_t> d3d9_levels; // parent texture's cached level views
     uint32_t d3d9_backbuffer = 0;
     uint32_t d3d9_depthbuffer = 0;
+    uint32_t d3d9_backbuffer_count = 1; // D3DPRESENT_PARAMETERS count, for GetBackBuffer
     bool d3d9_implicit = false;
     bool d3d9_target_depth = false;
     uint32_t d3d9_state_handle = 0;
