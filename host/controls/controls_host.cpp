@@ -166,6 +166,10 @@ uint64_t g_published_revision = 0;
 double size_factor() {
     int size = mods_controls_value(CONTROLS_SIZE_ROW);
     size = size < 0 ? 0 : size > 2 ? 2 : size;
+    if (size == 2 && platform_ui_touch_device() && g_screen.dw >= g_screen.dh &&
+        g_screen.safe.w >= 1500.0 * g_screen.scale &&
+        g_screen.safe.h >= 650.0 * g_screen.scale)
+        return 60.0 / 36.0;
     return kSizePt[size] / 36.0;
 }
 
@@ -175,6 +179,7 @@ bool g_size_current = false;
 void apply_size() {
     const double factor = size_factor();
     g_layout.scale = g_file_scale * factor;
+    g_layout.offset_scale = factor > kSizePt[2] / 36.0 ? factor : 1.0;
     if (!platform_ui_touch_device())
         return;
     using host_preferences::Setting;
