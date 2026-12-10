@@ -2,8 +2,7 @@ use rk_core::ir::{Insn, OpCode, PcodeOp, Space, Varnode};
 use rk_core::{Addr, Reason};
 use rk_ir::lower::{cg, copy, from_pcode, normalize_direct_ram, op, prepare_rmw};
 use rk_ir::{
-    CgOp, InstructionLowerer, IsaLowering, Lowered, Op, SlowFamily, X87Recipes,
-    EFLAGS_MISC,
+    CgOp, InstructionLowerer, IsaLowering, Lowered, Op, SlowFamily, X87Recipes, EFLAGS_MISC,
 };
 
 use crate::correct::{
@@ -455,7 +454,9 @@ impl IsaLowering for Lowering<'_> {
                         lazy = Some(inputs);
                         ops
                     }),
-                (None, "SHL" | "SHR") => correct_shift(&mnem, &ops, regs, &mut |size| cx.fresh(size)),
+                (None, "SHL" | "SHR") => {
+                    correct_shift(&mnem, &ops, regs, &mut |size| cx.fresh(size))
+                }
                 (None, "SAR") => correct_sar(&ops, regs, &mut |size| cx.fresh(size)),
                 (None, "BSR") => correct_bsr(&ops, regs, &mut |size| cx.fresh(size)),
                 (None, "BSF") => correct_bsf(&ops, regs, &mut |size| cx.fresh(size)),
@@ -502,6 +503,18 @@ impl IsaLowering for Lowering<'_> {
                 output: None,
                 inputs,
             });
+        }
+        // The wide legalizer splits vector work into 4-byte lanes, and a shape
+        // it cannot split would fail the whole function at SSA build time. The
+        // CRT's double-precision math is full of such shapes (scalar and
+        // packed double arithmetic, compares, byte shifts). Run the legalizer
+        // here: an instruction it rejects still runs correctly through the
+        // interpreter seam of a slow op, with the whole register as one unit.
+        if rk_ir::wide::required(&converted)
+            && rk_ir::wide::legalize(&converted, insn.addr).is_err()
+        {
+            let op = cx.slow(insn, SlowFamily::Mmx);
+            return Ok(plain(vec![cg(op)]));
         }
         Ok(Lowered {
             ops: converted,
@@ -836,6 +849,49 @@ fn is_media(mnemonic: &str) -> bool {
             | "CVTTSD2SI"
             | "PEXTRW"
             | "MOVDQ2Q"
+            // Double-precision SSE and the wide leftovers: none of these are
+            // in SUPPORTED, and their reject family must be the interpreter
+            // seam (SlowFamily::Mmx), not a plain trap.
+            | "MULSD"
+            | "ADDSD"
+            | "SUBSD"
+            | "DIVSD"
+            | "SQRTSD"
+            | "MULPD"
+            | "ADDPD"
+            | "SUBPD"
+            | "DIVPD"
+            | "SQRTPD"
+            | "CMPEQSD"
+            | "CMPLTSD"
+            | "CMPLESD"
+            | "CMPUNORDSD"
+            | "CMPNEQSD"
+            | "CMPNLTSD"
+            | "CMPNLESD"
+            | "CMPORDSD"
+            | "CMPEQPD"
+            | "CMPLTPD"
+            | "CMPLEPD"
+            | "CMPUNORDPD"
+            | "CMPNEQPD"
+            | "CMPNLTPD"
+            | "CMPNLEPD"
+            | "CMPORDPD"
+            | "UCOMISD"
+            | "COMISD"
+            | "MOVSD"
+            | "MOVLPD"
+            | "MOVHPD"
+            | "MOVUPD"
+            | "UNPCKLPD"
+            | "UNPCKHPD"
+            | "CVTDQ2PD"
+            | "PINSRW"
+            | "PMOVMSKB"
+            | "PMINSW"
+            | "PMAXSW"
+            | "MOVMSKPD"
     )
 }
 

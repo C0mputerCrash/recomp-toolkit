@@ -2850,6 +2850,122 @@ static inline void xmm_psrldq(uint32_t d[4], unsigned count) {
             ((uint8_t *)d)[i] = in[i + count];
 }
 
+/* Double-precision SSE, reached through the slow path when the lane model
+ * cannot split an instruction. The scalar forms touch only lane 0 and leave
+ * the rest of the register alone; the packed forms touch both 64-bit lanes. */
+static inline double xmm_dlane(const uint32_t a[4], unsigned lane) {
+    uint64_t bits = (uint64_t)a[2 * lane] | ((uint64_t)a[2 * lane + 1] << 32);
+    double v;
+    memcpy(&v, &bits, 8);
+    return v;
+}
+static inline void xmm_put_dlane(uint32_t a[4], unsigned lane, double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    a[2 * lane] = (uint32_t)bits;
+    a[2 * lane + 1] = (uint32_t)(bits >> 32);
+}
+#define RECOMP_XMM_FLOAT(name, lanes, op)                                                          \
+    static inline void name(uint32_t d[4], const uint32_t s[4]) {                                  \
+        for (unsigned lane = 0; lane < lanes; lane++)                                              \
+            xmm_put_dlane(d, lane, xmm_dlane(d, lane) op xmm_dlane(s, lane));                      \
+    }
+RECOMP_XMM_FLOAT(xmm_addsd, 1, +)
+RECOMP_XMM_FLOAT(xmm_subsd, 1, -)
+RECOMP_XMM_FLOAT(xmm_mulsd, 1, *)
+RECOMP_XMM_FLOAT(xmm_divsd, 1, /)
+RECOMP_XMM_FLOAT(xmm_addpd, 2, +)
+RECOMP_XMM_FLOAT(xmm_subpd, 2, -)
+RECOMP_XMM_FLOAT(xmm_mulpd, 2, *)
+RECOMP_XMM_FLOAT(xmm_divpd, 2, /)
+#undef RECOMP_XMM_FLOAT
+static inline void xmm_sqrtsd(uint32_t d[4], const uint32_t s[4]) {
+    xmm_put_dlane(d, 0, sqrt(xmm_dlane(s, 0)));
+}
+static inline void xmm_sqrtpd(uint32_t d[4], const uint32_t s[4]) {
+    for (unsigned lane = 0; lane < 2; lane++)
+        xmm_put_dlane(d, lane, sqrt(xmm_dlane(s, lane)));
+}
+/* CMPSD/CMPPD predicates, the same table recomp_sse_cmpps uses. The scalar
+ * form writes the mask into the low lane and preserves the high one. */
+static inline uint64_t xmm_cmpd(unsigned pred, double x, double y) {
+    int r;
+    switch (pred & 7u) {
+    case 0:
+        r = x == y;
+        break;
+    case 1:
+        r = x < y;
+        break;
+    case 2:
+        r = x <= y;
+        break;
+    case 3:
+        r = isnan(x) || isnan(y);
+        break;
+    case 4:
+        r = !(x == y);
+        break;
+    case 5:
+        r = !(x < y);
+        break;
+    case 6:
+        r = !(x <= y);
+        break;
+    default:
+        r = !(isnan(x) || isnan(y));
+        break;
+    }
+    return r ? ~(uint64_t)0 : (uint64_t)0;
+}
+static inline void xmm_cmpsd(uint32_t d[4], const uint32_t s[4], unsigned pred) {
+    uint64_t mask = xmm_cmpd(pred, xmm_dlane(d, 0), xmm_dlane(s, 0));
+    d[0] = (uint32_t)mask;
+    d[1] = (uint32_t)(mask >> 32);
+}
+static inline void xmm_cmppd(uint32_t d[4], const uint32_t s[4], unsigned pred) {
+    for (unsigned lane = 0; lane < 2; lane++) {
+        uint64_t mask = xmm_cmpd(pred, xmm_dlane(d, lane), xmm_dlane(s, lane));
+        d[2 * lane] = (uint32_t)mask;
+        d[2 * lane + 1] = (uint32_t)(mask >> 32);
+    }
+}
+/* CVTDQ2PD: the two signed integers of the low quadword become doubles. */
+static inline void xmm_cvtdq2pd(uint32_t d[4], const uint32_t s[4]) {
+    xmm_put_dlane(d, 0, (double)(int32_t)s[0]);
+    xmm_put_dlane(d, 1, (double)(int32_t)s[1]);
+}
+/* MOVMSKPD: the sign bit of each double becomes one bit of a GPR. */
+static inline uint32_t xmm_movmskpd(const uint32_t s[4]) {
+    return (uint32_t)(((s[1] >> 31) & 1u) | (((s[3] >> 31) & 1u) << 1));
+}
+/* PMOVMSKB: the sign bit of each of the sixteen bytes becomes one GPR bit. */
+static inline uint32_t xmm_pmovmskb(const uint32_t s[4]) {
+    uint32_t r = 0;
+    for (unsigned i = 0; i < 16; i++)
+        r |= (uint32_t)((((const uint8_t *)s)[i] >> 7) & 1u) << i;
+    return r;
+}
+/* PINSRW: word `which` of the destination becomes the low half of `value`. */
+static inline void xmm_pinsrw(uint32_t d[4], uint32_t value, unsigned which) {
+    which &= 7u;
+    uint16_t v = (uint16_t)value;
+    memcpy((uint8_t *)d + which * 2, &v, 2);
+}
+/* Signed word extrema, the packed forms PMINSW/PMAXSW lower to. */
+static inline void xmm_pminsw(uint32_t d[4], const uint32_t s[4]) {
+    for (unsigned i = 0; i < 8; i++) {
+        int16_t x = (int16_t)((const uint16_t *)d)[i], y = (int16_t)((const uint16_t *)s)[i];
+        ((uint16_t *)d)[i] = (uint16_t)(x < y ? x : y);
+    }
+}
+static inline void xmm_pmaxsw(uint32_t d[4], const uint32_t s[4]) {
+    for (unsigned i = 0; i < 8; i++) {
+        int16_t x = (int16_t)((const uint16_t *)d)[i], y = (int16_t)((const uint16_t *)s)[i];
+        ((uint16_t *)d)[i] = (uint16_t)(x > y ? x : y);
+    }
+}
+
 /* ----------------------------------------------------------------- misc */
 
 /* FXTRACT: ST(0) becomes its exponent, and its significand is pushed. */

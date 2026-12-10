@@ -208,6 +208,12 @@ pub(crate) fn xmm_binary(mnemonic: &str) -> Option<(&'static str, Option<u32>)> 
         "PCMPGTD" => ("xmm_pcmpgt", Some(32)),
         "PMINUB" => ("xmm_pminub", None),
         "PMAXUB" => ("xmm_pmaxub", None),
+        "PMINSW" => ("xmm_pminsw", None),
+        "PMAXSW" => ("xmm_pmaxsw", None),
+        "PAND" | "ANDPD" => ("xmm_pand", None),
+        "PANDN" | "ANDNPD" => ("xmm_pandn", None),
+        "POR" | "ORPD" => ("xmm_por", None),
+        "PXOR" | "XORPD" => ("xmm_pxor", None),
         _ => return None,
     })
 }
@@ -224,6 +230,49 @@ pub(crate) fn xmm_shift(mnemonic: &str) -> Option<(&'static str, u32)> {
         "PSLLQ" => ("xmm_psll", 64),
         _ => return None,
     })
+}
+
+/* Double-precision SSE the lane model cannot split; the whole register runs
+ * through the interpreter seam instead. */
+pub(crate) fn xmm_double(mnemonic: &str) -> Option<&'static str> {
+    Some(match mnemonic {
+        "ADDSD" => "xmm_addsd",
+        "SUBSD" => "xmm_subsd",
+        "MULSD" => "xmm_mulsd",
+        "DIVSD" => "xmm_divsd",
+        "SQRTSD" => "xmm_sqrtsd",
+        "ADDPD" => "xmm_addpd",
+        "SUBPD" => "xmm_subpd",
+        "MULPD" => "xmm_mulpd",
+        "DIVPD" => "xmm_divpd",
+        "SQRTPD" => "xmm_sqrtpd",
+        "CVTDQ2PD" => "xmm_cvtdq2pd",
+        _ => return None,
+    })
+}
+
+/* The SSE compares SLEIGH folds into named mnemonics: the predicate the
+ * immediate would have selected. Returns (packed, predicate). */
+pub(crate) fn sse_compare_predicate(mnemonic: &str) -> Option<(bool, u32)> {
+    let (packed, rest) = if let Some(rest) = mnemonic.strip_suffix("SD") {
+        (false, rest)
+    } else if let Some(rest) = mnemonic.strip_suffix("PD") {
+        (true, rest)
+    } else {
+        return None;
+    };
+    let predicate = match rest {
+        "CMPEQ" => 0,
+        "CMPLT" => 1,
+        "CMPLE" => 2,
+        "CMPUNORD" => 3,
+        "CMPNEQ" => 4,
+        "CMPNLT" => 5,
+        "CMPNLE" => 6,
+        "CMPORD" => 7,
+        _ => return None,
+    };
+    Some((packed, predicate))
 }
 
 pub(crate) fn xmm_pack(mnemonic: &str) -> Option<(u32, u32)> {
@@ -243,6 +292,8 @@ pub(crate) fn xmm_unpack(mnemonic: &str) -> Option<(u32, u32)> {
         "PUNPCKHBW" => (8, 1),
         "PUNPCKHWD" => (16, 1),
         "PUNPCKHDQ" => (32, 1),
+        "UNPCKLPD" => (64, 0),
+        "UNPCKHPD" => (64, 1),
         _ => return None,
     })
 }

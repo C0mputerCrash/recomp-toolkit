@@ -765,9 +765,7 @@ pub(crate) fn lazy_flags(
                     .is_some_and(|v| matches!(v.space, Space::Register | Space::Unique))
         });
         match primary {
-            Some(at) if ops[at].opcode == OpCode::Int2Comp => {
-                (at, vec![zero, ops[at].inputs[0]])
-            }
+            Some(at) if ops[at].opcode == OpCode::Int2Comp => (at, vec![zero, ops[at].inputs[0]]),
             Some(at) => (at, ops[at].inputs.clone()),
             None if !flag.needs_primary => (sign, vec![zero, zero]),
             None => return Err(unsupported()),

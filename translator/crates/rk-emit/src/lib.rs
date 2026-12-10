@@ -1325,6 +1325,16 @@ impl<'a> Emitter<'a> {
             "CVTTSD2SI" => return self.slow_cvtsd2si(dst, operands.get(1), addr, true),
             "PEXTRW" => return self.slow_pextrw(dst, operands.get(1), operands.get(2), addr),
             "MOVDQ2Q" => return self.slow_movdq2q(dst, operands.get(1), addr),
+            "UCOMISD" | "COMISD" => return self.slow_comis(dst, operands.get(1), addr, true),
+            "UCOMISS" | "COMISS" => return self.slow_comis(dst, operands.get(1), addr, false),
+            "PMOVMSKB" => return self.slow_pmovmskb(dst, operands.get(1), addr),
+            "MOVMSKPD" => return self.slow_movmskpd(dst, operands.get(1), addr),
+            "MOVAPD" | "MOVUPD" | "MOVDQA" | "MOVDQU" => {
+                return self.slow_xmm_move(dst, operands.get(1), addr, 4, 0, false)
+            }
+            "MOVSD" => return self.slow_xmm_move(dst, operands.get(1), addr, 2, 0, true),
+            "MOVLPD" => return self.slow_xmm_move(dst, operands.get(1), addr, 2, 0, false),
+            "MOVHPD" => return self.slow_xmm_move(dst, operands.get(1), addr, 2, 1, false),
             "MOVNTQ" => {
                 if let (SlowOperand::Mem(address), Some(SlowOperand::Mm(source))) =
                     (dst, operands.get(1))
@@ -1375,6 +1385,39 @@ impl<'a> Emitter<'a> {
                     self.out.push_str("}\n");
                 }
                 return Ok(true);
+            }
+            if let Some(function) = xmm_double(&mnemonic) {
+                let Some(source) = operands.get(1) else {
+                    return self.unsupported(addr, &mnemonic);
+                };
+                let Some((source, close)) = self.xmm_pair(source) else {
+                    return self.unsupported(addr, &mnemonic);
+                };
+                let _ = writeln!(self.out, "{function}(c->xmm[{destination}], {source});");
+                if close {
+                    self.out.push_str("}\n");
+                }
+                return Ok(true);
+            }
+            if let Some((packed, predicate)) = sse_compare_predicate(&mnemonic) {
+                let Some(source) = operands.get(1) else {
+                    return self.unsupported(addr, &mnemonic);
+                };
+                let Some((source, close)) = self.xmm_pair(source) else {
+                    return self.unsupported(addr, &mnemonic);
+                };
+                let function = if packed { "xmm_cmppd" } else { "xmm_cmpsd" };
+                let _ = writeln!(
+                    self.out,
+                    "{function}(c->xmm[{destination}], {source}, {predicate}u);"
+                );
+                if close {
+                    self.out.push_str("}\n");
+                }
+                return Ok(true);
+            }
+            if mnemonic == "PINSRW" {
+                return self.slow_pinsrw(*destination, operands.get(1), operands.get(2), addr);
             }
             if let Some((function, bits)) = xmm_shift(&mnemonic) {
                 let Some(count) = operands.get(1).and_then(|source| self.xmm_count(source)) else {
@@ -1621,6 +1664,157 @@ impl<'a> Emitter<'a> {
             &format!("(c->xmm[{register}][{lane}] >> {bits}) & 0xffffu"),
         );
         let _ = writeln!(self.out, "{line}");
+        Ok(true)
+    }
+
+    // COMISD/UCOMISD (and the single-precision forms) through the slow path:
+    // the one SSE instruction that writes the guest's flags.
+    fn slow_comis(
+        &mut self,
+        dst: &SlowOperand,
+        src: Option<&SlowOperand>,
+        addr: Addr,
+        double: bool,
+    ) -> Result<bool> {
+        let (SlowOperand::Xmm(left), Some(source)) = (dst, src) else {
+            return self.unsupported(addr, "COMIS form");
+        };
+        let (x, y) = if double {
+            let y = match source {
+                SlowOperand::Xmm(right) => format!("xmm_f64(c, {right})"),
+                SlowOperand::Mem(address) => format!("rdf64((uint32_t)({address}))"),
+                _ => return self.unsupported(addr, "COMISD source"),
+            };
+            (format!("xmm_f64(c, {left})"), y)
+        } else {
+            let y = match source {
+                SlowOperand::Xmm(right) => format!("recomp_sse_f32(c->xmm[{right}][0])"),
+                SlowOperand::Mem(address) => {
+                    format!("recomp_sse_f32(recomp_rd32_(g_mem, (uint32_t)({address})))")
+                }
+                _ => return self.unsupported(addr, "COMISS source"),
+            };
+            (format!("recomp_sse_f32(c->xmm[{left}][0])"), y)
+        };
+        let _ = writeln!(self.out, "recomp_comis(c, (double)({x}), (double)({y}));");
+        Ok(true)
+    }
+
+    fn slow_pmovmskb(
+        &mut self,
+        dst: &SlowOperand,
+        src: Option<&SlowOperand>,
+        addr: Addr,
+    ) -> Result<bool> {
+        let (SlowOperand::Gpr { index, shift, mask }, Some(SlowOperand::Xmm(source))) = (dst, src)
+        else {
+            return self.unsupported(addr, "PMOVMSKB form");
+        };
+        let line = write_gpr(
+            *index,
+            *shift,
+            *mask,
+            &format!("xmm_pmovmskb(c->xmm[{source}])"),
+        );
+        let _ = writeln!(self.out, "{line}");
+        Ok(true)
+    }
+
+    fn slow_movmskpd(
+        &mut self,
+        dst: &SlowOperand,
+        src: Option<&SlowOperand>,
+        addr: Addr,
+    ) -> Result<bool> {
+        let (SlowOperand::Gpr { index, shift, mask }, Some(SlowOperand::Xmm(source))) = (dst, src)
+        else {
+            return self.unsupported(addr, "MOVMSKPD form");
+        };
+        let line = write_gpr(
+            *index,
+            *shift,
+            *mask,
+            &format!("xmm_movmskpd(c->xmm[{source}])"),
+        );
+        let _ = writeln!(self.out, "{line}");
+        Ok(true)
+    }
+
+    // Whole-register moves through the slow path. `dwords` is 4 for the
+    // aligned/unaligned 128-bit forms and 2 for the 64-bit ones; `half` picks
+    // the register half a MOVHPD touches, and `zero_high` clears the upper
+    // half on a MOVSD load from memory.
+    fn slow_xmm_move(
+        &mut self,
+        dst: &SlowOperand,
+        src: Option<&SlowOperand>,
+        addr: Addr,
+        dwords: u32,
+        half: u32,
+        zero_high: bool,
+    ) -> Result<bool> {
+        let first = half * 2;
+        match (dst, src) {
+            (SlowOperand::Xmm(destination), Some(SlowOperand::Xmm(source))) => {
+                for lane in 0..dwords {
+                    let _ = writeln!(
+                        self.out,
+                        "c->xmm[{destination}][{}] = c->xmm[{source}][{}];",
+                        first + lane,
+                        first + lane
+                    );
+                }
+            }
+            (SlowOperand::Xmm(destination), Some(SlowOperand::Mem(address))) => {
+                for lane in 0..dwords {
+                    let _ = writeln!(
+                        self.out,
+                        "c->xmm[{destination}][{}] = recomp_rd32_(g_mem, (uint32_t)({address}) + {}u);",
+                        first + lane,
+                        lane * 4
+                    );
+                }
+                if zero_high {
+                    let _ = writeln!(
+                        self.out,
+                        "c->xmm[{destination}][2] = 0;\nc->xmm[{destination}][3] = 0;"
+                    );
+                }
+            }
+            (SlowOperand::Mem(address), Some(SlowOperand::Xmm(source))) => {
+                for lane in 0..dwords {
+                    let _ = writeln!(
+                        self.out,
+                        "recomp_wr32_(g_mem, (uint32_t)({address}) + {}u, c->xmm[{source}][{}]);",
+                        lane * 4,
+                        first + lane
+                    );
+                }
+            }
+            _ => return self.unsupported(addr, "wide XMM move form"),
+        }
+        Ok(true)
+    }
+
+    // (XMM, r32, imm): one 16-bit word of the destination becomes the low
+    // half of the register, selected by the immediate.
+    fn slow_pinsrw(
+        &mut self,
+        destination: u8,
+        src: Option<&SlowOperand>,
+        imm: Option<&SlowOperand>,
+        addr: Addr,
+    ) -> Result<bool> {
+        let (Some(SlowOperand::Gpr { index, shift, .. }), Some(SlowOperand::Imm(word))) =
+            (src, imm)
+        else {
+            return self.unsupported(addr, "PINSRW form");
+        };
+        let _ = writeln!(
+            self.out,
+            "xmm_pinsrw(c->xmm[{destination}], (c->r[{index}] >> {shift}) & 0xffffu, 0x{:x}u);",
+            word & 0xff
+        );
         Ok(true)
     }
 
