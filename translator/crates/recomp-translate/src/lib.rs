@@ -604,7 +604,10 @@ fn build_bodies(
             })
             .collect();
         if profile {
-            eprintln!("emit pass 1 planning: {:.3}s", phase_started.elapsed().as_secs_f64());
+            eprintln!(
+                "emit pass 1 planning: {:.3}s",
+                phase_started.elapsed().as_secs_f64()
+            );
         }
         let mut proven_returns = BTreeSet::new();
         let mut deferred = Vec::with_capacity(pass1.len());
@@ -632,7 +635,10 @@ fn build_bodies(
             })
             .collect();
         if profile {
-            eprintln!("emit pass 2 planning and emission: {:.3}s", second_started.elapsed().as_secs_f64());
+            eprintln!(
+                "emit pass 2 planning and emission: {:.3}s",
+                second_started.elapsed().as_secs_f64()
+            );
         }
         let mut stats = EmitStats {
             direct_arguments,
@@ -683,7 +689,10 @@ fn build_bodies(
         })
         .collect();
     if profile {
-        eprintln!("emit retained planning: {:.3}s", planning_started.elapsed().as_secs_f64());
+        eprintln!(
+            "emit retained planning: {:.3}s",
+            planning_started.elapsed().as_secs_f64()
+        );
     }
     if let Some(path) = stack_return_report {
         eprintln!(
@@ -776,7 +785,10 @@ fn build_bodies(
         })
         .collect::<Result<_>>()?;
     if profile {
-        eprintln!("emit retained emission: {:.3}s", second_started.elapsed().as_secs_f64());
+        eprintln!(
+            "emit retained emission: {:.3}s",
+            second_started.elapsed().as_secs_f64()
+        );
     }
     let mut stats = EmitStats {
         direct_arguments,
