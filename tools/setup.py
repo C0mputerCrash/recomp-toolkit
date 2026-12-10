@@ -9,7 +9,9 @@ executable against game.toml. No game files are downloaded or changed.
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +48,17 @@ def link_game(directory, destination):
             raise ValueError(f"{destination} already points elsewhere; move it aside explicitly")
         return
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.symlink_to(directory, target_is_directory=True)
+    try:
+        destination.symlink_to(directory, target_is_directory=True)
+    except OSError as error:
+        if os.name != "nt" or getattr(error, "winerror", None) != 1314:
+            raise
+        subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(destination), str(directory)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
 
 
 def main():
