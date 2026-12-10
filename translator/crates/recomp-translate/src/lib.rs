@@ -590,7 +590,9 @@ fn build_bodies(
     };
     let profile = std::env::var_os("RK_PROFILE_EMIT").is_some();
     let phase_started = std::time::Instant::now();
-    if !settings.direct_variants && stack_return_report.is_none() {
+    // Reuse the retained path to avoid planning twice, at a peak-memory cost.
+    let reuse_plans = std::env::var_os("RK_REUSE_EMIT_PLANS").is_some();
+    if !settings.direct_variants && stack_return_report.is_none() && !reuse_plans {
         let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool), BodyRow>> = sources
             .into_par_iter()
             .map(|(addr, ir)| {
