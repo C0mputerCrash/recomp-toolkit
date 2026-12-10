@@ -3795,8 +3795,7 @@ const ImportShim g_misc_shims[] = {
     {"WSOCK32.dll", "ord111", 0, w_WSAGetLastError},
     {"WSOCK32.dll", "WSASetLastError", 1, w_WSASetLastError},
     {"WSOCK32.dll", "ord112", 1, w_WSASetLastError},
-    // The rest of the Winsock 1.1 surface follows the same offline rules as
-    // WS2_32 above (same ordinals, same handlers).
+    // Winsock 1.1 shares the handlers with WS2_32 but has different ordinals.
     {"WSOCK32.dll", "gethostbyaddr", 3, w_gethostbyaddr},
     {"WSOCK32.dll", "ord51", 3, w_gethostbyaddr},
     {"WSOCK32.dll", "htonl", 1, w_htonl},
@@ -3958,11 +3957,11 @@ const ImportShim g_misc_shims[] = {
     {"WS2_32.dll", "htons", 1, w_htons},
     {"WS2_32.dll", "ord9", 1, w_htons},
     {"WS2_32.dll", "inet_addr", 1, w_inet_addr},
-    {"WS2_32.dll", "ord10", 1, w_inet_addr},
+    {"WS2_32.dll", "ord11", 1, w_inet_addr},
     {"WS2_32.dll", "inet_ntoa", 1, w_inet_ntoa},
-    {"WS2_32.dll", "ord11", 1, w_inet_ntoa},
+    {"WS2_32.dll", "ord12", 1, w_inet_ntoa},
     {"WS2_32.dll", "ioctlsocket", 3, w_ioctlsocket},
-    {"WS2_32.dll", "ord12", 3, w_ioctlsocket},
+    {"WS2_32.dll", "ord10", 3, w_ioctlsocket},
     {"WS2_32.dll", "listen", 2, w_listen},
     {"WS2_32.dll", "ord13", 2, w_listen},
     {"WS2_32.dll", "ntohl", 1, w_ntohl},

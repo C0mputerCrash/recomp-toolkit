@@ -50,6 +50,8 @@ int32_t miles_pan_mb(float p) {
 
 struct Driver {
     uint32_t rate = 22050, bits = 16, channels = 2;
+    uint32_t speaker_positions = 0;
+    float stereo_component = 0.70710678f;
     int master = 127;
     ComObj *ds_object = nullptr;
     ComObj *primary_buffer = nullptr;
@@ -678,6 +680,8 @@ void ail_wav_info(X86 *c) {
 }
 
 void driver_release(Driver &d) {
+    if (d.speaker_positions)
+        heap_free(d.speaker_positions);
     if (d.primary_buffer)
         com_release_internal(d.primary_buffer);
     if (d.ds_object)
@@ -716,21 +720,18 @@ void ail_wave_open(X86 *c) {
 // digital_configuration and sample volume answer consistently.
 void ail_open_digital_driver(X86 *c) {
     uint32_t rate = arg(c, 0), bits = arg(c, 1), channels = arg(c, 2), flags = arg(c, 3);
-    if (channels > 2) {
-        LOGW("mss32: AIL_open_digital_driver channels=%u needs the unsupported multi-channel path",
-             channels);
-        set_eax(c, 0);
-        return;
-    }
-    if (flags) {
-        LOGW("mss32: AIL_open_digital_driver flags=%08x are not supported", flags);
-        set_eax(c, 0);
-        return;
-    }
     if (!rate)
         rate = 22050;
     if (bits != 8)
         bits = 16;
+    constexpr uint32_t system_configuration = 16;
+    if ((channels > 2 && channels != system_configuration) || flags) {
+        LOGW("mss32: AIL_open_digital_driver unsupported channel spec %u or flags %08x", channels,
+             flags);
+        set_eax(c, 0);
+        return;
+    }
+    bool use_system_configuration = channels == system_configuration;
     if (channels != 1)
         channels = 2;
     ComObj *ds = dsound_new_device();
@@ -760,6 +761,8 @@ void ail_open_digital_driver(X86 *c) {
     d.rate = rate;
     d.bits = bits;
     d.channels = channels;
+    if (use_system_configuration)
+        d.stereo_component = 0.7f;
     d.master = 127;
     d.ds_object = ds;
     d.primary_buffer = primary;
@@ -2241,6 +2244,59 @@ void ail_digital_handle_toggle(X86 *c) {
     set_eax(c, 1);
 }
 
+// AIL_set_digital_master_volume_level(HDIGITALDRV, F32 0..1) is the float
+// form of the 0..127 master volume; both views stay consistent through it.
+void ail_set_master_volume_level(X86 *c) {
+    float level = bits_to_float(arg(c, 1));
+    auto it = g_drivers.find(arg(c, 0));
+    if (it != g_drivers.end() && level >= 0.0f && level <= 1.0f)
+        it->second.master = (int)(level * 127.0f + 0.5f);
+    driver_apply_mix(arg(c, 0));
+    set_eax(c, 0);
+}
+void ail_master_volume_level(X86 *c) {
+    auto it = g_drivers.find(arg(c, 0));
+    fpush(c, it != g_drivers.end() ? it->second.master / 127.0f : 0.0f);
+}
+
+void ail_speaker_configuration(X86 *c) {
+    auto it = g_drivers.find(arg(c, 0));
+    set_eax(c, 0);
+    if (it == g_drivers.end())
+        return;
+    uint32_t physical = arg(c, 1), logical = arg(c, 2), falloff = arg(c, 3), spec = arg(c, 4);
+    for (uint32_t slot : {physical, logical, falloff, spec}) {
+        if (slot && !gm_valid(slot, 4)) {
+            LOGW("mss32: AIL_speaker_configuration invalid output %08x", slot);
+            imports_unsupported(c);
+            return;
+        }
+    }
+    Driver &d = it->second;
+    if (!d.speaker_positions) {
+        d.speaker_positions = heap_alloc(12 * d.channels, true);
+        if (!d.speaker_positions)
+            return;
+        if (d.channels == 1) {
+            wrf32(d.speaker_positions + 8, 1.0f);
+        } else {
+            wrf32(d.speaker_positions, -d.stereo_component);
+            wrf32(d.speaker_positions + 8, d.stereo_component);
+            wrf32(d.speaker_positions + 12, d.stereo_component);
+            wrf32(d.speaker_positions + 20, d.stereo_component);
+        }
+    }
+    if (physical)
+        wr32(physical, d.channels);
+    if (logical)
+        wr32(logical, d.channels);
+    if (falloff)
+        wrf32(falloff, 3.0f);
+    if (spec)
+        wr32(spec, d.channels);
+    set_eax(c, d.speaker_positions);
+}
+
 // Miles 6's elliptical distances: front and back pairs. The mix models one
 // pair, so the front distances are used.
 void ail_set_3D_sample_float_distances(X86 *c) {
@@ -2366,6 +2422,9 @@ const ImportShim g_mss32_shims[] = {
     AIL(resume_sample, 4, ail_resume_sample),
     AIL(set_preference, 8, ail_preference),
     AIL(get_preference, 4, ail_get_preference),
+    AIL(speaker_configuration, 20, ail_speaker_configuration),
+    AIL(set_digital_master_volume_level, 8, ail_set_master_volume_level),
+    AIL(digital_master_volume_level, 4, ail_master_volume_level),
     AIL(waveOutOpen, 16, ail_wave_open),
     AIL(waveOutClose, 4, ail_wave_close),
     AIL(open_digital_driver, 16, ail_open_digital_driver),
