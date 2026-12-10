@@ -24,6 +24,10 @@ jobs:
           .venv/bin/python -m pip install -r requirements-dev.txt
       - name: Test source tooling without game files
         run: .venv/bin/python -m unittest discover -s tools/recomp/tests -p 'test_*.py'
+      - name: Install translator build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y clang lld
+      - name: Run synthetic translator and relocation tests
+        run: .venv/bin/python tools/test.py --translator --jobs 2
       - name: Check native code formatting
         run: .venv/bin/python tools/format.py
       - name: Check repository boundaries and documentation links
@@ -36,7 +40,6 @@ jobs:
     # every test binary it has and runs the suites that need no game files;
     # macOS (Metal) and Linux (lavapipe) also run the GPU suites. Nothing is
     # uploaded.
-    continue-on-error: ${{ matrix.os != 'macos-26' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -136,7 +139,7 @@ jobs:
       - name: Link every host against the stub translation
         run: cmake --build --preset ${{ matrix.preset }} --target recomp_app recomp_headless recomp_smoke
       - name: Run the suites that need no game files
-        run: ctest --preset ${{ matrix.preset }} -L "${{ matrix.labels }}" --output-on-failure
+        run: ctest --preset ${{ matrix.preset }} -L "${{ matrix.labels }}" --output-on-failure --no-tests=error
       - name: Preserve dependency cache even after build failures
         if: ${{ !cancelled() && steps.dependencies.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
