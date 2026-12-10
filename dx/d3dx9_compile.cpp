@@ -78,7 +78,7 @@ bool guest_string(uint32_t address, size_t limit, std::string &value) {
 }
 
 void error_buffer(uint32_t output, const char *message) {
-    if (!output || !message)
+    if (!output || !gm_valid(output, 4) || !message)
         return;
     size_t length = std::strlen(message);
     if (length >= std::numeric_limits<uint32_t>::max())
@@ -290,13 +290,18 @@ void X_D3DXCompileShader(X86 *c) {
              "D3DXCompileShader: macro definitions and include handlers are unsupported");
         return;
     }
+    if (shader_output == errors_output || shader_output == table_output ||
+        (errors_output && errors_output == table_output)) {
+        com_ret(c, kEInvalidArg);
+        return;
+    }
     if (table_output) {
         LOGW("D3DXCompileShader: non-null constant-table output is unsupported");
         fail(c, kEInvalidArg, errors_output,
              "D3DXCompileShader: constant-table output is unsupported");
         return;
     }
-    if ((flags & ~kD3dxCompileFlags) || !source || !source_size || !gm_valid(source, source_size)) {
+    if (!valid_compiler_flags(flags) || !source || !source_size || !gm_valid(source, source_size)) {
         LOGW("D3DXCompileShader: unsupported flags %08x or invalid source span", flags);
         fail(c, kEInvalidArg, errors_output, "D3DXCompileShader: invalid flags or source span");
         return;
