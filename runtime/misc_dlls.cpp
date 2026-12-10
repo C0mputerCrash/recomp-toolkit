@@ -81,6 +81,49 @@ void s_PathStripPathA(X86 *c) {
     for (size_t i = 0; i <= name.size(); ++i)
         wr8(path + (uint32_t)i, i < name.size() ? (uint8_t)name[i] : 0);
 }
+void s_PathFileExistsA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    set_eax(c, p && !win32_host_path_op(gm_str(p), WIN32_FILE_READ).empty() ? 1 : 0);
+}
+void s_PathRemoveArgsA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p)
+        return;
+    std::string s = gm_str(p);
+    bool quoted = false;
+    size_t i = 0;
+    for (; i < s.size(); ++i) {
+        if (s[i] == '"')
+            quoted = !quoted;
+        else if (s[i] == ' ' && !quoted)
+            break;
+    }
+    while (i > 0 && s[i - 1] == ' ')
+        --i;
+    wr8(p + uint32_t(i), 0);
+}
+void s_PathRemoveFileSpecA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    size_t slash = s.find_last_of('\\');
+    if (slash == std::string::npos) {
+        set_eax(c, s.empty() ? 0 : (wr8(p, 0), 1));
+        return;
+    }
+    size_t cut = (slash == 2 && s.size() > 1 && s[1] == ':') || slash == 0 ? slash + 1 : slash;
+    if (cut >= s.size()) {
+        set_eax(c, 0);
+        return;
+    }
+    wr8(p + uint32_t(cut), 0);
+    set_eax(c, 1);
+}
+void s_PathUnquoteSpacesA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        gm_put_str(p, s.substr(1, s.size() - 2).c_str(), uint32_t(s.size()));
+}
 
 // PtInRect(const RECT *, POINT): the POINT is passed by value as two dwords.
 void u_PtInRect(X86 *c) {
@@ -586,6 +629,10 @@ const ImportShim shims[] = {
     {"SHLWAPI.dll", "PathRemoveExtensionA", 1, s_PathRemoveExtensionA},
     {"SHLWAPI.dll", "PathAddExtensionA", 2, s_PathAddExtensionA},
     {"SHLWAPI.dll", "PathStripPathA", 1, s_PathStripPathA},
+    {"SHLWAPI.dll", "PathFileExistsA", 1, s_PathFileExistsA},
+    {"SHLWAPI.dll", "PathRemoveArgsA", 1, s_PathRemoveArgsA},
+    {"SHLWAPI.dll", "PathRemoveFileSpecA", 1, s_PathRemoveFileSpecA},
+    {"SHLWAPI.dll", "PathUnquoteSpacesA", 1, s_PathUnquoteSpacesA},
     {"USER32.dll", "PtInRect", 3, u_PtInRect},
     {"USER32.dll", "CheckRadioButton", 4, u_CheckRadioButton},
     {"GDI32.dll", "SetMapMode", 2, g_SetMapMode},
@@ -593,6 +640,7 @@ const ImportShim shims[] = {
     {"WINMM.dll", "joyGetNumDevs", 0, joy_no_devices},
     {"WINMM.dll", "joyGetDevCapsA", 3, joy_unplugged},
     {"WINMM.dll", "joyGetPosEx", 2, joy_unplugged},
+    {"WINMM.dll", "joyGetPos", 2, joy_unplugged},
     {"APIClient.dll", "InitDll", ARGC_CDECL, novalogic_decline},
     {"APIClient.dll", "RegisterClient", ARGC_CDECL, novalogic_decline},
     {"APIClient.dll", "GetActiveCover", ARGC_CDECL, novalogic_decline},

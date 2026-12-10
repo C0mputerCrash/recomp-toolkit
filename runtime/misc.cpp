@@ -913,6 +913,46 @@ void a_RegCreateKeyExW(X86 *c) {
 void a_RegQueryValueExA(X86 *c) {
     reg_query(c, gm_str(arg(c, 1), 256), false);
 }
+static uint32_t reg_call(X86 *c, void (*fn)(X86 *), std::initializer_list<uint32_t> args) {
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 96;
+    uint32_t at = t.r[R_ESP] + 4;
+    for (uint32_t a : args) {
+        wr32(at, a);
+        at += 4;
+    }
+    fn(&t);
+    return t.r[R_EAX];
+}
+void a_RegOpenKeyExA(X86 *c);
+void a_RegCloseKey(X86 *c);
+void a_RegSetValueExA(X86 *c);
+void s_SHGetValueA(X86 *c) {
+    uint32_t key = heap_alloc(4, true);
+    uint32_t rc = key ? reg_call(c, a_RegOpenKeyExA, {arg(c, 0), arg(c, 1), 0, 0x20019u, key}) : 8;
+    if (rc == 0) {
+        rc = reg_call(c, a_RegQueryValueExA,
+                      {rd32(key), arg(c, 2), 0, arg(c, 3), arg(c, 4), arg(c, 5)});
+        reg_call(c, a_RegCloseKey, {rd32(key)});
+    }
+    if (key)
+        heap_free(key);
+    set_eax(c, rc);
+}
+void s_SHSetValueA(X86 *c) {
+    uint32_t key = heap_alloc(4, true);
+    uint32_t rc =
+        key ? reg_call(c, a_RegCreateKeyExA, {arg(c, 0), arg(c, 1), 0, 0, 0, 0xf003fu, 0, key, 0})
+            : 8;
+    if (rc == 0) {
+        rc = reg_call(c, a_RegSetValueExA,
+                      {rd32(key), arg(c, 2), 0, arg(c, 3), arg(c, 4), arg(c, 5)});
+        reg_call(c, a_RegCloseKey, {rd32(key)});
+    }
+    if (key)
+        heap_free(key);
+    set_eax(c, rc);
+}
 // RegQueryValueA is the pre-RegQueryValueEx form of the same read: it returns
 // the unnamed value of hKey, or of lpSubKey when one is given, as ANSI text.
 void a_RegQueryValueA(X86 *c) {
@@ -3675,6 +3715,8 @@ const ImportShim g_misc_shims[] = {
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPath<false>},
     {"SHELL32.dll", "SHGetSpecialFolderPathW", 4, s_SHGetSpecialFolderPath<true>},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
+    {"SHLWAPI.dll", "SHGetValueA", 6, s_SHGetValueA},
+    {"SHLWAPI.dll", "SHSetValueA", 6, s_SHSetValueA},
     // ole32
     {"ole32.dll", "CoInitialize", 1, o_CoInitialize},
     {"ole32.dll", "CoCreateGuid", 1, o_CoCreateGuid},

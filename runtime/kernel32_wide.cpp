@@ -377,17 +377,21 @@ bool profile_key(const std::string &line, std::string &key, std::string &value) 
         value = value.substr(1, value.size() - 2);
     return !key.empty();
 }
-void k_GetPrivateProfileStringW(X86 *c) {
-    std::string section = gm_wstr(arg(c, 0)), key = gm_wstr(arg(c, 1));
+static std::string profile_arg(X86 *c, int index, bool wide) {
+    uint32_t p = arg(c, index);
+    return wide ? gm_wstr(p) : gm_str(p);
+}
+static void get_private_profile_string(X86 *c, bool wide) {
+    std::string section = profile_arg(c, 0, wide), key = profile_arg(c, 1, wide);
     uint32_t out = arg(c, 3), cap = arg(c, 4);
     ProfileFile ini;
-    if (!profile_read(gm_wstr(arg(c, 5)), ini)) {
+    if (!profile_read(profile_arg(c, 5, wide), ini)) {
         set_last_error(5);
         set_eax(c, 0);
         return;
     }
     bool multi = !arg(c, 0) || !arg(c, 1);
-    std::string result = trim(gm_wstr(arg(c, 2))), current, k, value;
+    std::string result = trim(profile_arg(c, 2, wide)), current, k, value;
     std::vector<std::string> names;
     for (const std::string &line : ini.lines) {
         if (profile_section(line, current)) {
@@ -407,31 +411,48 @@ void k_GetPrivateProfileStringW(X86 *c) {
         return;
     }
     if (!multi) {
-        set_eax(c, gm_put_wstr(out, result, cap));
+        set_eax(c, wide ? gm_put_wstr(out, result, cap) : gm_put_str(out, result.c_str(), cap));
         return;
     }
-    // MULTI_SZ sizes include each name's terminator, excluding the final one.
     uint32_t used = 0;
-    wr16(out, 0);
+    const uint32_t step = wide ? 2u : 1u;
+    auto put_zero = [&](uint32_t at) {
+        if (wide)
+            wr16(out + at * 2, 0);
+        else
+            wr8(out + at, 0);
+    };
+    put_zero(0);
     if (cap == 1) {
         set_eax(c, 0);
         return;
     }
     for (const auto &name : names) {
-        uint32_t need = utf16_units(name) + 1;
+        uint32_t need = (wide ? utf16_units(name) : (uint32_t)name.size()) + 1;
         if (need >= cap - used) {
-            gm_put_wstr(out + used * 2, name, cap - used - 1);
-            wr16(out + (cap - 2) * 2, 0);
-            wr16(out + (cap - 1) * 2, 0);
+            if (wide)
+                gm_put_wstr(out + used * step, name, cap - used - 1);
+            else
+                gm_put_str(out + used * step, name.c_str(), cap - used - 1);
+            put_zero(cap - 2);
+            put_zero(cap - 1);
             set_eax(c, cap - 2);
             return;
         }
-        used += gm_put_wstr(out + used * 2, name, cap - used) + 1;
+        uint32_t wrote = wide ? gm_put_wstr(out + used * step, name, cap - used)
+                              : gm_put_str(out + used * step, name.c_str(), cap - used);
+        used += wrote + 1;
     }
-    wr16(out + used * 2, 0);
+    put_zero(used);
     if (used == 0)
-        wr16(out + 2, 0);
+        put_zero(1);
     set_eax(c, used);
+}
+void k_GetPrivateProfileStringW(X86 *c) {
+    get_private_profile_string(c, true);
+}
+void k_GetPrivateProfileStringA(X86 *c) {
+    get_private_profile_string(c, false);
 }
 uint32_t profile_integer(const std::string &text) {
     const size_t end = std::min<size_t>(text.size(), 29);
@@ -487,20 +508,20 @@ void k_GetPrivateProfileIntA(X86 *c) {
 void k_GetPrivateProfileIntW(X86 *c) {
     get_private_profile_int(c, true);
 }
-void k_WritePrivateProfileStringW(X86 *c) {
+static void write_private_profile_string(X86 *c, bool wide) {
     if (!arg(c, 0)) {
         set_eax(c, !arg(c, 1) && !arg(c, 2));
         return;
     } // cache flush
     ProfileFile ini;
-    std::string name = gm_wstr(arg(c, 3));
+    std::string name = profile_arg(c, 3, wide);
     if (name.empty() || !profile_read(name, ini)) {
         set_last_error(5);
         set_eax(c, 0);
         return;
     }
-    std::string section = gm_wstr(arg(c, 0)), key = gm_wstr(arg(c, 1)), current, k, value;
-    std::string replacement = key + "=" + gm_wstr(arg(c, 2));
+    std::string section = profile_arg(c, 0, wide), key = profile_arg(c, 1, wide), current, k, value;
+    std::string replacement = key + "=" + profile_arg(c, 2, wide);
     std::vector<std::string> lines;
     bool inside = false, found_section = false, found_key = false;
     for (const auto &line : ini.lines) {
@@ -555,6 +576,12 @@ void k_WritePrivateProfileStringW(X86 *c) {
         ok = false;
     win32_invalidate_dir_cache();
     set_eax(c, ok ? 1 : 0);
+}
+void k_WritePrivateProfileStringW(X86 *c) {
+    write_private_profile_string(c, true);
+}
+void k_WritePrivateProfileStringA(X86 *c) {
+    write_private_profile_string(c, false);
 }
 
 void k_CreateEventW(X86 *c) {
@@ -983,19 +1010,19 @@ void k_VirtualQuery(X86 *c) {
 void k_VirtualQueryEx(X86 *c) {
     set_eax(c, virtual_query(arg(c, 1), arg(c, 2), arg(c, 3)));
 }
-std::string atom_name(uint32_t p) {
-    std::string name = gm_wstr(p);
+std::string atom_name(uint32_t p, bool wide = true) {
+    std::string name = wide ? gm_wstr(p) : gm_str(p);
     for (char &ch : name)
         ch = (char)tolower((unsigned char)ch);
     return name;
 }
-void k_GlobalAddAtomW(X86 *c) {
+static void global_add_atom(X86 *c, bool wide) {
     uint32_t p = arg(c, 0);
     if (p < 0x10000) {
         set_eax(c, p < 0xc000 ? p : 0);
         return;
     }
-    std::string name = atom_name(p);
+    std::string name = atom_name(p, wide);
     if (name.empty() || utf16_units(name) > 255) {
         set_last_error(87);
         set_eax(c, 0);
@@ -1020,14 +1047,26 @@ void k_GlobalAddAtomW(X86 *c) {
     set_last_error(8);
     set_eax(c, 0);
 }
-void k_GlobalFindAtomW(X86 *c) {
+void k_GlobalAddAtomW(X86 *c) {
+    global_add_atom(c, true);
+}
+void k_GlobalAddAtomA(X86 *c) {
+    global_add_atom(c, false);
+}
+static void global_find_atom(X86 *c, bool wide) {
     uint32_t p = arg(c, 0);
     if (p < 0x10000) {
         set_eax(c, p < 0xc000 ? p : 0);
         return;
     }
-    auto it = g_atoms.find(atom_name(p));
+    auto it = g_atoms.find(atom_name(p, wide));
     set_eax(c, it == g_atoms.end() ? 0 : it->second);
+}
+void k_GlobalFindAtomW(X86 *c) {
+    global_find_atom(c, true);
+}
+void k_GlobalFindAtomA(X86 *c) {
+    global_find_atom(c, false);
 }
 void k_GlobalDeleteAtom(X86 *c) {
     uint16_t atom = (uint16_t)arg(c, 0);
@@ -1066,10 +1105,24 @@ void k_FindResourceW(X86 *c) {
         return;
     }
     std::string why;
-    uint32_t entry = resource_find(arg(c, 2), arg(c, 1), &why, module);
+    uint32_t entry = resource_find(arg(c, 2), arg(c, 1), &why, module, true);
     if (!entry) {
         set_last_error(1814);
         LOGV("FindResourceW: %s", why.c_str());
+    }
+    set_eax(c, entry);
+}
+void k_FindResourceA(X86 *c) {
+    uint32_t module;
+    if (!resource_module(arg(c, 0), module)) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string why;
+    uint32_t entry = resource_find(arg(c, 2), arg(c, 1), &why, module, false);
+    if (!entry) {
+        set_last_error(1814);
+        LOGV("FindResourceA: %s", why.c_str());
     }
     set_eax(c, entry);
 }
@@ -1155,6 +1208,7 @@ void k_EnumResourceNamesA(X86 *c) {
 
 static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "FindResourceW", 3, k_FindResourceW},
+    {"KERNEL32.dll", "FindResourceA", 3, k_FindResourceA},
     {"KERNEL32.dll", "LoadResource", 2, k_LoadResource},
     {"KERNEL32.dll", "LockResource", 1, k_LockResource},
     {"KERNEL32.dll", "SizeofResource", 2, k_SizeofResource},
@@ -1175,6 +1229,8 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "VirtualQueryEx", 4, k_VirtualQueryEx},
     {"KERNEL32.dll", "GlobalAddAtomW", 1, k_GlobalAddAtomW},
     {"KERNEL32.dll", "GlobalFindAtomW", 1, k_GlobalFindAtomW},
+    {"KERNEL32.dll", "GlobalAddAtomA", 1, k_GlobalAddAtomA},
+    {"KERNEL32.dll", "GlobalFindAtomA", 1, k_GlobalFindAtomA},
     {"KERNEL32.dll", "GlobalDeleteAtom", 1, k_GlobalDeleteAtom},
     {"KERNEL32.dll", "WaitForMultipleObjectsEx", 5, k_WaitForMultipleObjectsEx},
 
@@ -1211,9 +1267,11 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "CreateFileMappingW", 6, k_CreateFileMappingW},
 
     {"KERNEL32.dll", "GetPrivateProfileStringW", 6, k_GetPrivateProfileStringW},
+    {"KERNEL32.dll", "GetPrivateProfileStringA", 6, k_GetPrivateProfileStringA},
     {"KERNEL32.dll", "GetPrivateProfileIntA", 4, k_GetPrivateProfileIntA},
     {"KERNEL32.dll", "GetPrivateProfileIntW", 4, k_GetPrivateProfileIntW},
     {"KERNEL32.dll", "WritePrivateProfileStringW", 4, k_WritePrivateProfileStringW},
+    {"KERNEL32.dll", "WritePrivateProfileStringA", 4, k_WritePrivateProfileStringA},
 
     {"KERNEL32.dll", "CreateFileW", 7, k_CreateFileW},
     {"KERNEL32.dll", "FindFirstFileW", 2, k_FindFirstFileW},

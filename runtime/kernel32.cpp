@@ -555,8 +555,15 @@ void k_GlobalReAlloc(X86 *c) {
 void k_GlobalFree(X86 *c) {
     set_eax(c, heap_free(arg(c, 0)) ? 0 : arg(c, 0));
 }
+void k_GlobalSize(X86 *c) {
+    uint32_t sz = heap_size(arg(c, 0));
+    set_eax(c, sz == 0xffffffffu ? 0 : sz);
+}
 void k_GlobalLock(X86 *c) {
     set_eax(c, arg(c, 0));
+}
+void k_GlobalHandle(X86 *c) {
+    set_eax(c, heap_owns(arg(c, 0)) ? arg(c, 0) : 0);
 }
 void k_GlobalUnlock(X86 *c) {
     set_eax(c, 0);
@@ -1067,6 +1074,10 @@ void k_CloseHandle(X86 *c) {
         os_fd_close(o->fd);
     handles().erase(h);
     set_eax(c, 1);
+}
+
+void k_LockFile(X86 *c) {
+    set_eax(c, handle_get(arg(c, 0), H_FILE) ? 1 : 0);
 }
 
 void k_FlushFileBuffers(X86 *c) {
@@ -4570,6 +4581,16 @@ void k_lstrcpyA(X86 *c) {
     set_eax(c, d);
 }
 
+void k_lstrcmpA(X86 *c) {
+    std::string a = gm_str(arg(c, 0)), b = gm_str(arg(c, 1));
+    int cmp = strcmp(a.c_str(), b.c_str());
+    set_eax(c, cmp < 0 ? 0xffffffffu : cmp > 0 ? 1u : 0u);
+}
+
+void k_GetProcessVersion(X86 *c) {
+    set_eax(c, 0x00050001u);
+}
+
 void k_lstrcatA(X86 *c) {
     uint32_t d = arg(c, 0);
     std::string a = gm_str(d), b = gm_str(arg(c, 1));
@@ -6213,7 +6234,9 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GlobalAlloc", 2, k_GlobalAlloc},
     {"KERNEL32.dll", "GlobalReAlloc", 3, k_GlobalReAlloc},
     {"KERNEL32.dll", "GlobalFree", 1, k_GlobalFree},
+    {"KERNEL32.dll", "GlobalSize", 1, k_GlobalSize},
     {"KERNEL32.dll", "GlobalLock", 1, k_GlobalLock},
+    {"KERNEL32.dll", "GlobalHandle", 1, k_GlobalHandle},
     {"KERNEL32.dll", "GlobalUnlock", 1, k_GlobalUnlock},
     {"KERNEL32.dll", "LocalAlloc", 2, k_LocalAlloc},
     {"KERNEL32.dll", "LocalFree", 1, k_LocalFree},
@@ -6240,6 +6263,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "_lclose", 1, k__lclose},
     {"KERNEL32.dll", "OpenFile", 3, k_OpenFile},
     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
+    {"KERNEL32.dll", "LockFile", 5, k_LockFile},
+    {"KERNEL32.dll", "UnlockFile", 5, k_LockFile},
     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},
     {"KERNEL32.dll", "GetFileType", 1, k_GetFileType},
     // ABI known; file timestamps are not implemented. Stop rather than fabricate a result.
@@ -6399,6 +6424,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetCurrentThread", 0, k_GetCurrentThread},
     {"KERNEL32.dll", "GetCurrentThreadId", 0, k_GetCurrentThreadId},
     {"KERNEL32.dll", "GetCurrentProcess", 0, k_GetCurrentProcess},
+    {"KERNEL32.dll", "GetProcessVersion", 1, k_GetProcessVersion},
     {"KERNEL32.dll", "GetThreadPriority", 1, k_GetThreadPriority},
     {"KERNEL32.dll", "SetThreadPriority", 2, k_SetThreadPriority},
     {"KERNEL32.dll", "SetThreadIdealProcessor", 2, k_SetThreadIdealProcessor},
@@ -6412,6 +6438,7 @@ const ImportShim g_kernel32_shims[] = {
     // strings, code pages, locale
     {"KERNEL32.dll", "lstrlenA", 1, k_lstrlenA},
     {"KERNEL32.dll", "lstrcpyA", 2, k_lstrcpyA},
+    {"KERNEL32.dll", "lstrcmpA", 2, k_lstrcmpA},
     {"KERNEL32.dll", "lstrcatA", 2, k_lstrcatA},
     {"KERNEL32.dll", "IsDBCSLeadByte", 1, k_IsDBCSLeadByte},
     {"KERNEL32.dll", "GetACP", 0, k_GetACP},

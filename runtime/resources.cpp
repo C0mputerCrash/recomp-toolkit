@@ -54,11 +54,11 @@ bool resource_image(uint32_t module, uint32_t &base, uint32_t &size, std::string
 } // namespace
 
 uint32_t resource_find(uint32_t type_id_or_name, uint32_t name_id_or_name, std::string *why,
-                       uint32_t module) {
+                       uint32_t module, bool wide) {
     uint32_t base, size;
     ResourceName type, name;
-    if (!resource_image(module, base, size, why) || !identifier(type_id_or_name, type, why) ||
-        !identifier(name_id_or_name, name, why))
+    if (!resource_image(module, base, size, why) || !identifier(type_id_or_name, type, why, wide) ||
+        !identifier(name_id_or_name, name, why, wide))
         return 0;
     return pe_resource_find(base, size, type, name, why);
 }

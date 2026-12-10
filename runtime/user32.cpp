@@ -541,7 +541,27 @@ void u_SetWindowPos(X86 *c) {
     set_eax(c, 1);
 }
 void u_MoveWindow(X86 *c) {
-    set_eax(c, find_window(arg(c, 0)) != nullptr);
+    Window *w = find_window(arg(c, 0));
+    if (!w) {
+        set_last_error(1400);
+        set_eax(c, 0);
+        return;
+    }
+    set_window_pos(c, w, 0, int32_t(arg(c, 1)), int32_t(arg(c, 2)), int32_t(arg(c, 3)),
+                   int32_t(arg(c, 4)), 0x0014);
+    set_eax(c, 1);
+}
+void u_BeginDeferWindowPos(X86 *c) {
+    set_eax(c, 0x00074001u);
+}
+void u_DeferWindowPos(X86 *c) {
+    if (Window *w = find_window(arg(c, 1)))
+        set_window_pos(c, w, arg(c, 2), int32_t(arg(c, 3)), int32_t(arg(c, 4)), int32_t(arg(c, 5)),
+                       int32_t(arg(c, 6)), arg(c, 7));
+    set_eax(c, arg(c, 0));
+}
+void u_EndDeferWindowPos(X86 *c) {
+    set_eax(c, 1);
 }
 // The bounds a window had before a display took it over, by handle.
 std::map<uint32_t, std::array<int32_t, 4>> &covered_bounds() {
@@ -1538,6 +1558,12 @@ void u_DestroyIcon(X86 *c) {
 void u_LoadIconA(X86 *c) {
     set_eax(c, 0x00029001);
 }
+void u_LoadAcceleratorsA(X86 *c) {
+    set_eax(c, 0x0002a001);
+}
+void u_TranslateAcceleratorA(X86 *c) {
+    set_eax(c, 0);
+}
 void u_SetCursor(X86 *c) {
     uint32_t prev = g_cursor;
     g_cursor = arg(c, 0);
@@ -2189,6 +2215,9 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "UpdateWindow", 1, u_UpdateWindow},
     {"USER32.dll", "SetWindowPos", 7, u_SetWindowPos},
     {"USER32.dll", "MoveWindow", 6, u_MoveWindow},
+    {"USER32.dll", "BeginDeferWindowPos", 1, u_BeginDeferWindowPos},
+    {"USER32.dll", "DeferWindowPos", 8, u_DeferWindowPos},
+    {"USER32.dll", "EndDeferWindowPos", 1, u_EndDeferWindowPos},
     {"USER32.dll", "GetWindowRect", 2, u_GetWindowRect},
     {"USER32.dll", "GetClientRect", 2, u_GetClientRect},
     {"USER32.dll", "GetWindowInfo", 2, u_GetWindowInfo},
@@ -2197,6 +2226,7 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "ClientToScreen", 2, u_ClientToScreen},
     {"USER32.dll", "SetRect", 5, u_SetRect},
     {"USER32.dll", "InvalidateRect", 3, u_InvalidateRect},
+    {"USER32.dll", "InvalidateRgn", 3, u_InvalidateRect},
     {"USER32.dll", "SetLayeredWindowAttributes", 4, u_SetLayeredWindowAttributes},
     {"USER32.dll", "GetLayeredWindowAttributes", 4, u_GetLayeredWindowAttributes},
     {"USER32.dll", "SetWindowLongA", 3, u_SetWindowLongA},
@@ -2217,6 +2247,8 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "BeginPaint", 2, u_BeginPaint},
     {"USER32.dll", "EndPaint", 2, u_EndPaint},
     {"USER32.dll", "LoadIconA", 2, u_LoadIconA},
+    {"USER32.dll", "LoadAcceleratorsA", 2, u_LoadAcceleratorsA},
+    {"USER32.dll", "TranslateAcceleratorA", 3, u_TranslateAcceleratorA},
     {"USER32.dll", "LoadCursorA", 2, u_LoadCursorA},
     {"USER32.dll", "ValidateRect", 2, u_ValidateRect},
     {"USER32.dll", "GetUpdateRect", 3, u_GetUpdateRect},
