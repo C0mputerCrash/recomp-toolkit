@@ -264,13 +264,13 @@ static void read_quat(uint32_t p, float *x, float *y, float *z, float *w) {
 
 void X_D3DXMatrixRotationY(X86 *c) {
     uint32_t out = arg(c, 0);
-    float a = argf(c, 1), s = sinf(a), c = cosf(a);
+    float a = argf(c, 1), s = sinf(a), co = cosf(a);
     float m[16] = {0};
-    m[0] = c;
+    m[0] = co;
     m[2] = -s;
     m[5] = 1.0f;
     m[8] = s;
-    m[10] = c;
+    m[10] = co;
     m[15] = 1.0f;
     write_matrix(out, m);
     set_eax(c, out);
@@ -278,12 +278,12 @@ void X_D3DXMatrixRotationY(X86 *c) {
 
 void X_D3DXMatrixRotationZ(X86 *c) {
     uint32_t out = arg(c, 0);
-    float a = argf(c, 1), s = sinf(a), c = cosf(a);
+    float a = argf(c, 1), s = sinf(a), co = cosf(a);
     float m[16] = {0};
-    m[0] = c;
+    m[0] = co;
     m[1] = s;
     m[4] = -s;
-    m[5] = c;
+    m[5] = co;
     m[10] = 1.0f;
     m[15] = 1.0f;
     write_matrix(out, m);
@@ -304,19 +304,19 @@ void X_D3DXMatrixRotationAxis(X86 *c) {
         x = 1.0f;
         y = z = 0.0f;
     }
-    float s = sinf(angle), c = cosf(angle), cc = 1.0f - c;
+    float s = sinf(angle), co = cosf(angle), cc = 1.0f - co;
     float m[16];
-    m[0] = x * x * cc + c;
+    m[0] = x * x * cc + co;
     m[1] = x * y * cc + z * s;
     m[2] = x * z * cc - y * s;
     m[3] = 0.0f;
     m[4] = x * y * cc - z * s;
-    m[5] = y * y * cc + c;
+    m[5] = y * y * cc + co;
     m[6] = y * z * cc + x * s;
     m[7] = 0.0f;
     m[8] = x * z * cc + y * s;
     m[9] = y * z * cc - x * s;
-    m[10] = z * z * cc + c;
+    m[10] = z * z * cc + co;
     m[11] = 0.0f;
     m[12] = m[13] = m[14] = 0.0f;
     m[15] = 1.0f;
@@ -392,15 +392,15 @@ void X_D3DXMatrixTransformation(X86 *c) {
     m44_translation(trc, rcx, rcy, rcz);
     m44_translation(tm, tx, ty, tz);
 
-    float a[16], b[16], c[16];
-    m44_mul(a, tnsc, srm);
-    m44_mul(b, a, sm);
-    m44_mul(a, b, tsc);
-    m44_mul(b, tnrc, rm);
-    m44_mul(c, b, trc);
-    m44_mul(b, c, tm);
-    m44_mul(c, a, b);
-    write_matrix(out, c);
+    float m1[16], m2[16], m3[16];
+    m44_mul(m1, tnsc, srm);
+    m44_mul(m2, m1, sm);
+    m44_mul(m1, m2, tsc);
+    m44_mul(m2, tnrc, rm);
+    m44_mul(m3, m2, trc);
+    m44_mul(m2, m3, tm);
+    m44_mul(m3, m1, m2);
+    write_matrix(out, m3);
     set_eax(c, out);
 }
 
@@ -420,17 +420,17 @@ void X_D3DXMatrixAffineTransformation(X86 *c) {
     if (t)
         read_vec3(t, &tx, &ty, &tz);
 
-    float sm[16], tnrc[16], rm[16], trc[16], tm[16], a[16], b[16], c[16];
+    float sm[16], tnrc[16], rm[16], trc[16], tm[16], m1[16], m2[16];
     m44_scaling(sm, sx, sy, sz);
     m44_translation(tnrc, -rcx, -rcy, -rcz);
     m44_rot_quat(rm, rx, ry, rz, rw);
     m44_translation(trc, rcx, rcy, rcz);
     m44_translation(tm, tx, ty, tz);
-    m44_mul(a, sm, tnrc);
-    m44_mul(b, a, rm);
-    m44_mul(a, b, trc);
-    m44_mul(b, a, tm);
-    write_matrix(out, b);
+    m44_mul(m1, sm, tnrc);
+    m44_mul(m2, m1, rm);
+    m44_mul(m1, m2, trc);
+    m44_mul(m2, m1, tm);
+    write_matrix(out, m2);
     set_eax(c, out);
 }
 
@@ -544,17 +544,17 @@ void X_D3DXPlaneFromPoints(X86 *c) {
 
 void X_D3DXPlaneNormalize(X86 *c) {
     uint32_t out = arg(c, 0), p = arg(c, 1);
-    float a = rf(p), b = rf(p + 4), c = rf(p + 8), d = rf(p + 12);
-    float len = sqrtf(a * a + b * b + c * c);
+    float a = rf(p), b = rf(p + 4), pc = rf(p + 8), d = rf(p + 12);
+    float len = sqrtf(a * a + b * b + pc * pc);
     if (len > 0.0f) {
         a /= len;
         b /= len;
-        c /= len;
+        pc /= len;
         d /= len;
     }
     wf(out, a);
     wf(out + 4, b);
-    wf(out + 8, c);
+    wf(out + 8, pc);
     wf(out + 12, d);
     uint32_t bits;
     memcpy(&bits, &len, 4);
