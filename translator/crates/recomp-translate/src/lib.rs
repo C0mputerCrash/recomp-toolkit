@@ -588,6 +588,8 @@ fn build_bodies(
             })
             .collect(),
     };
+    let profile = std::env::var_os("RK_PROFILE_EMIT").is_some();
+    let phase_started = std::time::Instant::now();
     if !settings.direct_variants && stack_return_report.is_none() {
         let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool), BodyRow>> = sources
             .into_par_iter()
@@ -601,6 +603,9 @@ fn build_bodies(
                 }
             })
             .collect();
+        if profile {
+            eprintln!("emit pass 1 planning: {:.3}s", phase_started.elapsed().as_secs_f64());
+        }
         let mut proven_returns = BTreeSet::new();
         let mut deferred = Vec::with_capacity(pass1.len());
         for item in pass1 {
@@ -615,6 +620,7 @@ fn build_bodies(
             }
         }
         let ctx2 = make_ctx(proven_returns, direct_arguments.clone());
+        let second_started = std::time::Instant::now();
         let phase2: Vec<BodyRow> = deferred
             .into_par_iter()
             .map(|item| match item {
@@ -625,6 +631,9 @@ fn build_bodies(
                 },
             })
             .collect();
+        if profile {
+            eprintln!("emit pass 2 planning and emission: {:.3}s", second_started.elapsed().as_secs_f64());
+        }
         let mut stats = EmitStats {
             direct_arguments,
             ..EmitStats::default()
@@ -673,6 +682,9 @@ fn build_bodies(
             }
         })
         .collect();
+    if profile {
+        eprintln!("emit retained planning: {:.3}s", planning_started.elapsed().as_secs_f64());
+    }
     if let Some(path) = stack_return_report {
         eprintln!(
             "stack-return planning/capture: {:.3}s",
@@ -710,6 +722,7 @@ fn build_bodies(
         direct_arguments
     };
     let ctx2 = make_ctx(proven_returns, direct_arguments.clone());
+    let second_started = std::time::Instant::now();
     let phase2: Vec<(Vec<BodyRow>, Vec<Body>)> = retained
         .into_par_iter()
         .map(|item| -> Result<(Vec<BodyRow>, Vec<Body>)> {
@@ -762,6 +775,9 @@ fn build_bodies(
             }
         })
         .collect::<Result<_>>()?;
+    if profile {
+        eprintln!("emit retained emission: {:.3}s", second_started.elapsed().as_secs_f64());
+    }
     let mut stats = EmitStats {
         direct_arguments,
         ..EmitStats::default()
