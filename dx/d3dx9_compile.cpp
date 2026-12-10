@@ -117,6 +117,7 @@ bool read_macros(uint32_t address, std::vector<MacroDefinition> &definitions) {
 struct EffectIncludes {
     X86 *cpu;
     uint32_t object;
+    uint32_t source;
     uint32_t open;
     uint32_t close;
 };
@@ -127,21 +128,35 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
     if (!include || !include->open)
         return VKD3D_ERROR_INVALID_ARGUMENT;
     size_t length = std::strlen(filename);
-    if (length >= std::numeric_limits<uint32_t>::max() - 8)
+    if (length >= std::numeric_limits<uint32_t>::max() - 9)
         return VKD3D_ERROR_INVALID_ARGUMENT;
     uint32_t scratch = heap_alloc(8 + uint32_t(length) + 1, true);
     if (!scratch)
         return VKD3D_ERROR_OUT_OF_MEMORY;
     gm_put_str(scratch + 8, filename, uint32_t(length) + 1);
-    uint32_t parent_address =
-        parent ? uint32_t(reinterpret_cast<const uint8_t *>(parent) - g_mem) : 0;
+    uint32_t parent_address = 0;
+    if (parent) {
+        const auto address = reinterpret_cast<uintptr_t>(parent);
+        const auto base = reinterpret_cast<uintptr_t>(g_mem);
+        if (address < base || address - base >= GUEST_SIZE) {
+            heap_free(scratch);
+            LOGW("D3DX effect include: parent is outside guest memory: %s", filename);
+            return VKD3D_ERROR_INVALID_ARGUMENT;
+        }
+        parent_address = uint32_t(address - base);
+        if (parent_address == include->source)
+            parent_address = 0;
+    }
     const uint32_t args[] = {include->object, local ? 0u : 1u, scratch + 8,
                              parent_address,  scratch,         scratch + 4};
     uint32_t hr = guest_call(include->cpu, include->open, args, 6);
     uint32_t data = rd32(scratch), size = rd32(scratch + 4);
     heap_free(scratch);
-    if (int32_t(hr) < 0)
+    if (int32_t(hr) < 0) {
+        LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
+             parent_address, hr);
         return VKD3D_ERROR;
+    }
     if (!data || !gm_valid(data, size)) {
         guest_call(include->cpu, include->close, include->object, data);
         return VKD3D_ERROR_INVALID_ARGUMENT;
@@ -391,7 +406,7 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     for (const auto &macro : definitions)
         macros.push_back({macro.name.c_str(), macro.definition.c_str()});
 
-    EffectIncludes include{c, arg(c, 3), 0, 0};
+    EffectIncludes include{c, arg(c, 3), source, 0, 0};
     if (include.object) {
         uint32_t vtable = gm_valid(include.object, 4) ? rd32(include.object) : 0;
         if (!vtable || !gm_valid(vtable, 8) || !(include.open = rd32(vtable)) ||
