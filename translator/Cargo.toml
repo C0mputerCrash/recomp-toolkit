@@ -42,3 +42,8 @@ disallowed_types = "deny"
 
 [profile.release]
 debug = "line-tables-only"
+
+[profile.release-lto]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
