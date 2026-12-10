@@ -874,11 +874,11 @@ void BinkCopyToBufferRect(X86 *c) {
     for (uint32_t row = 0; row < copy_h; ++row) {
         uint32_t sy = src_y + row;
         uint8_t *dest = g_mem + start + row * pitch;
-        video_frame_convert_row(
-            scratch.data(), p->frame->data[0] + (ptrdiff_t)sy * p->frame->linesize[0],
-            p->frame->data[1] + (ptrdiff_t)(sy / 2) * p->frame->linesize[1],
-            p->frame->data[2] + (ptrdiff_t)(sy / 2) * p->frame->linesize[2], fw,
-            (VideoSurfaceType)type);
+        video_frame_convert_row(scratch.data(),
+                                p->frame->data[0] + (ptrdiff_t)sy * p->frame->linesize[0],
+                                p->frame->data[1] + (ptrdiff_t)(sy / 2) * p->frame->linesize[1],
+                                p->frame->data[2] + (ptrdiff_t)(sy / 2) * p->frame->linesize[2], fw,
+                                (VideoSurfaceType)type);
         memcpy(dest, scratch.data() + (size_t)src_x * (size_t)bpp, (size_t)row_bytes);
     }
     p->blit_ms += host_millis() - blit_start;
@@ -1169,6 +1169,10 @@ const ImportShim g_video_shims[] = {
     BINK(CopyToBufferRect, 44, BinkCopyToBufferRect),
     BINK(SetSoundTrack, 8, ret0),
     BINK(SetPan, 12, ret0),
+    // Games delay-load both: video on/off is a display hint the buffer
+    // copy ignores, and the Miles mix bins have no host counterpart.
+    BINK(SetVideoOnOff, 8, ret1),
+    BINK(SetMixBinVolumes, 20, ret0),
     BINK(ShouldSkip, 4, BinkShouldSkip),
     BINK(Service, 4, BinkService),
     BINK(GetError, 0, BinkGetError),

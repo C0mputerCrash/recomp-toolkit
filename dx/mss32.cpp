@@ -2244,6 +2244,24 @@ void ail_digital_handle_toggle(X86 *c) {
     set_eax(c, 1);
 }
 
+// AIL_set_file_callbacks installs guest file I/O for Miles' own opens. The shim
+// reads stream and sample files through the VFS, so the callbacks are not used.
+void ail_set_file_callbacks(X86 *c) {
+    if (arg(c, 0) || arg(c, 1) || arg(c, 2) || arg(c, 3))
+        log_once("mss32:file_callbacks",
+                 "mss32: AIL_set_file_callbacks ignored; Miles files open through the VFS");
+}
+
+// AIL_serve() pumps Miles' stream buffers. The host worker refills the streams
+// on its own thread, so there is nothing to do at the call site.
+void ail_serve(X86 *) {}
+
+// AIL_digital_CPU_percent(HDIGITALDRV) reports the mix load; the host mixer
+// has no such figure, and zero is what an idle driver reports.
+void ail_digital_cpu_percent(X86 *c) {
+    set_eax(c, 0);
+}
+
 // AIL_set_digital_master_volume_level(HDIGITALDRV, F32 0..1) is the float
 // form of the 0..127 master volume; both views stay consistent through it.
 void ail_set_master_volume_level(X86 *c) {
@@ -2295,6 +2313,31 @@ void ail_speaker_configuration(X86 *c) {
     if (spec)
         wr32(spec, d.channels);
     set_eax(c, d.speaker_positions);
+}
+
+// AIL_stream_info(HSTREAM, &datarate, &sndtype, &length, &memory): bytes per
+// second, the DIG_F_* format, the data length in bytes and the buffer memory.
+// The host streams decoded PCM16, so length / datarate is the track duration
+// and no guest buffer memory is held.
+void ail_stream_info(X86 *c) {
+    std::lock_guard<std::mutex> lock(g_stream_mutex);
+    Stream *s = stream_for(arg(c, 0));
+    if (!s)
+        return;
+    const uint32_t slots[4] = {arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4)};
+    for (uint32_t slot : slots)
+        if (slot && !gm_valid(slot, 4)) {
+            LOGW("mss32: AIL_stream_info output %08x is not writable", slot);
+            imports_unsupported(c);
+            return;
+        }
+    const uint32_t channels = s->source.channels() == 2 ? 2 : 1, frame_bytes = channels * 2;
+    const uint64_t length = s->source.total_frames() * frame_bytes;
+    const uint32_t values[4] = {s->source.rate() * frame_bytes, channels == 2 ? 3u : 1u,
+                                (uint32_t)std::min<uint64_t>(length, 0x7fffffff), 0};
+    for (uint32_t i = 0; i < 4; ++i)
+        if (slots[i])
+            wr32(slots[i], values[i]);
 }
 
 // Miles 6's elliptical distances: front and back pairs. The mix models one
@@ -2422,7 +2465,10 @@ const ImportShim g_mss32_shims[] = {
     AIL(resume_sample, 4, ail_resume_sample),
     AIL(set_preference, 8, ail_preference),
     AIL(get_preference, 4, ail_get_preference),
+    AIL(set_file_callbacks, 16, ail_set_file_callbacks),
+    AIL(serve, 0, ail_serve),
     AIL(speaker_configuration, 20, ail_speaker_configuration),
+    AIL(digital_CPU_percent, 4, ail_digital_cpu_percent),
     AIL(set_digital_master_volume_level, 8, ail_set_master_volume_level),
     AIL(digital_master_volume_level, 4, ail_master_volume_level),
     AIL(waveOutOpen, 16, ail_wave_open),
@@ -2483,6 +2529,7 @@ const ImportShim g_mss32_shims[] = {
     AIL(start_timer, 4, ail_start_timer),
     AIL(stop_timer, 4, ail_stop_timer),
     AIL(open_stream, 12, ail_open_stream),
+    AIL(stream_info, 20, ail_stream_info),
     AIL(start_stream, 4, ail_start_stream),
     AIL(close_stream, 4, ail_close_stream),
     AIL(stream_status, 4, ail_stream_status),
