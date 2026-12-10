@@ -497,7 +497,7 @@ struct Service : std::enable_shared_from_this<Service> {
         f->input.ui = &f->ui;
         // Classic shows the guest surface. A frame sealed without one (a
         // second Flip with nothing drawn) has no picture; the last one stays.
-        if (f->input.classic && !f->staged_pixels && !fake) {
+        if (f->input.classic && !f->staged_pixels && !f->had_draws && !fake) {
             drop(f);
             return;
         }

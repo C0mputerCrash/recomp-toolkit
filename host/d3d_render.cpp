@@ -1838,8 +1838,7 @@ void D3DRenderer::Impl::sealFrame(uint64_t f) {
     }
     flush();
     saveSlot();
-    // Classic frames are presented from the guest surface the CPU path stages.
-    if (host_present_running() && !frame_dropped_ && !mods_display_classic()) {
+    if (host_present_running() && !frame_dropped_) {
         for (auto &slot : slots_)
             if (slot.frame == f && slot.presentTarget.world) {
                 CompositorInput in{};

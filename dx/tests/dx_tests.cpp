@@ -9431,7 +9431,7 @@ static void test_bink_handle_flag_errors() {
     CHECK_EQ(call_shim(open, {0x12345678, 0x00800000}), 0u);
     uint32_t error = call_shim(get_error, {});
     CHECK(error && !gm_str(error).empty());
-    gm_put_str(sc(0), "intro.bik", 0x100);
+    gm_put_str(sc(0), "BIKi", 0x100);
     CHECK_EQ(call_shim(open, {sc(0), 0x04000000}), 0u);
     error = call_shim(get_error, {});
     CHECK(error && gm_str(error) == "memory-resident video is not supported");

@@ -822,9 +822,9 @@ void Device_SetDataFormat(X86 *c) {
     // c_dfDIKeyboard, c_dfDIMouse and c_dfDIMouse2 keep the native layout.
     uint32_t objects = rd32(df + DIDF_OFF_dwNumObjs);
     bool standard = d->dev_type == DIDEVTYPE_KEYBOARD
-                        ? data_size == 256 && objects == 256
-                        : (data_size == DIMOUSESTATE_SIZE && objects == 7) ||
-                              (data_size == DIMOUSESTATE2_SIZE && objects == 11);
+                        ? data_size == 256 && (objects == 256 || objects == 0)
+                        : (data_size == DIMOUSESTATE_SIZE && (objects == 7 || objects == 0)) ||
+                              (data_size == DIMOUSESTATE2_SIZE && (objects == 11 || objects == 0));
     d->di_format_ofs.clear();
     if (!standard && !map_data_format(d, df)) {
         com_ret(c, DIERR_INVALIDPARAM);
