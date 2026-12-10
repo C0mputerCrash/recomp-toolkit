@@ -1277,6 +1277,13 @@ void s_ShellExecuteA(X86 *c) {
          gm_str(arg(c, 1), 64).c_str(), gm_str(arg(c, 2), 260).c_str());
     set_eax(c, 2); // ERROR_FILE_NOT_FOUND: the shell did not start anything
 }
+void s_ShellExecuteExA(X86 *c) {
+    LOGW("ShellExecuteExA: nothing is launched from the runtime");
+    set_eax(c, 0);
+}
+void iphlp_GetAdaptersInfo(X86 *c) {
+    imports_decline(c, "GetAdaptersInfo", 232); // ERROR_NO_DATA: no adapters modelled
+}
 
 void o_CoInitialize(X86 *c) {
     set_eax(c, 0);
@@ -1615,6 +1622,27 @@ void w_inet_ntoa(X86 *c) {
     if (buf)
         gm_put_str(buf, tmp, 32);
     set_eax(c, buf);
+}
+
+void w_getnameinfo(X86 *c) {
+    uint32_t name = arg(c, 0), len = arg(c, 1);
+    uint32_t host = arg(c, 2), hostlen = arg(c, 3);
+    uint32_t serv = arg(c, 4), servlen = arg(c, 5);
+    if (!name || (int32_t)len < 16 || !gm_valid(name, 16) || rd16(name) != 2) {
+        set_eax(c, 10047u); // WSAEAFNOSUPPORT
+        return;
+    }
+    uint16_t port = rd16(name + 2);
+    uint32_t addr = rd32(name + 4);
+    char tmp[32];
+    snprintf(tmp, sizeof tmp, "%u.%u.%u.%u", addr & 0xff, (addr >> 8) & 0xff, (addr >> 16) & 0xff,
+             (addr >> 24) & 0xff);
+    if (host && hostlen)
+        gm_put_str(host, tmp, hostlen);
+    snprintf(tmp, sizeof tmp, "%u", (unsigned)((port >> 8) | (port << 8)));
+    if (serv && servlen)
+        gm_put_str(serv, tmp, servlen);
+    set_eax(c, 0);
 }
 
 // -------------------------------------------------------------------------
@@ -3712,6 +3740,7 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegReplaceKeyW", 4, a_RegDenied},
     // SHELL32
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
+    {"SHELL32.dll", "ShellExecuteExA", 1, s_ShellExecuteExA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPath<false>},
     {"SHELL32.dll", "SHGetSpecialFolderPathW", 4, s_SHGetSpecialFolderPath<true>},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
@@ -3973,6 +4002,8 @@ const ImportShim g_misc_shims[] = {
     {"WS2_32.dll", "WSARecv", 7, w_WSARecv},
     {"WS2_32.dll", "WSARecvFrom", 9, w_WSARecvFrom},
     {"WS2_32.dll", "WSAGetOverlappedResult", 5, w_WSAGetOverlappedResult},
+    {"WS2_32.dll", "getnameinfo", 7, w_getnameinfo},
+    {"iphlpapi.dll", "GetAdaptersInfo", 2, iphlp_GetAdaptersInfo},
     {"NETAPI32.dll", "Netbios", 1, n_Netbios},
     {"AVIFIL32.dll", "AVIFileInit", 0, avi_noop},
     {"AVIFIL32.dll", "AVIFileExit", 0, avi_noop},

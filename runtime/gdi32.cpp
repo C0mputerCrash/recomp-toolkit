@@ -794,6 +794,18 @@ void g_SetTextCharacterExtra(X86 *c) {
     set_eax(c, prev);
 }
 
+void g_AddFontResourceExA(X86 *c) {
+    imports_decline(c, "AddFontResourceExA", 0);
+}
+
+void g_GetBitmapDimensionEx(X86 *c) {
+    imports_decline(c, "GetBitmapDimensionEx", 0);
+}
+
+void g_GetGlyphOutlineW(X86 *c) {
+    imports_decline(c, "GetGlyphOutlineW", 0xffffffffu);
+}
+
 const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "CreateCompatibleBitmap", 3, g_CreateCompatibleBitmap},
     {"GDI32.dll", "CombineRgn", 4, g_CombineRgn},
@@ -819,6 +831,9 @@ const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "SetBkColor", 2, g_SetBkColor},
     {"GDI32.dll", "SetBkMode", 2, g_SetBkMode},
     {"GDI32.dll", "SetTextCharacterExtra", 2, g_SetTextCharacterExtra},
+    {"GDI32.dll", "AddFontResourceExA", 3, g_AddFontResourceExA},
+    {"GDI32.dll", "GetBitmapDimensionEx", 2, g_GetBitmapDimensionEx},
+    {"GDI32.dll", "GetGlyphOutlineW", 7, g_GetGlyphOutlineW},
 };
 const size_t g_gdi32_shim_count = sizeof(g_gdi32_shims) / sizeof(g_gdi32_shims[0]);
 
@@ -1607,6 +1622,14 @@ void brush_indirect(X86 *c) {
 void pen_indirect(X86 *c) {
     indirect_object(c, true);
 }
+void create_pen(X86 *c) {
+    Object o;
+    o.kind = Object::Pen;
+    o.style = arg(c, 0);
+    o.width = (int32_t)arg(c, 1);
+    o.color = arg(c, 2);
+    set_eax(c, make_object(o));
+}
 void stock_object(X86 *c) {
     uint32_t i = arg(c, 0);
     set_eax(c, i <= 19 ? 0x4f100 + i : 0);
@@ -1769,6 +1792,7 @@ void gdi_model_register() {
     static const ImportShim shims[] = {G("CreateSolidBrush", 1, solid_brush),
                                        G("CreateBrushIndirect", 1, brush_indirect),
                                        G("CreatePenIndirect", 1, pen_indirect),
+                                       G("CreatePen", 3, create_pen),
                                        G("GetStockObject", 1, stock_object),
                                        G("GetPixel", 3, get_pixel),
                                        G("SetPixel", 4, set_pixel),

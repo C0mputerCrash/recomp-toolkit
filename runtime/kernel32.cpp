@@ -6216,6 +6216,125 @@ void k__lclose(X86 *c) {
     set_eax(c, ok ? 0 : HFILE_ERROR_);
 }
 
+void k_GetFileSizeEx(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    uint32_t out = arg(c, 1);
+    if (!o) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    if (!out || !gm_valid(out, 8)) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    OsStat st{};
+    if (os_fd_stat(o->fd, &st) != 0) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    wr32(out, (uint32_t)st.size);
+    wr32(out + 4, (uint32_t)(st.size >> 32));
+    set_eax(c, 1);
+}
+
+void k_OpenThread(X86 *c) {
+    set_last_error(87);
+    imports_decline(c, "OpenThread", 0);
+}
+
+void k_SetThreadPriorityBoost(X86 *c) {
+    set_eax(c, 0);
+}
+
+void k_PeekNamedPipe(X86 *c) {
+    set_last_error(87);
+    imports_decline(c, "PeekNamedPipe", 0);
+}
+
+void k_CreatePipe(X86 *c) {
+    set_last_error(50);
+    imports_decline(c, "CreatePipe", 0);
+}
+
+void k_GetTempFileNameW(X86 *c) {
+    std::string path = gm_wstr(arg(c, 0)), prefix = gm_wstr(arg(c, 1));
+    uint32_t unique = arg(c, 2), output = arg(c, 3);
+    if (path.empty() || path.size() > 246 || !gm_valid(output, 520)) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    if (path.back() != '\\' && path.back() != '/')
+        path += '\\';
+    prefix = prefix.substr(0, 3);
+    static uint32_t next_unique = 1;
+    uint32_t number = unique ? unique & 0xffff : next_unique;
+    for (uint32_t attempt = 0; attempt < 65535; ++attempt) {
+        char suffix[16];
+        snprintf(suffix, sizeof suffix, "%04X.TMP", number);
+        std::string name = path + prefix + suffix;
+        if (unique) {
+            gm_put_wstr(output, name, 260);
+            set_eax(c, unique);
+            return;
+        }
+        if (win32_host_path(name).empty()) {
+            std::string host = win32_host_path_op(name, WIN32_FILE_WRITE);
+            if (host.empty()) {
+                set_last_error(ERROR_PATH_NOT_FOUND_);
+                set_eax(c, 0);
+                return;
+            }
+            int fd = os_fd_open(host.c_str(), OS_O_RDWR | OS_O_CREAT | OS_O_EXCL);
+            if (fd >= 0) {
+                os_fd_close(fd);
+                win32_invalidate_dir_cache();
+                next_unique = number % 65535 + 1;
+                gm_put_wstr(output, name, 260);
+                set_eax(c, number);
+                return;
+            }
+            if (errno != EEXIST) {
+                set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND_ : ERROR_ACCESS_DENIED_);
+                set_eax(c, 0);
+                return;
+            }
+        }
+        number = number % 65535 + 1;
+    }
+    set_last_error(80);
+    set_eax(c, 0);
+}
+
+void k_GetProcessHeaps(X86 *c) {
+    uint32_t count = arg(c, 0), out = arg(c, 1);
+    if (out && !count) {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        set_eax(c, 1);
+        return;
+    }
+    if (out && gm_valid(out, 4))
+        wr32(out, g_process_heap);
+    set_eax(c, 1);
+}
+
+void k_HeapWalk(X86 *c) {
+    imports_decline(c, "HeapWalk", 0);
+}
+
+void k_ReadProcessMemory(X86 *c) {
+    set_last_error(ERROR_ACCESS_DENIED_);
+    imports_decline(c, "ReadProcessMemory", 0);
+}
+
+void k_WriteConsoleW(X86 *c) {
+    set_last_error(ERROR_INVALID_HANDLE_);
+    imports_decline(c, "WriteConsoleW", 0);
+}
+
 const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "DosDateTimeToFileTime", 3, imports_unsupported},
     {"KERNEL32.dll", "GetConsoleMode", 2, imports_unsupported},
@@ -6224,6 +6343,17 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "SetConsoleMode", 2, imports_unsupported},
     {"KERNEL32.dll", "SetEnvironmentVariableW", 2, imports_unsupported},
     {"KERNEL32.dll", "WriteConsoleA", 5, imports_unsupported},
+    // process, threads, pipes, console
+    {"KERNEL32.dll", "GetFileSizeEx", 2, k_GetFileSizeEx},
+    {"KERNEL32.dll", "OpenThread", 3, k_OpenThread},
+    {"KERNEL32.dll", "SetThreadPriorityBoost", 2, k_SetThreadPriorityBoost},
+    {"KERNEL32.dll", "PeekNamedPipe", 6, k_PeekNamedPipe},
+    {"KERNEL32.dll", "CreatePipe", 4, k_CreatePipe},
+    {"KERNEL32.dll", "GetTempFileNameW", 4, k_GetTempFileNameW},
+    {"KERNEL32.dll", "GetProcessHeaps", 2, k_GetProcessHeaps},
+    {"KERNEL32.dll", "HeapWalk", 2, k_HeapWalk},
+    {"KERNEL32.dll", "ReadProcessMemory", 5, k_ReadProcessMemory},
+    {"KERNEL32.dll", "WriteConsoleW", 5, k_WriteConsoleW},
     // memory
     {"KERNEL32.dll", "HeapCreate", 3, k_HeapCreate},
     {"KERNEL32.dll", "HeapDestroy", 1, k_HeapDestroy},

@@ -214,8 +214,8 @@ void rpc_uuid_to_string_a(X86 *c) {
     uint16_t d2 = rd16(p + 4), d3 = rd16(p + 6);
     const uint8_t *b = g_mem + p + 8;
     char text[40];
-    std::snprintf(text, sizeof text, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", d1, d2,
-                  d3, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    std::snprintf(text, sizeof text, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x", d1, d2, d3,
+                  b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
     uint32_t buf = heap_alloc(40, true);
     if (!buf) {
         wr32(out, 0);
@@ -316,6 +316,106 @@ void s_PathFindFileNameW(X86 *c) {
             name = p + (i + 1) * 2;
     }
     set_eax(c, name);
+}
+void s_PathFindFileNameA(X86 *c) {
+    uint32_t p = arg(c, 0), name = p;
+    for (uint32_t i = 0;; ++i) {
+        uint8_t ch = rd8(p + i);
+        if (!ch)
+            break;
+        if (ch == '\\' || ch == '/')
+            name = p + i + 1;
+    }
+    set_eax(c, name);
+}
+void s_PathIsRelativeW(X86 *c) {
+    uint32_t p = arg(c, 0);
+    uint16_t c0 = wide_unit(p, 0);
+    if (!c0) {
+        set_eax(c, 1);
+        return;
+    }
+    if (c0 == '\\' || c0 == '/') {
+        set_eax(c, 0);
+        return;
+    }
+    if (((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) && wide_unit(p, 1) == ':') {
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, 1);
+}
+void s_PathAddBackslashA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string s = gm_str(p);
+    if (s.empty() || s.back() == '\\') {
+        set_eax(c, 0);
+        return;
+    }
+    if (s.back() == '.' && (s.size() == 1 || s[s.size() - 2] == '\\' || s[s.size() - 2] == '.')) {
+        set_eax(c, 0);
+        return;
+    }
+    gm_put_str(p, (s + "\\").c_str(), uint32_t(s.size() + 2));
+    set_eax(c, p);
+}
+void s_PathAppendA(X86 *c) {
+    uint32_t p = arg(c, 0), q = arg(c, 1);
+    if (!p) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string more = q ? gm_str(q) : std::string();
+    if (more.empty()) {
+        set_eax(c, p);
+        return;
+    }
+    std::string path = gm_str(p);
+    if (more[0] == '\\' || more[0] == '/' || (more.size() >= 2 && more[1] == ':'))
+        path = more;
+    else {
+        if (!path.empty() && path.back() != '\\' && path.back() != '/')
+            path += '\\';
+        path += more;
+    }
+    gm_put_str(p, path.c_str(), 260);
+    set_eax(c, p);
+}
+void s_PathRemoveFileSpecW(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p) {
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t len = 0;
+    while (wide_unit(p, len))
+        ++len;
+    int32_t slash = -1;
+    for (uint32_t i = 0; i < len; ++i)
+        if (wide_unit(p, i) == '\\')
+            slash = (int32_t)i;
+    if (slash < 0) {
+        if (!len) {
+            set_eax(c, 0);
+            return;
+        }
+        wr16(p, 0);
+        set_eax(c, 1);
+        return;
+    }
+    uint32_t cut = (slash == 2 && len > 1 && wide_unit(p, 1) == ':') || slash == 0
+                       ? (uint32_t)slash + 1
+                       : (uint32_t)slash;
+    if (cut >= len) {
+        set_eax(c, 0);
+        return;
+    }
+    wr16(p + cut * 2, 0);
+    set_eax(c, 1);
 }
 void s_PathIsURLW(X86 *c) {
     uint32_t p = arg(c, 0), i = 0;
@@ -633,6 +733,9 @@ const ImportShim shims[] = {
     {"SHLWAPI.dll", "PathRemoveArgsA", 1, s_PathRemoveArgsA},
     {"SHLWAPI.dll", "PathRemoveFileSpecA", 1, s_PathRemoveFileSpecA},
     {"SHLWAPI.dll", "PathUnquoteSpacesA", 1, s_PathUnquoteSpacesA},
+    {"SHLWAPI.dll", "PathFindFileNameA", 1, s_PathFindFileNameA},
+    {"SHLWAPI.dll", "PathAddBackslashA", 1, s_PathAddBackslashA},
+    {"SHLWAPI.dll", "PathAppendA", 2, s_PathAppendA},
     {"USER32.dll", "PtInRect", 3, u_PtInRect},
     {"USER32.dll", "CheckRadioButton", 4, u_CheckRadioButton},
     {"GDI32.dll", "SetMapMode", 2, g_SetMapMode},
@@ -665,6 +768,8 @@ const ImportShim shims[] = {
     {"SHLWAPI.dll", "PathFindExtensionW", 1, s_PathFindExtensionW},
     {"SHLWAPI.dll", "PathFindFileNameW", 1, s_PathFindFileNameW},
     {"SHLWAPI.dll", "PathIsURLW", 1, s_PathIsURLW},
+    {"SHLWAPI.dll", "PathIsRelativeW", 1, s_PathIsRelativeW},
+    {"SHLWAPI.dll", "PathRemoveFileSpecW", 1, s_PathRemoveFileSpecW},
     {"SHLWAPI.dll", "UrlCanonicalizeW", 4, imports_unsupported},
     {"SHLWAPI.dll", "UrlCreateFromPathW", 4, imports_unsupported},
     {"SHLWAPI.dll", "PathCreateFromUrlW", 4, imports_unsupported},

@@ -2198,6 +2198,158 @@ void u_ToUnicode(X86 *c) {
     set_eax(c, 1);
 }
 
+// RECT is four signed LONGs {left, top, right, bottom} in guest memory.
+struct u_rect_t {
+    int32_t l, t, r, b;
+};
+
+static u_rect_t u_rect_read(uint32_t p) {
+    return {(int32_t)rd32(p), (int32_t)rd32(p + 4), (int32_t)rd32(p + 8), (int32_t)rd32(p + 12)};
+}
+
+static void u_rect_write(uint32_t p, const u_rect_t &v) {
+    if (!p)
+        return;
+    wr32(p, (uint32_t)v.l);
+    wr32(p + 4, (uint32_t)v.t);
+    wr32(p + 8, (uint32_t)v.r);
+    wr32(p + 12, (uint32_t)v.b);
+}
+
+static bool u_rect_empty(const u_rect_t &v) {
+    return v.l >= v.r || v.t >= v.b;
+}
+
+void u_SetRectEmpty(X86 *c) {
+    u_rect_write(arg(c, 0), {0, 0, 0, 0});
+    set_eax(c, 1);
+}
+
+void u_IsRectEmpty(X86 *c) {
+    uint32_t r = arg(c, 0);
+    set_eax(c, !r || u_rect_empty(u_rect_read(r)));
+}
+
+void u_EqualRect(X86 *c) {
+    uint32_t a = arg(c, 0), b = arg(c, 1);
+    set_eax(c, a && b && rd32(a) == rd32(b) && rd32(a + 4) == rd32(b + 4) &&
+                   rd32(a + 8) == rd32(b + 8) && rd32(a + 12) == rd32(b + 12));
+}
+
+void u_CopyRect(X86 *c) {
+    uint32_t d = arg(c, 0), s = arg(c, 1);
+    if (d && s)
+        u_rect_write(d, u_rect_read(s));
+    set_eax(c, d && s);
+}
+
+void u_InflateRect(X86 *c) {
+    uint32_t r = arg(c, 0);
+    int32_t dx = (int32_t)arg(c, 1), dy = (int32_t)arg(c, 2);
+    if (!r) {
+        set_eax(c, 0);
+        return;
+    }
+    u_rect_t v = u_rect_read(r);
+    v.l -= dx;
+    v.t -= dy;
+    v.r += dx;
+    v.b += dy;
+    u_rect_write(r, v);
+    set_eax(c, 1);
+}
+
+void u_OffsetRect(X86 *c) {
+    uint32_t r = arg(c, 0);
+    int32_t dx = (int32_t)arg(c, 1), dy = (int32_t)arg(c, 2);
+    if (!r) {
+        set_eax(c, 0);
+        return;
+    }
+    u_rect_t v = u_rect_read(r);
+    v.l += dx;
+    v.t += dy;
+    v.r += dx;
+    v.b += dy;
+    u_rect_write(r, v);
+    set_eax(c, 1);
+}
+
+void u_UnionRect(X86 *c) {
+    uint32_t d = arg(c, 0), a = arg(c, 1), b = arg(c, 2);
+    u_rect_t va = u_rect_read(a), vb = u_rect_read(b);
+    bool ea = !a || u_rect_empty(va), eb = !b || u_rect_empty(vb);
+    if (ea && eb) {
+        u_rect_write(d, {0, 0, 0, 0});
+        set_eax(c, 0);
+        return;
+    }
+    if (eb) {
+        u_rect_write(d, va);
+        set_eax(c, 1);
+        return;
+    }
+    if (ea) {
+        u_rect_write(d, vb);
+        set_eax(c, 1);
+        return;
+    }
+    u_rect_write(d, {va.l < vb.l ? va.l : vb.l, va.t < vb.t ? va.t : vb.t,
+                     va.r > vb.r ? va.r : vb.r, va.b > vb.b ? va.b : vb.b});
+    set_eax(c, 1);
+}
+
+void u_SubtractRect(X86 *c) {
+    uint32_t d = arg(c, 0), a = arg(c, 1), b = arg(c, 2);
+    u_rect_t A = u_rect_read(a);
+    if (!a || u_rect_empty(A) || !b) {
+        u_rect_write(d, {0, 0, 0, 0});
+        set_eax(c, 0);
+        return;
+    }
+    u_rect_t B = u_rect_read(b);
+    if (u_rect_empty(B)) {
+        u_rect_write(d, A);
+        set_eax(c, 1);
+        return;
+    }
+    u_rect_t I = {A.l > B.l ? A.l : B.l, A.t > B.t ? A.t : B.t, A.r < B.r ? A.r : B.r,
+                  A.b < B.b ? A.b : B.b};
+    if (u_rect_empty(I)) {
+        u_rect_write(d, A);
+        set_eax(c, 1);
+        return;
+    }
+    if (I.l <= A.l && I.t <= A.t && I.r >= A.r && I.b >= A.b) {
+        u_rect_write(d, {0, 0, 0, 0});
+        set_eax(c, 0);
+        return;
+    }
+    if (I.l == A.l) {
+        if (I.r == A.r) {
+            if (I.t == A.t)
+                u_rect_write(d, {A.l, I.b, A.r, A.b});
+            else
+                u_rect_write(d, {A.l, A.t, A.r, I.t});
+        } else {
+            u_rect_write(d, {I.r, A.t, A.r, A.b});
+        }
+    } else if (I.r == A.r) {
+        u_rect_write(d, {A.l, A.t, I.l, A.b});
+    } else if (I.t == A.t) {
+        u_rect_write(d, {A.l, I.b, A.r, A.b});
+    } else if (I.b == A.b) {
+        u_rect_write(d, {A.l, A.t, A.r, I.t});
+    } else {
+        u_rect_write(d, A);
+    }
+    set_eax(c, 1);
+}
+
+void u_AttachThreadInput(X86 *c) {
+    set_eax(c, 1);
+}
+
 const ImportShim g_user32_shims[] = {
     {"USER32.dll", "ChangeDisplaySettingsA", 2, imports_unsupported},
     // Published Win32 stdcall signatures; unsupported calls retain named faults.
@@ -2225,6 +2377,15 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "AdjustWindowRectEx", 4, u_AdjustWindowRectEx},
     {"USER32.dll", "ClientToScreen", 2, u_ClientToScreen},
     {"USER32.dll", "SetRect", 5, u_SetRect},
+    {"USER32.dll", "SetRectEmpty", 1, u_SetRectEmpty},
+    {"USER32.dll", "IsRectEmpty", 1, u_IsRectEmpty},
+    {"USER32.dll", "EqualRect", 2, u_EqualRect},
+    {"USER32.dll", "CopyRect", 2, u_CopyRect},
+    {"USER32.dll", "InflateRect", 3, u_InflateRect},
+    {"USER32.dll", "OffsetRect", 3, u_OffsetRect},
+    {"USER32.dll", "UnionRect", 3, u_UnionRect},
+    {"USER32.dll", "SubtractRect", 3, u_SubtractRect},
+    {"USER32.dll", "AttachThreadInput", 3, u_AttachThreadInput},
     {"USER32.dll", "InvalidateRect", 3, u_InvalidateRect},
     {"USER32.dll", "InvalidateRgn", 3, u_InvalidateRect},
     {"USER32.dll", "SetLayeredWindowAttributes", 4, u_SetLayeredWindowAttributes},

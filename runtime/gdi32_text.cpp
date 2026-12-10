@@ -625,6 +625,7 @@ void register_text() {
                                        G("GetTextMetricsA", 2, get_metrics<false>),
                                        G("GetOutlineTextMetricsA", 3, outline_text_metrics),
                                        G("GetCharABCWidthsA", 4, char_abc_widths),
+                                       G("GetCharABCWidthsW", 4, char_abc_widths),
                                        G("GetCharWidth32A", 4, char_width32),
                                        G("AddFontMemResourceEx", 4, memory_font),
                                        G("EnumFontsW", 4, enumerate),

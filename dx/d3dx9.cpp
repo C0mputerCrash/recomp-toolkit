@@ -163,6 +163,484 @@ void X_D3DXVec3Normalize(X86 *c) {
     set_eax(c, out);
 }
 
+// Row-major 4x4 composition, matching the Direct3D vector-on-the-left order
+// (v' = v * M). Composing A then B yields A * B.
+static void m44_mul(float *out, const float *a, const float *b) {
+    float t[16];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            t[i * 4 + j] = a[i * 4] * b[j] + a[i * 4 + 1] * b[4 + j] + a[i * 4 + 2] * b[8 + j] +
+                           a[i * 4 + 3] * b[12 + j];
+    memcpy(out, t, sizeof t);
+}
+static void m44_identity(float *m) {
+    float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    memcpy(m, id, sizeof id);
+}
+static void m44_translation(float *m, float x, float y, float z) {
+    m44_identity(m);
+    m[12] = x;
+    m[13] = y;
+    m[14] = z;
+}
+static void m44_scaling(float *m, float x, float y, float z) {
+    memset(m, 0, 64);
+    m[0] = x;
+    m[5] = y;
+    m[10] = z;
+    m[15] = 1.0f;
+}
+static void m44_rot_quat(float *m, float qx, float qy, float qz, float qw) {
+    float nq = qx * qx + qy * qy + qz * qz + qw * qw;
+    float s = nq > 0.0f ? 2.0f / nq : 0.0f;
+    float xs = qx * s, ys = qy * s, zs = qz * s;
+    float wx = qw * xs, wy = qw * ys, wz = qw * zs;
+    float xx = qx * xs, xy = qx * ys, xz = qx * zs;
+    float yy = qy * ys, yz = qy * zs, zz = qz * zs;
+    m[0] = 1.0f - (yy + zz);
+    m[1] = xy - wz;
+    m[2] = xz + wy;
+    m[3] = 0.0f;
+    m[4] = xy + wz;
+    m[5] = 1.0f - (xx + zz);
+    m[6] = yz - wx;
+    m[7] = 0.0f;
+    m[8] = xz - wy;
+    m[9] = yz + wx;
+    m[10] = 1.0f - (xx + yy);
+    m[11] = 0.0f;
+    m[12] = m[13] = m[14] = 0.0f;
+    m[15] = 1.0f;
+}
+static bool m44_inverse(float *out, const float *m) {
+    float a[4][8];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j)
+            a[i][j] = m[i * 4 + j];
+        for (int j = 4; j < 8; ++j)
+            a[i][j] = (i == j - 4) ? 1.0f : 0.0f;
+    }
+    for (int col = 0; col < 4; ++col) {
+        int pivot = col;
+        for (int r = col + 1; r < 4; ++r)
+            if (fabsf(a[r][col]) > fabsf(a[pivot][col]))
+                pivot = r;
+        if (fabsf(a[pivot][col]) < 1e-20f)
+            return false;
+        if (pivot != col)
+            for (int j = 0; j < 8; ++j) {
+                float t = a[col][j];
+                a[col][j] = a[pivot][j];
+                a[pivot][j] = t;
+            }
+        float d = a[col][col];
+        for (int j = 0; j < 8; ++j)
+            a[col][j] /= d;
+        for (int r = 0; r < 4; ++r) {
+            if (r == col)
+                continue;
+            float f = a[r][col];
+            if (f != 0.0f)
+                for (int j = 0; j < 8; ++j)
+                    a[r][j] -= f * a[col][j];
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j)
+            out[i * 4 + j] = a[i][j + 4];
+    return true;
+}
+static void read_vec3(uint32_t p, float *x, float *y, float *z) {
+    *x = rf(p);
+    *y = rf(p + 4);
+    *z = rf(p + 8);
+}
+static void read_quat(uint32_t p, float *x, float *y, float *z, float *w) {
+    *x = rf(p);
+    *y = rf(p + 4);
+    *z = rf(p + 8);
+    *w = rf(p + 12);
+}
+
+void X_D3DXMatrixRotationY(X86 *c) {
+    uint32_t out = arg(c, 0);
+    float a = argf(c, 1), s = sinf(a), c = cosf(a);
+    float m[16] = {0};
+    m[0] = c;
+    m[2] = -s;
+    m[5] = 1.0f;
+    m[8] = s;
+    m[10] = c;
+    m[15] = 1.0f;
+    write_matrix(out, m);
+    set_eax(c, out);
+}
+
+void X_D3DXMatrixRotationZ(X86 *c) {
+    uint32_t out = arg(c, 0);
+    float a = argf(c, 1), s = sinf(a), c = cosf(a);
+    float m[16] = {0};
+    m[0] = c;
+    m[1] = s;
+    m[4] = -s;
+    m[5] = c;
+    m[10] = 1.0f;
+    m[15] = 1.0f;
+    write_matrix(out, m);
+    set_eax(c, out);
+}
+
+void X_D3DXMatrixRotationAxis(X86 *c) {
+    uint32_t out = arg(c, 0), v = arg(c, 1);
+    float angle = argf(c, 2);
+    float x, y, z;
+    read_vec3(v, &x, &y, &z);
+    float len = sqrtf(x * x + y * y + z * z);
+    if (len > 0.0f) {
+        x /= len;
+        y /= len;
+        z /= len;
+    } else {
+        x = 1.0f;
+        y = z = 0.0f;
+    }
+    float s = sinf(angle), c = cosf(angle), cc = 1.0f - c;
+    float m[16];
+    m[0] = x * x * cc + c;
+    m[1] = x * y * cc + z * s;
+    m[2] = x * z * cc - y * s;
+    m[3] = 0.0f;
+    m[4] = x * y * cc - z * s;
+    m[5] = y * y * cc + c;
+    m[6] = y * z * cc + x * s;
+    m[7] = 0.0f;
+    m[8] = x * z * cc + y * s;
+    m[9] = y * z * cc - x * s;
+    m[10] = z * z * cc + c;
+    m[11] = 0.0f;
+    m[12] = m[13] = m[14] = 0.0f;
+    m[15] = 1.0f;
+    write_matrix(out, m);
+    set_eax(c, out);
+}
+
+void X_D3DXMatrixRotationYawPitchRoll(X86 *c) {
+    uint32_t out = arg(c, 0);
+    float yaw = argf(c, 1), pitch = argf(c, 2), roll = argf(c, 3);
+    float sy = sinf(yaw), cy = cosf(yaw);
+    float sp = sinf(pitch), cp = cosf(pitch);
+    float sr = sinf(roll), cr = cosf(roll);
+    float m[16];
+    m[0] = sr * sp * sy + cr * cy;
+    m[1] = sr * cp;
+    m[2] = sr * sp * cy - cr * sy;
+    m[3] = 0.0f;
+    m[4] = cr * sp * sy - sr * cy;
+    m[5] = cr * cp;
+    m[6] = cr * sp * cy + sr * sy;
+    m[7] = 0.0f;
+    m[8] = cp * sy;
+    m[9] = -sp;
+    m[10] = cp * cy;
+    m[11] = 0.0f;
+    m[12] = m[13] = m[14] = 0.0f;
+    m[15] = 1.0f;
+    write_matrix(out, m);
+    set_eax(c, out);
+}
+
+void X_D3DXMatrixRotationQuaternion(X86 *c) {
+    uint32_t out = arg(c, 0), q = arg(c, 1);
+    float qx, qy, qz, qw;
+    read_quat(q, &qx, &qy, &qz, &qw);
+    float m[16];
+    m44_rot_quat(m, qx, qy, qz, qw);
+    write_matrix(out, m);
+    set_eax(c, out);
+}
+
+void X_D3DXMatrixTransformation(X86 *c) {
+    uint32_t out = arg(c, 0);
+    uint32_t sc = arg(c, 1), sr = arg(c, 2), s = arg(c, 3);
+    uint32_t rc = arg(c, 4), r = arg(c, 5), t = arg(c, 6);
+    float sx = 1, sy = 1, sz = 1;
+    if (s)
+        read_vec3(s, &sx, &sy, &sz);
+    float srx = 0, sry = 0, srz = 0, srw = 1;
+    if (sr)
+        read_quat(sr, &srx, &sry, &srz, &srw);
+    float scx = 0, scy = 0, scz = 0;
+    if (sc)
+        read_vec3(sc, &scx, &scy, &scz);
+    float rcx = 0, rcy = 0, rcz = 0;
+    if (rc)
+        read_vec3(rc, &rcx, &rcy, &rcz);
+    float rx = 0, ry = 0, rz = 0, rw = 1;
+    if (r)
+        read_quat(r, &rx, &ry, &rz, &rw);
+    float tx = 0, ty = 0, tz = 0;
+    if (t)
+        read_vec3(t, &tx, &ty, &tz);
+
+    float tnsc[16], srm[16], sm[16], tsc[16], tnrc[16], rm[16], trc[16], tm[16];
+    m44_translation(tnsc, -scx, -scy, -scz);
+    m44_rot_quat(srm, srx, sry, srz, srw);
+    m44_scaling(sm, sx, sy, sz);
+    m44_translation(tsc, scx, scy, scz);
+    m44_translation(tnrc, -rcx, -rcy, -rcz);
+    m44_rot_quat(rm, rx, ry, rz, rw);
+    m44_translation(trc, rcx, rcy, rcz);
+    m44_translation(tm, tx, ty, tz);
+
+    float a[16], b[16], c[16];
+    m44_mul(a, tnsc, srm);
+    m44_mul(b, a, sm);
+    m44_mul(a, b, tsc);
+    m44_mul(b, tnrc, rm);
+    m44_mul(c, b, trc);
+    m44_mul(b, c, tm);
+    m44_mul(c, a, b);
+    write_matrix(out, c);
+    set_eax(c, out);
+}
+
+void X_D3DXMatrixAffineTransformation(X86 *c) {
+    uint32_t out = arg(c, 0);
+    uint32_t s = arg(c, 1), rc = arg(c, 2), r = arg(c, 3), t = arg(c, 4);
+    float sx = 1, sy = 1, sz = 1;
+    if (s)
+        read_vec3(s, &sx, &sy, &sz);
+    float rcx = 0, rcy = 0, rcz = 0;
+    if (rc)
+        read_vec3(rc, &rcx, &rcy, &rcz);
+    float rx = 0, ry = 0, rz = 0, rw = 1;
+    if (r)
+        read_quat(r, &rx, &ry, &rz, &rw);
+    float tx = 0, ty = 0, tz = 0;
+    if (t)
+        read_vec3(t, &tx, &ty, &tz);
+
+    float sm[16], tnrc[16], rm[16], trc[16], tm[16], a[16], b[16], c[16];
+    m44_scaling(sm, sx, sy, sz);
+    m44_translation(tnrc, -rcx, -rcy, -rcz);
+    m44_rot_quat(rm, rx, ry, rz, rw);
+    m44_translation(trc, rcx, rcy, rcz);
+    m44_translation(tm, tx, ty, tz);
+    m44_mul(a, sm, tnrc);
+    m44_mul(b, a, rm);
+    m44_mul(a, b, trc);
+    m44_mul(b, a, tm);
+    write_matrix(out, b);
+    set_eax(c, out);
+}
+
+void X_D3DXQuaternionMultiply(X86 *c) {
+    uint32_t out = arg(c, 0), q1 = arg(c, 1), q2 = arg(c, 2);
+    float px, py, pz, pw, qx, qy, qz, qw;
+    read_quat(q1, &px, &py, &pz, &pw);
+    read_quat(q2, &qx, &qy, &qz, &qw);
+    wf(out, qw * px + qx * pw + qy * pz - qz * py);
+    wf(out + 4, qw * py + qy * pw + qz * px - qx * pz);
+    wf(out + 8, qw * pz + qz * pw + qx * py - qy * px);
+    wf(out + 12, qw * pw - qx * px - qy * py - qz * pz);
+    set_eax(c, out);
+}
+
+void X_D3DXQuaternionRotationAxis(X86 *c) {
+    uint32_t out = arg(c, 0), v = arg(c, 1);
+    float angle = argf(c, 2);
+    float x, y, z;
+    read_vec3(v, &x, &y, &z);
+    float len = sqrtf(x * x + y * y + z * z);
+    if (len > 0.0f) {
+        x /= len;
+        y /= len;
+        z /= len;
+    } else {
+        x = 1.0f;
+        y = z = 0.0f;
+    }
+    float s = sinf(angle * 0.5f);
+    wf(out, x * s);
+    wf(out + 4, y * s);
+    wf(out + 8, z * s);
+    wf(out + 12, cosf(angle * 0.5f));
+    set_eax(c, out);
+}
+
+void X_D3DXQuaternionRotationMatrix(X86 *c) {
+    uint32_t out = arg(c, 0), p = arg(c, 1);
+    float m[16];
+    read_matrix(p, m);
+    float q[4];
+    float tr = m[0] + m[5] + m[10];
+    if (tr > 0.0f) {
+        float s = sqrtf(tr + 1.0f);
+        q[3] = s * 0.5f;
+        s = 0.5f / s;
+        q[0] = (m[9] - m[6]) * s;
+        q[1] = (m[2] - m[8]) * s;
+        q[2] = (m[4] - m[1]) * s;
+    } else {
+        int i = m[0] > m[5] ? 0 : 1;
+        if (m[10] > m[i * 4 + i])
+            i = 2;
+        int j = (i + 1) % 3, k = (i + 2) % 3;
+        float s = sqrtf(m[i * 4 + i] - m[j * 4 + j] - m[k * 4 + k] + 1.0f);
+        q[i] = s * 0.5f;
+        if (s != 0.0f)
+            s = 0.5f / s;
+        q[3] = (m[k * 4 + j] - m[j * 4 + k]) * s;
+        q[j] = (m[j * 4 + i] + m[i * 4 + j]) * s;
+        q[k] = (m[i * 4 + k] + m[k * 4 + i]) * s;
+    }
+    wf(out, q[0]);
+    wf(out + 4, q[1]);
+    wf(out + 8, q[2]);
+    wf(out + 12, q[3]);
+    set_eax(c, out);
+}
+
+void X_D3DXQuaternionRotationYawPitchRoll(X86 *c) {
+    uint32_t out = arg(c, 0);
+    float yaw = argf(c, 1), pitch = argf(c, 2), roll = argf(c, 3);
+    float sy = sinf(yaw * 0.5f), cy = cosf(yaw * 0.5f);
+    float sp = sinf(pitch * 0.5f), cp = cosf(pitch * 0.5f);
+    float sr = sinf(roll * 0.5f), cr = cosf(roll * 0.5f);
+    wf(out, sy * cp * sr + cy * sp * cr);
+    wf(out + 4, sy * cp * cr - cy * sp * sr);
+    wf(out + 8, cy * cp * sr - sy * sp * cr);
+    wf(out + 12, cy * cp * cr + sy * sp * sr);
+    set_eax(c, out);
+}
+
+void X_D3DXVec2Normalize(X86 *c) {
+    uint32_t out = arg(c, 0), v = arg(c, 1);
+    float x = rf(v), y = rf(v + 4);
+    float len = sqrtf(x * x + y * y);
+    float s = len > 0.0f ? 1.0f / len : 0.0f;
+    wf(out, x * s);
+    wf(out + 4, y * s);
+    set_eax(c, out);
+}
+
+void X_D3DXPlaneFromPoints(X86 *c) {
+    uint32_t out = arg(c, 0), p1 = arg(c, 1), p2 = arg(c, 2), p3 = arg(c, 3);
+    float x1, y1, z1, x2, y2, z2, x3, y3, z3;
+    read_vec3(p1, &x1, &y1, &z1);
+    read_vec3(p2, &x2, &y2, &z2);
+    read_vec3(p3, &x3, &y3, &z3);
+    float e1x = x2 - x1, e1y = y2 - y1, e1z = z2 - z1;
+    float e2x = x3 - x1, e2y = y3 - y1, e2z = z3 - z1;
+    float nx = e1y * e2z - e1z * e2y;
+    float ny = e1z * e2x - e1x * e2z;
+    float nz = e1x * e2y - e1y * e2x;
+    wf(out, nx);
+    wf(out + 4, ny);
+    wf(out + 8, nz);
+    wf(out + 12, -(nx * x1 + ny * y1 + nz * z1));
+    set_eax(c, out);
+}
+
+void X_D3DXPlaneNormalize(X86 *c) {
+    uint32_t out = arg(c, 0), p = arg(c, 1);
+    float a = rf(p), b = rf(p + 4), c = rf(p + 8), d = rf(p + 12);
+    float len = sqrtf(a * a + b * b + c * c);
+    if (len > 0.0f) {
+        a /= len;
+        b /= len;
+        c /= len;
+        d /= len;
+    }
+    wf(out, a);
+    wf(out + 4, b);
+    wf(out + 8, c);
+    wf(out + 12, d);
+    uint32_t bits;
+    memcpy(&bits, &len, 4);
+    set_eax(c, bits);
+}
+
+void X_D3DXVec3Project(X86 *c) {
+    uint32_t out = arg(c, 0), v = arg(c, 1), vp = arg(c, 2);
+    uint32_t proj = arg(c, 3), view = arg(c, 4), world = arg(c, 5);
+    float worldm[16], viewm[16], projm[16], m[16];
+    if (world)
+        read_matrix(world, worldm);
+    else
+        m44_identity(worldm);
+    if (view)
+        read_matrix(view, viewm);
+    else
+        m44_identity(viewm);
+    if (proj)
+        read_matrix(proj, projm);
+    else
+        m44_identity(projm);
+    m44_mul(m, worldm, viewm);
+    m44_mul(m, m, projm);
+    float x, y, z;
+    read_vec3(v, &x, &y, &z);
+    float cx = x * m[0] + y * m[4] + z * m[8] + m[12];
+    float cy = x * m[1] + y * m[5] + z * m[9] + m[13];
+    float cz = x * m[2] + y * m[6] + z * m[10] + m[14];
+    float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
+    if (cw != 0.0f) {
+        cx /= cw;
+        cy /= cw;
+        cz /= cw;
+    }
+    float vpx = (float)rd32(vp), vpy = (float)rd32(vp + 4);
+    float vpw = (float)rd32(vp + 8), vph = (float)rd32(vp + 12);
+    float minz = rf(vp + 16), maxz = rf(vp + 20);
+    wf(out, vpx + (1.0f + cx) * vpw / 2);
+    wf(out + 4, vpy + (1.0f - cy) * vph / 2);
+    wf(out + 8, minz + cz * (maxz - minz));
+    set_eax(c, out);
+}
+
+void X_D3DXVec3Unproject(X86 *c) {
+    uint32_t out = arg(c, 0), v = arg(c, 1), vp = arg(c, 2);
+    uint32_t proj = arg(c, 3), view = arg(c, 4), world = arg(c, 5);
+    float worldm[16], viewm[16], projm[16], m[16], inv[16];
+    if (world)
+        read_matrix(world, worldm);
+    else
+        m44_identity(worldm);
+    if (view)
+        read_matrix(view, viewm);
+    else
+        m44_identity(viewm);
+    if (proj)
+        read_matrix(proj, projm);
+    else
+        m44_identity(projm);
+    m44_mul(m, worldm, viewm);
+    m44_mul(m, m, projm);
+    if (!m44_inverse(inv, m))
+        m44_identity(inv);
+    float vpx = (float)rd32(vp), vpy = (float)rd32(vp + 4);
+    float vpw = (float)rd32(vp + 8), vph = (float)rd32(vp + 12);
+    float minz = rf(vp + 16), maxz = rf(vp + 20);
+    float x = rf(v), y = rf(v + 4), z = rf(v + 8);
+    float cx = (x - vpx) * 2.0f / vpw - 1.0f;
+    float cy = 1.0f - (y - vpy) * 2.0f / vph;
+    float cz = (z - minz) / (maxz - minz);
+    float wx = cx * inv[0] + cy * inv[4] + cz * inv[8] + inv[12];
+    float wy = cx * inv[1] + cy * inv[5] + cz * inv[9] + inv[13];
+    float wz = cx * inv[2] + cy * inv[6] + cz * inv[10] + inv[14];
+    float ww = cx * inv[3] + cy * inv[7] + cz * inv[11] + inv[15];
+    if (ww != 0.0f) {
+        wx /= ww;
+        wy /= ww;
+        wz /= ww;
+    }
+    wf(out, wx);
+    wf(out + 4, wy);
+    wf(out + 8, wz);
+    set_eax(c, out);
+}
+
 static const uint32_t D3DERR_INVALIDCALLX = 0x8876086cu;
 
 // ---- The effect's resource, read from the module the game named -----------
@@ -306,6 +784,60 @@ static const ImportShim g_d3dx9_30_exports[] = {
     {"d3dx9_30.dll", "D3DXMatrixTranspose", 2, X_D3DX33MatrixTranspose},
 };
 
+static const ImportShim g_d3dx9_40_exports[] = {
+    // Maths (new to d3dx9_40).
+    {"d3dx9_40.dll", "D3DXMatrixRotationY", 2, X_D3DXMatrixRotationY},
+    {"d3dx9_40.dll", "D3DXMatrixRotationZ", 2, X_D3DXMatrixRotationZ},
+    {"d3dx9_40.dll", "D3DXMatrixRotationAxis", 3, X_D3DXMatrixRotationAxis},
+    {"d3dx9_40.dll", "D3DXMatrixRotationYawPitchRoll", 4, X_D3DXMatrixRotationYawPitchRoll},
+    {"d3dx9_40.dll", "D3DXMatrixRotationQuaternion", 2, X_D3DXMatrixRotationQuaternion},
+    {"d3dx9_40.dll", "D3DXMatrixTransformation", 7, X_D3DXMatrixTransformation},
+    {"d3dx9_40.dll", "D3DXMatrixAffineTransformation", 5, X_D3DXMatrixAffineTransformation},
+    {"d3dx9_40.dll", "D3DXQuaternionMultiply", 3, X_D3DXQuaternionMultiply},
+    {"d3dx9_40.dll", "D3DXQuaternionRotationAxis", 3, X_D3DXQuaternionRotationAxis},
+    {"d3dx9_40.dll", "D3DXQuaternionRotationMatrix", 2, X_D3DXQuaternionRotationMatrix},
+    {"d3dx9_40.dll", "D3DXQuaternionRotationYawPitchRoll", 4, X_D3DXQuaternionRotationYawPitchRoll},
+    {"d3dx9_40.dll", "D3DXVec3Project", 6, X_D3DXVec3Project},
+    {"d3dx9_40.dll", "D3DXVec3Unproject", 6, X_D3DXVec3Unproject},
+    {"d3dx9_40.dll", "D3DXVec2Normalize", 2, X_D3DXVec2Normalize},
+    {"d3dx9_40.dll", "D3DXPlaneFromPoints", 4, X_D3DXPlaneFromPoints},
+    {"d3dx9_40.dll", "D3DXPlaneNormalize", 2, X_D3DXPlaneNormalize},
+    // Texture/effect/font entry points that d3dx9_40 adds over older versions.
+    // Effects, the effect compiler and D3DX font loading are not implemented yet:
+    // they stay named failures so a caller stops at the exact missing feature.
+    {"d3dx9_40.dll", "D3DXCreateEffect", 9, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateEffectCompiler", 7, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateTextureFromFileInMemoryEx", 15, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateCubeTextureFromFileInMemoryEx", 14, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateVolumeTextureFromFileInMemoryEx", 16, imports_unsupported},
+    {"d3dx9_40.dll", "D3DXCreateFontIndirectW", 3, imports_unsupported},
+    // Shared with older d3dx9_* versions; re-keyed for the dll name Anno imports.
+    {"d3dx9_40.dll", "D3DXGetImageInfoFromFileInMemory", 3, X_D3DXGetImageInfoFromFileInMemory},
+    {"d3dx9_40.dll", "D3DXCreateTextureFromFileInMemory", 4, X_D3DXCreateTextureFromFileInMemory},
+    {"d3dx9_40.dll", "D3DXCreateCubeTextureFromFileInMemory", 4,
+     X_D3DXCreateCubeTextureFromFileInMemory},
+    {"d3dx9_40.dll", "D3DXCreateVolumeTextureFromFileInMemory", 4,
+     X_D3DXCreateVolumeTextureFromFileInMemory},
+    {"d3dx9_40.dll", "D3DXCreateEffectPool", 1, X_D3DX33CreateEffectPool},
+    {"d3dx9_40.dll", "D3DXCreateEffectFromResourceA", 9, X_D3DXCreateEffectFromResourceA},
+    {"d3dx9_40.dll", "D3DXMatrixMultiply", 3, X_D3DX33MatrixMultiply},
+    {"d3dx9_40.dll", "D3DXMatrixMultiplyTranspose", 3, X_D3DXMatrixMultiplyTranspose},
+    {"d3dx9_40.dll", "D3DXMatrixInverse", 3, X_D3DX33MatrixInverse},
+    {"d3dx9_40.dll", "D3DXMatrixTranspose", 2, X_D3DX33MatrixTranspose},
+    {"d3dx9_40.dll", "D3DXMatrixTranslation", 4, X_D3DXMatrixTranslation},
+    {"d3dx9_40.dll", "D3DXMatrixOrthoLH", 5, X_D3DXMatrixOrthoLH},
+    {"d3dx9_40.dll", "D3DXMatrixPerspectiveLH", 5, X_D3DXMatrixPerspectiveLH},
+    {"d3dx9_40.dll", "D3DXVec3Transform", 3, X_D3DXVec3Transform},
+    {"d3dx9_40.dll", "D3DXVec3TransformNormal", 3, X_D3DXVec3TransformNormal},
+    {"d3dx9_40.dll", "D3DXVec4Transform", 3, X_D3DXVec4Transform},
+    {"d3dx9_40.dll", "D3DXVec3TransformCoordArray", 6, X_D3DXVec3TransformCoordArray},
+    {"d3dx9_40.dll", "D3DXVec3Normalize", 2, X_D3DXVec3Normalize},
+    {"d3dx9_40.dll", "D3DXCheckVersion", 2, X_D3DXCheckVersion},
+    {"d3dx9_40.dll", "D3DXDebugMute", 1, X_D3DXDebugMute},
+    {"d3dx9_40.dll", "D3DXLoadSurfaceFromSurface", 8, X_D3DXLoadSurfaceFromSurface},
+    {"d3dx9_40.dll", "D3DXSaveSurfaceToFileA", 5, X_D3DXSaveSurfaceToFileA},
+};
+
 #include "d3dx9_33_interfaces.inc"
 #include "d3dx9_imports.inc"
 
@@ -347,4 +879,5 @@ void d3dx9_register() {
     imports_register(g_d3dx9_27_exports, std::size(g_d3dx9_27_exports));
     imports_register(g_d3dx9_30_exports, std::size(g_d3dx9_30_exports));
     imports_register(g_d3dx9_33_exports, std::size(g_d3dx9_33_exports));
+    imports_register(g_d3dx9_40_exports, std::size(g_d3dx9_40_exports));
 }
