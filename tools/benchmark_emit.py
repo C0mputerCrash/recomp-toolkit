@@ -7,17 +7,19 @@ from pathlib import Path
 import subprocess
 import time
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def hashes(root):
     result = {}
-    for path in sorted(root.rglob("*.c")):
+    for path in sorted(path for path in root.rglob("*") if path.is_file()):
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
         result[path.relative_to(root).as_posix()] = digest.hexdigest()
     if not result:
-        raise RuntimeError(f"No generated C files in {root}")
+        raise RuntimeError(f"No generated files in {root}")
     return result
 
 
@@ -30,7 +32,7 @@ def run(exe, args, root, env):
         command += ["--module", args.module]
     with (root / "translator.log").open("wb") as log:
         started = time.perf_counter()
-        subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(command, env=env, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
         elapsed = time.perf_counter() - started
     return elapsed, hashes(out)
 
@@ -61,8 +63,8 @@ def main():
                      if base.get(key) != candidate.get(key))
     result = {"baseline_seconds": base_time, "candidate_seconds": candidate_time,
               "speedup": base_time / candidate_time, "jobs": args.jobs,
-              "baseline_c_files": len(base), "candidate_c_files": len(candidate),
-              "changed_c_files": changed}
+              "baseline_files": len(base), "candidate_files": len(candidate),
+              "changed_files": changed}
     text = json.dumps(result, indent=2)
     (args.work_dir / "comparison.json").write_text(text + "\n", encoding="utf-8")
     print(text)
