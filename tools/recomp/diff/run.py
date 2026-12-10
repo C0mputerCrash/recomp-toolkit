@@ -92,7 +92,12 @@ class State(C.Structure):
 
 
 def harness_name():
-    return "harness.dylib" if platform.system() == "Darwin" else "harness.so"
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return "harness.dylib"
+    if sys_name == "Windows":
+        return "harness.dll"
+    return "harness.so"
 
 
 def harness_path(build_root):
@@ -163,6 +168,7 @@ def write_exclusive(path, text):
 
 class Image:
     def __init__(self, exe):
+        self.exe = Path(exe)
         pe = pefile.PE(str(exe))
         self.base = pe.OPTIONAL_HEADER.ImageBase
         self.size = (pe.OPTIONAL_HEADER.SizeOfImage + 0xFFF) & ~0xFFF
@@ -194,8 +200,11 @@ class Image:
 
 class Native:
     def __init__(self, dylib, image):
-        mode = C.RTLD_GLOBAL if sys.platform == "darwin" else C.RTLD_LOCAL
-        self.lib = C.CDLL(str(dylib), mode=mode)
+        if sys.platform == "win32":
+            self.lib = C.CDLL(str(dylib))
+        else:
+            mode = C.RTLD_GLOBAL if sys.platform == "darwin" else C.RTLD_LOCAL
+            self.lib = C.CDLL(str(dylib), mode=mode)
         self.lib.harness_mem.restype = C.c_void_p
         self.lib.diff_run.restype = C.c_char_p
         self.lib.diff_run.argtypes = [C.c_uint32, C.POINTER(State), C.c_uint32]
@@ -686,7 +695,139 @@ def run_function(addr, native, emu, image, args):
     return run_single(addr, native, emu, image, args)
 
 
+def _run_worker(config_path):
+    cfg = json.loads(Path(config_path).read_text())
+    image = Image(cfg["exe"])
+    native = Native(cfg["dylib"], image)
+    emu = Emu(image)
+    fixed = {
+        int(k): [
+            {**spec, "args": {int(ak): av for ak, av in spec.get("args", {}).items()}}
+            for spec in specs
+        ]
+        for k, specs in cfg["fixed_inputs"].items()
+    }
+    worker_args = argparse.Namespace(
+        mode=cfg["mode"], iterations=cfg["iterations"], max_insns=cfg["max_insns"],
+        timeout=cfg["timeout"], jobs=1, seed=cfg["seed"], fpu_cw=cfg["fpu_cw"],
+        replay_inputs=Path(cfg["replay_inputs"]) if cfg["replay_inputs"] else None,
+        record_inputs=Path(cfg["record_inputs"]) if cfg["record_inputs"] else None,
+        fail_on=cfg["fail_on"], fixed_inputs=fixed, structured_inputs=cfg["structured_inputs"])
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        addr = int(line)
+        try:
+            result = run_function(addr, native, emu, image, worker_args)
+        except Exception as e:  # noqa: BLE001
+            result = {"addr": addr, "status": "error", "problems": [repr(e)]}
+        sys.stdout.write(json.dumps(result) + "\n")
+        sys.stdout.flush()
+
+
+def _run_all_spawn(addrs, args, dylib, image):
+    import queue
+    import threading
+    started = time.time()
+    fixed_raw = getattr(args, "fixed_inputs", {}) or {}
+    cfg = {
+        "exe": str(image.exe),
+        "dylib": str(dylib),
+        "mode": args.mode,
+        "iterations": args.iterations,
+        "max_insns": args.max_insns,
+        "timeout": args.timeout,
+        "seed": args.seed,
+        "fpu_cw": list(args.fpu_cw),
+        "replay_inputs": str(args.replay_inputs) if args.replay_inputs else None,
+        "record_inputs": str(args.record_inputs) if args.record_inputs else None,
+        "fail_on": args.fail_on,
+        "fixed_inputs": {str(k): v for k, v in fixed_raw.items()},
+        "structured_inputs": args.structured_inputs,
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        json.dump(cfg, tf)
+        cfg_path = Path(tf.name)
+    work = queue.Queue()
+    for addr in addrs:
+        work.put(addr)
+    results = []
+    lock = threading.Lock()
+    worker_count = max(1, min(args.jobs, len(addrs)))
+
+    def spawn():
+        return subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--_worker", str(cfg_path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+    def read_line_timeout(proc, timeout):
+        out = []
+        t = threading.Thread(target=lambda: out.append(proc.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            return None, True
+        return (out[0] if out else ""), False
+
+    def worker_loop():
+        proc = None
+        try:
+            while True:
+                try:
+                    addr = work.get_nowait()
+                except queue.Empty:
+                    return
+                if proc is None or proc.poll() is not None:
+                    proc = spawn()
+                begun = time.time()
+                try:
+                    proc.stdin.write("%d\n" % addr)
+                    proc.stdin.flush()
+                    line, timed_out = read_line_timeout(proc, args.timeout)
+                except OSError:
+                    line, timed_out = "", False
+                if timed_out:
+                    proc.kill()
+                    proc.wait()
+                    proc = None
+                    res = {"addr": addr, "status": "hung",
+                           "problems": ["no result after %ds" % args.timeout]}
+                elif line:
+                    res = json.loads(line)
+                else:
+                    rc = proc.wait()
+                    proc = None
+                    res = {"addr": addr, "status": "crashed",
+                           "problems": ["worker exited (code %d)" % rc]}
+                res["seconds"] = round(time.time() - begun, 3)
+                with lock:
+                    results.append(res)
+                    report(res, len(results), len(addrs))
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                proc.terminate()
+                proc.wait()
+
+    try:
+        threads = [threading.Thread(target=worker_loop) for _ in range(worker_count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        cfg_path.unlink(missing_ok=True)
+    print("%d functions in %.0fs" % (len(results), time.time() - started))
+    return results
+
+
 def run_all(addrs, args, dylib, image):
+    if not hasattr(os, "fork"):
+        return _run_all_spawn(addrs, args, dylib, image)
     native = Native(dylib, image)
     emu = Emu(image)
     pending = list(addrs)
@@ -968,4 +1109,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--_worker":
+        _run_worker(sys.argv[2])
+        sys.exit(0)
     main()

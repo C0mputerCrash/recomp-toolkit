@@ -30,7 +30,13 @@ uint8_t recomp_slow_routes;
 uint32_t recomp_frame_watch;
 uint64_t recomp_import_calls;
 
-void diff_set_hooks_ever(uint8_t value) {
+#ifdef _WIN32
+#define DIFF_EXPORT __declspec(dllexport)
+#else
+#define DIFF_EXPORT
+#endif
+
+DIFF_EXPORT void diff_set_hooks_ever(uint8_t value) {
     recomp_hooks_ever = value;
     recomp_slow_routes = value;
 }
@@ -148,7 +154,7 @@ typedef struct {
 
 static X86 diff_cpu;
 
-const char *diff_run(uint32_t addr, DiffState *s, uint32_t fs_base) {
+DIFF_EXPORT const char *diff_run(uint32_t addr, DiffState *s, uint32_t fs_base) {
     X86 *c = &diff_cpu;
     memset(c, 0, sizeof *c);
     c->checkpoint_countdown = 1023u;

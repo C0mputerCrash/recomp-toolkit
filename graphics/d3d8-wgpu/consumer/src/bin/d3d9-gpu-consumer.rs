@@ -14,7 +14,7 @@ use d3d8_wgpu::d3d9::resource::{
 use d3d8_wgpu::d3d9::{D3d9Device, DeviceRequest, DisplayMode, PresentParams};
 
 fn supplied_context() -> Result<Arc<GpuContext>, Box<dyn std::error::Error>> {
-    let instance = wgpu::Instance::default();
+    let instance = recomp_gpu::create_instance();
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

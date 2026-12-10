@@ -282,7 +282,7 @@ impl GpuContext {
 
     /// Create a headless context with the default backend set.
     pub async fn new_headless() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::default();
+        let instance = crate::kit::create_instance();
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
@@ -303,7 +303,7 @@ impl GpuContext {
     /// formats. Features are intersected with the adapter so a device that
     /// lacks them still opens; the format is then refused by name.
     pub async fn new_headless_d3d9() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::default();
+        let instance = crate::kit::create_instance();
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
@@ -338,7 +338,7 @@ impl GpuContext {
     /// the window alive through the surface. No event loop is created here.
     #[cfg(feature = "windowing")]
     pub async fn new_windowed(window: Arc<winit::window::Window>) -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::default();
+        let instance = crate::kit::create_instance();
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| RenderError::new("new_windowed::create_surface", e.to_string()))?;

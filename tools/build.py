@@ -86,10 +86,11 @@ def archive_path(build_root, system=None, preset=None):
 
 def cmake_tool(name):
     """Prefer the venv's pinned cmake/ctest beside this interpreter, then PATH."""
-    beside = Path(sys.executable).parent / name
+    exe = name + ".exe" if os.name == "nt" and not name.endswith(".exe") else name
+    beside = Path(sys.executable).parent / exe
     if beside.exists():
         return str(beside)
-    return shutil.which(name) or name
+    return shutil.which(exe) or shutil.which(name) or name
 
 
 def game_defines(game_dir, build_root):
@@ -102,6 +103,9 @@ def game_defines(game_dir, build_root):
 def configure(preset, extra=(), build_dir=None):
     """Configure a preset; `build_dir` overrides the preset's binary directory."""
     command = [cmake_tool("cmake"), "--preset", preset, "-DPython3_EXECUTABLE=" + sys.executable]
+    venv_ninja = Path(sys.executable).parent / ("ninja.exe" if os.name == "nt" else "ninja")
+    if venv_ninja.is_file() and not preset.startswith("ios"):
+        command += ["-DCMAKE_MAKE_PROGRAM=" + str(venv_ninja)]
     dependencies = ROOT.parent / "dependencies"
     if (dependencies / "manifest.json").is_file():
         manifest = json.loads((dependencies / "manifest.json").read_text())
@@ -386,11 +390,24 @@ def translation_input(cfg):
             "import_pops": import_abi.import_pops(), "import_memory": import_abi.import_memory()}
 
 
+def translator_cargo_env():
+    env = dict(os.environ)
+    if os.name == "nt":
+        wrapper = str(ROOT / "tools/win_translator_cxx.cmd")
+        env["RECOMP_PYTHON"] = sys.executable
+        if env.get("CXX") and Path(env["CXX"]).name.lower() != "win_translator_cxx.cmd":
+            env.setdefault("RECOMP_REAL_CXX", env["CXX"])
+        env["CXX"] = wrapper
+        env["CXX_x86_64_pc_windows_msvc"] = wrapper
+        env["CXX_aarch64_pc_windows_msvc"] = wrapper
+    return env
+
+
 def translator_cargo(build_root, command, *args):
     target = Path(build_root) / "recomp/cargo"
     subprocess.run(["cargo", command, "--quiet", "--locked",
                     "--manifest-path", str(ROOT / "translator/Cargo.toml"),
-                    "--target-dir", str(target), *args], check=True)
+                    "--target-dir", str(target), *args], env=translator_cargo_env(), check=True)
     return target
 
 
@@ -665,7 +682,17 @@ def publish_generated(build_root, translate, partial=False, main=True):
 
 
 def harness_name(system=None):
-    return "harness.dylib" if (system or platform.system()) == "Darwin" else "harness.so"
+    sys_name = system or platform.system()
+    if sys_name == "Darwin":
+        return "harness.dylib"
+    if sys_name == "Windows":
+        return "harness.dll"
+    return "harness.so"
+
+
+def windows_clang_builtins(cc):
+    out = subprocess.check_output(cc + ["--rtlib=compiler-rt", "-print-libgcc-file-name"], text=True).strip()
+    return [out] if out and Path(out).is_file() else []
 
 
 def host_entry_stubs(gen, out):
@@ -685,8 +712,10 @@ def build_translator_harness(gen, out):
     reloc = (gen / "reloc/table.c").is_file()
     if reloc:
         generated += sorted((gen / "reloc").glob("chunk_*.c")) + [gen / "reloc/table.c"]
+    windows = platform.system() == "Windows"
+    os_src = ROOT / ("platform/os_win32.cpp" if windows else "platform/os_posix.cpp")
     host = [ROOT / "tools/recomp/tests/harness.c", ROOT / "tools/recomp/diff/host.c",
-            ROOT / "platform/os_posix.cpp", ROOT / "platform/env.cpp",
+            os_src, ROOT / "platform/env.cpp",
             ROOT / "tools/recomp/diff/host.cpp", ROOT / "runtime/guest_strings.cpp",
             ROOT / "runtime/dispatch.cpp"]
     if reloc:
@@ -698,22 +727,30 @@ def build_translator_harness(gen, out):
         (objects / "game_config.h").write_text("#define RECOMP_ENTRY_POINT 0x00401000u\n")
     darwin = platform.system() == "Darwin"
     cc = ["xcrun", "clang"] if darwin else ["clang"]
+    pic = [] if windows else ["-fPIC"]
+    obj_ext = ".obj" if windows else ".o"
     built = []
     for index, source in enumerate(generated):
-        obj = objects / ("gen-%03d.o" % index)
-        subprocess.check_call(cc + ["-std=c11", "-O1", "-ffp-contract=off", "-w", "-fPIC",
+        obj = objects / ("gen-%03d%s" % (index, obj_ext))
+        subprocess.check_call(cc + ["-std=c11", "-O1", "-ffp-contract=off", "-w"] + pic + [
                                     "-I", str(gen), "-I", str(ROOT), "-I", str(ROOT / "runtime"),
                                     "-c", str(source), "-o", str(obj)])
         built.append(str(obj))
     for source in host[2:]:
-        obj = objects / (source.stem + ".o")
-        subprocess.check_call(cc + ["-x", "c++", "-std=c++17", "-O1", "-fno-exceptions", "-fPIC",
+        obj = objects / (source.stem + obj_ext)
+        cpp_flags = ["-x", "c++", "-std=c++17", "-O1"] + (["-D_CRT_SECURE_NO_WARNINGS"] if windows else ["-fno-exceptions"]) + pic
+        subprocess.check_call(cc + cpp_flags + [
                                     "-I", str(objects), "-I", str(ROOT), "-c", str(source), "-o", str(obj)])
         built.append(str(obj))
-    whole = (["-dynamiclib", "-lc++", "-framework", "CoreFoundation", "-framework", "CoreServices"]
-             if darwin else ["-shared", "-lstdc++", "-lm"])
+    if darwin:
+        whole = ["-dynamiclib", "-lc++", "-framework", "CoreFoundation", "-framework", "CoreServices"]
+    elif windows:
+        whole = ["-shared", "-fuse-ld=lld", "-lws2_32", "-ladvapi32"] + windows_clang_builtins(cc)
+    else:
+        whole = ["-shared", "-lstdc++", "-lm"]
     stubs = host_entry_stubs(gen, objects / "host_entries.c")
-    subprocess.check_call(cc + ["-O1", "-ffp-contract=off", "-std=c11", "-w", "-fPIC",
+    subprocess.check_call(cc + ["-O1", "-ffp-contract=off", "-std=c11", "-w"] + pic + [
+                                "-DHARNESS_HAS_ESCAPE=1",
                                 "-I", str(gen), "-I", str(ROOT), "-I", str(ROOT / "runtime"),
                                 *(["-DRECOMP_TEST_RELOC"] if reloc else []),
                                 str(host[0]), str(host[1]), str(stubs)] + built + whole +
@@ -737,8 +774,10 @@ def build_diff_harness(build_root, out):
     cache = archive.parent.parent / "CMakeCache.txt"
     split = cache.is_file() and "RECOMP_SPLIT_TRANSLATION:BOOL=ON" in cache.read_text().splitlines()
     pieces = sorted(archive.parent.parent.glob("librecomp_piece_*.dylib")) if split else []
+    windows = platform.system() == "Windows"
+    os_src = ROOT / ("platform/os_win32.cpp" if windows else "platform/os_posix.cpp")
     sources = [ROOT / "tools/recomp/tests/harness.c", ROOT / "tools/recomp/diff/host.c",
-               ROOT / "platform/os_posix.cpp", ROOT / "platform/env.cpp",
+               os_src, ROOT / "platform/env.cpp",
                ROOT / "tools/recomp/diff/host.cpp", ROOT / "runtime/guest_strings.cpp",
                ROOT / "runtime/dispatch.cpp"]
     inputs = sources + [Path(__file__), archive, ROOT / "runtime/x86.h", ROOT / "runtime/memory_map.h", gen / "table.c",
@@ -751,19 +790,27 @@ def build_diff_harness(build_root, out):
     out.parent.mkdir(parents=True, exist_ok=True)
     darwin = platform.system() == "Darwin"
     cc = ["xcrun", "clang"] if darwin else ["clang"]
+    pic = [] if windows else ["-fPIC"]
+    obj_ext = ".obj" if windows else ".o"
     objects = []
     for source in sources[2:]:
-        obj = out.with_name(source.stem + ".o")
-        subprocess.check_call(cc + ["-x", "c++", "-std=c++17", "-O1", "-fno-exceptions", "-fPIC",
+        obj = out.with_name(source.stem + obj_ext)
+        cpp_flags = ["-x", "c++", "-std=c++17", "-O1"] + (["-D_CRT_SECURE_NO_WARNINGS"] if windows else ["-fno-exceptions"]) + pic
+        subprocess.check_call(cc + cpp_flags + [
                                     "-I", str(ROOT), "-c", str(source), "-o", str(obj)])
         objects.append(str(obj))
-    whole = (["-dynamiclib", "-Wl,-force_load," + str(archive)] + [str(p) for p in pieces] + [
-               "-Wl,-rpath," + str(archive.parent.parent), "-lc++",
-               "-framework", "CoreFoundation", "-framework", "CoreServices"] if darwin else
-             ["-shared", "-Wl,-Bsymbolic", "-Wl,--whole-archive", str(archive),
-              "-Wl,--no-whole-archive", "-lstdc++", "-lm"])
+    if darwin:
+        whole = (["-dynamiclib", "-Wl,-force_load," + str(archive)] + [str(p) for p in pieces] + [
+                 "-Wl,-rpath," + str(archive.parent.parent), "-lc++",
+                 "-framework", "CoreFoundation", "-framework", "CoreServices"])
+    elif windows:
+        whole = ["-shared", "-fuse-ld=lld", "-Wl,/WHOLEARCHIVE:" + str(archive), "-lws2_32", "-ladvapi32"] + windows_clang_builtins(cc)
+    else:
+        whole = ["-shared", "-Wl,-Bsymbolic", "-Wl,--whole-archive", str(archive),
+                 "-Wl,--no-whole-archive", "-lstdc++", "-lm"]
     stubs = host_entry_stubs(gen, out.with_name("host_entries.c"))
-    subprocess.check_call(cc + ["-O1", "-ffp-contract=off", "-std=c11", "-w", "-fPIC",
+    subprocess.check_call(cc + ["-O1", "-ffp-contract=off", "-std=c11", "-w"] + pic + [
+                                "-DHARNESS_HAS_ESCAPE=1",
                                 "-I", str(gen), "-I", str(ROOT), "-I", str(ROOT / "runtime"),
                                 str(sources[0]), str(sources[1]), str(stubs)] + objects + whole +
                           ["-o", str(out)])

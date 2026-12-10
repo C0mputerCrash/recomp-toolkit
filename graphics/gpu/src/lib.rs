@@ -32,6 +32,15 @@ impl PhysicalLoss {
 
 pub use wgpu;
 
+pub fn create_instance() -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        desc.backends = wgpu::Backends::DX12;
+    }
+    wgpu::Instance::new(desc)
+}
+
 /// Shared physical device and queue. A replacement is a new context with a new generation.
 pub struct SharedContext {
     pub adapter: wgpu::Adapter,

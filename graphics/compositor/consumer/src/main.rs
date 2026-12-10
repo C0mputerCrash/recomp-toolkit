@@ -20,7 +20,7 @@ struct Host {
 }
 impl Host {
     fn new(window: Arc<Window>) -> Result<Self, Box<dyn std::error::Error>> {
-        let instance = wgpu::Instance::default();
+        let instance = recomp_gpu::create_instance();
         let surface = instance.create_surface(Arc::clone(&window))?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface: Some(&surface),

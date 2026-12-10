@@ -24,9 +24,10 @@ def main():
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--paths", nargs="+", type=Path, help="Explicit native files/directories to format")
     args = parser.parse_args()
-    binary = Path(sys.executable).parent / "clang-format"
+    exe = "clang-format.exe" if sys.platform == "win32" else "clang-format"
+    binary = Path(sys.executable).parent / exe
     if not binary.is_file():
-        binary = shutil.which("clang-format")
+        binary = shutil.which(exe) or shutil.which("clang-format")
     if not binary:
         parser.error("Install requirements-dev.txt in the Python environment running this command")
     files = source_files()

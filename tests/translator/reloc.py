@@ -58,7 +58,7 @@ def main():
     assert rows["masked"]["reason"] == "masked-slot-overlap", rows["masked"]
     assert rows["indirect"]["reason"] == "indirect-jump", rows["indirect"]
 
-    harness = root / ("harness.dylib" if platform.system() == "Darwin" else "harness.so")
+    harness = root / fixture.build_py.harness_name()
     subprocess.run([sys.executable, str(fixture.KIT / "tools/build.py"), "--translator-harness",
                     "--translator-gen", str(gen), "--harness-out", str(harness)], check=True)
     lib = C.CDLL(str(harness))

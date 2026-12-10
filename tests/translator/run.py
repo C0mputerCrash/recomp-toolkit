@@ -524,7 +524,7 @@ def main():
             for problem in problems:
                 print("  " + problem, file=sys.stderr)
             return 1
-        harness = root / ("harness.dylib" if platform.system() == "Darwin" else "harness.so")
+        harness = root / build_py.harness_name()
         phase = time.time()
         subprocess.run([sys.executable, str(KIT / "tools/build.py"), "--translator-harness",
                         "--translator-gen", str(gen), "--harness-out", str(harness)], cwd=KIT, check=True,

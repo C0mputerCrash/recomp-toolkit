@@ -30,10 +30,20 @@ static unsigned harness_checks_run;
 static int last_div_error_count;
 static uint64_t fake_tsc;
 
+#ifdef _WIN32
+#define HARNESS_EXPORT __declspec(dllexport)
+#else
+#define HARNESS_EXPORT
+#endif
+
+#ifdef HARNESS_HAS_ESCAPE
+void harness_escape(const char *reason, uint32_t addr);
+#else
 __attribute__((weak)) void harness_escape(const char *reason, uint32_t addr) {
     (void)reason;
     (void)addr;
 }
+#endif
 
 /* An instruction case runs with no guest handlers, so a dereference through
  * the never-mapped first 64 KB has nowhere to raise to. Say which access it
@@ -230,11 +240,11 @@ void recomp_unmodelled_named(X86 *c, uint32_t a, const char *reason) {
 
 /* --- driver interface ---------------------------------------------------- */
 
-uint64_t harness_x86_size(void) {
+HARNESS_EXPORT uint64_t harness_x86_size(void) {
     return (uint64_t)sizeof(X86);
 }
 
-uint8_t *harness_mem(void) {
+HARNESS_EXPORT uint8_t *harness_mem(void) {
     if (!g_mem) {
         /* Test-only: 4 GB so a wild guest address from a randomised sweep
          * cannot fault the host. The game runtime maps GUEST_SIZE. */
@@ -247,30 +257,30 @@ uint8_t *harness_mem(void) {
     return g_mem;
 }
 
-void harness_reset_flags(void) {
+HARNESS_EXPORT void harness_reset_flags(void) {
     last_shim = last_unknown = last_div_error = 0;
     /* FLDCW steers the host rounding mode, and it persists across calls, so
      * put it back the way a fresh X86 with fpu_cw = 0x037f implies.  The real
      * runtime must likewise initialise through x87_set_cw, not by assigning
      * fpu_cw directly. */
 }
-uint32_t harness_last_unknown(void) {
+HARNESS_EXPORT uint32_t harness_last_unknown(void) {
     return last_unknown;
 }
-uint32_t harness_last_div_error(void) {
+HARNESS_EXPORT uint32_t harness_last_div_error(void) {
     return last_div_error;
 }
 
 /* Run one translated function.  The caller has already put the guest stack in
  * c->r[R_ESP], with the return address at [ESP]. */
-void harness_run(uint32_t addr, X86 *c) {
+HARNESS_EXPORT void harness_run(uint32_t addr, X86 *c) {
     recomp_call(c, addr);
 }
 
 /* Plan correction 5: PUSHFD/POPFD must round-trip every EFLAGS bit the
  * translator does not keep in a named field, including the ID bit the CPUID
  * probe toggles.  This is exactly what the generated PUSHFD/POPFD call. */
-uint32_t harness_eflags_roundtrip(uint32_t value) {
+HARNESS_EXPORT uint32_t harness_eflags_roundtrip(uint32_t value) {
     X86 c;
     memset(&c, 0, sizeof c);
     x86_set_eflags(&c, value);
@@ -278,7 +288,7 @@ uint32_t harness_eflags_roundtrip(uint32_t value) {
 }
 
 /* CPUID as the runtime must report it. */
-void harness_cpuid(uint32_t leaf, uint32_t out[4]) {
+HARNESS_EXPORT void harness_cpuid(uint32_t leaf, uint32_t out[4]) {
     X86 c;
     memset(&c, 0, sizeof c);
     c.r[R_EAX] = leaf;
@@ -289,7 +299,7 @@ void harness_cpuid(uint32_t leaf, uint32_t out[4]) {
     out[3] = c.r[R_EDX];
 }
 
-uint32_t harness_eflags(X86 *c) {
+HARNESS_EXPORT uint32_t harness_eflags(X86 *c) {
     return x86_get_eflags(c);
 }
 
@@ -577,13 +587,13 @@ uint32_t harness_header_selftest(void) {
 }
 
 /* The index of the i'th failing check, for naming it. */
-uint32_t harness_header_failure(uint32_t i) {
+HARNESS_EXPORT uint32_t harness_header_failure(uint32_t i) {
     return i < harness_failures ? harness_failed[i] : 0xffffffffu;
 }
 
 /* How many checks harness_header_selftest actually ran, so the driver can
  * assert its list of names has not drifted from the code. */
-uint32_t harness_header_check_count(void) {
+HARNESS_EXPORT uint32_t harness_header_check_count(void) {
     if (!harness_checks_run)
         (void)harness_header_selftest();
     return harness_checks_run;
@@ -594,7 +604,7 @@ uint32_t harness_header_check_count(void) {
  * ST(0)..ST(7) as 80-bit extendeds at +28.  The tests compare this against the
  * image unicorn produces, which covers the control word, every exception bit,
  * the whole tag word and all eight registers in one go. */
-void harness_fnsave(const X86 *c, uint8_t *out) {
+HARNESS_EXPORT void harness_fnsave(const X86 *c, uint8_t *out) {
     unsigned i;
     memset(out, 0, 108);
     out[0] = (uint8_t)c->fpu_cw;
@@ -631,7 +641,7 @@ void harness_fnsave(const X86 *c, uint8_t *out) {
 }
 
 /* ST(0) as a double, for x87 return values. */
-double harness_st0(const X86 *c) {
+HARNESS_EXPORT double harness_st0(const X86 *c) {
     return c->st[c->fpu_top & 7];
 }
 

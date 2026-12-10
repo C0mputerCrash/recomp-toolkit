@@ -103,7 +103,10 @@ pub fn write(out: &Path, t: &Translation) -> Result<Written> {
     let prefix = module.map_or("recomp_".to_string(), |key| format!("recomp_{key}_"));
 
     write_file(&out.join("funcs.h"), &funcs_header(&entry_names))?;
-    let mut body_header = BODY_HEADER.to_string();
+    let mut body_header = BODY_HEADER.replace("\r\n", "\n");
+    if !body_header.ends_with('\n') {
+        body_header.push('\n');
+    }
     if let Some(config) = &t.settings.dispatch {
         if config.shift <= 8 && !entry_names.is_empty() {
             let base = entry_names[0] >> config.shift << config.shift;

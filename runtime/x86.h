@@ -452,6 +452,21 @@ RECOMP_HOT_INLINE float recomp_sse_sqrtf(float v) {
     return r;
 }
 
+RECOMP_HOT_INLINE double recomp_roundeven(double v) {
+#if defined(__aarch64__) || defined(__SSE4_1__)
+    return __builtin_roundeven(v);
+#else
+    double a = fabs(v);
+    if (!(a < 4503599627370496.0))
+        return v;
+    double t = trunc(v);
+    double d = fabs(v - t);
+    if (d > 0.5 || (d == 0.5 && (uint64_t)fabs(t) % 2 != 0))
+        t += (v < 0.0) ? -1.0 : 1.0;
+    return t;
+#endif
+}
+
 /* CVTSS2SI/CVTSD2SI round per MXCSR.RC (bits 13..14), computed explicitly as
  * fround_rc does for x87. Values that round outside int32 produce the
  * indefinite result. */
@@ -468,7 +483,7 @@ RECOMP_HOT_INLINE int32_t recomp_sse_cvtsd2si(const X86 *c, double v) {
         rounded = trunc(v);
         break;
     default:
-        rounded = __builtin_roundeven(v);
+        rounded = recomp_roundeven(v);
         break;
     }
     if (!(rounded >= -2147483648.0 && rounded <= 2147483647.0))
@@ -1761,7 +1776,7 @@ static inline int rep_movs_bulk(X86 *c, uint32_t size) {
     /* The port string forms. A user-mode guest that reaches one has been      \
      * misdecoded - Windows would fault - so they exist to be translatable      \
      * rather than useful: the port shims answer, and the pointer and count     \
-     * advance exactly as the other string forms do. */                   \
+     * advance exactly as the other string forms do. */                  \
     static inline void ins##SUF(X86 *c) {                                                          \
         WR(c->r[R_EDI], (UT)recomp_in(c, c->r[R_EDX] & 0xffffu, BITS / 8));                        \
         c->r[R_EDI] += c->eflags_df ? (uint32_t)-(BITS / 8) : (uint32_t)(BITS / 8);                \
@@ -2227,7 +2242,7 @@ RECOMP_HOT_INLINE double fround_rc(uint16_t cw, double v) {
     case 3:
         return trunc(v);
     default:
-        return __builtin_roundeven(v);
+        return recomp_roundeven(v);
     }
 }
 static inline double fround_cw(const X86 *c, double v) {

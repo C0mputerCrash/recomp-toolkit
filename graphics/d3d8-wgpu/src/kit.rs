@@ -5,9 +5,13 @@ use crate::{
 };
 use std::{ffi::c_void, sync::Arc};
 
+pub(crate) fn create_instance() -> wgpu::Instance {
+    recomp_gpu::create_instance()
+}
+
 pub(crate) fn instance() -> &'static wgpu::Instance {
     static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-    INSTANCE.get_or_init(wgpu::Instance::default)
+    INSTANCE.get_or_init(create_instance)
 }
 
 pub(crate) fn context() -> Result<Arc<GpuContext>, RenderError> {

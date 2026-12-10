@@ -8,8 +8,14 @@ bool loader_in_image(uint32_t addr) {
 
 void log_msg(int, const char *, ...) {}
 
-extern "C" int reloc_test_call(uint32_t target, uint32_t eax, uint32_t ecx, int cached,
-                               uint32_t *result) {
+#ifdef _WIN32
+#define RELOC_EXPORT __declspec(dllexport)
+#else
+#define RELOC_EXPORT
+#endif
+
+extern "C" RELOC_EXPORT int reloc_test_call(uint32_t target, uint32_t eax, uint32_t ecx, int cached,
+                                            uint32_t *result) {
     X86 cpu = {};
     cpu.r[R_EAX] = eax;
     cpu.r[R_ECX] = ecx;
