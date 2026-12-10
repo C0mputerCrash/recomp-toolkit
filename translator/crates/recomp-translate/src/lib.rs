@@ -598,7 +598,7 @@ fn build_bodies(
     if !settings.direct_variants && stack_return_report.is_none() {
         let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool), BodyRow>> = sources
             .into_par_iter()
-        .with_min_len(min_len)
+            .with_min_len(min_len)
             .map(|(addr, ir)| {
                 let Some(ir) = ir else {
                     return Err((addr, trap_body(program, addr, None), None, None));
@@ -632,7 +632,7 @@ fn build_bodies(
         let second_started = std::time::Instant::now();
         let phase2: Vec<BodyRow> = deferred
             .into_par_iter()
-        .with_min_len(min_len)
+            .with_min_len(min_len)
             .map(|item| match item {
                 Err(row) => row,
                 Ok((addr, ir)) => match plan_one(&ctx2, &ir) {
