@@ -4,6 +4,10 @@
 //! and emits them in a second parallel pass, once return-slot proofs are known. A function that fails planning or emission
 //! becomes a named trap body. See `docs/translator.md`.
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod reloc;
 
 use std::collections::{BTreeMap, BTreeSet};
