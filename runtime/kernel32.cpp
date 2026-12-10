@@ -3355,6 +3355,11 @@ double sched_earliest_deadline_locked() {
 // INFINITE wait must not be answered with a timeout that never happened.
 void sched_run_others_locked(size_t me, const char *why) {
     for (;;) {
+        if (g_baton != me && g_baton < threads().size() && !threads()[g_baton]->finished) {
+            sched_wait_locked(me, 0.0, HOST_IDLE_BATON_SLICE);
+            continue;
+        }
+        g_baton = me;
         // A worker can ask the process to exit while this thread is parked in
         // a wait nothing is ever going to satisfy. The exit outranks the wait:
         // the main thread owns the landing pad, so it has to come back and
