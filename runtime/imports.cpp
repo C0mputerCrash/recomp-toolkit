@@ -13,6 +13,7 @@
 // Defined in kernel32.cpp with the scheduler.
 void sched_checkpoint();
 #include "memory.h"
+#include "win32.h"
 
 #include <map>
 #include <set>
@@ -589,7 +590,7 @@ void imports_call_leaves_surfaces() {
     --recomp_import_calls;
 }
 
-[[gnu::noinline]] static void trace_import_enter(X86 *c, const char *desc, uint8_t argc,
+[[gnu::noinline]] static bool trace_import_enter(X86 *c, const char *desc, uint8_t argc,
                                                  uint32_t ret_addr) {
     if (g_import_tracing.flags & kTraceVerbose)
         log_msg(2, "-> %s (esp=%08x ret=%08x)", desc, c->r[R_ESP], ret_addr);
@@ -618,16 +619,20 @@ void imports_call_leaves_surfaces() {
         char line[512];
         int n = snprintf(line, sizeof line, "import: %s ret=%08x", desc, ret_addr);
         uint32_t na = (argc == ARGC_CDECL || argc == ARGC_UNKNOWN) ? 0u : (uint32_t)argc;
-        for (uint32_t i = 1; i < na && i < 8 && n > 0 && n < (int)sizeof line - 40; ++i) {
+        for (uint32_t i = 0; i < na && i < 8 && n > 0 && n < (int)sizeof line - 40; ++i) {
             uint32_t v = rd32(c->r[R_ESP] + 4 + 4 * i);
             float f;
             memcpy(&f, &v, 4);
             n += snprintf(line + n, sizeof line - (size_t)n, " %08x(%g)", v, (double)f);
         }
         LOGW("%s", line);
+        if (g_import_tracing.flags & kTraceVerbose)
+            recomp_seh_validate_chain_body(c, "import enter", desc);
+        return true;
     }
     if (g_import_tracing.flags & kTraceVerbose)
         recomp_seh_validate_chain_body(c, "import enter", desc);
+    return false;
 }
 
 [[gnu::noinline]] static bool imports_dispatch_slow(X86 *c, uint32_t idx, void (*fn)(X86 *),
@@ -662,8 +667,7 @@ void imports_call_leaves_surfaces() {
     // the generated code restores it from the stack on RET, so publishing the
     // current call's return address here is the honest value.
     c->eip = ret_addr;
-    if (tracing)
-        trace_import_enter(c, desc, argc, ret_addr);
+    const bool traced = tracing && trace_import_enter(c, desc, argc, ret_addr);
 
     // The arguments as they are NOW, before the shim runs: a stdcall shim pops
     // them, so after the call they are gone and this is the only point they
@@ -716,6 +720,8 @@ void imports_call_leaves_surfaces() {
     // Read after the shim ran, so the pointer is into the table as it is now.
     if (g_return_observer)
         g_return_observer(table[idx].desc.c_str(), c->r[R_EAX], ret_addr);
+    if (traced)
+        LOGW("import: %s -> eax=%08x lasterror=%u", desc, c->r[R_EAX], get_last_error());
     if (tracing & kTraceVerbose)
         log_msg(2, "<- %s (eax=%08x)", desc, c->r[R_EAX]);
 
