@@ -88,6 +88,9 @@ fn comment_blocks(code: &[u8], start: usize) -> Result<Vec<(usize, usize)>, Rend
 
 fn find_block(code: &[u8], fourcc: u32) -> Result<Option<(usize, usize)>, RenderError> {
     for (offset, size) in comment_blocks(code, 4)? {
+        if size < 4 {
+            continue;
+        }
         if rd_u32(code, offset + 4)? == fourcc {
             return Ok(Some((offset + 8, size.saturating_sub(4))));
         }
@@ -109,6 +112,9 @@ fn read_literals(code: &[u8]) -> Result<Vec<f64>, RenderError> {
     let Some((start, size)) = find_block(code, FOURCC_CLIT)? else {
         return Ok(Vec::new());
     };
+    if size < 4 {
+        return Err(invalid_data("CLIT block has no literal count"));
+    }
     let count = rd_u32(code, start)? as usize;
     let available = size.saturating_sub(4) / 8;
     if count > available {
@@ -216,6 +222,9 @@ pub(crate) fn parse(code: &[u8]) -> Result<Preshader, RenderError> {
     let Some((start, size)) = find_block(code, FOURCC_FXLC)? else {
         return Err(unsupported("preshader has no FXLC block"));
     };
+    if size < 4 {
+        return Err(invalid_data("FXLC block has no instruction count"));
+    }
     let literals = read_literals(code)?;
     let count = rd_u32(code, start)? as usize;
     if count > 4096 {
@@ -531,4 +540,31 @@ pub(crate) fn evaluate(
         }
     }
     Ok(flat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn empty_comment_does_not_consume_next_token() {
+        let code = bytes(&[0x4658_0200, 0x0000_fffe]);
+        assert!(find_block(&code, FOURCC_FXLC).unwrap().is_none());
+    }
+
+    #[test]
+    fn fxlc_requires_count_inside_comment() {
+        let code = bytes(&[0x4658_0200, 0x0001_fffe, FOURCC_FXLC, 0]);
+        assert!(parse(&code).is_err());
+    }
+
+    #[test]
+    fn clit_requires_count_inside_comment() {
+        let code = bytes(&[0x4658_0200, 0x0001_fffe, FOURCC_CLIT, 0]);
+        assert!(read_literals(&code).is_err());
+    }
 }
