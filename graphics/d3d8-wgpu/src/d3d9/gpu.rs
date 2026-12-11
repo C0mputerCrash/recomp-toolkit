@@ -1,11 +1,25 @@
 use super::format;
-use crate::RenderError;
 use crate::backend::GpuContext;
+use crate::RenderError;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 
 pub const COPY_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 const STAGING_CHUNK: u64 = 1 << 20;
+
+// Batch neighboring volume slices to amortize submission, polling and mapping.
+// Never allocate more than 16 MiB for a batch unless a single slice needs it.
+fn readback_batch_slices(slice_bytes: u64, device_limit: u64, slices: u32) -> Option<u32> {
+    if slice_bytes == 0 || slices == 0 {
+        return None;
+    }
+    let limit = device_limit.min(usize::MAX as u64);
+    if slice_bytes > limit {
+        return None;
+    }
+    let budget = (16 * 1024 * 1024u64).max(slice_bytes).min(limit);
+    Some((budget / slice_bytes).min(u64::from(slices)) as u32)
+}
 
 fn align_up(value: u32, align: u32) -> Option<u32> {
     if align == 0 {
@@ -167,25 +181,29 @@ impl Submitter {
                                 assert!(recording.is_none());
                                 recording = initial;
                             }
-                            let (encoder, staging) = recording.as_mut().expect("D3D9 recording is owned");
+                            let (encoder, staging) =
+                                recording.as_mut().expect("D3D9 recording is owned");
                             let start = queued.map(|_| std::time::Instant::now());
                             let queued_ns = queued.zip(start).map_or(0, |(queued, start)| {
                                 start.duration_since(queued).as_nanos() as u64
                             });
                             record(encoder, staging);
-                            let record_ns = start.map_or(0, |start| start.elapsed().as_nanos() as u64);
+                            let record_ns =
+                                start.map_or(0, |start| start.elapsed().as_nanos() as u64);
                             worker_timings.0.fetch_add(queued_ns, Ordering::Relaxed);
                             worker_timings.1.fetch_add(record_ns, Ordering::Relaxed);
                         }
                         SubmitJob::Reclaim(returned) => {
-                            let _ = returned.send(recording.take().expect("D3D9 recording is owned"));
+                            let _ =
+                                returned.send(recording.take().expect("D3D9 recording is owned"));
                         }
                         SubmitJob::Frame(initial) => {
                             if initial.is_some() {
                                 assert!(recording.is_none());
                                 recording = initial;
                             }
-                            let (encoder, mut staging) = recording.take().expect("D3D9 recording is owned");
+                            let (encoder, mut staging) =
+                                recording.take().expect("D3D9 recording is owned");
                             if !physical.is_lost() {
                                 staging.finish();
                                 queue.submit([encoder.finish()]);
@@ -284,7 +302,9 @@ impl PendingWork {
             let (returned, recording) = mpsc::channel();
             self.submitter.send(SubmitJob::Reclaim(returned));
             let start = super::stats::enabled().then(std::time::Instant::now);
-            let (encoder, staging) = recording.recv().expect("D3D9 batch recording worker exited");
+            let (encoder, staging) = recording
+                .recv()
+                .expect("D3D9 batch recording worker exited");
             if let Some(start) = start {
                 super::stats::record(|s| {
                     s.batch_record_waits += 1;
@@ -337,12 +357,12 @@ impl PendingWork {
         } else {
             return;
         };
-        self.staging = Some(self.submitter.belts.try_recv().unwrap_or_else(|_| {
-            wgpu::util::StagingBelt::new(self.device.clone(), STAGING_CHUNK)
-        }));
+        self.staging =
+            Some(self.submitter.belts.try_recv().unwrap_or_else(|_| {
+                wgpu::util::StagingBelt::new(self.device.clone(), STAGING_CHUNK)
+            }));
         self.submitter.send(SubmitJob::Frame(initial));
     }
-
 }
 
 impl Drop for PendingWork {
@@ -374,7 +394,10 @@ impl DriverPipelineCache {
                 fallback: true,
             })
         };
-        eprintln!("[d3d9] driver pipeline cache loaded {} bytes", data.as_ref().map_or(0, Vec::len));
+        eprintln!(
+            "[d3d9] driver pipeline cache loaded {} bytes",
+            data.as_ref().map_or(0, Vec::len)
+        );
         Self {
             handle,
             path,
@@ -603,17 +626,17 @@ impl D3d9Gpu {
     pub(crate) fn record_batch(
         &self,
         folds: impl FnOnce(&PendingClear) -> bool,
-        record: impl FnOnce(
-            &mut wgpu::CommandEncoder,
-            &mut wgpu::util::StagingBelt,
-            Option<PendingClear>,
-        ) + Send
-        + 'static,
+        record: impl FnOnce(&mut wgpu::CommandEncoder, &mut wgpu::util::StagingBelt, Option<PendingClear>)
+            + Send
+            + 'static,
     ) {
         let mut pending = self.pending.lock().unwrap();
         let fold = pending.clear.take_if(|clear| folds(clear));
         pending.apply_clear();
-        pending.enqueue(Box::new(move |encoder, staging| record(encoder, staging, fold)), true);
+        pending.enqueue(
+            Box::new(move |encoder, staging| record(encoder, staging, fold)),
+            true,
+        );
         super::stats::record(|s| s.batch_record_jobs += 1);
     }
 
@@ -1020,8 +1043,13 @@ impl D3d9Gpu {
         let padded = align_up(pitch, COPY_ALIGN)
             .ok_or_else(|| RenderError::invalid("ReadbackTexture", "aligned row pitch overflow"))?;
         let buffer_bytes = padded as u64 * copy_rows as u64;
-        if usize::try_from(buffer_bytes).is_err() || buffer_bytes > self.device.limits().max_buffer_size {
-            return Err(RenderError::invalid("ReadbackTexture", "staging buffer exceeds limits"));
+        if usize::try_from(buffer_bytes).is_err()
+            || buffer_bytes > self.device.limits().max_buffer_size
+        {
+            return Err(RenderError::invalid(
+                "ReadbackTexture",
+                "staging buffer exceeds limits",
+            ));
         }
         if format::is_depth(d3d_format) && !format::depth_readback_supported(d3d_format) {
             return Err(RenderError::new(
@@ -1034,12 +1062,18 @@ impl D3d9Gpu {
         } else {
             wgpu::TextureAspect::All
         };
-        for slice in 0..slices {
-            let z = if is_3d { slice } else { layer };
+        let batch_limit =
+            readback_batch_slices(buffer_bytes, self.device.limits().max_buffer_size, slices)
+                .ok_or_else(|| RenderError::invalid("ReadbackTexture", "invalid staging layout"))?;
+        let mut first = 0;
+        while first < slices {
+            let batch = (slices - first).min(batch_limit);
+            let batch_bytes = buffer_bytes * u64::from(batch);
+            let z = if is_3d { first } else { layer };
             self.validate("ReadbackTexture", || {
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("d3d9-readback"),
-                    size: buffer_bytes,
+                    size: batch_bytes,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
@@ -1066,33 +1100,37 @@ impl D3d9Gpu {
                     wgpu::Extent3d {
                         width: copy_w,
                         height: copy_h,
-                        depth_or_array_layers: 1,
+                        depth_or_array_layers: batch,
                     },
                 );
                 self.queue().submit(std::iter::once(encoder.finish()));
-                self.map_buffer(&buffer, buffer_bytes)?;
+                self.map_buffer(&buffer, batch_bytes)?;
                 {
                     let mapped = buffer
-                        .slice(0..buffer_bytes)
+                        .slice(0..batch_bytes)
                         .get_mapped_range()
                         .map_err(|error| RenderError::new("ReadbackTexture", error.to_string()))?;
-                    let base = slice as usize * slice_size as usize;
-                    for row in 0..copy_rows as usize {
-                        let src = row * padded as usize;
-                        let dst = base + row * pitch as usize;
-                        let row_len = pitch as usize;
-                        if src + row_len > mapped.len() || dst + row_len > out.len() {
-                            return Err(RenderError::invalid(
-                                "ReadbackTexture",
-                                "readback row lies outside the destination",
-                            ));
+                    for slice in 0..batch as usize {
+                        let src_base = slice * buffer_bytes as usize;
+                        let dst_base = (first as usize + slice) * slice_size as usize;
+                        for row in 0..copy_rows as usize {
+                            let src = src_base + row * padded as usize;
+                            let dst = dst_base + row * pitch as usize;
+                            let row_len = pitch as usize;
+                            if src + row_len > mapped.len() || dst + row_len > out.len() {
+                                return Err(RenderError::invalid(
+                                    "ReadbackTexture",
+                                    "readback row lies outside the destination",
+                                ));
+                            }
+                            out[dst..dst + row_len].copy_from_slice(&mapped[src..src + row_len]);
                         }
-                        out[dst..dst + row_len].copy_from_slice(&mapped[src..src + row_len]);
                     }
                 }
                 buffer.unmap();
                 Ok(())
             })?;
+            first += batch;
         }
         Ok(())
     }
@@ -1207,9 +1245,16 @@ impl MipGenState {
         linear: bool,
     ) -> Result<MipGen, RenderError> {
         if gpu.is_physical() {
-            return Err(RenderError::new("GenerateMipSubLevels", gpu.loss.physical_message()));
+            return Err(RenderError::new(
+                "GenerateMipSubLevels",
+                gpu.loss.physical_message(),
+            ));
         }
-        if let Some(index) = self.cached.iter().position(|c| c.format == format && c.linear == linear) {
+        if let Some(index) = self
+            .cached
+            .iter()
+            .position(|c| c.format == format && c.linear == linear)
+        {
             let entry = self.cached.remove(index);
             let result = entry.clone();
             self.cached.push(entry);
@@ -1392,13 +1437,25 @@ mod mipgen_cache_tests {
             }
         }
         assert_eq!(state.cached.len(), MipGenState::CAPACITY);
-        state.get(&gpu, formats[0], false).expect("refresh first key");
-        state.get(&gpu, wgpu::TextureFormat::Rg8Unorm, false).expect("evict oldest key");
+        state
+            .get(&gpu, formats[0], false)
+            .expect("refresh first key");
+        state
+            .get(&gpu, wgpu::TextureFormat::Rg8Unorm, false)
+            .expect("evict oldest key");
         assert_eq!(state.cached.len(), MipGenState::CAPACITY);
-        assert!(state.cached.iter().any(|c| c.format == formats[0] && !c.linear));
-        assert!(!state.cached.iter().any(|c| c.format == formats[0] && c.linear));
+        assert!(state
+            .cached
+            .iter()
+            .any(|c| c.format == formats[0] && !c.linear));
+        assert!(!state
+            .cached
+            .iter()
+            .any(|c| c.format == formats[0] && c.linear));
         let before: Vec<_> = state.cached.iter().map(|c| (c.format, c.linear)).collect();
-        assert!(state.get(&gpu, wgpu::TextureFormat::Depth32Float, false).is_err());
+        assert!(state
+            .get(&gpu, wgpu::TextureFormat::Depth32Float, false)
+            .is_err());
         let after: Vec<_> = state.cached.iter().map(|c| (c.format, c.linear)).collect();
         assert_eq!(before, after);
     }
@@ -1409,27 +1466,209 @@ mod mipgen_cache_tests {
         let gpu = D3d9Gpu::from_context(&context);
         let clone = gpu.clone();
         for (physical, d3d, linear, pixel) in [
-            (wgpu::TextureFormat::Bgra8Unorm, format::D3DFMT_A8R8G8B8, false, [12u8, 34, 56, 255]),
-            (wgpu::TextureFormat::Rgba8Unorm, format::D3DFMT_A8B8G8R8, true, [67u8, 89, 10, 255]),
-            (wgpu::TextureFormat::Bgra8Unorm, format::D3DFMT_A8R8G8B8, true, [24u8, 48, 96, 255]),
-            (wgpu::TextureFormat::Bgra8Unorm, format::D3DFMT_A8R8G8B8, false, [90u8, 20, 40, 255]),
+            (
+                wgpu::TextureFormat::Bgra8Unorm,
+                format::D3DFMT_A8R8G8B8,
+                false,
+                [12u8, 34, 56, 255],
+            ),
+            (
+                wgpu::TextureFormat::Rgba8Unorm,
+                format::D3DFMT_A8B8G8R8,
+                true,
+                [67u8, 89, 10, 255],
+            ),
+            (
+                wgpu::TextureFormat::Bgra8Unorm,
+                format::D3DFMT_A8R8G8B8,
+                true,
+                [24u8, 48, 96, 255],
+            ),
+            (
+                wgpu::TextureFormat::Bgra8Unorm,
+                format::D3DFMT_A8R8G8B8,
+                false,
+                [90u8, 20, 40, 255],
+            ),
         ] {
-            let texture = clone.create_texture(
-                4, 4, 1, 3, physical, wgpu::TextureDimension::D2,
-                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST |
-                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ).expect("mip texture");
-            clone.write_texture(&texture, d3d, 0, 4, 4, 1, 0, false, &pixel.repeat(16))
+            let texture = clone
+                .create_texture(
+                    4,
+                    4,
+                    1,
+                    3,
+                    physical,
+                    wgpu::TextureDimension::D2,
+                    wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                )
+                .expect("mip texture");
+            clone
+                .write_texture(&texture, d3d, 0, 4, 4, 1, 0, false, &pixel.repeat(16))
                 .expect("upload mip base");
-            clone.generate_mips(&texture, physical, 3, 4, 4, 1, linear).expect("generate mips");
+            clone
+                .generate_mips(&texture, physical, 3, 4, 4, 1, linear)
+                .expect("generate mips");
             let mut last = [0; 4];
-            clone.read_texture(&texture, d3d, 2, 1, 1, 1, 0, false, &mut last)
+            clone
+                .read_texture(&texture, d3d, 2, 1, 1, 1, 0, false, &mut last)
                 .expect("read final mip");
             assert_eq!(last, pixel);
         }
         let state = gpu.mipgen.lock().unwrap();
         assert_eq!(state.cached.len(), 3);
-        assert_eq!(state.cached.last().unwrap().format, wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(
+            state.cached.last().unwrap().format,
+            wgpu::TextureFormat::Bgra8Unorm
+        );
         assert!(!state.cached.last().unwrap().linear);
+    }
+}
+
+#[cfg(test)]
+mod volume_readback_tests {
+    use super::*;
+
+    #[test]
+    fn readback_batch_respects_staging_budget() {
+        let mib = 1024 * 1024;
+        assert_eq!(readback_batch_slices(mib, 64 * mib, 30), Some(16));
+        assert_eq!(readback_batch_slices(mib, 3 * mib, 30), Some(3));
+        assert_eq!(readback_batch_slices(20 * mib, 64 * mib, 4), Some(1));
+        assert_eq!(readback_batch_slices(mib, 64 * mib, 2), Some(2));
+        assert_eq!(readback_batch_slices(0, 64 * mib, 2), None);
+        assert_eq!(readback_batch_slices(mib, mib - 1, 2), None);
+    }
+
+    #[test]
+    fn volume_readback_spans_multiple_bounded_batches() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let (w, h, depth) = (129u32, 129u32, 180u32);
+        let pitch = w * 4;
+        let padded = align_up(pitch, COPY_ALIGN).unwrap();
+        let batch = readback_batch_slices(
+            u64::from(padded) * u64::from(h),
+            gpu.device.limits().max_buffer_size,
+            depth,
+        )
+        .unwrap();
+        assert!(batch < depth, "fixture crosses the staging batch boundary");
+        let texture = gpu
+            .create_texture(
+                w,
+                h,
+                depth,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureDimension::D3,
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            )
+            .expect("multi-batch volume texture");
+        let slice_bytes = (pitch * h) as usize;
+        let mut bytes = vec![0u8; slice_bytes * depth as usize];
+        for (z, slice) in bytes.chunks_exact_mut(slice_bytes).enumerate() {
+            for (i, pixel) in slice.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[
+                    z as u8,
+                    (i % w as usize) as u8,
+                    (i / w as usize) as u8,
+                    255,
+                ]);
+            }
+        }
+        gpu.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: depth,
+            },
+        );
+        let mut out = vec![0u8; bytes.len()];
+        gpu.read_texture(
+            &texture,
+            format::D3DFMT_A8B8G8R8,
+            0,
+            w,
+            h,
+            depth,
+            0,
+            true,
+            &mut out,
+        )
+        .expect("multi-batch readback");
+        assert!(out == bytes, "all volume slices survive the batch boundary");
+    }
+
+    #[test]
+    fn volume_readback_preserves_slice_and_row_order() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let texture = gpu
+            .create_texture(
+                3,
+                2,
+                5,
+                1,
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureDimension::D3,
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            )
+            .expect("volume texture");
+        let bytes: Vec<u8> = (0..120).map(|i| (i * 13 + 7) as u8).collect();
+        gpu.write_texture(
+            &texture,
+            format::D3DFMT_A8R8G8B8,
+            0,
+            3,
+            2,
+            5,
+            0,
+            true,
+            &bytes,
+        )
+        .expect("upload all slices");
+        let mut out = vec![0xa5; bytes.len() + 8];
+        gpu.read_texture(
+            &texture,
+            format::D3DFMT_A8R8G8B8,
+            0,
+            3,
+            2,
+            5,
+            0,
+            true,
+            &mut out,
+        )
+        .expect("read all slices");
+        assert_eq!(&out[..bytes.len()], bytes.as_slice());
+        assert_eq!(&out[bytes.len()..], &[0xa5; 8]);
+        assert!(gpu
+            .read_texture(
+                &texture,
+                format::D3DFMT_A8R8G8B8,
+                0,
+                3,
+                2,
+                5,
+                0,
+                true,
+                &mut out[..119]
+            )
+            .is_err());
     }
 }
