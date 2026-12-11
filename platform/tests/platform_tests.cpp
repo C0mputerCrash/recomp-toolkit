@@ -258,6 +258,20 @@ int main(int argc, char **argv) {
     test_switch_file();
     test_threads();
     test_time();
+    CHECK(!os_timer_resolution_begin(0));
+    // Timing is informational: Windows may deny fine resolution or coalesce
+    // waits, especially on an occluded host. Never assert a speedup.
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool active = mode && os_timer_resolution_begin(1);
+        const uint64_t start = os_monotonic_ns();
+        for (int i = 0; i < 100; ++i)
+            os_sleep_us(1000);
+        const uint64_t elapsed = os_monotonic_ns() - start;
+        if (active)
+            os_timer_resolution_end(1);
+        printf("timer probe: mode=%d active=%d 100x1ms=%.3fms\n",
+               mode, int(active), double(elapsed) / 1e6);
+    }
     test_vm();
     test_paths_and_descriptors();
     test_process_and_strings();
