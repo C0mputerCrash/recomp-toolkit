@@ -205,6 +205,29 @@ int main(int argc, char **argv) {
     check(host_pinned_clock_value() == 150, "deferred present advances pinned clock once");
     check(!host_display_defer_d3d9_readback(), "next capture uses normal path");
     host_set_time_source(nullptr);
+    // Capture timing is optional, records actual sampled frames only and
+    // must not change the pinned guest clock or the chosen capture index.
+    g_sparse_d3d9_readback = false;
+    g_frame_every = 1;
+    g_capture_times = true;
+    const uint32_t timed_index = g_present_count;
+    uint32_t timed_pixels[2] = {0xff123456u, 0xffabcdefu};
+    host_set_time_source_pinned(100, 50);
+    host_present(timed_pixels, 2, 1, 32, nullptr, 8);
+    check(g_frames.back().index == timed_index && !g_frames.back().path.empty(),
+          "timed frame retains normal capture index");
+    check(g_frames.back().capture_elapsed_ms >= 0.0 && g_frames.back().capture_host_ms >= 0.0,
+          "timed capture has nonnegative boot-relative measurements");
+    check(host_pinned_clock_value() == 150, "timing does not change pinned clock advance");
+    g_frame_every = 0;
+    host_present(timed_pixels, 2, 1, 32, nullptr, 8);
+    check(g_frames.back().capture_elapsed_ms < 0.0 && g_frames.back().capture_host_ms < 0.0,
+          "uncaptured frame has no capture timestamp");
+    g_capture_times = false;
+    g_frame_every = 1;
+    host_present(timed_pixels, 2, 1, 32, nullptr, 8);
+    check(g_frames.back().capture_elapsed_ms < 0.0, "default capture timing is disabled");
+    host_set_time_source(nullptr);
     printf("%d checks, %d failures\n", checks, failures);
     mem_shutdown();
     return failures ? 1 : 0;
