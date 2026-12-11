@@ -472,6 +472,22 @@ pub fn prepare_return_entries(
     entries
 }
 
+fn profile_function<T>(enabled: bool, phase: &str, addr: Addr, work: impl FnOnce() -> T) -> T {
+    if !enabled {
+        return work();
+    }
+    let started = std::time::Instant::now();
+    let result = work();
+    let elapsed = started.elapsed();
+    if elapsed >= std::time::Duration::from_millis(100) {
+        eprintln!(
+            "emit slow {phase} {addr:08x}: {:.3}s",
+            elapsed.as_secs_f64()
+        );
+    }
+    result
+}
+
 fn build_bodies(
     program: &Program,
     analysis: &rk_frontend::Analysis,
@@ -589,6 +605,7 @@ fn build_bodies(
             .collect(),
     };
     let profile = std::env::var_os("RK_PROFILE_EMIT").is_some();
+    let profile_functions = std::env::var_os("RK_PROFILE_EMIT_FUNCTIONS").is_some();
     let phase_started = std::time::Instant::now();
     if !settings.direct_variants && stack_return_report.is_none() {
         let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool), BodyRow>> = sources
@@ -597,7 +614,7 @@ fn build_bodies(
                 let Some(ir) = ir else {
                     return Err((addr, trap_body(program, addr, None), None, None));
                 };
-                match plan_one(&ctx, &ir) {
+                match profile_function(profile_functions, "plan1", addr, || plan_one(&ctx, &ir)) {
                     Ok(planned) => Ok((addr, ir, planned.ssa.return_slot.is_ok())),
                     Err(error) => Err(error_row(&ctx, addr, &ir, &error)),
                 }
@@ -628,8 +645,12 @@ fn build_bodies(
             .into_par_iter()
             .map(|item| match item {
                 Err(row) => row,
-                Ok((addr, ir)) => match plan_one(&ctx2, &ir) {
-                    Ok(planned) => emit_row(&ctx2, addr, &ir, &planned),
+                Ok((addr, ir)) => match profile_function(profile_functions, "plan2", addr, || {
+                    plan_one(&ctx2, &ir)
+                }) {
+                    Ok(planned) => profile_function(profile_functions, "emit", addr, || {
+                        emit_row(&ctx2, addr, &ir, &planned)
+                    }),
                     Err(error) => error_row(&ctx2, addr, &ir, &error),
                 },
             })
@@ -675,7 +696,9 @@ fn build_bodies(
                     )
                 })
             } else {
-                plan_one(&ctx, &ir)
+                profile_function(profile_functions, "retained-plan", addr, || {
+                    plan_one(&ctx, &ir)
+                })
             };
             match planned {
                 Ok(planned) => Prepared::Retained {
@@ -744,7 +767,7 @@ fn build_bodies(
                     if changed {
                         planned = rk_plan::replan_function(planned, &ctx2.plan_options(addr))?;
                     }
-                    let rows = vec![emit_row(&ctx2, addr, &ir, &planned)];
+                    let rows = vec![profile_function(profile_functions, "emit", addr, || emit_row(&ctx2, addr, &ir, &planned))];
                     let mut direct_bodies = Vec::new();
                     if direct_targets.contains(&addr) {
                         planned = rk_plan::defer_return_eip(planned, &ctx2.plan_options(addr))?;
