@@ -427,6 +427,7 @@ enum EffectBatch {
 
 pub struct D3dxEffect {
     id: u32,
+    source_hash: u64,
     device_id: u32,
     params: Vec<EfxParam>,
     techniques: Vec<EfxTechnique>,
@@ -458,6 +459,7 @@ impl Default for D3dxEffect {
     fn default() -> Self {
         Self {
             id: NEXT_EFFECT.fetch_add(1, Ordering::Relaxed),
+            source_hash: 0,
             device_id: 0,
             params: Vec::new(),
             techniques: Vec::new(),
@@ -711,6 +713,7 @@ fn parse_effect(blob: &[u8]) -> Result<D3dxEffect, RenderError> {
         ));
     }
     let mut effect = D3dxEffect::default();
+    effect.source_hash = effect_fingerprint(blob);
     effect.technique = if ntech > 0 { 0 } else { u32::MAX };
     for _ in 0..nparams {
         let type_offset = rd_u32(body, at)?;
@@ -4218,6 +4221,118 @@ pub fn d3dx_effect_begin(
     }
 }
 
+// Stable diagnostic identity, not a cache key.
+fn effect_fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3dxEffectRunResult) {
+    // Comma-separated case-insensitive technique substrings; empty disables.
+    static FILTER: OnceLock<Vec<String>> = OnceLock::new();
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let filters = FILTER.get_or_init(|| {
+        std::env::var("RECOMP_D3D9_EFFECT_TRACE")
+            .unwrap_or_default().split(',').map(str::trim)
+            .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect()
+    });
+    if filters.is_empty() || COUNT.load(Ordering::Relaxed) >= 4096 {
+        return;
+    }
+    let technique = &effect.techniques[effect.technique as usize];
+    let name = String::from_utf8_lossy(&technique.name);
+    if !filters.iter().any(|f| f == "*" || name.to_ascii_lowercase().contains(f)) {
+        return;
+    }
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 4096 {
+        return;
+    }
+    let pass = &technique.passes[index as usize];
+    let bindings = device.state.bindings();
+    eprintln!("effect-pass: fx={:016x} instance={} technique={:?} pass={} name={:?} status={} manager={} vs={} ps={} textures={:?} rt={} depth={}",
+        effect.source_hash, effect.id, name, index, String::from_utf8_lossy(&pass.name),
+        if result.status.code == StatusCode::Ok { "ok" } else { "failed" },
+        effect.manager_mode, bindings.vertex_shader, bindings.pixel_shader, bindings.textures,
+        device.render_target_id, device.depth_target_id);
+    // A state manager's commands have not been executed yet; the binding
+    // snapshot in that case is PRE-application, not proof of draw bindings.
+    for state in pass.states.iter().filter(|s| matches!(s.op, FXS_VERTEXSHADER | FXS_PIXELSHADER)) {
+        let ids = if state.selector.is_some() {
+            D3dxEffect::referenced_array_ids(effect, state).cloned().unwrap_or_default()
+        } else {
+            D3dxEffect::state_shader_object(effect, state).into_iter().collect()
+        };
+        for id in ids {
+            if let Some(object) = effect.objects.get(&id) {
+                eprintln!("effect-pass-shader: fx={:016x} instance={} technique={:?} pass={} op={} object={} handle={} hash={:016x}",
+                    effect.source_hash, effect.id, name, index, state.op, id,
+                    effect.shaders.get(&id).map_or(0, |entry| entry.1), effect_fingerprint(&object.data));
+            }
+        }
+    }
+}
+
+/// Offline inspection of externally supplied FXO files. No GPU or game assets
+/// needed. Validate techniques and shader objects, including array candidates.
+pub fn inspect_effect_corpus(blob: &[u8]) -> Result<(String, usize), RenderError> {
+    use std::fmt::Write as _;
+    let effect = parse_effect(blob)?;
+    let mut report = String::new();
+    let mut failures = 0;
+    let mut shaders = BTreeSet::new();
+    let _ = writeln!(report, "fx={:016x} parameters={} techniques={}",
+        effect.source_hash, effect.params.len(), effect.techniques.len());
+    for (ti, tech) in effect.techniques.iter().enumerate() {
+        let name = String::from_utf8_lossy(&tech.name);
+        let validity = technique_supported(&effect, tech);
+        if validity.is_err() { failures += 1; }
+        let _ = writeln!(report, "technique {ti} {name:?} passes={} validation={}",
+            tech.passes.len(), validity.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()));
+        for (pi, pass) in tech.passes.iter().enumerate() {
+            for state in pass.states.iter() {
+                for (kind, code) in [("preshader", state.preshader.as_deref()), ("selector", selector_code(state))] {
+                    if let Some(code) = code {
+                        if let Err(e) = preshader::parse(code) {
+                            failures += 1;
+                            let _ = writeln!(report, "FAIL technique={ti} pass={pi} op={} {kind}: {e}", state.op);
+                        }
+                    }
+                }
+                if !matches!(state.op, FXS_VERTEXSHADER | FXS_PIXELSHADER) { continue; }
+                let ids = if state.selector.is_some() {
+                    D3dxEffect::referenced_array_ids(&effect, state).cloned().unwrap_or_default()
+                } else {
+                    D3dxEffect::state_shader_object(&effect, state).into_iter().collect()
+                };
+                for id in ids {
+                    let _ = writeln!(report, "pass technique={ti} index={pi} op={} object={id}", state.op);
+                    shaders.insert(id);
+                }
+            }
+        }
+    }
+    for id in shaders {
+        let checked = (|| -> Result<String, RenderError> {
+            let object = effect.objects.get(&id).ok_or_else(|| invalid_data("missing shader object"))?;
+            let data = &object.data;
+            if data.len() < 4 || data.len() % 4 != 0 { return Err(invalid_data("unaligned shader")); }
+            if let Some(code) = preshader::shader_preshader(data)? { preshader::parse(code)?; }
+            let words: Vec<u32> = data.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            let pixel = words[0] >> 16 == 0xffff;
+            let program = super::wgsl::Program::decode(&words, pixel)?;
+            let wgsl = super::wgsl::translate(&program, &Default::default())?;
+            super::wgsl::validate(&wgsl)?;
+            Ok(format!("hash={:016x} {}", effect_fingerprint(data), program.version()))
+        })();
+        match checked {
+            Ok(info) => { let _ = writeln!(report, "shader object={id} ok {info}"); }
+            Err(error) => { failures += 1; let _ = writeln!(report, "FAIL shader object={id}: {error}"); }
+        }
+    }
+    Ok((report, failures))
+}
+
 pub fn d3dx_effect_begin_pass(
     effect: &mut D3dxEffect,
     device: &mut D3d9Device,
@@ -4240,7 +4355,9 @@ pub fn d3dx_effect_begin_pass(
         return run_result(invalid_call("ID3DXEffect::BeginPass"));
     };
     let states = pass.states.clone();
-    prepare_pass(effect, device, &states, index, false)
+    let result = prepare_pass(effect, device, &states, index, false);
+    trace_pass(effect, device, index, &result);
+    result
 }
 
 pub fn d3dx_effect_commit(effect: &mut D3dxEffect, device: &mut D3d9Device) -> D3dxEffectRunResult {
@@ -4480,4 +4597,20 @@ pub fn d3dx_effect_shutdown(effect: &mut D3dxEffect, _device: &mut D3d9Device) {
     effect.started = false;
     effect.pass = -1;
     effect.batch = None;
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+    #[test]
+    fn empty_effect_and_invalid_header() {
+        let words = [FX_TAG, 0, 0, 0, 0, 0, 0, 0];
+        let blob: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let (report, failures) = inspect_effect_corpus(&blob).unwrap();
+        assert_eq!(failures, 0);
+        assert!(report.contains("parameters=0 techniques=0"));
+        assert!(inspect_effect_corpus(&blob[..12]).is_err());
+        assert_eq!(effect_fingerprint(b""), 0xcbf29ce484222325);
+        assert_eq!(effect_fingerprint(b"hello"), 0xa430d84680aabd0b);
+    }
 }
