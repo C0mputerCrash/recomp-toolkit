@@ -236,6 +236,14 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
         composed.empty() ? nullptr
                          : static_cast<const uint32_t *>(
                                host_page_overlay(composed.data(), w, h, 32, w * 4, nullptr));
+    // Inspect the same composed pixels as a capture; do not inject from
+    // inside Present. The next scheduler tick consumes a matched gate.
+    if (host_input_script_awaiting_pixels()) {
+        if (composed_src)
+            host_input_script_observe(composed_src, w, h, w * 4);
+        else if (bpp == 32)
+            host_input_script_observe(reinterpret_cast<const uint32_t *>(src), w, h, pitch);
+    }
     // Keep per-frame diagnostic statistics, but only materialize the RGB
     // image when it is actually going to be written.
     std::vector<uint8_t> rgb;
@@ -396,6 +404,9 @@ extern "C" bool host_display_defer_d3d9_readback(void) {
         return false;
     ReportLock held;
     const uint32_t interval = g_frame_every ? g_frame_every : 250;
+    // Sample at least every ten presents while a visual gate is armed.
+    if (host_input_script_awaiting_pixels() && g_present_count % 10 == 0)
+        return false;
     return (g_present_count % interval) != 0;
 }
 extern "C" void host_display_note_d3d9_present(int w, int h) {
@@ -706,7 +717,7 @@ bool headless_run(BootOptions opts) {
     opts.deadline_grace = 30.0;
     opts.close_unwind_grace = 15.0;
 
-    if (!host_input_script_load())
+    if (!host_input_script_load(true))
         return false;
     host_input_set_notify(dinput_host_input_changed);
     if (!boot_load(opts)) {
@@ -751,6 +762,10 @@ int main() {
     //      out of guest code, or the guest exited with a non-zero code
     //   4  frames were presented but every one of them was uniform
     // The watchdog and the fault handler exit on their own, with 4, 5 and 6.
+    if (host_input_script_failed()) {
+        fprintf(stderr, "headless: visual input gate failed\n");
+        return 3;
+    }
     if (boot_abnormal_exit()) {
         fprintf(stderr, "headless: the run did not end normally (%s)\n", boot_stop_reason());
         return 3;
