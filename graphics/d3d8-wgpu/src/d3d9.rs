@@ -2630,6 +2630,31 @@ fn commit_presented(device: &mut D3d9Device) {
 fn read_presented(
     device: &D3d9Device,
     target: &OffscreenTarget,
+    on_demand: bool,
+) -> Result<api::Image, api::ApiError> {
+    let start = stats::enabled().then(std::time::Instant::now);
+    let result = read_presented_impl(device, target);
+    if let Some(start) = start {
+        let elapsed = start.elapsed().as_nanos() as u64;
+        stats::record(|s| {
+            if on_demand {
+                s.present_on_demand_readbacks += 1;
+            } else {
+                s.present_cpu_readbacks += 1;
+            }
+            s.present_readback_ns += elapsed;
+            match &result {
+                Ok(image) => s.present_readback_bytes += image.bytes.len() as u64,
+                Err(_) => s.present_readback_failures += 1,
+            }
+        });
+    }
+    result
+}
+
+fn read_presented_impl(
+    device: &D3d9Device,
+    target: &OffscreenTarget,
 ) -> Result<api::Image, api::ApiError> {
     let gpu = device.gpu.as_ref().ok_or_else(|| api::ApiError {
         kind: api::ApiErrorKind::InvalidArgument,
@@ -2646,14 +2671,23 @@ fn read_presented(
         message: "present readback allocation failed".into(),
     })?;
     bytes.resize(len, 0);
+    let sync_start = stats::enabled().then(std::time::Instant::now);
     gpu.synchronize_d3d9();
+    if let Some(start) = sync_start {
+        stats::record(|s| s.present_readback_sync_ns += start.elapsed().as_nanos() as u64);
+    }
     if let Some(loss) = device.loss.as_ref().filter(|loss| loss.is_physical()) {
         return Err(api::ApiError {
             kind: api::ApiErrorKind::DeviceLost,
             message: loss.physical_message(),
         });
     }
-    if let Err(error) = gpu.read_pixels_into(target, &mut bytes) {
+    let transfer_start = stats::enabled().then(std::time::Instant::now);
+    let transfer = gpu.read_pixels_into(target, &mut bytes);
+    if let Some(start) = transfer_start {
+        stats::record(|s| s.present_readback_transfer_ns += start.elapsed().as_nanos() as u64);
+    }
+    if let Err(error) = transfer {
         if let Some(loss) = device.loss.as_ref().filter(|loss| loss.is_physical()) {
             return Err(api::ApiError {
                 kind: api::ApiErrorKind::DeviceLost,
@@ -2770,7 +2804,7 @@ pub fn d3d9_present_deferred(
 
 pub fn d3d9_present_readback(device: &D3d9Device) -> D3d9FrameResult {
     let result = match device.targets.as_ref() {
-        Some(targets) => read_presented(device, &targets.presented),
+        Some(targets) => read_presented(device, &targets.presented, true),
         None => Err(api::ApiError {
             kind: api::ApiErrorKind::InvalidArgument,
             message: "D3D9 device has no implicit swap chain".into(),
@@ -2859,7 +2893,7 @@ fn present_cpu_image(
         .expect("swap chain is initialized")
         .pending
         .clone();
-    let image = read_presented(device, &target)?;
+    let image = read_presented(device, &target, false)?;
     commit_presented(device);
     Ok(image)
 }
