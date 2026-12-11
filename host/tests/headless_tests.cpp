@@ -182,6 +182,29 @@ int main(int argc, char **argv) {
     check(g_present_count == no_windows, "clock does not present without visible window surfaces");
     call(c, "GDI32.dll", "DeleteObject", {blue});
     call(c, "GDI32.dll", "DeleteObject", {red});
+    // Sparse mode is explicitly opt-in. Deferred boundaries count exactly
+    // once but never synthesize a captured frame or content statistics.
+    check(!host_display_defer_d3d9_readback(), "default readback is not deferred");
+    g_sparse_d3d9_readback = true;
+    g_frame_every = 1;
+    check(!host_display_defer_d3d9_readback(), "capture every frame disables deferral");
+    g_frame_every = 2;
+    if (!host_display_defer_d3d9_readback()) {
+        uint32_t pixels[2] = {0xff000000, 0xffffffff};
+        host_present(pixels, 2, 1, 32, nullptr, 8);
+    }
+    check(host_display_defer_d3d9_readback(), "non-capture frame may defer");
+    const auto count = g_present_count, written = g_frames_written, depth = g_present32;
+    const auto stats = g_frames.size();
+    host_set_time_source_pinned(100, 50);
+    host_display_note_d3d9_present(2, 1);
+    check(g_present_count == count + 1 && g_present32 == depth + 1 &&
+          g_deferred_d3d9_frames == 1, "deferred present counted once");
+    check(g_frames_written == written && g_frames.size() == stats,
+          "deferred present does not invent pixels");
+    check(host_pinned_clock_value() == 150, "deferred present advances pinned clock once");
+    check(!host_display_defer_d3d9_readback(), "next capture uses normal path");
+    host_set_time_source(nullptr);
     printf("%d checks, %d failures\n", checks, failures);
     mem_shutdown();
     return failures ? 1 : 0;
