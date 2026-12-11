@@ -46,6 +46,7 @@
 #include "../runtime/loader.h"
 #include "../runtime/win32.h"
 #include "../runtime/gdi32_internal.h"
+#include "../runtime/display_seam.h"
 #include "../dx/host_api.h"
 #include "../dx/dx.h"
 
@@ -74,6 +75,8 @@ double g_max_seconds = 180.0;
 // each phase, and RECOMP_FRAME_EVERY=1 is there for a run that needs them
 // all.
 uint32_t g_frame_every = 10;
+bool g_sparse_d3d9_readback = false;
+uint32_t g_deferred_d3d9_frames = 0;
 std::string g_frames_dir = "build/recomp/frames";
 bool g_activate = true;
 
@@ -370,6 +373,23 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
     }
 }
 
+// A capture frame must still take the normal path. If file output is
+// disabled, sample at least every 250 host frames for content evidence.
+extern "C" bool host_display_defer_d3d9_readback(void) {
+    if (!g_sparse_d3d9_readback)
+        return false;
+    ReportLock held;
+    const uint32_t interval = g_frame_every ? g_frame_every : 250;
+    return (g_present_count % interval) != 0;
+}
+extern "C" void host_display_note_d3d9_present(int w, int h) {
+    // Null pixels deliberately count only the boundary: no fabricated
+    // content statistics, no PPM, and exactly one pinned clock advance.
+    host_present(nullptr, w, h, 32, nullptr, 0);
+    ReportLock held;
+    ++g_deferred_d3d9_frames;
+}
+
 // Same display seam as the windowed presenter, using the headless file sink.
 extern "C" void host_display_present_window(const uint32_t *argb, int w, int h) {
     host_present(argb, w, h, 32, nullptr, w * 4);
@@ -572,6 +592,9 @@ void print_report(FILE *out, bool abnormal) {
            g_frames_dir.c_str());
     printf("present depth:      %u at 8bpp, %u at 16bpp, %u at 32bpp\n", g_present8, g_present16,
            g_present32);
+    if (g_sparse_d3d9_readback)
+        printf("deferred D3D9:      %u presents without immediate pixel readback\n",
+               g_deferred_d3d9_frames);
     if (g_mode_sets)
         printf("display mode:       %dx%d %dbpp (set %u time%s)\n", g_mode_w, g_mode_h, g_mode_bpp,
                g_mode_sets, g_mode_sets == 1 ? "" : "s");
@@ -602,7 +625,8 @@ void print_report(FILE *out, bool abnormal) {
     printf("content:            %s\n",
            g_seen_max_nonbg
                ? "a frame with non-uniform content was presented"
-               : (g_present_count ? "every presented frame was uniform" : "nothing was presented"));
+               : (g_deferred_d3d9_frames ? "no non-uniform content in sampled frames"
+                                         : (g_present_count ? "every presented frame was uniform" : "nothing was presented")));
     printf("front end reached:  not established by this run. A presented frame\n"
            "                    with content is what it can show; whether that\n"
            "                    frame is the front end is for a person to confirm\n"
@@ -643,6 +667,8 @@ bool headless_run(BootOptions opts) {
         g_max_seconds = strtod(v, nullptr);
     if (const char *v = recomp_env("FRAME_EVERY"))
         g_frame_every = (uint32_t)strtoul(v, nullptr, 0);
+    if (const char *v = recomp_env("HEADLESS_SPARSE_D3D9_READBACK"))
+        g_sparse_d3d9_readback = strcmp(v, "1") == 0;
     if (const char *v = recomp_env("FRAMES"))
         g_frames_dir = v;
     if (recomp_env("NO_ACTIVATE"))
