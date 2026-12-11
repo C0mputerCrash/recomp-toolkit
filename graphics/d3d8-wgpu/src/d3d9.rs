@@ -2727,6 +2727,41 @@ pub fn d3d9_commit_present(device: &mut D3d9Device) {
     commit_presented(device);
 }
 
+// Headless sparse capture: preserve the normal swap-chain image and submit
+// all work, but leave the pixels on the GPU until a real consumer requests them.
+pub fn d3d9_present_deferred(
+    device: &mut D3d9Device,
+    src_rect: &[crate::bridge::D3d9Rect],
+    dst_rect: &[crate::bridge::D3d9Rect],
+) -> D3d9FrameResult {
+    if let Err(error) = prepare_present(device, src_rect, dst_rect) {
+        return frame_fail(error);
+    }
+    let gpu = match device_gpu(device) {
+        Ok(gpu) => gpu,
+        Err(error) => return frame_fail(error),
+    };
+    // Submit in order and wait for the submit worker, not a pixel map or
+    // GPU completion fence. Poll for callbacks and physical device errors.
+    let _ = gpu.queue();
+    let result = gpu.device.poll(wgpu::PollType::Poll)
+        .map(|_| ())
+        .map_err(|error| RenderError::new("Present", error.to_string()));
+    let result = bridge_gpu_ok(&gpu, result);
+    if result.code != StatusCode::Ok {
+        return frame_fail(result);
+    }
+    let pending = &device.targets.as_ref().expect("swap chain is initialized").pending;
+    let (width, height) = (pending.width, pending.height);
+    commit_presented(device);
+    D3d9FrameResult {
+        status: status(StatusCode::Ok, ""),
+        width,
+        height,
+        bytes: Vec::new(),
+    }
+}
+
 pub fn d3d9_present_readback(device: &D3d9Device) -> D3d9FrameResult {
     let result = match device.targets.as_ref() {
         Some(targets) => read_presented(device, &targets.presented),
