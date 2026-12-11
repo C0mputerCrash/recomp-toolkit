@@ -274,7 +274,7 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &sou
     if (result < 0 || !bytecode || !native_blob_size(bytecode.get())) {
         const char *message =
             diagnostics.empty() ? "D3DX9: no effect bytecode" : diagnostics.c_str();
-        LOGW("ID3DXEffectCompiler::CompileEffect: %s", message);
+        LOGW("ID3DXEffectCompiler::CompileEffect (native d3dx9_40): %s", message);
         fail(c, result < 0 ? uint32_t(result) : kEFail, errors, message);
         return;
     }
@@ -383,7 +383,7 @@ void X_D3DXCompileShader(X86 *c) {
     if (result < 0) {
         const char *message =
             messages && *messages ? messages : "D3DXCompileShader: vkd3d-shader compilation failed";
-        LOGW("D3DXCompileShader: %s", message);
+        LOGW("D3DXCompileShader: entry=%s profile=%s: %s", entry.c_str(), profile.c_str(), message);
         fail(c, kEFail, errors_output, message);
         vkd3d_shader_free_shader_code(&bytecode);
         vkd3d_shader_free_messages(messages);
@@ -512,10 +512,17 @@ void EfxCompiler_CompileEffect(X86 *c) {
         fail(c, kEInvalidArg, errors, "ID3DXEffectCompiler::CompileEffect: unsupported flags");
         return;
     }
-    if (auto create = native_effect_compiler()) {
-        compile_native_effect(create, c, compiler.source, flags, out, errors);
-        return;
+    const char *force = recomp_env("D3DX_FORCE_VKD3D");
+    const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
+    if (!force_vkd3d) {
+        if (auto create = native_effect_compiler()) {
+            LOGV("ID3DXEffectCompiler::CompileEffect: native d3dx9_40 backend");
+            compile_native_effect(create, c, compiler.source, flags, out, errors);
+            return;
+        }
     }
+    LOGV("ID3DXEffectCompiler::CompileEffect: vkd3d backend%s",
+         force_vkd3d ? " (forced)" : "");
 
     vkd3d_shader_compile_option options[] = {
         {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_2_1},
@@ -548,7 +555,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
         const char *message = compiled.messages && *compiled.messages
                                   ? compiled.messages
                                   : "ID3DXEffectCompiler::CompileEffect: no effect bytecode";
-        LOGW("ID3DXEffectCompiler::CompileEffect: %s", message);
+        LOGW("ID3DXEffectCompiler::CompileEffect (vkd3d): %s", message);
         fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
         return;
     }
