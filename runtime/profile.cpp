@@ -38,6 +38,7 @@ struct State {
     std::map<uint32_t, uint64_t> counts;
     std::map<uint32_t, uint64_t> interval_previous;
     uint64_t idle = 0;
+    uint64_t filtered = 0;
     double guest_ms = 0;
     uint64_t guest_frames = 0;
 };
@@ -64,6 +65,19 @@ std::chrono::seconds report_period() {
             return std::chrono::seconds(parsed);
     }
     return std::chrono::seconds(0);
+}
+uint32_t profile_guest_tid() {
+    static const uint32_t tid = [] {
+        if (const char *value = recomp_env("PROFILE_GUEST_TID")) {
+            char *end = nullptr;
+            unsigned long long parsed = std::strtoull(value, &end, 10);
+            if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' &&
+                parsed > 0 && parsed <= UINT32_MAX)
+                return static_cast<uint32_t>(parsed);
+        }
+        return uint32_t(0);
+    }();
+    return tid;
 }
 void report_interval(const std::vector<ProfileSample> &rows, size_t limit) {
     auto &previous = state().interval_previous;
@@ -108,11 +122,15 @@ void report(bool live) {
             "profile: %lld ms nominal period; baton-holder wall samples; includes shims/host waits "
             "in caller\n",
             static_cast<long long>(sample_period().count()));
-    uint64_t idle;
+    uint64_t idle, filtered;
     {
         std::lock_guard<std::mutex> lock(state().mutex);
         idle = state().idle;
+        filtered = state().filtered;
     }
+    if (uint32_t tid = profile_guest_tid())
+        fprintf(stderr, "profile: guest_tid=%u filtered=%llu\n", tid,
+                (unsigned long long)filtered);
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
             (unsigned long long)idle);
     size_t limit = 30;
@@ -164,6 +182,7 @@ void start() {
         state().sampler = std::thread([] {
             auto &s = state();
             const auto period = sample_period();
+            const uint32_t tid = profile_guest_tid();
             auto next = std::chrono::steady_clock::now();
             const auto reporting = report_period();
             auto next_report = next + reporting;
@@ -176,7 +195,9 @@ void start() {
                 uint32_t top = slot ? slot->top.load(std::memory_order_relaxed) : PROFILE_IDLE;
                 {
                     std::lock_guard<std::mutex> lock(s.mutex);
-                    if (top == PROFILE_IDLE)
+                    if (tid && slot && slot->guest_tid != tid)
+                        ++s.filtered;
+                    else if (top == PROFILE_IDLE)
                         ++s.idle;
                     else
                         ++s.counts[top];
