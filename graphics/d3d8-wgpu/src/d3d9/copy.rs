@@ -569,6 +569,25 @@ pub(crate) fn copy_to_cpu(
     if format::is_depth(src.format) && !format::depth_readback_supported(src.format) {
         return Err(RenderError::new(OP, "depth format cannot be read back"));
     }
+    // Reject invalid or empty destinations before any synchronous GPU work.
+    let region = if let Some(rect) = rect {
+        if format::is_block(src.format) {
+            return Err(RenderError::new(OP, "rectangle readback of block-compressed formats is not supported"));
+        }
+        let rect = clamp_rect(Some(rect), src.width, src.height, OP)?;
+        if rect.is_empty() {
+            return Ok(());
+        }
+        Some(rect)
+    } else {
+        None
+    };
+    let (width, height) = region.map_or((src.width, src.height), |r| (r.width(), r.height()));
+    let needed = format::level_size(src.format, width, height)
+        .ok_or_else(|| RenderError::invalid(OP, "destination layout overflow"))? as usize;
+    if out.len() < needed {
+        return Err(RenderError::invalid(OP, "destination is smaller than the requested region"));
+    }
     let (face, level, slice) = src.subresource;
     let layer = if src.volume { slice } else { face };
     let physical = format::physical_total(src.format, src.width, src.height, 1)
@@ -588,8 +607,12 @@ pub(crate) fn copy_to_cpu(
         src.volume,
         &mut raw,
     )?;
-    let packed = format::readback_bytes(src.format, src.width, src.height, 1, &raw)?;
-    match rect {
+    let packed = match format::info(src.format).map(|f| f.conversion) {
+        Some(format::Conversion::Direct | format::Conversion::DepthDirect |
+             format::Conversion::BgraOpaque | format::Conversion::RgbaOpaque) => raw,
+        _ => format::readback_bytes(src.format, src.width, src.height, 1, &raw)?,
+    };
+    match region {
         None => {
             if out.len() < packed.len() {
                 return Err(RenderError::invalid(
@@ -601,16 +624,6 @@ pub(crate) fn copy_to_cpu(
             Ok(())
         }
         Some(rect) => {
-            if format::is_block(src.format) {
-                return Err(RenderError::new(
-                    OP,
-                    "rectangle readback of block-compressed formats is not supported",
-                ));
-            }
-            let rect = clamp_rect(Some(rect), src.width, src.height, OP)?;
-            if rect.is_empty() {
-                return Ok(());
-            }
             let src_pitch = format::row_pitch(src.format, src.width)
                 .ok_or_else(|| RenderError::new(OP, "invalid source pitch"))?
                 as usize;
