@@ -3619,11 +3619,15 @@ pub(crate) fn execute(
         let mut size = 0usize;
         for vertex in &geometry.vertices {
             if matches!(vertex.data, GeometryData::Stream(_)) {
-                size = size.checked_add(usize::try_from(vertex.size).ok()?)?.checked_add(4)?;
+                size = size
+                    .checked_add(usize::try_from(vertex.size).ok()?)?
+                    .checked_add(4)?;
             }
         }
         if matches!(geometry.index, GeometryData::Stream(_)) {
-            size = size.checked_add(usize::try_from(geometry.index_size).ok()?)?.checked_add(4)?;
+            size = size
+                .checked_add(usize::try_from(geometry.index_size).ok()?)?
+                .checked_add(4)?;
         }
         Some(size)
     });
