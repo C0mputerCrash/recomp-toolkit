@@ -13,8 +13,12 @@ class HostInputScript {
     // Observe the next pending group on a fresh composed ARGB frame. No input
     // is delivered from inside the present callback.
     void observe(const uint32_t *pixels, int width, int height, int pitch);
-    bool awaiting_pixels() const { return gate_end_ != 0; }
-    bool failed() const { return failed_; }
+    bool awaiting_pixels() const {
+        return gate_end_ != 0;
+    }
+    bool failed() const {
+        return failed_;
+    }
     bool finished() const {
         return next_ == steps_.size() && !held_;
     }

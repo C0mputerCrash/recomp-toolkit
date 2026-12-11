@@ -62,8 +62,8 @@ bool HostInputScript::parse(const char *text, std::string &error, bool visual) {
 }
 
 void HostInputScript::observe(const uint32_t *pixels, int width, int height, int pitch) {
-    if (!awaiting_pixels() || !pixels || width <= 0 || height <= 0 ||
-        pitch < 0 || uint64_t(pitch) < uint64_t(width) * 4)
+    if (!awaiting_pixels() || !pixels || width <= 0 || height <= 0 || pitch < 0 ||
+        uint64_t(pitch) < uint64_t(width) * 4)
         return;
     bool match = true;
     const auto *bytes = reinterpret_cast<const uint8_t *>(pixels);
@@ -89,7 +89,8 @@ void HostInputScript::observe(const uint32_t *pixels, int width, int height, int
 // preserving the waits after it even if several steps were overdue at a tick.
 // Release needs completed presents, so a clock stall breaker cannot swallow it.
 void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
-                           const std::function<void(const HostScriptStep &)> &deliver, uint64_t wall_ms) {
+                           const std::function<void(const HostScriptStep &)> &deliver,
+                           uint64_t wall_ms) {
     if (!started_) {
         started_ = true;
         start_ = ms;
