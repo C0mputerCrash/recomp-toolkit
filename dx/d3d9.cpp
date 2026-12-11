@@ -1159,7 +1159,20 @@ void Dev_Present(X86 *c) {
          host_window_rect(dev->hwnd, nullptr, nullptr, &client_w, &client_h) &&
          client_w == int32_t(present_params.width) && client_h == int32_t(present_params.height));
     bool presented = false;
-    if (!dx_dump_enabled() && direct && dev->d3d9_device->native_present_available) {
+    if (!dx_dump_enabled() && direct && host_display_defer_d3d9_readback()) {
+        auto result = dev->d3d9_device->present_deferred(srs, drs);
+        if (result.status.code != recomp::d3d::StatusCode::Ok) {
+            com_ret(c, bridge_result(c, result.status));
+            return;
+        }
+        // Keep the latest presented image available to GDI on demand,
+        // exactly as for native texture handoff.
+        gdi_present_external(dev->id, dev->hwnd, (int)result.width, (int)result.height,
+                             fullscreen, !fullscreen, fetch_presented);
+        host_display_note_d3d9_present((int)result.width, (int)result.height);
+        presented = true;
+    }
+    if (!presented && !dx_dump_enabled() && direct && dev->d3d9_device->native_present_available) {
         auto result = dev->d3d9_device->present_handoff(srs, drs);
         if (result.status.code == recomp::d3d::StatusCode::Ok) {
             presented = host_display_present_owned_texture(
