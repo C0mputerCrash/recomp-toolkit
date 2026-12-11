@@ -29,8 +29,14 @@ translator executable digest (not just a Git revision), effective settings,
 target/module identity, IR and relevant image/relocation inputs. Planning
 depends on BodyContext::plan_options, return-stack policy and call facts;
 emission additionally uses BodyContext::emit_context and interior entries.
-The initial implementation must conservatively include all global inputs
-until a complete dependency audit proves a narrower key safe. Do not use
+The environment switches that `main.rs` folds into `Switches`
+(`RK_NO_DIRECT`, `RK_NO_DESCRIPTORS`, `RK_NO_ROOTS`, `RK_X87_DYNAMIC`) are
+planning inputs and belong in the key, as does relocation mode
+(`ctx.reloc`, which `plan_one` passes to `lower_with`). Profiling switches
+(`RK_PROFILE_EMIT*`), the allocator and `--jobs` do not change output and
+must stay out of it. The initial implementation must conservatively include
+all global inputs until a complete dependency audit proves a narrower key
+safe. Do not use
 Debug formatting, pointer identities, mtimes or incomplete report dumps as
 semantic fingerprints. If an input cannot be represented, bypass caching.
 
