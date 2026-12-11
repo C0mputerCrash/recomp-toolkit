@@ -94,6 +94,36 @@ impl ProofCache {
         })
     }
 
+    pub(crate) fn body_key(&self, proven: &std::collections::BTreeSet<Addr>) -> Option<[u8; 32]> {
+        let mut key = CacheKey::new(b"emitted-body-v2");
+        key.field(&self.key);
+        key.value(proven).ok()?;
+        Some(key.finish())
+    }
+
+    fn body_record(&self, module_key: &[u8; 32], addr: Addr) -> ([u8; 32], [u8; 32]) {
+        let mut slot = CacheKey::new(b"emitted-function-slot-v2");
+        slot.field(&self.slot);
+        slot.field(&addr.to_le_bytes());
+        let mut key = CacheKey::new(b"emitted-function-key-v2");
+        key.field(module_key);
+        key.field(&addr.to_le_bytes());
+        (slot.finish(), key.finish())
+    }
+
+    pub(crate) fn load_body(&self, module_key: &[u8; 32], addr: Addr) -> Option<crate::BodyRow> {
+        let (slot, key) = self.body_record(module_key, addr);
+        let row: crate::BodyRow =
+            serde_json::from_slice(&self.cache.read_slot(&slot, &key)?).ok()?;
+        (row.0 == addr && row.1.addr == addr).then_some(row)
+    }
+
+    pub(crate) fn save_body(&self, module_key: &[u8; 32], row: &crate::BodyRow) -> bool {
+        let (slot, key) = self.body_record(module_key, row.0);
+        serde_json::to_vec(row)
+            .is_ok_and(|bytes| self.cache.write_slot(&slot, &key, &bytes).is_ok())
+    }
+
     pub(crate) fn get(&self, address: Addr) -> Option<bool> {
         self.proofs.get(&address).copied()
     }

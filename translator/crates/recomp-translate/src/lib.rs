@@ -661,28 +661,59 @@ fn build_bodies(
                 }
             }
         }
-        if let Some((cache, proofs)) = proof_cache.zip(proofs) {
+        if let Some((cache, proofs)) = proof_cache.as_ref().zip(proofs) {
             eprintln!("emit proof cache: {hits} hits, {misses} misses");
             if !cache.save(&proofs) {
                 eprintln!("emit proof cache: could not publish the record");
             }
         }
+        let body_key = proof_cache
+            .as_ref()
+            .and_then(|cache| cache.body_key(&proven_returns));
         let ctx2 = make_ctx(proven_returns, direct_arguments.clone());
         let second_started = std::time::Instant::now();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let body_hits = AtomicUsize::new(0);
+        let body_misses = AtomicUsize::new(0);
+        let body_write_failures = AtomicUsize::new(0);
+        let body_cache = proof_cache.as_ref().zip(body_key.as_ref());
         let phase2: Vec<BodyRow> = deferred
             .into_par_iter()
             .map(|item| match item {
                 Err(row) => row,
-                Ok((addr, ir)) => match profile_function(profile_functions, "plan2", addr, || {
-                    plan_one(&ctx2, &ir)
-                }) {
-                    Ok(planned) => profile_function(profile_functions, "emit", addr, || {
-                        emit_row(&ctx2, addr, &ir, &planned)
-                    }),
-                    Err(error) => error_row(&ctx2, addr, &ir, &error),
-                },
+                Ok((addr, ir)) => {
+                    if let Some((cache, key)) = body_cache {
+                        if let Some(row) = cache.load_body(key, addr) {
+                            body_hits.fetch_add(1, Ordering::Relaxed);
+                            return row;
+                        }
+                        body_misses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let row = match profile_function(profile_functions, "plan2", addr, || {
+                        plan_one(&ctx2, &ir)
+                    }) {
+                        Ok(planned) => profile_function(profile_functions, "emit", addr, || {
+                            emit_row(&ctx2, addr, &ir, &planned)
+                        }),
+                        Err(error) => error_row(&ctx2, addr, &ir, &error),
+                    };
+                    if let Some((cache, key)) = body_cache {
+                        if !cache.save_body(key, &row) {
+                            body_write_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    row
+                }
             })
             .collect();
+        if body_cache.is_some() {
+            eprintln!(
+                "emit body cache: {} hits, {} misses, {} write failures",
+                body_hits.load(Ordering::Relaxed),
+                body_misses.load(Ordering::Relaxed),
+                body_write_failures.load(Ordering::Relaxed)
+            );
+        }
         if profile {
             eprintln!(
                 "emit pass 2 planning and emission: {:.3}s",
