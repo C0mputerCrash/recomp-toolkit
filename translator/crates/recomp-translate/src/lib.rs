@@ -10,6 +10,7 @@ use rk_core::settings::Settings;
 use rk_core::{Addr, Diagnostic, Hex};
 use rk_emit::{Body, Requires};
 
+pub mod cache_key;
 pub mod facts;
 mod stack_policy;
 mod stack_returns;
