@@ -2515,8 +2515,26 @@ void k_ReleaseSemaphore(X86 *c) {
 void k_CreateEventA(X86 *c) {
     create_event_named(c, gm_str(arg(c, 3)));
 }
+// Opt-in diagnostics for guest event handshakes, independent of import tracing.
+bool trace_sync() {
+    static const bool enabled = [] {
+        const char *value = recomp_env("TRACE_SYNC");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+void trace_event(const char *op, uint32_t handle, bool valid, bool previous) {
+    if (trace_sync())
+        fprintf(stderr, "sync: ns=%llu tid=%u %s h=%08x valid=%u previous=%u\n",
+                (unsigned long long)os_monotonic_ns(), cur_thread_id(), op, handle,
+                unsigned(valid), unsigned(previous));
+}
+
 void k_ResetEvent(X86 *c) {
-    HObj *o = handle_get(arg(c, 0), H_EVENT);
+    uint32_t h = arg(c, 0);
+    HObj *o = handle_get(h, H_EVENT);
+    trace_event("ResetEvent", h, o != nullptr, o && o->signalled);
     if (o)
         o->signalled = false;
     set_eax(c, o ? 1 : 0);
@@ -2548,7 +2566,9 @@ void k_ReleaseMutex(X86 *c) {
 }
 
 void k_SetEvent(X86 *c) {
-    HObj *o = handle_get(arg(c, 0), H_EVENT);
+    uint32_t h = arg(c, 0);
+    HObj *o = handle_get(h, H_EVENT);
+    trace_event("SetEvent", h, o != nullptr, o && o->signalled);
     if (o) {
         o->signalled = true;
         sched_wake_all();
@@ -2559,7 +2579,9 @@ void k_SetEvent(X86 *c) {
 // Only threads already waiting are released: all of them for a manual-reset
 // event, one for an auto-reset event, whose take resets it.
 void k_PulseEvent(X86 *c) {
-    HObj *o = handle_get(arg(c, 0), H_EVENT);
+    uint32_t h = arg(c, 0);
+    HObj *o = handle_get(h, H_EVENT);
+    trace_event("PulseEvent", h, o != nullptr, o && o->signalled);
     if (o)
         sched_pulse_event(o);
     else
@@ -3870,7 +3892,21 @@ uint32_t sched_wait_objects_impl(X86 *c, const uint32_t *handles_, uint32_t coun
     me->has_deadline = timeout_ms != 0xffffffffu; // INFINITE has none
     me->deadline = me->has_deadline ? sched_now() + (double)timeout_ms / 1000.0 : 0.0;
     g_sched_m.unlock();
+    const bool trace = trace_sync();
+    const uint64_t started = trace ? os_monotonic_ns() : 0;
+    if (trace) {
+        fprintf(stderr, "sync: ns=%llu tid=%u wait begin count=%u all=%u timeout=%u",
+                (unsigned long long)started, me->id, count, unsigned(wait_all), timeout_ms);
+        for (uint32_t i = 0; i < count; ++i)
+            fprintf(stderr, " h[%u]=%08x", i, handles_[i]);
+        fprintf(stderr, "\n");
+    }
     uint32_t result = guest_block("wait");
+    if (trace) {
+        const uint64_t ended = os_monotonic_ns();
+        fprintf(stderr, "sync: ns=%llu tid=%u wait end result=%08x elapsed_ms=%.3f\n",
+                (unsigned long long)ended, me->id, result, (ended - started) / 1e6);
+    }
     me->alertable = false;
     if (result == 0xc0)
         deliver_pending_apcs(c, me);
