@@ -521,8 +521,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
             return;
         }
     }
-    LOGV("ID3DXEffectCompiler::CompileEffect: vkd3d backend%s",
-         force_vkd3d ? " (forced)" : "");
+    LOGV("ID3DXEffectCompiler::CompileEffect: vkd3d backend%s", force_vkd3d ? " (forced)" : "");
 
     vkd3d_shader_compile_option options[] = {
         {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_2_1},

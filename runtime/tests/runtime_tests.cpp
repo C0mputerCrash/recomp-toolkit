@@ -1277,8 +1277,7 @@ static void test_crypto_hashes(X86 *c) {
         uint32_t algid, size;
         const char *empty, *abc;
     } cases[] = {
-        {0x8003, 16, "d41d8cd98f00b204e9800998ecf8427e",
-         "900150983cd24fb0d6963f7d28e17f72"},
+        {0x8003, 16, "d41d8cd98f00b204e9800998ecf8427e", "900150983cd24fb0d6963f7d28e17f72"},
         {0x8004, 20, "da39a3ee5e6b4b0d3255bfef95601890afd80709",
          "a9993e364706816aba3e25717850c26c9cd0d89d"},
     };
@@ -1316,8 +1315,7 @@ static void test_crypto_hashes(X86 *c) {
             char hex[41]{};
             for (uint32_t i = 0; i < row.size; ++i)
                 snprintf(hex + 2 * i, 3, "%02x", unsigned(rd8(output + i)));
-            check(ok && rd32(length) == row.size &&
-                      strcmp(hex, empty ? row.empty : row.abc) == 0 &&
+            check(ok && rd32(length) == row.size && strcmp(hex, empty ? row.empty : row.abc) == 0 &&
                       rd8(output + row.size) == 0xa5,
                   "HP_HASHVAL known vector (%s)", empty ? "empty" : "abc");
             check(call_import(c, "ADVAPI32.dll", "CryptDestroyHash", {hash}) == 1,
