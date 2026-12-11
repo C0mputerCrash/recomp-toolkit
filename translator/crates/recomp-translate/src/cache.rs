@@ -13,7 +13,9 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(root: &Path) -> Self {
-        Self { root: root.to_owned() }
+        Self {
+            root: root.to_owned(),
+        }
     }
 
     fn path(&self, key: &[u8; 32]) -> PathBuf {
@@ -24,9 +26,12 @@ impl Cache {
     pub fn read(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
         let file = std::fs::File::open(self.path(key)).ok()?;
         let mut bytes = Vec::new();
-        file.take((MAX_RECORD + 70) as u64).read_to_end(&mut bytes).ok()?;
+        file.take((MAX_RECORD + 70) as u64)
+            .read_to_end(&mut bytes)
+            .ok()?;
         let header = MAGIC.len() + 64;
-        if bytes.len() < header || bytes.len() - header > MAX_RECORD
+        if bytes.len() < header
+            || bytes.len() - header > MAX_RECORD
             || &bytes[..MAGIC.len()] != MAGIC
             || &bytes[MAGIC.len()..MAGIC.len() + 32] != key
         {
@@ -46,9 +51,15 @@ impl Cache {
         let path = self.path(key);
         let parent = path.parent().expect("cache shard");
         std::fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(".tmp-{}-{}", std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let temp = parent.join(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         let result = (|| {
             file.write_all(MAGIC)?;
             file.write_all(key)?;
