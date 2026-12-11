@@ -76,6 +76,7 @@ double g_max_seconds = 180.0;
 // all.
 uint32_t g_frame_every = 10;
 bool g_sparse_d3d9_readback = false;
+bool g_capture_times = false;
 uint32_t g_deferred_d3d9_frames = 0;
 std::string g_frames_dir = "build/recomp/frames";
 bool g_activate = true;
@@ -125,6 +126,8 @@ struct FrameStats {
     uint32_t nonbg = 0;        // pixels differing from the top-left pixel
     uint64_t sum = 0;          // sum of luma*, for a coarse "is it dark" figure
     std::string path;
+    double capture_elapsed_ms = -1.0; // boot-relative wall clock, not guest time
+    double capture_host_ms = -1.0;
 };
 std::vector<FrameStats> g_frames;
 
@@ -199,6 +202,11 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
     if (!pixels || w <= 0 || h <= 0)
         return;
 
+    const bool capture = g_frame_every && (index % g_frame_every) == 0;
+    const bool time_capture = g_capture_times && capture;
+    // The host received pixels already: GPU readback precedes this boundary.
+    const double capture_start = time_capture ? boot_elapsed() * 1000.0 : -1.0;
+
     // A DirectDraw present keeps its base pixels and overlays current window
     // surfaces. GDI-only snapshots arrive already composed through the seam.
     std::vector<uint32_t> composed;
@@ -228,7 +236,6 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
         composed.empty() ? nullptr
                          : static_cast<const uint32_t *>(
                                host_page_overlay(composed.data(), w, h, 32, w * 4, nullptr));
-    const bool capture = g_frame_every && (index % g_frame_every) == 0;
     // Keep per-frame diagnostic statistics, but only materialize the RGB
     // image when it is actually going to be written.
     std::vector<uint8_t> rgb;
@@ -330,6 +337,15 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
             fprintf(stderr, "[host] cannot write %s\n", fs.path.c_str());
             fs.path.clear();
         }
+    }
+    if (time_capture) {
+        fs.capture_elapsed_ms = capture_start;
+        fs.capture_host_ms = boot_elapsed() * 1000.0 - capture_start;
+        // A separate line preserves the existing frame-log schema. Includes
+        // failed writes so a missing file cannot be mistaken for a milestone.
+        printf("[host-capture] frame=%u elapsed_ms=%.3f host_ms=%.3f written=%u\n",
+               index, fs.capture_elapsed_ms, fs.capture_host_ms, unsigned(write_ok));
+        fflush(stdout);
     }
     bool first_with_content;
     {
@@ -668,6 +684,8 @@ bool headless_run(BootOptions opts) {
         g_max_seconds = strtod(v, nullptr);
     if (const char *v = recomp_env("FRAME_EVERY"))
         g_frame_every = (uint32_t)strtoul(v, nullptr, 0);
+    if (const char *v = recomp_env("HEADLESS_CAPTURE_TIMES"))
+        g_capture_times = strcmp(v, "1") == 0;
     if (const char *v = recomp_env("HEADLESS_SPARSE_D3D9_READBACK"))
         g_sparse_d3d9_readback = strcmp(v, "1") == 0;
     if (const char *v = recomp_env("FRAMES"))
