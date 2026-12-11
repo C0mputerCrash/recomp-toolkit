@@ -55,6 +55,7 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
 typedef void (*RecompSehUnhandledHook)(X86 *, uint32_t record, uint32_t context);
 void recomp_seh_test_unhandled_hook(RecompSehUnhandledHook hook);
 uint32_t recomp_seh_test_frame_count(X86 *c);
+uint32_t recomp_seh_test_pool_count(void);
 #endif
 
 #ifdef __cplusplus
