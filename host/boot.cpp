@@ -648,7 +648,8 @@ void boot_run() {
     // twenty milliseconds would sleep for ever while the poll counted down its
     // bound. This expires deadlines and hands the baton to a thread that can
     // actually run, until every worker has stopped or the bound elapses.
-    sched_drive_until_stopped(2.0);
+    if (!sched_drive_until_stopped(2.0))
+        sched_dump_live_workers(stderr);
     bool torn_down = g_opt.interpreted || mods_shutdown_complete();
     g_mods_torn_down = torn_down;
     // Every host returns from here before ending audio or other host state.

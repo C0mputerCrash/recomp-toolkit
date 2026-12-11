@@ -4,6 +4,7 @@
 #include "game_config.h"
 #include "guest.h"
 #include <string.h>
+#include <stdio.h>
 #include <string>
 #include <vector>
 
@@ -185,6 +186,8 @@ bool sched_holds_baton_locked();
 // True once every spawned guest thread has finished, which is the precondition
 // for unloading plugins.
 bool sched_guest_threads_stopped();
+// Reports only scheduler-owned state; never reads a running guest's registers.
+void sched_dump_live_workers(FILE *out);
 // The run thread has left guest code for good - run_entry returned, or the
 // host unwound out of it. Clearing the thread-local registration is not
 // enough: the scheduler's baton may still name this thread, and a worker
