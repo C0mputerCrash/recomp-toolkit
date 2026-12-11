@@ -29,4 +29,10 @@ __attribute__((weak)) double host_present_refresh_delay(int) {
     return 0.0;
 }
 
+// Windowed and non-presenting hosts retain normal pixel delivery.
+__attribute__((weak)) bool host_display_defer_d3d9_readback(void) {
+    return false;
+}
+__attribute__((weak)) void host_display_note_d3d9_present(int, int) {}
+
 } // extern "C"
