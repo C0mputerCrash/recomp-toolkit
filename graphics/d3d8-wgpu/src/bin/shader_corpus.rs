@@ -2,18 +2,31 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut paths: Vec<String> = std::env::args().skip(1).collect();
+    let effects = paths.first().is_some_and(|p| p == "--fxo");
+    if effects { paths.remove(0); }
     let d3d8_create = paths.first().is_some_and(|p| p == "--d3d8-create");
     if d3d8_create {
         paths.remove(0);
     }
     if paths.is_empty() {
-        eprintln!("usage: shader-corpus [--d3d8-create] <shader.bin>...");
+        eprintln!("usage: shader-corpus [--d3d8-create|--fxo] <shader.bin>...");
         return ExitCode::FAILURE;
     }
     paths.sort();
     let mut ok = 0usize;
     let mut failed = 0usize;
     for path in &paths {
+        if effects {
+            match std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes|
+                d3d8_wgpu::d3d9::d3dx_effect::inspect_effect_corpus(&bytes).map_err(|e| e.to_string())) {
+                Ok((report, failures)) => {
+                    println!("effect {path}:\n{report}");
+                    if failures == 0 { ok += 1; } else { failed += 1; }
+                }
+                Err(error) => { eprintln!("FAIL {path}: {error}"); failed += 1; }
+            }
+            continue;
+        }
         match inspect(path, d3d8_create) {
             Ok(version) => {
                 println!("ok {version} {path}");
