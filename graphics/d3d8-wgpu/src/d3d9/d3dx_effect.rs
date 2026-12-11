@@ -1,24 +1,24 @@
 mod preshader;
 
-use crate::RenderError;
 use crate::bridge::{
-    D3d9BindingsResult, D3dxBytesResult, D3dxEffectCommand, D3dxEffectCommandKind,
+    status, D3d9BindingsResult, D3dxBytesResult, D3dxEffectCommand, D3dxEffectCommandKind,
     D3dxEffectCreateResult, D3dxEffectDesc, D3dxEffectDescResult, D3dxEffectParamDesc,
     D3dxEffectParamDescResult, D3dxEffectPassDesc, D3dxEffectPassDescResult, D3dxEffectRunResult,
     D3dxEffectShadersResult, D3dxEffectTechniqueDesc, D3dxEffectTechniqueDescResult,
-    D3dxEffectTextureSetResult, D3dxTextureRefCounts, Status, StatusCode, ValueResult, status,
+    D3dxEffectTextureSetResult, D3dxTextureRefCounts, Status, StatusCode, ValueResult,
 };
-use crate::d3d9::D3d9Device;
 use crate::d3d9::d3dx_shader;
 use crate::d3d9::resource::D3DPOOL_DEFAULT;
 use crate::d3d9::state::{EffectKeys, EffectSnapshot};
 use crate::d3d9::stats;
+use crate::d3d9::D3d9Device;
 use crate::fast_map::FastMap;
+use crate::RenderError;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
 const FX_TAG: u32 = 0xFEFF_0901;
@@ -191,7 +191,11 @@ impl EfxType {
         self.class == FXC_OBJECT && texture_type(self.type_)
     }
     fn count(&self) -> u32 {
-        if self.elements == 0 { 1 } else { self.elements }
+        if self.elements == 0 {
+            1
+        } else {
+            self.elements
+        }
     }
 }
 
@@ -4234,15 +4238,22 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let filters = FILTER.get_or_init(|| {
         std::env::var("RECOMP_D3D9_EFFECT_TRACE")
-            .unwrap_or_default().split(',').map(str::trim)
-            .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
     });
     if filters.is_empty() || COUNT.load(Ordering::Relaxed) >= 4096 {
         return;
     }
     let technique = &effect.techniques[effect.technique as usize];
     let name = String::from_utf8_lossy(&technique.name);
-    if !filters.iter().any(|f| f == "*" || name.to_ascii_lowercase().contains(f)) {
+    if !filters
+        .iter()
+        .any(|f| f == "*" || name.to_ascii_lowercase().contains(f))
+    {
         return;
     }
     if COUNT.fetch_add(1, Ordering::Relaxed) >= 4096 {
@@ -4257,11 +4268,19 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
         device.render_target_id, device.depth_target_id);
     // A state manager's commands have not been executed yet; the binding
     // snapshot in that case is PRE-application, not proof of draw bindings.
-    for state in pass.states.iter().filter(|s| matches!(s.op, FXS_VERTEXSHADER | FXS_PIXELSHADER)) {
+    for state in pass
+        .states
+        .iter()
+        .filter(|s| matches!(s.op, FXS_VERTEXSHADER | FXS_PIXELSHADER))
+    {
         let ids = if state.selector.is_some() {
-            D3dxEffect::referenced_array_ids(effect, state).cloned().unwrap_or_default()
+            D3dxEffect::referenced_array_ids(effect, state)
+                .cloned()
+                .unwrap_or_default()
         } else {
-            D3dxEffect::state_shader_object(effect, state).into_iter().collect()
+            D3dxEffect::state_shader_object(effect, state)
+                .into_iter()
+                .collect()
         };
         for id in ids {
             if let Some(object) = effect.objects.get(&id) {
@@ -4281,32 +4300,62 @@ pub fn inspect_effect_corpus(blob: &[u8]) -> Result<(String, usize), RenderError
     let mut report = String::new();
     let mut failures = 0;
     let mut shaders = BTreeSet::new();
-    let _ = writeln!(report, "fx={:016x} parameters={} techniques={}",
-        effect.source_hash, effect.params.len(), effect.techniques.len());
+    let _ = writeln!(
+        report,
+        "fx={:016x} parameters={} techniques={}",
+        effect.source_hash,
+        effect.params.len(),
+        effect.techniques.len()
+    );
     for (ti, tech) in effect.techniques.iter().enumerate() {
         let name = String::from_utf8_lossy(&tech.name);
         let validity = technique_supported(&effect, tech);
-        if validity.is_err() { failures += 1; }
-        let _ = writeln!(report, "technique {ti} {name:?} passes={} validation={}",
-            tech.passes.len(), validity.err().map_or_else(|| "ok".to_owned(), |e| e.to_string()));
+        if validity.is_err() {
+            failures += 1;
+        }
+        let _ = writeln!(
+            report,
+            "technique {ti} {name:?} passes={} validation={}",
+            tech.passes.len(),
+            validity
+                .err()
+                .map_or_else(|| "ok".to_owned(), |e| e.to_string())
+        );
         for (pi, pass) in tech.passes.iter().enumerate() {
             for state in pass.states.iter() {
-                for (kind, code) in [("preshader", state.preshader.as_deref()), ("selector", selector_code(state))] {
+                for (kind, code) in [
+                    ("preshader", state.preshader.as_deref()),
+                    ("selector", selector_code(state)),
+                ] {
                     if let Some(code) = code {
                         if let Err(e) = preshader::parse(code) {
                             failures += 1;
-                            let _ = writeln!(report, "FAIL technique={ti} pass={pi} op={} {kind}: {e}", state.op);
+                            let _ = writeln!(
+                                report,
+                                "FAIL technique={ti} pass={pi} op={} {kind}: {e}",
+                                state.op
+                            );
                         }
                     }
                 }
-                if !matches!(state.op, FXS_VERTEXSHADER | FXS_PIXELSHADER) { continue; }
+                if !matches!(state.op, FXS_VERTEXSHADER | FXS_PIXELSHADER) {
+                    continue;
+                }
                 let ids = if state.selector.is_some() {
-                    D3dxEffect::referenced_array_ids(&effect, state).cloned().unwrap_or_default()
+                    D3dxEffect::referenced_array_ids(&effect, state)
+                        .cloned()
+                        .unwrap_or_default()
                 } else {
-                    D3dxEffect::state_shader_object(&effect, state).into_iter().collect()
+                    D3dxEffect::state_shader_object(&effect, state)
+                        .into_iter()
+                        .collect()
                 };
                 for id in ids {
-                    let _ = writeln!(report, "pass technique={ti} index={pi} op={} object={id}", state.op);
+                    let _ = writeln!(
+                        report,
+                        "pass technique={ti} index={pi} op={} object={id}",
+                        state.op
+                    );
                     shaders.insert(id);
                 }
             }
@@ -4314,20 +4363,39 @@ pub fn inspect_effect_corpus(blob: &[u8]) -> Result<(String, usize), RenderError
     }
     for id in shaders {
         let checked = (|| -> Result<String, RenderError> {
-            let object = effect.objects.get(&id).ok_or_else(|| invalid_data("missing shader object"))?;
+            let object = effect
+                .objects
+                .get(&id)
+                .ok_or_else(|| invalid_data("missing shader object"))?;
             let data = &object.data;
-            if data.len() < 4 || data.len() % 4 != 0 { return Err(invalid_data("unaligned shader")); }
-            if let Some(code) = preshader::shader_preshader(data)? { preshader::parse(code)?; }
-            let words: Vec<u32> = data.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            if data.len() < 4 || data.len() % 4 != 0 {
+                return Err(invalid_data("unaligned shader"));
+            }
+            if let Some(code) = preshader::shader_preshader(data)? {
+                preshader::parse(code)?;
+            }
+            let words: Vec<u32> = data
+                .chunks_exact(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+                .collect();
             let pixel = words[0] >> 16 == 0xffff;
             let program = super::wgsl::Program::decode(&words, pixel)?;
             let wgsl = super::wgsl::translate(&program, &Default::default())?;
             super::wgsl::validate(&wgsl)?;
-            Ok(format!("hash={:016x} {}", effect_fingerprint(data), program.version()))
+            Ok(format!(
+                "hash={:016x} {}",
+                effect_fingerprint(data),
+                program.version()
+            ))
         })();
         match checked {
-            Ok(info) => { let _ = writeln!(report, "shader object={id} ok {info}"); }
-            Err(error) => { failures += 1; let _ = writeln!(report, "FAIL shader object={id}: {error}"); }
+            Ok(info) => {
+                let _ = writeln!(report, "shader object={id} ok {info}");
+            }
+            Err(error) => {
+                failures += 1;
+                let _ = writeln!(report, "FAIL shader object={id}: {error}");
+            }
         }
     }
     Ok((report, failures))
