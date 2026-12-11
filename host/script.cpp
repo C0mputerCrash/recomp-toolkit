@@ -2,6 +2,7 @@
 #include "script.h"
 #include "game_config.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,8 +76,9 @@ bool whole(const char *s, long *out) {
     if (!s || !*s)
         return false;
     char *end = nullptr;
+    errno = 0;
     long v = strtol(s, &end, 10);
-    if (!end || *end)
+    if (errno == ERANGE || !end || *end)
         return false;
     *out = v;
     return true;
@@ -87,8 +89,9 @@ bool whole_base0(const char *s, long *out) {
     if (!s || !*s)
         return false;
     char *end = nullptr;
+    errno = 0;
     long v = strtol(s, &end, 0);
-    if (!end || *end)
+    if (errno == ERANGE || !end || *end)
         return false;
     *out = v;
     return true;
@@ -175,6 +178,9 @@ int host_script_parse(const char *text, HostScriptStep *out, int max, char *erro
         memcpy(line, p, len);
         line[len] = 0;
         p = end ? end + 1 : p + len;
+        // Windows input scripts use CRLF; strip only the terminal CR.
+        if (len && line[len - 1] == '\r')
+            line[len - 1] = 0;
 
         // Comments and blank lines.
         char *hash = strchr(line, '#');
@@ -205,6 +211,8 @@ int host_script_parse(const char *text, HostScriptStep *out, int max, char *erro
                 return fail(line_number, "wait needs a number of ms", ms);
             if (v < 0)
                 return fail(line_number, "wait cannot go backwards", ms);
+            if (uint64_t(v) > UINT32_MAX - clock_ms)
+                return fail(line_number, "cumulative wait exceeds script clock range", ms);
             clock_ms += (uint32_t)v;
             continue; // wait moves the clock, it is not a step
         } else if (equal_nocase(verb, "pad")) {
