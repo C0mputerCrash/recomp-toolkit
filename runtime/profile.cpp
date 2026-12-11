@@ -54,7 +54,15 @@ void report() {
             "profile: 1000 Hz baton-holder wall samples; includes shims/host waits in caller\n");
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
             (unsigned long long)state().idle);
-    for (size_t i = 0; i < rows.size() && i < 30; ++i) {
+    size_t limit = 30;
+    if (const char *value = recomp_env("PROFILE_TOP")) {
+        char *end = nullptr;
+        unsigned long parsed = std::strtoul(value, &end, 10);
+        if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' && parsed > 0 &&
+            parsed <= 1000000)
+            limit = static_cast<size_t>(parsed);
+    }
+    for (size_t i = 0; i < rows.size() && i < limit; ++i) {
         auto row = rows[i];
         const char *name = recomp_profile_name(row.index);
         if (!name) {
