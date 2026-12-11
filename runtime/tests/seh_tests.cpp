@@ -645,6 +645,39 @@ static void fatal_case(const char *which) {
     invoke(&c, "RaiseException", {0x12345678, 0, 0, 0});
 }
 
+static void frame_pool_reuse() {
+    recomp_seh_reset(nullptr);
+    X86 c;
+    loader_init_context(&c);
+    const char *value = recomp_env("SEH_FRAME_POOL");
+    const bool enabled = value && !strcmp(value, "1");
+    const uint32_t original = c.r[R_ESP];
+    uint32_t previous = 0xffffffff;
+    for (unsigned i = 0; i < 80; ++i) {
+        c.r[R_ESP] -= 12;
+        registration(&c, c.r[R_ESP], previous, handler_search);
+        previous = c.r[R_ESP];
+        recomp_seh_frame_enter(&c);
+    }
+    CHECK(recomp_seh_test_frame_count(&c) == 80);
+    CHECK(recomp_seh_test_pool_count() == 0);
+    wr32(c.fs_base, 0xffffffff);
+    c.r[R_ESP] = original;
+    recomp_seh_frame_leave(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
+    CHECK(recomp_seh_test_pool_count() == (enabled ? 64u : 0u));
+    c.r[R_ESP] -= 12;
+    registration(&c, c.r[R_ESP], 0xffffffff, handler_search);
+    recomp_seh_frame_enter(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 1);
+    CHECK(recomp_seh_test_pool_count() == (enabled ? 63u : 0u));
+    recomp_seh_reset(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
+    CHECK(recomp_seh_test_pool_count() == (enabled ? 64u : 0u));
+    recomp_seh_reset(nullptr);
+    CHECK(recomp_seh_test_pool_count() == 0);
+}
+
 static void teardown() {
     X86 c;
     loader_init_context(&c);
@@ -801,6 +834,7 @@ int main(int argc, char **argv) {
     cleanup_landing(false, true);
     cleanup_landing(true);
     teardown();
+    frame_pool_reuse();
     char exe[4096];
     CHECK(os_exe_path(exe, sizeof exe) == 0);
     const char *null_args[] = {exe, "null-call", nullptr};
