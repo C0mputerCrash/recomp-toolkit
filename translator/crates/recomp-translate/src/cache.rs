@@ -64,15 +64,18 @@ impl Cache {
         let path = self.path(slot);
         let parent = path.parent().expect("cache shard");
         std::fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
+        let (temp, mut file) = loop {
+            let temp = parent.join(format!(
+                ".tmp-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
         let result = (|| {
             file.write_all(MAGIC)?;
             file.write_all(key)?;
