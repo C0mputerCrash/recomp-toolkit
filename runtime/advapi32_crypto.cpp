@@ -248,7 +248,7 @@ void c_CryptGetHashParam(X86 *c) {
             set_eax(c, 0);
             return;
         }
-        wr32(out, needed);
+        wr32(out, digest_size(it->second.algid));
     } else {
         const std::vector<uint8_t> value = digest(it->second);
         if (!out || !gm_valid(out, needed) || cap < needed) {
