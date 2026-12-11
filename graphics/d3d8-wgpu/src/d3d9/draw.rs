@@ -3630,9 +3630,12 @@ pub(crate) fn execute(
                 .checked_add(4)?;
         }
         Some(size)
-    });
-    let vertex_upload_size = streamed
-        .and_then(|size| vertices.bytes.len().checked_add(size))
+    })
+    .ok_or_else(|| invalid("Draw", "streamed geometry size overflow"))?;
+    let vertex_upload_size = vertices
+        .bytes
+        .len()
+        .checked_add(streamed)
         .ok_or_else(|| invalid("Draw", "vertex upload size overflow"))?;
     let aligned = |value: usize, alignment: usize| {
         value
