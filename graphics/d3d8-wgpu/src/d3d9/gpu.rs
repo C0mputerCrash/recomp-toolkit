@@ -418,6 +418,7 @@ pub struct D3d9Gpu {
     loss: D3d9Loss,
     mipgen: Arc<Mutex<MipGenState>>,
     depth_upload: Arc<Mutex<Option<DepthUpload>>>,
+    pub(super) copy_pipelines: Arc<Mutex<super::copy::CopyPipelines>>,
 }
 
 impl Clone for D3d9Gpu {
@@ -437,6 +438,7 @@ impl Clone for D3d9Gpu {
             loss: self.loss.clone(),
             mipgen: Arc::clone(&self.mipgen),
             depth_upload: Arc::clone(&self.depth_upload),
+            copy_pipelines: Arc::clone(&self.copy_pipelines),
         }
     }
 }
@@ -484,6 +486,7 @@ impl D3d9Gpu {
             loss,
             mipgen: Arc::new(Mutex::new(MipGenState::default())),
             depth_upload: Arc::new(Mutex::new(None)),
+            copy_pipelines: Arc::new(Mutex::new(super::copy::CopyPipelines::default())),
         }
     }
 
