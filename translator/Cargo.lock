@@ -831,6 +831,7 @@ dependencies = [
  "rk-plan",
  "rk-ssa",
  "rk-x87",
+ "serde",
 ]
 
 [[package]]
