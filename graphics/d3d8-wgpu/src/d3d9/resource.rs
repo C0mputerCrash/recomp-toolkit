@@ -985,10 +985,9 @@ fn allocates_gpu(gpu: &D3d9Gpu, pool: u32) -> bool {
 
 fn texture_wgpu_usage(format: u32, usage: u32, autogen: bool) -> wgpu::TextureUsages {
     let depth_format = format::is_depth(format);
-    let mut out = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
-    if !depth_format || format::sampleable_depth(format) {
-        out |= wgpu::TextureUsages::TEXTURE_BINDING;
-    }
+    let mut out = wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::TEXTURE_BINDING;
     if usage & D3DUSAGE_RENDERTARGET != 0 || depth_format || autogen {
         out |= wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
@@ -1004,11 +1003,9 @@ fn texture_layer_count(kind: TextureKind, depth: u32) -> u32 {
 }
 
 fn surface_wgpu_usage(format: u32) -> wgpu::TextureUsages {
-    let depth_format = format::is_depth(format);
-    let mut out = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
-    if !depth_format {
-        out |= wgpu::TextureUsages::TEXTURE_BINDING;
-    }
+    let mut out = wgpu::TextureUsages::COPY_DST
+        | wgpu::TextureUsages::COPY_SRC
+        | wgpu::TextureUsages::TEXTURE_BINDING;
     if !format::is_block(format) {
         out |= wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
