@@ -1027,8 +1027,18 @@ impl D3d9Gpu {
         is_3d: bool,
         out: &mut [u8],
     ) -> Result<(), RenderError> {
-        self.read_texture_at(texture, d3d_format, level, width, height, depth, layer, is_3d,
-                             (0, 0), out)
+        self.read_texture_at(
+            texture,
+            d3d_format,
+            level,
+            width,
+            height,
+            depth,
+            layer,
+            is_3d,
+            (0, 0),
+            out,
+        )
     }
 
     /// Read a packed, uncompressed color rectangle from a single mip/layer.
@@ -1043,20 +1053,39 @@ impl D3d9Gpu {
         size: (u32, u32),
         out: &mut [u8],
     ) -> Result<(), RenderError> {
-        if format::is_block(d3d_format) || format::is_depth(d3d_format) ||
-            texture.dimension() != wgpu::TextureDimension::D2 ||
-            format::d3d_to_wgpu(d3d_format) != Some(texture.format()) {
-            return Err(RenderError::invalid("ReadbackTexture", "invalid color region format"));
+        if format::is_block(d3d_format)
+            || format::is_depth(d3d_format)
+            || texture.dimension() != wgpu::TextureDimension::D2
+            || format::d3d_to_wgpu(d3d_format) != Some(texture.format())
+        {
+            return Err(RenderError::invalid(
+                "ReadbackTexture",
+                "invalid color region format",
+            ));
         }
-        let (width, height, _) = format::level_dimensions(texture.width(), texture.height(), 1, level);
-        if level >= texture.mip_level_count() || layer >= texture.depth_or_array_layers() ||
-            size.0 == 0 || size.1 == 0 ||
-            origin.0.checked_add(size.0).is_none_or(|right| right > width) ||
-            origin.1.checked_add(size.1).is_none_or(|bottom| bottom > height) {
-            return Err(RenderError::invalid("ReadbackTexture", "color region outside subresource"));
+        let (width, height, _) =
+            format::level_dimensions(texture.width(), texture.height(), 1, level);
+        if level >= texture.mip_level_count()
+            || layer >= texture.depth_or_array_layers()
+            || size.0 == 0
+            || size.1 == 0
+            || origin
+                .0
+                .checked_add(size.0)
+                .is_none_or(|right| right > width)
+            || origin
+                .1
+                .checked_add(size.1)
+                .is_none_or(|bottom| bottom > height)
+        {
+            return Err(RenderError::invalid(
+                "ReadbackTexture",
+                "color region outside subresource",
+            ));
         }
-        self.read_texture_at(texture, d3d_format, level, size.0, size.1, 1, layer, false,
-                             origin, out)
+        self.read_texture_at(
+            texture, d3d_format, level, size.0, size.1, 1, layer, false, origin, out,
+        )
     }
 
     fn read_texture_at(
@@ -1131,7 +1160,11 @@ impl D3d9Gpu {
                     wgpu::TexelCopyTextureInfo {
                         texture,
                         mip_level: level,
-                        origin: wgpu::Origin3d { x: xy.0, y: xy.1, z },
+                        origin: wgpu::Origin3d {
+                            x: xy.0,
+                            y: xy.1,
+                            z,
+                        },
                         aspect,
                     },
                     wgpu::TexelCopyBufferInfo {
