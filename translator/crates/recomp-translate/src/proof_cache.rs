@@ -94,26 +94,32 @@ impl ProofCache {
         })
     }
 
-    // Separate record namespace; conservative module-wide invalidation.
-    pub(crate) fn body_record(&self, proven: &std::collections::BTreeSet<Addr>) -> Option<([u8; 32], [u8; 32])> {
-        let mut slot = CacheKey::new(b"emitted-body-slot");
-        slot.field(&self.slot);
-        let mut key = CacheKey::new(b"emitted-body-v1");
+    pub(crate) fn body_key(&self, proven: &std::collections::BTreeSet<Addr>) -> Option<[u8; 32]> {
+        let mut key = CacheKey::new(b"emitted-body-v2");
         key.field(&self.key);
         key.value(proven).ok()?;
-        Some((slot.finish(), key.finish()))
+        Some(key.finish())
     }
 
-    pub(crate) fn load_bodies(&self, proven: &std::collections::BTreeSet<Addr>) -> Option<Vec<crate::BodyRow>> {
-        let (slot, key) = self.body_record(proven)?;
-        serde_json::from_slice(&self.cache.read_slot(&slot, &key)?).ok()
+    fn body_record(&self, module_key: &[u8; 32], addr: Addr) -> ([u8; 32], [u8; 32]) {
+        let mut slot = CacheKey::new(b"emitted-function-slot-v2");
+        slot.field(&self.slot);
+        slot.field(&addr.to_le_bytes());
+        let mut key = CacheKey::new(b"emitted-function-key-v2");
+        key.field(module_key);
+        key.field(&addr.to_le_bytes());
+        (slot.finish(), key.finish())
     }
 
-    pub(crate) fn save_bodies(&self, proven: &std::collections::BTreeSet<Addr>, rows: &[crate::BodyRow]) -> bool {
-        let Some((slot, key)) = self.body_record(proven) else {
-            return false;
-        };
-        serde_json::to_vec(rows)
+    pub(crate) fn load_body(&self, module_key: &[u8; 32], addr: Addr) -> Option<crate::BodyRow> {
+        let (slot, key) = self.body_record(module_key, addr);
+        let row: crate::BodyRow = serde_json::from_slice(&self.cache.read_slot(&slot, &key)?).ok()?;
+        (row.0 == addr && row.1.addr == addr).then_some(row)
+    }
+
+    pub(crate) fn save_body(&self, module_key: &[u8; 32], row: &crate::BodyRow) -> bool {
+        let (slot, key) = self.body_record(module_key, row.0);
+        serde_json::to_vec(row)
             .is_ok_and(|bytes| self.cache.write_slot(&slot, &key, &bytes).is_ok())
     }
 
