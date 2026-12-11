@@ -121,7 +121,12 @@ pub unsafe fn present_lease_ready(lease: usize) -> u32 {
         log::error!("present readiness poll failed: {error}");
         return 2;
     }
-    if lease.readiness.loss.as_ref().is_some_and(PhysicalLoss::is_lost) {
+    if lease
+        .readiness
+        .loss
+        .as_ref()
+        .is_some_and(PhysicalLoss::is_lost)
+    {
         return 2;
     }
     lease.readiness.state.load(Ordering::Acquire)
@@ -215,4 +220,84 @@ pub(crate) fn submit_copy(
         readiness.state.store(1, Ordering::Release);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_context() -> Arc<super::super::GpuContext> {
+        Arc::new(pollster::block_on(super::super::GpuContext::new_headless_d3d9()).unwrap())
+    }
+
+    fn test_texture(context: &super::super::GpuContext) -> wgpu::Texture {
+        context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native-present-test"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    #[test]
+    fn present_lease_pending_ready_release_and_reuse() {
+        let context = test_context();
+        let slot = Arc::new(NativeSlot {
+            texture: test_texture(&context),
+            busy: AtomicU32::new(0),
+        });
+        let readiness = begin_slot(Arc::clone(&slot), Some(context.physical_loss()));
+        let lease = retain_slot(Arc::clone(&readiness), Arc::clone(&context));
+        assert_eq!(unsafe { present_lease_ready(lease) }, 0);
+
+        NativeSubmission::new(
+            readiness,
+            test_texture(&context),
+            slot.texture.clone(),
+            context.device.clone(),
+        )
+        .submit(&context.queue);
+        for _ in 0..100 {
+            if unsafe { present_lease_ready(lease) } != 0 {
+                break;
+            }
+            let _ = context.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_secs(1)),
+            });
+        }
+        assert_eq!(unsafe { present_lease_ready(lease) }, 1);
+        assert_eq!(unsafe { present_lease_ready(lease) }, 1);
+        assert_eq!(slot.busy.load(Ordering::Acquire), 1);
+        unsafe { release_present_lease(lease) };
+        assert_eq!(slot.busy.load(Ordering::Acquire), 0);
+
+        let reused = begin_slot(Arc::clone(&slot), Some(context.physical_loss()));
+        assert_eq!(slot.busy.load(Ordering::Acquire), 1);
+        let failed_lease = retain_slot(Arc::clone(&reused), Arc::clone(&context));
+        drop(NativeSubmission::new(
+            reused,
+            test_texture(&context),
+            slot.texture.clone(),
+            context.device.clone(),
+        ));
+        assert_eq!(unsafe { present_lease_ready(failed_lease) }, 2);
+        unsafe { release_present_lease(failed_lease) };
+        assert_eq!(slot.busy.load(Ordering::Acquire), 0);
+
+        let lost = begin_slot(Arc::clone(&slot), Some(context.physical_loss()));
+        let lost_lease = retain_slot(lost, Arc::clone(&context));
+        context.physical_loss().mark("test device loss".to_string());
+        assert_eq!(unsafe { present_lease_ready(lost_lease) }, 2);
+        unsafe { release_present_lease(lost_lease) };
+        assert_eq!(slot.busy.load(Ordering::Acquire), 0);
+    }
 }

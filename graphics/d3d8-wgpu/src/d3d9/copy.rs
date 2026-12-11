@@ -275,144 +275,157 @@ pub(super) struct CopyPipelines {
 }
 
 impl CopyPipelines {
-    fn get(&mut self, gpu: &D3d9Gpu, dst_format: wgpu::TextureFormat, fill: bool,
-           op: &'static str) -> Result<CopyPipeline, RenderError> {
-        if let Some((_, _, cached)) = self.entries.iter().find(|(f, fmt, _)| *f == fill && *fmt == dst_format) {
+    fn get(
+        &mut self,
+        gpu: &D3d9Gpu,
+        dst_format: wgpu::TextureFormat,
+        fill: bool,
+        op: &'static str,
+    ) -> Result<CopyPipeline, RenderError> {
+        if let Some((_, _, cached)) = self
+            .entries
+            .iter()
+            .find(|(f, fmt, _)| *f == fill && *fmt == dst_format)
+        {
             return Ok(cached.clone());
         }
         let cached = gpu.validate(op, || {
             if fill {
-        let module = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("d3d9-fill"),
-                source: wgpu::ShaderSource::Wgsl(FILL_WGSL.into()),
-            });
-        let layout = gpu
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("d3d9-fill"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-        let pipeline_layout = gpu
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("d3d9-fill"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-        let pipeline = gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("d3d9-fill"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: dst_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+                let module = gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("d3d9-fill"),
+                        source: wgpu::ShaderSource::Wgsl(FILL_WGSL.into()),
+                    });
+                let layout =
+                    gpu.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("d3d9-fill"),
+                            entries: &[wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            }],
+                        });
+                let pipeline_layout =
+                    gpu.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("d3d9-fill"),
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                let pipeline = gpu
+                    .device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("d3d9-fill"),
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs_main"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: dst_format,
+                                blend: Some(wgpu::BlendState::REPLACE),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
 
                 Ok(CopyPipeline { layout, pipeline })
             } else {
-        let module = gpu
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("d3d9-copy"),
-                source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
-            });
-        let layout = gpu
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("d3d9-copy"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
+                let module = gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("d3d9-copy"),
+                        source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
+                    });
+                let layout =
+                    gpu.device
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("d3d9-copy"),
+                            entries: &[
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 0,
+                                    visibility: wgpu::ShaderStages::FRAGMENT,
+                                    ty: wgpu::BindingType::Texture {
+                                        sample_type: wgpu::TextureSampleType::Float {
+                                            filterable: true,
+                                        },
+                                        view_dimension: wgpu::TextureViewDimension::D2,
+                                        multisampled: false,
+                                    },
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 1,
+                                    visibility: wgpu::ShaderStages::FRAGMENT,
+                                    ty: wgpu::BindingType::Sampler(
+                                        wgpu::SamplerBindingType::Filtering,
+                                    ),
+                                    count: None,
+                                },
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 2,
+                                    visibility: wgpu::ShaderStages::FRAGMENT,
+                                    ty: wgpu::BindingType::Buffer {
+                                        ty: wgpu::BufferBindingType::Uniform,
+                                        has_dynamic_offset: false,
+                                        min_binding_size: None,
+                                    },
+                                    count: None,
+                                },
+                            ],
+                        });
+                let pipeline_layout =
+                    gpu.device
+                        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("d3d9-copy"),
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                let pipeline = gpu
+                    .device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("d3d9-copy"),
+                        layout: Some(&pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: &module,
+                            entry_point: Some("vs_main"),
+                            buffers: &[],
+                            compilation_options: Default::default(),
                         },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let pipeline_layout = gpu
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("d3d9-copy"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-        let pipeline = gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("d3d9-copy"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: dst_format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            });
+                        fragment: Some(wgpu::FragmentState {
+                            module: &module,
+                            entry_point: Some("fs_main"),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: dst_format,
+                                blend: Some(wgpu::BlendState::REPLACE),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        multiview_mask: None,
+                        cache: None,
+                    });
 
                 Ok(CopyPipeline { layout, pipeline })
             }
@@ -490,7 +503,11 @@ fn blit(
     } else {
         wgpu::FilterMode::Nearest
     };
-    let cached = gpu.copy_pipelines.lock().unwrap().get(gpu, dst_format, false, op)?;
+    let cached = gpu
+        .copy_pipelines
+        .lock()
+        .unwrap()
+        .get(gpu, dst_format, false, op)?;
     let layout = cached.layout;
     let pipeline = cached.pipeline;
     gpu.validate(op, || {
@@ -665,7 +682,10 @@ pub(crate) fn copy_to_cpu(
     // Reject invalid or empty destinations before any synchronous GPU work.
     let region = if let Some(rect) = rect {
         if format::is_block(src.format) {
-            return Err(RenderError::new(OP, "rectangle readback of block-compressed formats is not supported"));
+            return Err(RenderError::new(
+                OP,
+                "rectangle readback of block-compressed formats is not supported",
+            ));
         }
         let rect = clamp_rect(Some(rect), src.width, src.height, OP)?;
         if rect.is_empty() {
@@ -677,9 +697,13 @@ pub(crate) fn copy_to_cpu(
     };
     let (width, height) = region.map_or((src.width, src.height), |r| (r.width(), r.height()));
     let needed = format::level_size(src.format, width, height)
-        .ok_or_else(|| RenderError::invalid(OP, "destination layout overflow"))? as usize;
+        .ok_or_else(|| RenderError::invalid(OP, "destination layout overflow"))?
+        as usize;
     if out.len() < needed {
-        return Err(RenderError::invalid(OP, "destination is smaller than the requested region"));
+        return Err(RenderError::invalid(
+            OP,
+            "destination is smaller than the requested region",
+        ));
     }
     let (face, level, slice) = src.subresource;
     let layer = if src.volume { slice } else { face };
@@ -701,8 +725,12 @@ pub(crate) fn copy_to_cpu(
         &mut raw,
     )?;
     let packed = match format::info(src.format).map(|f| f.conversion) {
-        Some(format::Conversion::Direct | format::Conversion::DepthDirect |
-             format::Conversion::BgraOpaque | format::Conversion::RgbaOpaque) => raw,
+        Some(
+            format::Conversion::Direct
+            | format::Conversion::DepthDirect
+            | format::Conversion::BgraOpaque
+            | format::Conversion::RgbaOpaque,
+        ) => raw,
         _ => format::readback_bytes(src.format, src.width, src.height, 1, &raw)?,
     };
     match region {
@@ -801,7 +829,11 @@ pub(crate) fn color_fill(
         (color & 0xff) as f32 / 255.0,
         alpha,
     ];
-    let cached = gpu.copy_pipelines.lock().unwrap().get(gpu, dst_format, true, OP)?;
+    let cached = gpu
+        .copy_pipelines
+        .lock()
+        .unwrap()
+        .get(gpu, dst_format, true, OP)?;
     let layout = cached.layout;
     let pipeline = cached.pipeline;
     gpu.validate(OP, || {
@@ -844,4 +876,171 @@ pub(crate) fn color_fill(
         });
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod gpu_copy_tests {
+    use super::*;
+    use crate::backend::GpuContext;
+    use crate::d3d9::gpu::D3d9Gpu;
+
+    fn surface(gpu: &D3d9Gpu, width: u32, height: u32) -> SurfaceView {
+        let texture = gpu
+            .create_texture(
+                width,
+                height,
+                1,
+                1,
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureDimension::D2,
+                wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .expect("test texture");
+        let view = texture.create_view(&Default::default());
+        SurfaceView {
+            texture,
+            view,
+            format: format::D3DFMT_A8R8G8B8,
+            width,
+            height,
+            cube: false,
+            volume: false,
+            subresource: (0, 0, 0),
+        }
+    }
+
+    #[test]
+    fn cpu_readback_subrect_empty_and_invalid_destination() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let source = surface(&gpu, 3, 2);
+        let pixels = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        ];
+        gpu.write_texture(
+            &source.texture,
+            source.format,
+            0,
+            3,
+            2,
+            1,
+            0,
+            false,
+            &pixels,
+        )
+        .expect("upload source pixels");
+
+        let mut subrect = [0; 8];
+        copy_to_cpu(
+            &gpu,
+            &source,
+            Some(TargetRect {
+                left: 1,
+                top: 0,
+                right: 3,
+                bottom: 1,
+            }),
+            &mut subrect,
+        )
+        .expect("subrect readback");
+        assert_eq!(subrect, [5, 6, 7, 8, 9, 10, 11, 12]);
+
+        let mut empty = [];
+        copy_to_cpu(
+            &gpu,
+            &source,
+            Some(TargetRect {
+                left: 1,
+                top: 1,
+                right: 1,
+                bottom: 2,
+            }),
+            &mut empty,
+        )
+        .expect("empty readback");
+        assert!(copy_to_cpu(&gpu, &source, None, &mut [0; 23]).is_err());
+        assert!(
+            copy_to_cpu(
+                &gpu,
+                &source,
+                Some(TargetRect {
+                    left: 2,
+                    top: 0,
+                    right: 1,
+                    bottom: 1
+                }),
+                &mut [0; 4],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn scaled_blit_and_color_fill_match_expected_pixels() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let source = surface(&gpu, 2, 2);
+        let destination = surface(&gpu, 4, 4);
+        let pixel = [10, 20, 30, 255];
+        gpu.write_texture(
+            &source.texture,
+            source.format,
+            0,
+            2,
+            2,
+            1,
+            0,
+            false,
+            &pixel.repeat(4),
+        )
+        .expect("upload source pixels");
+        stretch_rect(&gpu, &source, None, &destination, None, D3DTEXF_NONE)
+            .expect("scaled same-format blit");
+        stretch_rect(&gpu, &source, None, &destination, None, D3DTEXF_NONE)
+            .expect("repeat cached same-format blit");
+        let mut full = [0; 64];
+        copy_to_cpu(&gpu, &destination, None, &mut full).expect("blit readback");
+        assert!(full.chunks_exact(4).all(|value| value == pixel));
+
+        color_fill(
+            &gpu,
+            &destination,
+            Some(TargetRect {
+                left: 1,
+                top: 1,
+                right: 3,
+                bottom: 3,
+            }),
+            0xffc86432,
+        )
+        .expect("cached color fill");
+        color_fill(
+            &gpu,
+            &destination,
+            Some(TargetRect {
+                left: 1,
+                top: 1,
+                right: 3,
+                bottom: 3,
+            }),
+            0xffc86432,
+        )
+        .expect("reuse cached color fill");
+        let mut after_fill = [0; 64];
+        copy_to_cpu(&gpu, &destination, None, &mut after_fill).expect("fill readback");
+        for y in 0..4 {
+            for x in 0..4 {
+                let at = (y * 4 + x) * 4;
+                let expected = if (1..3).contains(&x) && (1..3).contains(&y) {
+                    [0x32, 0x64, 0xc8, 0xff]
+                } else {
+                    pixel
+                };
+                assert_eq!(&after_fill[at..at + 4], expected);
+            }
+        }
+    }
 }

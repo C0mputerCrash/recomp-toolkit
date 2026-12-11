@@ -113,7 +113,8 @@ const D3DSWAPEFFECT_FLIP: u32 = 2;
 const D3DSWAPEFFECT_COPY: u32 = 3;
 
 const D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL: u32 = 0x0000_0002;
-const D3DPRESENTFLAG_KNOWN: u32 = 0x0000_0001 | D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL | 0x0000_0004 | 0x0000_0010;
+const D3DPRESENTFLAG_KNOWN: u32 =
+    0x0000_0001 | D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL | 0x0000_0004 | 0x0000_0010;
 
 const D3DPRESENT_INTERVAL_DEFAULT: u32 = 0x0000_0000;
 const D3DPRESENT_INTERVAL_ONE: u32 = 0x0000_0001;
@@ -1362,7 +1363,10 @@ fn validate_present_params(
     if present.count > 3 {
         return Err(RenderError::invalid(
             "D3DPRESENT_PARAMETERS",
-            format!("back buffer count {} is beyond the three D3D9 allows", present.count),
+            format!(
+                "back buffer count {} is beyond the three D3D9 allows",
+                present.count
+            ),
         ));
     }
     let fullscreen = present.windowed == 0;
@@ -2096,14 +2100,10 @@ fn reset_validation(
             "Reset requires every live state block to be released first",
         ));
     }
-    if device
-        .resources
-        .iter()
-        .any(|(id, registration)| {
-            registration.pool == resource::D3DPOOL_DEFAULT
-                && !request.binding_only_resources.contains(id)
-        })
-    {
+    if device.resources.iter().any(|(id, registration)| {
+        registration.pool == resource::D3DPOOL_DEFAULT
+            && !request.binding_only_resources.contains(id)
+    }) {
         return Err(status(
             StatusCode::InvalidArgument,
             "Reset requires every live D3DPOOL_DEFAULT resource to be released first",
@@ -2744,14 +2744,20 @@ pub fn d3d9_present_deferred(
     // Submit in order and wait for the submit worker, not a pixel map or
     // GPU completion fence. Poll for callbacks and physical device errors.
     let _ = gpu.queue();
-    let result = gpu.device.poll(wgpu::PollType::Poll)
+    let result = gpu
+        .device
+        .poll(wgpu::PollType::Poll)
         .map(|_| ())
         .map_err(|error| RenderError::new("Present", error.to_string()));
     let result = bridge_gpu_ok(&gpu, result);
     if result.code != StatusCode::Ok {
         return frame_fail(result);
     }
-    let pending = &device.targets.as_ref().expect("swap chain is initialized").pending;
+    let pending = &device
+        .targets
+        .as_ref()
+        .expect("swap chain is initialized")
+        .pending;
     let (width, height) = (pending.width, pending.height);
     commit_presented(device);
     D3d9FrameResult {
@@ -2864,6 +2870,107 @@ pub fn d3d9_present(
     dst_rect: &[crate::bridge::D3d9Rect],
 ) -> D3d9FrameResult {
     bridge_frame(present_cpu_image(device, src_rect, dst_rect))
+}
+
+#[cfg(test)]
+mod sparse_present_tests {
+    use super::*;
+
+    fn device() -> D3d9Device {
+        let request = DeviceRequest {
+            adapter: 0,
+            device_type: D3DDEVTYPE_HAL,
+            behavior_flags: D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+            full_detail_mips: false,
+            present: PresentParams {
+                width: 4,
+                height: 4,
+                format: D3DFMT_A8R8G8B8,
+                count: 1,
+                swap_effect: D3DSWAPEFFECT_DISCARD,
+                windowed: 1,
+                ..Default::default()
+            },
+            display_mode: DisplayMode {
+                width: 4,
+                height: 4,
+                format: D3DFMT_X8R8G8B8,
+                ..Default::default()
+            },
+        };
+        D3d9Device::new_owned(&request)
+            .expect("headless D3D9 device")
+            .0
+    }
+
+    fn clear(device: &D3d9Device, color: u32) {
+        let target = &device.targets.as_ref().expect("implicit targets").target;
+        device
+            .gpu
+            .as_ref()
+            .expect("GPU context")
+            .clear(target, 1, color, 1.0, 0)
+            .unwrap();
+    }
+
+    #[test]
+    fn deferred_present_matches_normal_readback_and_reports_device_loss() {
+        let mut device = device();
+        clear(&device, 0xff123456);
+        let deferred = d3d9_present_deferred(&mut device, &[], &[]);
+        assert_eq!(deferred.status.code, StatusCode::Ok);
+        assert_eq!((deferred.width, deferred.height), (4, 4));
+        assert!(deferred.bytes.is_empty());
+        let fetched = d3d9_present_readback(&device);
+        assert_eq!(fetched.status.code, StatusCode::Ok);
+        assert!(
+            fetched
+                .bytes
+                .chunks_exact(4)
+                .all(|p| p == [0x12, 0x34, 0x56, 0xff])
+        );
+
+        clear(&device, 0xffa1b2c3);
+        let normal = d3d9_present(&mut device, &[], &[]);
+        assert_eq!(normal.status.code, StatusCode::Ok);
+        assert_eq!(normal.bytes, fetched_color(0xa1, 0xb2, 0xc3));
+
+        let reset = D3d9ResetRequest {
+            present: device.present,
+            display_mode: device.display_mode,
+            implicit_external_refs: false,
+            window_valid: true,
+            binding_only_resources: Vec::new(),
+        };
+        assert_eq!(d3d9_reset(&mut device, &reset).status.code, StatusCode::Ok);
+        assert_eq!(d3d9_reset_ready(&mut device).code, StatusCode::Ok);
+        assert_eq!(d3d9_finish_reset(&mut device).status.code, StatusCode::Ok);
+        clear(&device, 0xff123456);
+        assert_eq!(
+            d3d9_present_deferred(&mut device, &[], &[]).status.code,
+            StatusCode::Ok
+        );
+        assert_eq!(
+            d3d9_present_readback(&device).bytes,
+            fetched_color(0x12, 0x34, 0x56)
+        );
+
+        device
+            .loss
+            .as_ref()
+            .expect("device loss state")
+            .mark_physical("test device loss".into());
+        let lost = d3d9_present_deferred(&mut device, &[], &[]);
+        assert_eq!(lost.status.code, StatusCode::DeviceLost);
+        assert_eq!(
+            d3d9_present_readback(&device).status.code,
+            StatusCode::DeviceLost
+        );
+    }
+
+    fn fetched_color(r: u8, g: u8, b: u8) -> Vec<u8> {
+        [r, g, b, 0xff].repeat(16)
+    }
 }
 
 fn empty_surface_descriptor() -> D3d9SurfaceDescriptor {

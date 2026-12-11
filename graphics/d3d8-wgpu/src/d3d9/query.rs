@@ -30,14 +30,15 @@ impl Readback {
             .get_mapped_range()
             .map_err(|error| RenderError::new("GetData", error.to_string()))?;
         count_samples(&data, &self.areas, self.boolean)
-
     }
 }
 
 // D3D9 exposes a DWORD count. Saturate during accumulation rather than
 // overflowing a u64 before the final clamp, and reject incomplete resolves.
 fn count_samples(data: &[u8], areas: &[u64], boolean: bool) -> Result<u32, RenderError> {
-    let required = areas.len().checked_mul(OCCLUSION_STRIDE as usize)
+    let required = areas
+        .len()
+        .checked_mul(OCCLUSION_STRIDE as usize)
         .ok_or_else(|| RenderError::invalid("GetData", "occlusion readback size overflow"))?;
     if data.len() < required {
         return Err(RenderError::invalid("GetData", "short occlusion readback"));
@@ -484,9 +485,106 @@ mod count_tests {
     fn occlusion_count_saturates_and_checks_size() {
         let data = [u64::MAX.to_le_bytes(), 2u64.to_le_bytes()].concat();
         assert_eq!(count_samples(&data, &[1, 1], false).unwrap(), u32::MAX);
-        assert_eq!(count_samples(&data, &[u64::MAX, 2], true).unwrap(), u32::MAX);
+        assert_eq!(
+            count_samples(&data, &[u64::MAX, 2], true).unwrap(),
+            u32::MAX
+        );
         assert_eq!(count_samples(&data, &[7, 9], true).unwrap(), 16);
         assert_eq!(count_samples(&[0; 8], &[99], true).unwrap(), 0);
         assert!(count_samples(&data[..7], &[1], false).is_err());
+    }
+
+    #[test]
+    fn occlusion_query_reads_real_gpu_samples() {
+        let context = pollster::block_on(crate::backend::GpuContext::new_headless_d3d9())
+            .expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let mut queries = D3d9Queries::new();
+        let handle = queries.create(&gpu, D3DQUERYTYPE_OCCLUSION).expect("query");
+        queries.issue(&gpu, handle, true).expect("begin query");
+        let index = queries
+            .open_segment(&gpu, 16 * 16)
+            .unwrap()
+            .expect("query segment");
+        let target = gpu
+            .create_texture(
+                16,
+                16,
+                1,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureDimension::D2,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .expect("query target");
+        let view = target.create_view(&Default::default());
+        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("occlusion-test"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0)); return vec4<f32>(p[i], 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }".into(),
+            ),
+        });
+        let pipeline = gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("occlusion-test"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let query_set = queries.occlusion_set().expect("occlusion pool").clone();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("occlusion-test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: Some(&query_set),
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.begin_occlusion_query(index);
+            pass.draw(0..3, 0..1);
+            pass.end_occlusion_query();
+        }
+        gpu.queue().submit([encoder.finish()]);
+        queries.issue(&gpu, handle, false).expect("end query");
+
+        let result = (0..20).find_map(|_| {
+            gpu.flush().expect("wait for query readback");
+            match queries.get_data(&gpu, handle, false).expect("query data") {
+                QueryPoll::Pending => None,
+                QueryPoll::Ready(value) => Some(value),
+            }
+        });
+        assert!(result.is_some_and(|samples| samples > 0));
     }
 }
