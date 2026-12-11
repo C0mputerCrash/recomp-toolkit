@@ -50,5 +50,18 @@ int main() {
     script.tick(101, 2, 50, deliver);
     if (!require(script.finished(), "release across wrap"))
         return 1;
+    // Windows-generated scripts must parse like LF scripts.
+    presses = releases = keys = 0;
+    if (!require(script.parse("wait 100\r\n# comment\r\n\r\nkey F5 down\r\nkey F5 up\r\n", error),
+                 "CRLF input script"))
+        return 1;
+    script.tick(1000, 0, 50, deliver);
+    script.tick(1099, 1, 50, deliver);
+    if (!require(keys == 0, "CRLF wait retained"))
+        return 1;
+    script.tick(1100, 2, 50, deliver);
+    script.tick(1101, 3, 50, deliver);
+    if (!require(keys == 2 && script.finished(), "CRLF key steps delivered"))
+        return 1;
     puts("input script tests passed");
 }
