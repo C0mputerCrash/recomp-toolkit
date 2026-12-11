@@ -1525,6 +1525,10 @@ pub fn d3dx_effect_create(
             *effect = parsed;
             effect.id = id;
             effect.creation_flags = flags;
+            if effect_trace_enabled() {
+                eprintln!("[effect-create] effect={} bytes={} hash={:016x} techniques={}",
+                          effect.id, bytes.len(), trace_fingerprint(bytes), effect.techniques.len());
+            }
             D3dxEffectCreateResult {
                 status: ok(),
                 parameters: effect.params.len() as u32,
@@ -4218,6 +4222,25 @@ pub fn d3dx_effect_begin(
     }
 }
 
+// Stable diagnostic fingerprint, not a cache key or cryptographic hash.
+fn trace_fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn effect_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("RECOMP_D3D9_TRACE_EFFECTS").as_deref() == Ok("1"))
+}
+
+#[cfg(test)]
+#[test]
+fn effect_trace_fingerprint_is_stable() {
+    assert_eq!(trace_fingerprint(b""), 0xcbf29ce484222325);
+    assert_eq!(trace_fingerprint(b"hello"), 0xa430d84680aabd0b);
+}
+
 pub fn d3dx_effect_begin_pass(
     effect: &mut D3dxEffect,
     device: &mut D3d9Device,
@@ -4239,6 +4262,16 @@ pub fn d3dx_effect_begin_pass(
     let Some(pass) = technique.passes.get(index as usize) else {
         return run_result(invalid_call("ID3DXEffect::BeginPass"));
     };
+    if effect_trace_enabled() {
+        let vs = pass_shader_bytes(effect, pass, false);
+        let ps = pass_shader_bytes(effect, pass, true);
+        eprintln!(
+            "[effect-pass] effect={} technique={} name={:?} pass={} name={:?} manager={} vs_bytes={} vs_hash={:016x} ps_bytes={} ps_hash={:016x}",
+            effect.id, effect.technique, String::from_utf8_lossy(&technique.name),
+            index, String::from_utf8_lossy(&pass.name), effect.manager_mode,
+            vs.len(), trace_fingerprint(&vs), ps.len(), trace_fingerprint(&ps),
+        );
+    }
     let states = pass.states.clone();
     prepare_pass(effect, device, &states, index, false)
 }
