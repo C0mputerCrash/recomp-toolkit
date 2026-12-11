@@ -153,10 +153,13 @@ void profile_stop() {
 }
 std::vector<ProfileSample> profile_snapshot() {
     auto &s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
     std::vector<ProfileSample> rows;
-    for (auto [index, samples] : s.counts)
-        rows.push_back({index, samples});
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        rows.reserve(s.counts.size());
+        for (auto [index, samples] : s.counts)
+            rows.push_back({index, samples});
+    }
     std::sort(rows.begin(), rows.end(), [](auto a, auto b) {
         return a.samples != b.samples ? a.samples > b.samples : a.index < b.index;
     });
