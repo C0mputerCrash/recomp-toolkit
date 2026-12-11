@@ -137,14 +137,44 @@ pub(super) fn record(update: impl FnOnce(&mut Counters)) {
     }
 }
 
+fn parse_frame_interval(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| (1..=1_000_000).contains(&v))
+        .unwrap_or(120)
+}
+
+fn frame_interval() -> u64 {
+    static INTERVAL: OnceLock<u64> = OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        parse_frame_interval(std::env::var("RECOMP_D3D9_STATS_FRAMES").ok().as_deref())
+    })
+}
+
 pub(super) fn end_frame() {
     if enabled() {
         STATISTICS.with_borrow_mut(|s| {
             s.frames += 1;
             s.total_frames += 1;
-            if s.frames == 120 {
+            if s.frames >= frame_interval() {
                 s.report();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::*;
+
+    #[test]
+    fn statistics_interval_is_bounded() {
+        assert_eq!(parse_frame_interval(None), 120);
+        assert_eq!(parse_frame_interval(Some("1")), 1);
+        assert_eq!(parse_frame_interval(Some("600")), 600);
+        assert_eq!(parse_frame_interval(Some("1000000")), 1000000);
+        for invalid in ["0", "-1", "1000001", "abc", "", "18446744073709551616"] {
+            assert_eq!(parse_frame_interval(Some(invalid)), 120);
+        }
     }
 }
