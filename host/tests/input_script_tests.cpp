@@ -50,5 +50,12 @@ int main() {
     script.tick(101, 2, 50, deliver);
     if (!require(script.finished(), "release across wrap"))
         return 1;
+    if (!require(!script.parse("wait 999999999999999999999999\nkey F5 down\n", error),
+                 "reject overflowing decimal duration"))
+        return 1;
+    if (!require(!script.parse("wait 2000000000\nwait 2000000000\nwait 300000000\nkey F5 down\n",
+                               error),
+                 "reject cumulative clock overflow"))
+        return 1;
     puts("input script tests passed");
 }
