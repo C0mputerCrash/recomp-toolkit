@@ -693,15 +693,15 @@ pub fn volume_size(fmt: u32, width: u32, height: u32, depth: u32) -> Option<(u32
 
 pub fn level_dimensions(width: u32, height: u32, depth: u32, level: u32) -> (u32, u32, u32) {
     (
-        (width >> level).max(1),
-        (height >> level).max(1),
-        (depth >> level).max(1),
+        width.checked_shr(level).unwrap_or(0).max(1),
+        height.checked_shr(level).unwrap_or(0).max(1),
+        depth.checked_shr(level).unwrap_or(0).max(1),
     )
 }
 
 pub fn full_level_count(width: u32, height: u32, depth: u32) -> u32 {
     let max = width.max(height).max(depth);
-    1 + (u32::BITS - 1 - max.leading_zeros())
+    (u32::BITS - max.leading_zeros()).max(1)
 }
 
 pub fn level_count(
@@ -1667,5 +1667,19 @@ pub fn readback_bytes(
             }
             Ok(out)
         }
+    }
+}
+
+
+#[cfg(test)]
+mod mip_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn mip_dimensions_do_not_overflow_shift() {
+        assert_eq!(level_dimensions(16, 8, 1, 2), (4, 2, 1));
+        assert_eq!(level_dimensions(u32::MAX, 8, 1, 32), (1, 1, 1));
+        assert_eq!(full_level_count(0, 0, 0), 1);
+        assert_eq!(full_level_count(u32::MAX, 1, 1), 32);
     }
 }
