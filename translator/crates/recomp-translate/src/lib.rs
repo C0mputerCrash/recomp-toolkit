@@ -189,7 +189,7 @@ struct BodyContext<'a> {
     effect_returns: &'a BTreeSet<Addr>,
     proven_returns: BTreeSet<Addr>,
     known_modes: &'a BTreeSet<Addr>,
-    x87_modes: rk_x87::ModeInput,
+    x87_modes: &'a rk_x87::ModeInput,
     x87_options: rk_x87::Options,
     fault_state: rk_core::settings::FaultState,
     assume_private_stack: bool,
@@ -216,7 +216,7 @@ impl<'a> BodyContext<'a> {
         rk_plan::PlanOptions {
             call_facts: &self.facts,
             policy: rk_core::ir::Policy::Optimizing,
-            x87_modes: &self.x87_modes,
+            x87_modes: self.x87_modes,
             x87_options: self.x87_options.clone(),
             fault_state: self.fault_state,
             direct_targets: self.direct_targets,
@@ -547,6 +547,7 @@ fn build_bodies(
         .filter(|(_, arguments)| arguments.st0)
         .map(|(&addr, _)| addr)
         .collect();
+    let x87_modes = rk_x87::ModeInput::from(&global.x87);
     let make_ctx = |proven_returns, direct_arguments| BodyContext {
         program,
         executable_sha256: &settings.sha256,
@@ -554,7 +555,7 @@ fn build_bodies(
         effect_returns: &effect_returns,
         proven_returns,
         known_modes: &global.direct.known_modes,
-        x87_modes: rk_x87::ModeInput::from(&global.x87),
+        x87_modes: &x87_modes,
         x87_options: rk_x87::Options {
             strict: settings.fault_state == rk_core::settings::FaultState::Exact,
             convention: settings.msvc_x87_convention,
@@ -787,7 +788,7 @@ fn build_bodies(
                             }
                             options.st0_argument = st0;
                             planned.x87 = Some(
-                                rk_x87::prepare(&planned.ssa, &ctx2.x87_modes, &options)
+                                rk_x87::prepare(&planned.ssa, ctx2.x87_modes, &options)
                                     .map_err(|reason| Diagnostic::error(addr, reason))?,
                             );
                         }
