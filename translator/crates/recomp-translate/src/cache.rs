@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8] = b"RKFC1";
+const KEY_END: usize = MAGIC.len() + 32;
+const HEADER_SIZE: usize = KEY_END + 32;
 const MAX_RECORD: usize = 64 * 1024 * 1024;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -28,25 +30,23 @@ impl Cache {
     }
 
     pub(crate) fn read_slot(&self, slot: &[u8; 32], key: &[u8; 32]) -> Option<Vec<u8>> {
-        let file = std::fs::File::open(self.path(slot)).ok()?;
-        let mut bytes = Vec::new();
-        file.take((MAX_RECORD + 70) as u64)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        let header = MAGIC.len() + 64;
-        if bytes.len() < header
-            || bytes.len() - header > MAX_RECORD
-            || &bytes[..MAGIC.len()] != MAGIC
-            || &bytes[MAGIC.len()..MAGIC.len() + 32] != key
-        {
+        let mut file = std::fs::File::open(self.path(slot)).ok()?;
+        let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        let payload_len = file_len.checked_sub(HEADER_SIZE)?;
+        if payload_len > MAX_RECORD {
             return None;
         }
-        let payload = &bytes[header..];
-        if Sha256::digest(payload)[..] != bytes[MAGIC.len() + 32..header] {
+        let mut header = [0; HEADER_SIZE];
+        file.read_exact(&mut header).ok()?;
+        if !header.starts_with(MAGIC) || &header[MAGIC.len()..KEY_END] != key {
             return None;
         }
-        bytes.drain(..header);
-        Some(bytes)
+        let mut payload = vec![0; payload_len];
+        file.read_exact(&mut payload).ok()?;
+        if file.read(&mut [0]).ok()? != 0 || Sha256::digest(&payload)[..] != header[KEY_END..] {
+            return None;
+        }
+        Some(payload)
     }
 
     pub fn write(&self, key: &[u8; 32], payload: &[u8]) -> std::io::Result<()> {
