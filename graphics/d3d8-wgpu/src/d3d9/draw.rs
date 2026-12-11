@@ -3615,19 +3615,21 @@ pub(crate) fn execute(
             indices.len().checked_mul(index_stride)
         })
         .ok_or_else(|| invalid("Draw", "index upload size overflow"))?;
-    let streamed = native_geometry.as_ref().map_or(0, |geometry| {
-        let mut size = 0;
+    let streamed = native_geometry.as_ref().map_or(Some(0usize), |geometry| {
+        let mut size = 0usize;
         for vertex in &geometry.vertices {
             if matches!(vertex.data, GeometryData::Stream(_)) {
-                size += vertex.size as usize + 4;
+                size = size.checked_add(usize::try_from(vertex.size).ok()?)?.checked_add(4)?;
             }
         }
         if matches!(geometry.index, GeometryData::Stream(_)) {
-            size += geometry.index_size as usize + 4;
+            size = size.checked_add(usize::try_from(geometry.index_size).ok()?)?.checked_add(4)?;
         }
-        size
+        Some(size)
     });
-    let vertex_upload_size = vertices.bytes.len() + streamed;
+    let vertex_upload_size = streamed
+        .and_then(|size| vertices.bytes.len().checked_add(size))
+        .ok_or_else(|| invalid("Draw", "vertex upload size overflow"))?;
     let aligned = |value: usize, alignment: usize| {
         value
             .checked_add(alignment - 1)
