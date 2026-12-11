@@ -86,9 +86,10 @@ impl Cache {
             file.write_all(key)?;
             file.write_all(&Sha256::digest(payload))?;
             file.write_all(payload)?;
-            drop(file);
-            std::fs::rename(&temp, &path)
+            Ok(())
         })();
+        drop(file);
+        let result = result.and_then(|()| std::fs::rename(&temp, &path));
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
