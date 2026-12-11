@@ -304,7 +304,7 @@ pub fn info(fmt: u32) -> Option<FormatInfo> {
             0,
             T::Rg16Snorm,
             Conversion::Direct,
-            None,
+            Some(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             false,
             false,
         ),
@@ -314,7 +314,7 @@ pub fn info(fmt: u32) -> Option<FormatInfo> {
             0,
             T::Rgba16Snorm,
             Conversion::Direct,
-            None,
+            Some(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
             false,
             false,
         ),
@@ -1680,5 +1680,19 @@ mod mip_bounds_tests {
         assert_eq!(level_dimensions(u32::MAX, 8, 1, 32), (1, 1, 1));
         assert_eq!(full_level_count(0, 0, 0), 1);
         assert_eq!(full_level_count(u32::MAX, 1, 1), 32);
+    }
+}
+
+#[cfg(test)]
+mod signed_normalized_feature_tests {
+    use super::*;
+
+    #[test]
+    fn signed_16bit_formats_require_optional_feature() {
+        for fmt in [D3DFMT_V16U16, D3DFMT_Q16W16V16U16] {
+            assert_eq!(required_feature(fmt), Some(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+        }
+        assert_eq!(required_feature(D3DFMT_V8U8), None);
+        assert_eq!(required_feature(D3DFMT_Q8W8V8U8), None);
     }
 }
