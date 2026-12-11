@@ -95,3 +95,34 @@ impl Cache {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_roundtrip_and_rejection() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-cache-test-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache = Cache::new(&root);
+        let slot = [1; 32];
+        let key = [2; 32];
+        assert!(cache.read_slot(&slot, &key).is_none());
+        cache.write_slot(&slot, &key, b"proof").unwrap();
+        assert_eq!(cache.read_slot(&slot, &key).as_deref(), Some(&b"proof"[..]));
+        assert!(cache.read_slot(&slot, &[3; 32]).is_none());
+        let path = cache.path(&slot);
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(cache.read_slot(&slot, &key).is_none());
+        std::fs::write(&path, &bytes[..HEADER_SIZE - 1]).unwrap();
+        assert!(cache.read_slot(&slot, &key).is_none());
+        cache.write_slot(&slot, &key, b"").unwrap();
+        assert_eq!(cache.read_slot(&slot, &key), Some(Vec::new()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
