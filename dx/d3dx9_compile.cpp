@@ -8,6 +8,7 @@
 #include <vkd3d_shader.h>
 #endif
 #include <cstring>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -47,6 +48,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
 struct D3dxEffectCompilerHost {
     std::string source;
     uint32_t flags = 0;
+    uint64_t source_id = 0;
 };
 
 namespace {
@@ -60,6 +62,25 @@ constexpr uint32_t kPackMatrixColumnMajor = 0x10;
 constexpr uint32_t kPartialPrecision = 0x20;
 constexpr uint32_t kD3dxCompileFlags =
     kSkipValidation | kPackMatrixRowMajor | kPackMatrixColumnMajor | kPartialPrecision;
+
+bool trace_shader_sources() {
+    static const bool enabled = [] {
+        const char *value = recomp_env("D3DX_TRACE_SOURCE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Diagnostic identity only, not a cache key or a proof of equality.
+uint64_t source_fingerprint(const void *data, size_t size) {
+    auto bytes = static_cast<const uint8_t *>(data);
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
 
 bool guest_string(uint32_t address, size_t limit, std::string &value) {
     if (!address)
@@ -323,6 +344,11 @@ void X_D3DXCompileShader(X86 *c) {
              "D3DXCompileShader: invalid entry point or profile string");
         return;
     }
+    if (trace_shader_sources())
+        std::fprintf(stderr,
+                     "d3dx source: shader raw=%016llx bytes=%u entry=%s profile=%s flags=%08x include=%u\n",
+                     (unsigned long long)source_fingerprint(gm_ptr(source), source_size),
+                     source_size, entry.c_str(), profile.c_str(), flags, unsigned(arg(c, 3) != 0));
     std::vector<MacroDefinition> definitions;
     if (!read_macros(arg(c, 2), definitions)) {
         fail(c, kEInvalidArg, errors_output, "D3DXCompileShader: invalid macro table");
@@ -424,6 +450,11 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
         fail(c, kEInvalidArg, errors, "D3DXCreateEffectCompiler: invalid source or flags");
         return;
     }
+    const bool trace = trace_shader_sources();
+    const uint64_t id = trace ? source_fingerprint(gm_ptr(source), size) : 0;
+    if (trace)
+        std::fprintf(stderr, "d3dx source: fx raw=%016llx bytes=%u flags=%08x include=%u\n",
+                     (unsigned long long)id, size, flags, unsigned(arg(c, 3) != 0));
     std::vector<MacroDefinition> definitions;
     if (!read_macros(arg(c, 2), definitions)) {
         fail(c, kEInvalidArg, errors, "D3DXCreateEffectCompiler: invalid macro table");
@@ -473,6 +504,13 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     compiler->source.assign(static_cast<const char *>(preprocessed.code.code),
                             preprocessed.code.size);
     compiler->flags = flags;
+    compiler->source_id = id;
+    if (trace)
+        std::fprintf(stderr, "d3dx source: fx raw=%016llx preprocessed=%016llx bytes=%zu\n",
+                     (unsigned long long)id,
+                     (unsigned long long)source_fingerprint(compiler->source.data(),
+                                                            compiler->source.size()),
+                     compiler->source.size());
     ComObj *object = com_new(K_D3DXEFFECTCOMPILER);
     if (!object) {
         com_ret(c, kEOutOfMemory);
@@ -517,11 +555,17 @@ void EfxCompiler_CompileEffect(X86 *c) {
     if (!force_vkd3d) {
         if (auto create = native_effect_compiler()) {
             LOGV("ID3DXEffectCompiler::CompileEffect: native d3dx9_40 backend");
+            if (trace_shader_sources())
+                std::fprintf(stderr, "d3dx source: compile fx raw=%016llx backend=native flags=%08x\n",
+                             (unsigned long long)compiler.source_id, flags);
             compile_native_effect(create, c, compiler.source, flags, out, errors);
             return;
         }
     }
     LOGV("ID3DXEffectCompiler::CompileEffect: vkd3d backend%s", force_vkd3d ? " (forced)" : "");
+    if (trace_shader_sources())
+        std::fprintf(stderr, "d3dx source: compile fx raw=%016llx backend=vkd3d flags=%08x\n",
+                     (unsigned long long)compiler.source_id, flags);
 
     vkd3d_shader_compile_option options[] = {
         {VKD3D_SHADER_COMPILE_OPTION_API_VERSION, VKD3D_SHADER_API_VERSION_2_1},
