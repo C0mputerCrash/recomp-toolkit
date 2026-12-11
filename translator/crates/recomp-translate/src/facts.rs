@@ -14,7 +14,7 @@ use crate::parse_addr8;
 const INDIRECT_FORMAT: &str = "recomp-indirect-targets-v1";
 const INDIRECT_HEADER: &str = "site\tkind\ttargets";
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub struct Facts {
     pub call_targets: BTreeMap<Addr, Vec<Addr>>,
     pub guest_calls: BTreeSet<Addr>,
