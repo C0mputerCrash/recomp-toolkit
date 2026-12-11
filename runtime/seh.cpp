@@ -295,6 +295,17 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
     recomp_seh_validate_chain(c, "enter", "");
     uint32_t reg = chain_head(c);
     validate_registration(c, reg, 0);
+    // A new registration at REG is the live chain head at the current stack
+    // top: no older record of this thread at or below REG can still be live.
+    // Such records are left behind when a split function's epilogue restored
+    // FS:[0] without a matching leave, and each one would slow every leave.
+    for (size_t i = state.frames.size(); i-- > 0;) {
+        SehFrame *old = state.frames[i];
+        if (old->cpu == c && old->registration <= reg && !old->active_landing && !old->retired) {
+            state.frames.erase(state.frames.begin() + i);
+            delete old;
+        }
+    }
     SehFrame *f = new SehFrame{};
     f->cpu = c;
     // Some helpers fill caller-reserved words above their own saved registers.
