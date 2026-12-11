@@ -1268,6 +1268,67 @@ static void test_version_resource(X86 *c) {
           "another file has no version resource here");
 }
 
+// Exercise the exact digest-size negotiation used by Anno's RDA save path.
+static void test_crypto_hashes(X86 *c) {
+    section("CryptoAPI digest size and known vectors");
+    const uint32_t handle_out = scratch_block(4), length = scratch_block(4);
+    const uint32_t output = scratch_block(24), data = put_str("abc");
+    const struct {
+        uint32_t algid, size;
+        const char *empty, *abc;
+    } cases[] = {
+        {0x8003, 16, "d41d8cd98f00b204e9800998ecf8427e",
+         "900150983cd24fb0d6963f7d28e17f72"},
+        {0x8004, 20, "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+         "a9993e364706816aba3e25717850c26c9cd0d89d"},
+    };
+    for (const auto &row : cases) {
+        for (bool empty : {true, false}) {
+            wr32(handle_out, 0);
+            if (!check(call_import(c, "ADVAPI32.dll", "CryptCreateHash",
+                                   {0, row.algid, 0, 0, handle_out}) == 1,
+                       "CryptCreateHash ALG_ID %x", row.algid))
+                continue;
+            uint32_t hash = rd32(handle_out);
+            if (!empty)
+                check(call_import(c, "ADVAPI32.dll", "CryptHashData", {hash, data, 1, 0}) == 1,
+                      "hash first chunk");
+            check(call_import(c, "ADVAPI32.dll", "CryptHashData", {hash, 0, 0, 0}) == 1,
+                  "hash zero-length update");
+            if (!empty)
+                check(call_import(c, "ADVAPI32.dll", "CryptHashData", {hash, data + 1, 2, 0}) == 1,
+                      "hash second chunk");
+            wr32(length, 4);
+            check(call_import(c, "ADVAPI32.dll", "CryptGetHashParam",
+                              {hash, 4, output, length, 0}) == 1 &&
+                      rd32(length) == 4 && rd32(output) == row.size,
+                  "HP_HASHSIZE returns %u in a four-byte DWORD", row.size);
+            memset(g_mem + output, 0xa5, 24);
+            wr32(length, 4);
+            check(call_import(c, "ADVAPI32.dll", "CryptGetHashParam",
+                              {hash, 2, output, length, 0}) == 0 &&
+                      rd32(length) == row.size && get_last_error() == 0x80090005u &&
+                      rd32(output) == 0xa5a5a5a5u,
+                  "HP_HASHVAL short buffer reports NTE_BAD_LEN and required length");
+            wr32(length, row.size);
+            bool ok = call_import(c, "ADVAPI32.dll", "CryptGetHashParam",
+                                  {hash, 2, output, length, 0}) == 1;
+            char hex[41]{};
+            for (uint32_t i = 0; i < row.size; ++i)
+                snprintf(hex + 2 * i, 3, "%02x", unsigned(rd8(output + i)));
+            check(ok && rd32(length) == row.size &&
+                      strcmp(hex, empty ? row.empty : row.abc) == 0 &&
+                      rd8(output + row.size) == 0xa5,
+                  "HP_HASHVAL known vector (%s)", empty ? "empty" : "abc");
+            check(call_import(c, "ADVAPI32.dll", "CryptDestroyHash", {hash}) == 1,
+                  "CryptDestroyHash");
+            check(call_import(c, "ADVAPI32.dll", "CryptDestroyHash", {hash}) == 0 &&
+                      get_last_error() == 0x80090003u,
+                  "destroyed hash rejected");
+        }
+    }
+}
+
 static void test_files(X86 *c) {
     section("file layer");
     // Every game has its configured executable. Flip each ASCII letter's
@@ -8023,6 +8084,7 @@ int main(int argc, char **argv) {
     test_heap_shims(c);
     test_memory_shims_2(c);
     test_files(c);
+    test_crypto_hashes(c);
     test_version_resource(c);
     test_pinned_clock(c);
     test_cadence_trace(c);
