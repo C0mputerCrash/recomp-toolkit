@@ -5431,6 +5431,12 @@ static uint32_t open_file(const std::string &name, uint32_t access, uint32_t dis
     default:
         break; // OPEN_EXISTING
     }
+    bool existed = false;
+    if (disp == 2 || disp == 4) {
+        std::string current = win32_host_path(name);
+        OsStat before{};
+        existed = !current.empty() && os_stat(current.c_str(), &before) == 0 && !before.is_dir;
+    }
     int fd = os_fd_open(host.c_str(), flags);
     if (fd < 0) {
         if (recomp_env("TRACE_FILES"))
@@ -5458,7 +5464,9 @@ static uint32_t open_file(const std::string &name, uint32_t access, uint32_t dis
         handles()[h].write_flags = wanted;
         handles()[h].guest_name = name;
     }
-    set_last_error(ERROR_SUCCESS_);
+    // CREATE_ALWAYS and OPEN_ALWAYS succeed on an existing file but say so in
+    // the last error; archive writers use it to append instead of starting over.
+    set_last_error(existed ? ERROR_ALREADY_EXISTS_ : ERROR_SUCCESS_);
     LOGV("CreateFileA(%s) -> %s handle %08x%s", name.c_str(), host.c_str(), h,
          deferred ? " (write tier at the first write)" : "");
     return h;
