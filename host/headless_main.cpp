@@ -343,8 +343,8 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
         fs.capture_host_ms = boot_elapsed() * 1000.0 - capture_start;
         // A separate line preserves the existing frame-log schema. Includes
         // failed writes so a missing file cannot be mistaken for a milestone.
-        printf("[host-capture] frame=%u elapsed_ms=%.3f host_ms=%.3f written=%u\n",
-               index, fs.capture_elapsed_ms, fs.capture_host_ms, unsigned(write_ok));
+        printf("[host-capture] frame=%u elapsed_ms=%.3f host_ms=%.3f written=%u\n", index,
+               fs.capture_elapsed_ms, fs.capture_host_ms, unsigned(write_ok));
         fflush(stdout);
     }
     bool first_with_content;
