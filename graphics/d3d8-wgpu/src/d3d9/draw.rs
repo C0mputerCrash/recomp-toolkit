@@ -1415,6 +1415,19 @@ fn blend_state(state: &D3d9State, opaque: bool) -> Result<Option<wgpu::BlendStat
             13 => (6, 5),
             v => (v, rs(state, dst)),
         };
+        let operation = blend_op(rs(state, op));
+        // D3D9 ignores SRCBLEND/DESTBLEND under D3DBLENDOP_MIN and MAX; WebGPU
+        // requires both factors to be One there.
+        if matches!(
+            operation,
+            wgpu::BlendOperation::Min | wgpu::BlendOperation::Max
+        ) {
+            return Ok(wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation,
+            });
+        }
         Ok(wgpu::BlendComponent {
             src_factor: if opaque && s == 7 {
                 wgpu::BlendFactor::One
@@ -1430,7 +1443,7 @@ fn blend_state(state: &D3d9State, opaque: bool) -> Result<Option<wgpu::BlendStat
             } else {
                 blend_factor(d, alpha)?
             },
-            operation: blend_op(rs(state, op)),
+            operation,
         })
     };
     Ok(Some(wgpu::BlendState {
