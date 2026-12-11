@@ -225,7 +225,12 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
         composed.empty() ? nullptr
                          : static_cast<const uint32_t *>(
                                host_page_overlay(composed.data(), w, h, 32, w * 4, nullptr));
-    std::vector<uint8_t> rgb((size_t)w * (size_t)h * 3);
+    const bool capture = g_frame_every && (index % g_frame_every) == 0;
+    // Keep per-frame diagnostic statistics, but only materialize the RGB
+    // image when it is actually going to be written.
+    std::vector<uint8_t> rgb;
+    if (capture)
+        rgb.resize(size_t(w) * size_t(h) * 3);
     // A coarse content summary, computed on every frame even when the frame
     // itself is not written, so the run can say which frame first had content.
     uint8_t seen[1 << 12] = {0}; // 4-4-4 buckets: enough to tell flat from not
@@ -251,7 +256,7 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
 
     for (int y = 0; y < h; ++y) {
         const uint8_t *row = src + (size_t)y * (size_t)pitch;
-        uint8_t *out = rgb.data() + (size_t)y * (size_t)w * 3;
+        uint8_t *out = capture ? rgb.data() + size_t(y) * size_t(w) * 3 : nullptr;
         for (int x = 0; x < w; ++x) {
             uint32_t r, g, b;
             if (bpp == 8) {
@@ -282,9 +287,11 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
                 g = (p >> 8) & 255;
                 b = p & 255;
             }
-            out[3 * x + 0] = (uint8_t)r;
-            out[3 * x + 1] = (uint8_t)g;
-            out[3 * x + 2] = (uint8_t)b;
+            if (out) {
+                out[3 * x + 0] = (uint8_t)r;
+                out[3 * x + 1] = (uint8_t)g;
+                out[3 * x + 2] = (uint8_t)b;
+            }
             if (x == 0 && y == 0) {
                 first_r = r;
                 first_g = g;
@@ -311,7 +318,7 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
     fs.distinct_src = distinct_src;
     fs.distinct_pal = distinct_pal;
     bool write_ok = false;
-    if (g_frame_every && (index % g_frame_every) == 0) {
+    if (capture) {
         char name[64];
         snprintf(name, sizeof name, "/frame_%04u.ppm", index);
         fs.path = g_frames_dir + name;
