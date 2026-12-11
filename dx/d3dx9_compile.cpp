@@ -327,12 +327,6 @@ void X_D3DXCompileShader(X86 *c) {
         com_ret(c, kEInvalidArg);
         return;
     }
-    if (table_output) {
-        LOGW("D3DXCompileShader: non-null constant-table output is unsupported");
-        fail(c, kEInvalidArg, errors_output,
-             "D3DXCompileShader: constant-table output is unsupported");
-        return;
-    }
     if (!valid_compiler_flags(flags) || !source || !source_size || !gm_valid(source, source_size)) {
         LOGW("D3DXCompileShader: unsupported flags %08x or invalid source span", flags);
         fail(c, kEInvalidArg, errors_output, "D3DXCompileShader: invalid flags or source span");
@@ -423,8 +417,30 @@ void X_D3DXCompileShader(X86 *c) {
         vkd3d_shader_free_messages(messages);
         return;
     }
+    uint32_t table_view = 0;
+    if (table_output) {
+        if (bytecode.size % sizeof(uint32_t)) {
+            fail(c, kEFail, errors_output, "D3DXCompileShader: unaligned shader bytecode");
+            vkd3d_shader_free_shader_code(&bytecode);
+            vkd3d_shader_free_messages(messages);
+            return;
+        }
+        // Copy to aligned words, without allocating a temporary guest blob.
+        std::vector<uint32_t> words(bytecode.size / sizeof(uint32_t));
+        std::memcpy(words.data(), bytecode.code, bytecode.size);
+        uint32_t hr = d3dx_create_constant_table(nullptr, words.data(), words.size(), table_view);
+        if (hr || !table_view) {
+            fail(c, hr ? hr : kEFail, errors_output,
+                 "D3DXCompileShader: could not reflect compiled constant table");
+            vkd3d_shader_free_shader_code(&bytecode);
+            vkd3d_shader_free_messages(messages);
+            return;
+        }
+    }
     uint32_t shader_view = d3dx_make_buffer(bytecode.code, uint32_t(bytecode.size));
     if (!shader_view) {
+        if (table_view)
+            com_release(com_this(table_view));
         fail(c, kEOutOfMemory, errors_output,
              "D3DXCompileShader: could not allocate shader buffer");
         vkd3d_shader_free_shader_code(&bytecode);
@@ -436,6 +452,8 @@ void X_D3DXCompileShader(X86 *c) {
         LOGV("D3DXCompileShader: %s", messages);
     }
     wr32(shader_output, shader_view);
+    if (table_output)
+        wr32(table_output, table_view);
     com_ret(c, 0);
     vkd3d_shader_free_shader_code(&bytecode);
     vkd3d_shader_free_messages(messages);
