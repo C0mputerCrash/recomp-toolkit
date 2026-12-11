@@ -12,6 +12,7 @@ extern "C" {
 #include "../win32.h"
 #include "../imports.h"
 #include <initializer_list>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -140,18 +141,31 @@ int main(int argc, char **argv) {
         wr32(sp + 4, dst);
         wr32(sp + 8, src);
     };
-    // Caller stays published across all 10,000 generated dispatches; gaps therefore
-    // count against the >90% requirement instead of disappearing as idle time.
+    // Keep the caller published across the workload so gaps count against
+    // the >90% requirement. Windows can deliver fewer samples per second than
+    // the nominal period; extend the real workload, never synthesize samples.
     recomp_profile_push(0xfffffffe);
-    for (int i = 0; i < 10000; ++i) {
-        setup();
-        if (i & 1)
-            direct_call(&c);
-        else
-            recomp_call(&c, target);
-    }
+    uint32_t dispatches = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    do {
+        for (int i = 0; i < 10000; ++i) {
+            setup();
+            if (dispatches & 1)
+                direct_call(&c);
+            else
+                recomp_call(&c, target);
+            ++dispatches;
+        }
+        if (!enabled)
+            break;
+        uint64_t samples = 0;
+        for (auto row : profile_snapshot())
+            samples += row.samples;
+        if (samples >= 100)
+            break;
+    } while (std::chrono::steady_clock::now() < deadline);
     CHECK(memcmp(g_mem + src, g_mem + dst, n) == 0);
-    CHECK(fixture_calls == 10000);
+    CHECK(fixture_calls == dispatches);
     CHECK(recomp_profile_depth() == (enabled ? 1u : 0u));
     if (enabled) {
         auto rows = profile_snapshot();
@@ -161,9 +175,9 @@ int main(int argc, char **argv) {
             if (r.index == index_)
                 hot = r.samples;
         }
-        printf("fixture: 10000 generated dispatches at %08x with a copy hook, "
+        printf("fixture: %u generated dispatches at %08x with a copy hook, "
                "hot=%llu total=%llu share=%.2f%%\n",
-               target, (unsigned long long)hot, (unsigned long long)total,
+               dispatches, target, (unsigned long long)hot, (unsigned long long)total,
                total ? 100.0 * hot / total : 0);
         CHECK(total >= 100);
         CHECK(hot * 100 > total * 90);
