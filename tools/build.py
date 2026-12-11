@@ -493,8 +493,9 @@ def rust_translator(build_root):
         if not bundled.is_file():
             raise ValueError("Bundled Rust translator is missing; reinstall Recomp Toolkit")
         return bundled
-    target = translator_cargo(build_root, "build", "--release", "-p", "recomp-translate")
-    return target / "release" / name
+    target = translator_cargo(build_root, "build", "--profile", "release-lto", "--features", "mimalloc",
+                              "-p", "recomp-translate")
+    return target / "release-lto" / name
 
 
 def test_translator_libraries(build_root):
