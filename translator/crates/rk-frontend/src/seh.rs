@@ -247,10 +247,13 @@ impl RawFunction {
             let i = i as u32;
             if seh_except_entry(ins) {
                 effects.insert(i, vec![SehEffect::Landing]);
-            } else if ins.mnemonic == "MOV" && unlinks && ins.typed_operands.len() == 2 {
+            } else if ins.mnemonic == "MOV"
+                && (unlinks || self.seh_restores.contains(&i))
+                && ins.typed_operands.len() == 2
+            {
                 let dst = &ins.typed_operands[0];
                 let src = &ins.typed_operands[1];
-                if (seh_chain_operand(dst, 0) || self.seh_sites.contains_key(&i))
+                if (seh_chain_operand(dst, 0) || self.seh_sites.contains_key(&i) || self.seh_restores.contains(&i))
                     && gpr32(src).is_some()
                 {
                     effects.insert(
@@ -658,4 +661,55 @@ pub(crate) fn eh3_trylevels(raw: &RawFunction, program: &Program) -> Option<BTre
         }
     }
     Some(levels)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_core::isa::Target;
+    use rk_core::program::{Function, Span};
+
+    fn effects_for_region(bytes: &[u8], lengths: &[u8]) -> BTreeMap<u32, Vec<SehEffect>> {
+        rk_x86::install().unwrap();
+        let base = 0x401000;
+        let size = bytes.len() as u32;
+        let mut program = Program::new(Image {
+            target: Target::X86_32,
+            base,
+            size,
+            data: bytes.to_vec(),
+            exec_ranges: vec![(base, base + u64::from(size))],
+            imports: BTreeMap::new(),
+            relocations: Vec::new(),
+        });
+        program.functions.insert(base, Function {
+            addr: base,
+            spans: vec![Span { start: base, size, lengths: Some(lengths.to_vec()) }],
+            noreturn: false,
+            provisional: false,
+        });
+        program.spans.push((base, base + u64::from(size), base));
+        let mut lifter = rk_sleigh::Lifter::new().unwrap();
+        let raw = crate::cfg::build_raw(&program, base, &mut lifter, &BTreeMap::new()).unwrap();
+        assert!(raw.seh_sites.is_empty(), "fixture is an independent region");
+        raw.seh_effects(&program, &BTreeSet::new()).unwrap()
+    }
+
+    #[test]
+    fn isolated_epilogue_restores_seh_checkpoint() {
+        // mov fs:[0], ecx; ret -- no prologue in this region.
+        let effects = effects_for_region(&[0x64, 0x89, 0x0d, 0, 0, 0, 0, 0xc3], &[7, 1]);
+        assert!(matches!(effects.get(&0).map(Vec::as_slice), Some([SehEffect::Leave])));
+    }
+
+    #[test]
+    fn unrelated_fs_write_does_not_restore_checkpoint() {
+        // mov fs:[4], ecx; ret.
+        let effects = effects_for_region(&[0x64, 0x89, 0x0d, 4, 0, 0, 0, 0xc3], &[7, 1]);
+        assert!(effects.is_empty());
+        // Unrecognized frame publication, not a restore: mov fs:[0], esp; ret.
+        let effects = effects_for_region(&[0x64, 0x89, 0x25, 0, 0, 0, 0, 0xc3], &[7, 1]);
+        assert!(effects.is_empty());
+    }
 }
