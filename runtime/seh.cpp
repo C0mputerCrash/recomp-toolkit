@@ -4,11 +4,14 @@
 #include "memory.h"
 #include "mods_seam.h"
 #include "profile.h"
+#include "../platform/os.h"
 // kernel32.cpp: a guest exception unwinding past an atomic stretch ends it.
 void sched_atomic_unwind_to_esp(uint32_t esp);
 #include <cstdlib>
 #include <cstdio>
 #include <map>
+#include <new>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -50,7 +53,37 @@ void release_dispatch(SehDispatch *d) {
     delete d;
 }
 
+// Opt-in until the game-backed exception and loading tests establish parity.
+// Cached frames have no live checkpoint. Never move or copy a live jmp_buf.
+bool frame_pool_enabled() {
+    static const bool enabled = [] {
+        const char *value = recomp_env("SEH_FRAME_POOL");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 struct SehState {
+    static constexpr size_t pool_limit = 64;
+    SehFrame *pool[pool_limit]{};
+    size_t pool_size = 0;
+
+    SehFrame *acquire_frame() {
+        if (pool_size)
+            return new (pool[--pool_size]) SehFrame{};
+        return new SehFrame{};
+    }
+    void release_frame(SehFrame *f) {
+        if (frame_pool_enabled() && pool_size < pool_limit)
+            pool[pool_size++] = f;
+        else
+            delete f;
+    }
+    void clear_pool() {
+        while (pool_size)
+            delete pool[--pool_size];
+    }
+
     uint64_t generation = 0;
     std::vector<SehFrame *> frames;
     std::vector<SehDispatch *> dispatches;
@@ -64,6 +97,7 @@ struct SehState {
     };
     std::map<X86 *, Diagnostic> diagnostics;
     ~SehState() {
+        clear_pool();
         for (SehFrame *f : frames)
             delete f;
         for (SehDispatch *d : dispatches)
@@ -303,10 +337,10 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
         SehFrame *old = state.frames[i];
         if (old->cpu == c && old->registration <= reg && !old->active_landing && !old->retired) {
             state.frames.erase(state.frames.begin() + i);
-            delete old;
+            state.release_frame(old);
         }
     }
-    SehFrame *f = new SehFrame{};
+    SehFrame *f = state.acquire_frame();
     f->cpu = c;
     // Some helpers fill caller-reserved words above their own saved registers.
     // The published chain head identifies the record, independently of ESP.
@@ -375,7 +409,7 @@ void recomp_seh_frame_leave(X86 *c) {
                 f->retired = true; // intercept still needs this stable environment
             else {
                 state.frames.erase(state.frames.begin() + i);
-                delete f;
+                state.release_frame(f);
             }
             removed = true;
         }
@@ -422,7 +456,7 @@ void recomp_seh_intercept(X86 *c, uint32_t target) {
             above = false;
         if (f->cpu == c && above) {
             state.frames.erase(state.frames.begin() + i);
-            delete f;
+            state.release_frame(f);
         }
     }
     mods_hooks_unwind_to_esp(reg);
@@ -446,7 +480,7 @@ void recomp_seh_land(X86 *c) {
     for (size_t i = state.frames.size(); i-- > 0;)
         if (state.frames[i] == landing) {
             state.frames.erase(state.frames.begin() + i);
-            delete landing;
+            state.release_frame(landing);
             break;
         }
     while (state.dispatches.size() > depth) {
@@ -466,7 +500,7 @@ void recomp_seh_callback_leave(X86 *c, uint32_t depth) {
             f->active_landing = false;
         if (f->callback_depth >= depth || (f->retired && !f->active_landing)) {
             state.frames.erase(state.frames.begin() + i);
-            delete f;
+            state.release_frame(f);
         }
     }
     for (size_t i = state.dispatches.size(); i-- > 0;)
@@ -487,14 +521,17 @@ void recomp_seh_reset(X86 *c) {
         if (!c || state.frames[i]->cpu == c) {
             if (state.landing == state.frames[i])
                 state.landing = nullptr;
-            delete state.frames[i];
+            SehFrame *f = state.frames[i];
             state.frames.erase(state.frames.begin() + i);
+            state.release_frame(f);
         }
     for (size_t i = state.dispatches.size(); i-- > 0;)
         if (!c || state.dispatches[i]->cpu == c) {
             release_dispatch(state.dispatches[i]);
             state.dispatches.erase(state.dispatches.begin() + i);
         }
+    if (!c)
+        state.clear_pool();
     if (!c || state.pending_cpu == c) {
         state.g_seh_pending_target = 0;
         state.pending_cpu = nullptr;
@@ -547,6 +584,9 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
 }
 
 #ifdef POPM_TESTING
+uint32_t recomp_seh_test_pool_count(void) {
+    return static_cast<uint32_t>(tls_state.pool_size);
+}
 void recomp_seh_test_unhandled_hook(RecompSehUnhandledHook hook) {
     unhandled_hook = hook;
 }
