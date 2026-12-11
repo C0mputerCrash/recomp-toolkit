@@ -125,8 +125,10 @@ struct EffectIncludes {
 int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
                         vkd3d_shader_code *out) {
     auto *include = static_cast<EffectIncludes *>(opaque);
-    if (!include || !include->open)
+    if (!include || !include->open) {
+        LOGW("D3DX include: no guest include handler for %s", filename);
         return VKD3D_ERROR_INVALID_ARGUMENT;
+    }
     size_t length = std::strlen(filename);
     if (length >= std::numeric_limits<uint32_t>::max() - 9)
         return VKD3D_ERROR_INVALID_ARGUMENT;
@@ -299,12 +301,6 @@ void X_D3DXCompileShader(X86 *c) {
         return;
     }
     uint32_t source = arg(c, 0), source_size = arg(c, 1), flags = arg(c, 6);
-    if (arg(c, 2) || arg(c, 3)) {
-        LOGW("D3DXCompileShader: non-null macro definitions or include handler are unsupported");
-        fail(c, kEInvalidArg, errors_output,
-             "D3DXCompileShader: macro definitions and include handlers are unsupported");
-        return;
-    }
     if (shader_output == errors_output || shader_output == table_output ||
         (errors_output && errors_output == table_output)) {
         com_ret(c, kEInvalidArg);
@@ -327,6 +323,32 @@ void X_D3DXCompileShader(X86 *c) {
              "D3DXCompileShader: invalid entry point or profile string");
         return;
     }
+    std::vector<MacroDefinition> definitions;
+    if (!read_macros(arg(c, 2), definitions)) {
+        fail(c, kEInvalidArg, errors_output, "D3DXCompileShader: invalid macro table");
+        return;
+    }
+    std::vector<vkd3d_shader_macro> macros;
+    macros.reserve(definitions.size());
+    for (const auto &macro : definitions)
+        macros.push_back({macro.name.c_str(), macro.definition.c_str()});
+    EffectIncludes include{c, arg(c, 3), source, 0, 0};
+    if (include.object) {
+        uint32_t vtable = gm_valid(include.object, 4) ? rd32(include.object) : 0;
+        if (!vtable || !gm_valid(vtable, 8) || !(include.open = rd32(vtable)) ||
+            !(include.close = rd32(vtable + 4))) {
+            fail(c, kEInvalidArg, errors_output, "D3DXCompileShader: invalid include handler");
+            return;
+        }
+    }
+    vkd3d_shader_preprocess_info preprocess{};
+    preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
+    preprocess.macros = macros.data();
+    preprocess.macro_count = unsigned(macros.size());
+    preprocess.pfn_open_include = effect_include_open;
+    preprocess.pfn_close_include = effect_include_close;
+    preprocess.include_context = &include;
+
     if (flags & kSkipValidation)
         LOGV("D3DXCompileShader: vkd3d-shader still parses and validates HLSL structure");
     if (flags & kPartialPrecision)
@@ -342,6 +364,7 @@ void X_D3DXCompileShader(X86 *c) {
                            : VKD3D_SHADER_COMPILE_OPTION_PACK_MATRIX_COLUMN_MAJOR;
     vkd3d_shader_hlsl_source_info hlsl{};
     hlsl.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
+    hlsl.next = &preprocess;
     hlsl.entry_point = entry.c_str();
     hlsl.profile = profile.c_str();
     vkd3d_shader_compile_info info{};
