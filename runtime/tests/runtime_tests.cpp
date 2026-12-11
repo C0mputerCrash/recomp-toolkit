@@ -5250,6 +5250,21 @@ static void test_run_thread_finished(X86 *c) {
     check(!sched_drive_until_stopped(0.05),
           "a drive that ends before the worker does returns false");
     check(g_parked_ran == 0, "and the worker is still parked, not finished");
+    if (FILE *report = tmpfile()) {
+        sched_dump_live_workers(report);
+        rewind(report);
+        char snapshot[4096] = {};
+        fread(snapshot, 1, sizeof snapshot - 1, report);
+        fclose(report);
+        char start[32];
+        snprintf(start, sizeof start, "start=%08x", g_parked_slot);
+        check(strstr(snapshot, "live_workers=1") && strstr(snapshot, start),
+              "shutdown report identifies surviving worker");
+        check(strstr(snapshot, "blocked=1") && strstr(snapshot, "wait=sleep_or_timer timed=1"),
+              "shutdown report identifies timed wait without reading guest registers");
+    } else {
+        check(false, "temporary shutdown report");
+    }
     // Releasing after a timeout must not park the baton on this thread. It is
     // retired and will never yield again, so a worker blocked behind it would
     // be stranded for good; the baton goes to a worker that can use it or to
@@ -5259,6 +5274,17 @@ static void test_run_thread_finished(X86 *c) {
     // worker is fine, the timeout was simply shorter than the sleep.
     check(sched_drive_until_stopped(3.0), "a second drive finds it parked and finishes it");
     check(g_parked_ran == 1, "and it ran to the end (%d)", g_parked_ran);
+    if (FILE *report = tmpfile()) {
+        sched_dump_live_workers(report);
+        rewind(report);
+        char snapshot[128] = {};
+        fread(snapshot, 1, sizeof snapshot - 1, report);
+        fclose(report);
+        check(strstr(snapshot, "live_workers=0") != nullptr,
+              "shutdown report excludes finished worker");
+    } else {
+        check(false, "temporary completed shutdown report");
+    }
     sched_drive_release();
     call_import(c, "KERNEL32.dll", "CloseHandle", {th4});
 
