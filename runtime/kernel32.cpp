@@ -2852,7 +2852,7 @@ std::map<size_t, ProfileSlot *> &profile_slots() {
 } // namespace
 void sched_register_profile_slot(ProfileSlot *slot) {
     g_sched_m.lock();
-    cur_thread(); // initialise the main registry/baton before starting the sampler
+    slot->guest_tid = cur_thread()->id;
     profile_slots()[t_self] = slot;
     g_sched_m.unlock();
 }
