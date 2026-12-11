@@ -52,6 +52,10 @@ int host_display_present_owned_texture(void *native_texture, int w, int h, void 
 // on - when a Present with a sync interval returns. Zero on a headless
 // presenter. The caller waits in the scheduler, never in the host.
 double host_present_refresh_delay(int intervals);
+// Headless-only opt-in: the next direct D3D9 present need not deliver pixels.
+// On successful deferred present, count the boundary without a pixel sample.
+bool host_display_defer_d3d9_readback(void);
+void host_display_note_d3d9_present(int w, int h);
 bool ddraw_gdi_primary_active(void);
 #ifdef __cplusplus
 }
