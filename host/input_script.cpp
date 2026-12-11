@@ -1,6 +1,9 @@
 #include "input_script.h"
+#include <cstdlib>
+#include <cstring>
+#include <set>
 
-bool HostInputScript::parse(const char *text, std::string &error) {
+bool HostInputScript::parse(const char *text, std::string &error, bool visual) {
     *this = HostInputScript{};
     error.clear();
     steps_.resize(4096);
@@ -23,6 +26,10 @@ bool HostInputScript::parse(const char *text, std::string &error) {
         case HOST_SCRIPT_KEY:
         case HOST_SCRIPT_QUIT:
             break;
+        case HOST_SCRIPT_PROBE:
+            if (visual && step.tol <= 64)
+                break;
+            [[fallthrough]];
         default:
             error = "unsupported input script operation at step " +
                     std::to_string(&step - steps_.data() + 1);
@@ -30,17 +37,80 @@ bool HostInputScript::parse(const char *text, std::string &error) {
             return false;
         }
     }
+    // Adjacent probes at the same script time form one AND gate. Require
+    // three distinct pixels, so a single incidental match cannot click.
+    for (size_t i = 0; i < steps_.size();) {
+        if (steps_[i].op != HOST_SCRIPT_PROBE) {
+            ++i;
+            continue;
+        }
+        size_t end = i;
+        std::set<std::pair<int32_t, int32_t>> coords;
+        while (end < steps_.size() && steps_[end].op == HOST_SCRIPT_PROBE &&
+               steps_[end].at_ms == steps_[i].at_ms) {
+            coords.emplace(steps_[end].x, steps_[end].y);
+            ++end;
+        }
+        if (coords.size() < 3) {
+            error = "visual input gate needs at least three distinct pixels";
+            steps_.clear();
+            return false;
+        }
+        i = end;
+    }
     return true;
+}
+
+void HostInputScript::observe(const uint32_t *pixels, int width, int height, int pitch) {
+    if (!awaiting_pixels() || !pixels || width <= 0 || height <= 0 ||
+        pitch < 0 || uint64_t(pitch) < uint64_t(width) * 4)
+        return;
+    bool match = true;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(pixels);
+    for (size_t i = next_; i < gate_end_; ++i) {
+        const auto &p = steps_[i];
+        if (p.x >= width || p.y >= height) {
+            match = false;
+            break;
+        }
+        uint32_t pixel;
+        std::memcpy(&pixel, bytes + size_t(p.y) * pitch + size_t(p.x) * 4, 4);
+        if (std::abs(int((pixel >> 16) & 255) - p.r) > p.tol ||
+            std::abs(int((pixel >> 8) & 255) - p.g) > p.tol ||
+            std::abs(int(pixel & 255) - p.b) > p.tol) {
+            match = false;
+            break;
+        }
+    }
+    matching_frames_ = match ? (matching_frames_ < 2 ? matching_frames_ + 1 : 2) : 0;
 }
 
 // A held click blocks later steps. Its time is removed from the script clock,
 // preserving the waits after it even if several steps were overdue at a tick.
 // Release needs completed presents, so a clock stall breaker cannot swallow it.
 void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
-                           const std::function<void(const HostScriptStep &)> &deliver) {
+                           const std::function<void(const HostScriptStep &)> &deliver, uint64_t wall_ms) {
     if (!started_) {
         started_ = true;
         start_ = ms;
+    }
+    if (failed_)
+        return;
+    if (gate_end_) {
+        // Wall-clock timeout is independent of pinned/stalled guest time.
+        if (wall_ms - gate_wall_start_ >= 300000) {
+            failed_ = true;
+            gate_end_ = 0;
+            next_ = steps_.size();
+            return;
+        }
+        if (matching_frames_ < 2)
+            return;
+        start_ += ms - gate_guest_start_;
+        next_ = gate_end_;
+        gate_end_ = 0;
+        matching_frames_ = 0;
+        return;
     }
     if (held_) {
         if ((int32_t)(presents - release_) < 0)
@@ -53,6 +123,16 @@ void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
     }
     if (next_ >= steps_.size() || ms - start_ < steps_[next_].at_ms)
         return;
+    if (steps_[next_].op == HOST_SCRIPT_PROBE) {
+        gate_end_ = next_;
+        while (gate_end_ < steps_.size() && steps_[gate_end_].op == HOST_SCRIPT_PROBE &&
+               steps_[gate_end_].at_ms == steps_[next_].at_ms)
+            ++gate_end_;
+        gate_guest_start_ = ms;
+        gate_wall_start_ = wall_ms;
+        matching_frames_ = 0;
+        return;
+    }
     auto step = steps_[next_++];
     if (step.op == HOST_SCRIPT_CLICK || step.op == HOST_SCRIPT_GUESTCLICK) {
         step.down = 1;

@@ -70,5 +70,41 @@ int main() {
             !script.parse("wait 2000000000\nwait 2000000000\nwait 300000000\nkey F5 down\n", error),
             "reject cumulative clock overflow"))
         return 1;
+    const char *visual = "probe 0 0 17 34 51 3\nprobe 1 0 68 85 102 3\n"
+                         "probe 2 0 119 136 153 3\nclick left 20 30\nwait 100\nkey F5 down\n";
+    if (!require(!script.parse(visual, error), "window host rejects visual gates") ||
+        !require(!script.parse("probe 0 0 1 2 3\n", error, true), "reject weak gate") ||
+        !require(script.parse(visual, error, true), "parse visual gate"))
+        return 1;
+    presses = releases = keys = 0;
+    uint32_t match[3] = {0xff112233, 0xff445566, 0xff778899};
+    uint32_t wrong[3] = {0xff112233, 0xff445566, 0xff000000};
+    script.tick(1000, 0, 50, deliver, 100);
+    script.observe(match, 3, 1, 12);
+    script.tick(2000, 1, 50, deliver, 200);
+    script.observe(wrong, 3, 1, 12);
+    script.observe(match, 3, 1, 12);
+    script.tick(3000, 3, 50, deliver, 300);
+    if (!require(presses == 0 && script.awaiting_pixels(), "mismatch resets confirmation"))
+        return 1;
+    script.observe(match, 3, 1, 12);
+    script.tick(4000, 4, 50, deliver, 400);
+    script.tick(4001, 5, 50, deliver, 401);
+    if (!require(presses == 1 && !script.awaiting_pixels(), "two fresh matches unlock click"))
+        return 1;
+    script.tick(4002, 9, 50, deliver, 402);
+    script.tick(4100, 10, 50, deliver, 500);
+    if (!require(releases == 1 && keys == 0, "relative wait after visual gate retained"))
+        return 1;
+    script.tick(4101, 11, 50, deliver, 501);
+    if (!require(keys == 1 && script.finished(), "visual script completes"))
+        return 1;
+    if (!script.parse(visual, error, true))
+        return 1;
+    presses = 0;
+    script.tick(0, 0, 50, deliver, 10);
+    script.tick(0, 0, 50, deliver, 300010);
+    if (!require(script.failed() && presses == 0, "wall timeout with pinned clock and no frames"))
+        return 1;
     puts("input script tests passed");
 }

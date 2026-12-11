@@ -61,7 +61,7 @@ void deliver(const HostScriptStep &step) {
 }
 } // namespace
 
-bool host_input_script_load() {
+bool host_input_script_load(bool visual) {
     const char *path = recomp_env("INPUT_SCRIPT");
     if (!path || !*path)
         return true;
@@ -72,7 +72,7 @@ bool host_input_script_load() {
     }
     std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     std::string error;
-    if (!script.parse(text.c_str(), error)) {
+    if (!script.parse(text.c_str(), error, visual)) {
         fprintf(stderr, "input-script: %s: %s\n", path, error.c_str());
         return false;
     }
@@ -81,7 +81,32 @@ bool host_input_script_load() {
     return true;
 }
 
+bool host_input_script_awaiting_pixels() {
+    return enabled && !boot_close_requested() && script.awaiting_pixels();
+}
+
+void host_input_script_observe(const uint32_t *pixels, int width, int height, int pitch) {
+    if (host_input_script_awaiting_pixels())
+        script.observe(pixels, width, height, pitch);
+}
+
+bool host_input_script_failed() {
+    return enabled && script.failed();
+}
+
 void host_input_script_tick(uint32_t presents) {
-    if (enabled && !boot_close_requested())
-        script.tick(boot_guest_millis(), presents, host_pinned_clock_step(), deliver);
+    if (!enabled || boot_close_requested())
+        return;
+    const bool waiting = script.awaiting_pixels();
+    script.tick(boot_guest_millis(), presents, host_pinned_clock_step(), deliver,
+                os_monotonic_ns() / 1000000);
+    if (script.failed()) {
+        fprintf(stderr, "[input-script] visual gate timed out; no subsequent input delivered\n");
+        host_input_release_all();
+        boot_request_close("input script visual gate timeout");
+    } else if (waiting != script.awaiting_pixels()) {
+        printf("[input-script] visual gate %s at frame=%u elapsed_ms=%.3f\n",
+               waiting ? "matched" : "armed", presents, boot_elapsed() * 1000.0);
+        fflush(stdout);
+    }
 }
