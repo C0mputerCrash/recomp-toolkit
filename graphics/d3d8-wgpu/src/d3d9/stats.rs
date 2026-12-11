@@ -76,6 +76,13 @@ pub(super) struct Counters {
     pub index_buffer_uploads: u64,
     pub index_buffer_snapshot_copies: u64,
     pub index_buffer_weak_detaches: u64,
+    pub present_cpu_readbacks: u64,
+    pub present_on_demand_readbacks: u64,
+    pub present_readback_failures: u64,
+    pub present_readback_bytes: u64,
+    pub present_readback_ns: u64,
+    pub present_readback_sync_ns: u64,
+    pub present_readback_transfer_ns: u64,
 }
 
 struct Statistics {
