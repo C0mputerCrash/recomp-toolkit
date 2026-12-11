@@ -25,6 +25,9 @@ enum {
 void D3DXBuffer_GetBufferPointer(X86 *c);
 void D3DXBuffer_GetBufferSize(X86 *c);
 uint32_t d3dx_make_buffer(const void *data, uint32_t size);
+// A null CPU selects nonfatal status reporting for compiler reflection.
+uint32_t d3dx_create_constant_table(X86 *c, const uint32_t *code, size_t count,
+                                    uint32_t &view);
 void X_D3DXCompileShader(X86 *c);
 
 void D3DXConstantTable_GetDesc(X86 *c);
