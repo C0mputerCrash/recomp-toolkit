@@ -53,8 +53,8 @@ static void compile_shader_constant_table() {
     wr32(macro + 8, 0);
     wr32(macro + 12, 0);
     const uint32_t compile = tramp("d3dx9_33.dll", "D3DXCompileShader");
-    const uint32_t hr = call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile,
-                                          0, shader_out, errors, table_out});
+    const uint32_t hr = call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile, 0,
+                                            shader_out, errors, table_out});
     check(hr == 0, "compile shader with macros and constant table");
     uint32_t shader = rd32(shader_out), table = rd32(table_out);
     check(shader && table, "compile publishes shader and reflection objects");
@@ -63,18 +63,20 @@ static void compile_shader_constant_table() {
         uint32_t data = call_method(shader, 3);
         check(rd32(data) == 0xffff0200u, "compiled pixel shader version");
         check(call_method(table, 5, {desc}) == 0 && rd32(desc + 4) == 0xffff0200u &&
-              rd32(desc + 8) >= 1, "reflected shader descriptor");
+                  rd32(desc + 8) >= 1,
+              "reflected shader descriptor");
         gm_put_str(name, "Tint", 16);
         uint32_t constant = call_method(table, 9, {0, name});
         check(constant != 0, "reflected Tint constant");
         if (constant) {
-            check(call_method(table, 6, {constant, desc, 0}) == 0 &&
-                  rd32(desc + 4) == 2 && rd32(desc + 8) == 3 &&
-                  rd32(desc + 12) == 1, "reflected float4 register c3");
+            check(call_method(table, 6, {constant, desc, 0}) == 0 && rd32(desc + 4) == 2 &&
+                      rd32(desc + 8) == 3 && rd32(desc + 12) == 1,
+                  "reflected float4 register c3");
         }
         uint32_t extracted = sc(0x79c);
-        check(call_shim(tramp("d3dx9_33.dll", "D3DXGetShaderConstantTable"),
-                        {data, extracted}) == 0 && rd32(extracted),
+        check(call_shim(tramp("d3dx9_33.dll", "D3DXGetShaderConstantTable"), {data, extracted}) ==
+                      0 &&
+                  rd32(extracted),
               "compiled shader also reflects through standalone API");
         if (rd32(extracted))
             call_method(rd32(extracted), 2);
@@ -87,8 +89,9 @@ static void compile_shader_constant_table() {
         call_method(rd32(errors), 2);
     gm_put_str(name, "SCALE", 16); // restore macro name after reflection lookup
     // The historical shader-only path must still compile the same input.
-    check(call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile, 0,
-                              shader_out, errors, 0}) == 0 && rd32(shader_out),
+    check(call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile, 0, shader_out,
+                              errors, 0}) == 0 &&
+              rd32(shader_out),
           "compile without requesting reflection still succeeds");
     if (rd32(shader_out))
         call_method(rd32(shader_out), 2);
@@ -98,14 +101,16 @@ static void compile_shader_constant_table() {
     // through stale caller outputs.
     wr32(shader_out, 0xabcdef01);
     wr32(table_out, 0xabcdef01);
-    check(call_shim(compile, {src, sizeof source - 1, 0, 0, entry, profile, 0,
-                              shader_out, errors, table_out}) != 0 &&
-          !rd32(shader_out) && !rd32(table_out), "failed compile clears both outputs");
+    check(call_shim(compile, {src, sizeof source - 1, 0, 0, entry, profile, 0, shader_out, errors,
+                              table_out}) != 0 &&
+              !rd32(shader_out) && !rd32(table_out),
+          "failed compile clears both outputs");
     if (rd32(errors))
         call_method(rd32(errors), 2);
-    check(call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile, 0,
-                              shader_out, errors, shader_out}) != 0 &&
-          !rd32(shader_out), "aliased compile outputs rejected");
+    check(call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile, 0, shader_out,
+                              errors, shader_out}) != 0 &&
+              !rd32(shader_out),
+          "aliased compile outputs rejected");
 }
 
 int main() {

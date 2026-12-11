@@ -2499,8 +2499,7 @@ void X_D3DXGetShaderInputSemantics(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 
-uint32_t d3dx_create_constant_table(X86 *c, const uint32_t *code, size_t count,
-                                    uint32_t &view) {
+uint32_t d3dx_create_constant_table(X86 *c, const uint32_t *code, size_t count, uint32_t &view) {
     view = 0;
     auto host = std::make_shared<D3dxConstantTableHost>();
     recomp::d3d::D3dxConstantTableResult result = recomp::d3d::d3dx_constant_table_create(
