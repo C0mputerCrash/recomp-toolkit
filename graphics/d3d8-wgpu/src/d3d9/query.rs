@@ -29,22 +29,30 @@ impl Readback {
             .slice(..)
             .get_mapped_range()
             .map_err(|error| RenderError::new("GetData", error.to_string()))?;
-        let total: u64 = data
-            .chunks_exact(OCCLUSION_STRIDE as usize)
-            .zip(&self.areas)
-            .map(|(bytes, &area)| {
-                let mut word = [0u8; 8];
-                word.copy_from_slice(bytes);
-                let samples = u64::from_le_bytes(word);
-                match (self.boolean, samples) {
-                    (true, 0) => 0,
-                    (true, _) => area,
-                    (false, _) => samples,
-                }
-            })
-            .sum();
-        Ok(total.min(u64::from(u32::MAX)) as u32)
+        count_samples(&data, &self.areas, self.boolean)
+
     }
+}
+
+// D3D9 exposes a DWORD count. Saturate during accumulation rather than
+// overflowing a u64 before the final clamp, and reject incomplete resolves.
+fn count_samples(data: &[u8], areas: &[u64], boolean: bool) -> Result<u32, RenderError> {
+    let required = areas.len().checked_mul(OCCLUSION_STRIDE as usize)
+        .ok_or_else(|| RenderError::invalid("GetData", "occlusion readback size overflow"))?;
+    if data.len() < required {
+        return Err(RenderError::invalid("GetData", "short occlusion readback"));
+    }
+    let mut total = 0u32;
+    for (bytes, &area) in data.chunks_exact(OCCLUSION_STRIDE as usize).zip(areas) {
+        let samples = u64::from_le_bytes(bytes.try_into().expect("eight-byte query result"));
+        let value = match (boolean, samples) {
+            (true, 0) => 0,
+            (true, _) => area,
+            (false, _) => samples,
+        };
+        total = total.saturating_add(value.min(u64::from(u32::MAX)) as u32);
+    }
+    Ok(total)
 }
 
 enum Occlusion {
@@ -465,5 +473,20 @@ impl D3d9Queries {
             record.occlusion = Occlusion::Idle;
         }
         self.occlusion = None;
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn occlusion_count_saturates_and_checks_size() {
+        let data = [u64::MAX.to_le_bytes(), 2u64.to_le_bytes()].concat();
+        assert_eq!(count_samples(&data, &[1, 1], false).unwrap(), u32::MAX);
+        assert_eq!(count_samples(&data, &[u64::MAX, 2], true).unwrap(), u32::MAX);
+        assert_eq!(count_samples(&data, &[7, 9], true).unwrap(), 16);
+        assert_eq!(count_samples(&[0; 8], &[99], true).unwrap(), 0);
+        assert!(count_samples(&data[..7], &[1], false).is_err());
     }
 }
