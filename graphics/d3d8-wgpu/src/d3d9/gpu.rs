@@ -1376,6 +1376,34 @@ mod mipgen_cache_tests {
     use super::*;
 
     #[test]
+    fn mipgen_cache_is_bounded_and_invalid_pipeline_is_not_retained() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let mut state = gpu.mipgen.lock().unwrap();
+        let formats = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ];
+        for format in formats {
+            for linear in [false, true] {
+                state.get(&gpu, format, linear).expect("valid mip pipeline");
+            }
+        }
+        assert_eq!(state.cached.len(), MipGenState::CAPACITY);
+        state.get(&gpu, formats[0], false).expect("refresh first key");
+        state.get(&gpu, wgpu::TextureFormat::Rg8Unorm, false).expect("evict oldest key");
+        assert_eq!(state.cached.len(), MipGenState::CAPACITY);
+        assert!(state.cached.iter().any(|c| c.format == formats[0] && !c.linear));
+        assert!(!state.cached.iter().any(|c| c.format == formats[0] && c.linear));
+        let before: Vec<_> = state.cached.iter().map(|c| (c.format, c.linear)).collect();
+        assert!(state.get(&gpu, wgpu::TextureFormat::Depth32Float, false).is_err());
+        let after: Vec<_> = state.cached.iter().map(|c| (c.format, c.linear)).collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
     fn alternating_formats_and_filters_reuse_mip_pipelines() {
         let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
         let gpu = D3d9Gpu::from_context(&context);
