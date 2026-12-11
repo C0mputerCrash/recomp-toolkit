@@ -3685,7 +3685,10 @@ pub(crate) fn execute(
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format,
+                    // The padded copy stands in for the target, which a later
+                    // draw may sample while it is still bound.
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
                         | wgpu::TextureUsages::COPY_SRC
                         | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
