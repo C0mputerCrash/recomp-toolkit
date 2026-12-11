@@ -1471,6 +1471,14 @@ static void test_files(X86 *c) {
 // The imports a Visual C++ 6 CRT's start-up and a windowed game's first
 // frame reach before any DirectDraw: each has a fixed stdcall argument count
 // the trampoline must pop, which call_import checks through ESP.
+static std::string g_ansi_enum_text;
+static uint32_t g_ansi_enum_calls = 0;
+static void ansi_enum_callback(X86 *c) {
+    ++g_ansi_enum_calls;
+    g_ansi_enum_text = gm_str(arg(c, 0));
+    set_eax(c, 1);
+}
+
 static void test_boot_shims(X86 *c) {
     section("boot-path shims: CRT locale, shell folders, window metrics");
     uint32_t buf = scratch_block(300);
@@ -1485,8 +1493,13 @@ static void test_boot_shims(X86 *c) {
           "IsValidCodePage knows the Windows code pages and refuses an invented one");
     check(call_import(c, "KERNEL32.dll", "IsValidLocale", {0x0409, 1}) == 1,
           "IsValidLocale accepts en-US");
-    check(call_import(c, "KERNEL32.dll", "EnumSystemLocalesA", {0, 1}) == 1,
-          "EnumSystemLocalesA succeeds without calling back");
+    check(call_import(c, "KERNEL32.dll", "EnumSystemLocalesA", {0, 1}) == 0,
+          "EnumSystemLocalesA refuses a null callback");
+    uint32_t ansi_enum_cb = imports_alloc_trampoline("test", "ansi_enum", ansi_enum_callback, 1);
+    g_ansi_enum_calls = 0;
+    check(call_import(c, "KERNEL32.dll", "EnumSystemLocalesA", {ansi_enum_cb, 1}) == 1 &&
+              g_ansi_enum_calls == 1 && g_ansi_enum_text == "00000409",
+          "EnumSystemLocalesA calls the guest once with en-US");
     uint32_t path = scratch_block(260);
     check(call_import(c, "SHELL32.dll", "SHGetSpecialFolderPathA", {0, path, 5, 0}) == 1 &&
               gm_str(path).rfind(RECOMP_GUEST_ROOT, 0) == 0 &&
