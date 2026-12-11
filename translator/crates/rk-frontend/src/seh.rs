@@ -253,7 +253,9 @@ impl RawFunction {
             {
                 let dst = &ins.typed_operands[0];
                 let src = &ins.typed_operands[1];
-                if (seh_chain_operand(dst, 0) || self.seh_sites.contains_key(&i) || self.seh_restores.contains(&i))
+                if (seh_chain_operand(dst, 0)
+                    || self.seh_sites.contains_key(&i)
+                    || self.seh_restores.contains(&i))
                     && gpr32(src).is_some()
                 {
                     effects.insert(
@@ -663,7 +665,6 @@ pub(crate) fn eh3_trylevels(raw: &RawFunction, program: &Program) -> Option<BTre
     Some(levels)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,12 +684,19 @@ mod tests {
             imports: BTreeMap::new(),
             relocations: Vec::new(),
         });
-        program.functions.insert(base, Function {
-            addr: base,
-            spans: vec![Span { start: base, size, lengths: Some(lengths.to_vec()) }],
-            noreturn: false,
-            provisional: false,
-        });
+        program.functions.insert(
+            base,
+            Function {
+                addr: base,
+                spans: vec![Span {
+                    start: base,
+                    size,
+                    lengths: Some(lengths.to_vec()),
+                }],
+                noreturn: false,
+                provisional: false,
+            },
+        );
         program.spans.push((base, base + u64::from(size), base));
         let mut lifter = rk_sleigh::Lifter::new().unwrap();
         let raw = crate::cfg::build_raw(&program, base, &mut lifter, &BTreeMap::new()).unwrap();
@@ -700,7 +708,10 @@ mod tests {
     fn isolated_epilogue_restores_seh_checkpoint() {
         // mov fs:[0], ecx; ret -- no prologue in this region.
         let effects = effects_for_region(&[0x64, 0x89, 0x0d, 0, 0, 0, 0, 0xc3], &[7, 1]);
-        assert!(matches!(effects.get(&0).map(Vec::as_slice), Some([SehEffect::Leave])));
+        assert!(matches!(
+            effects.get(&0).map(Vec::as_slice),
+            Some([SehEffect::Leave])
+        ));
     }
 
     #[test]
