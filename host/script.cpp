@@ -175,6 +175,9 @@ int host_script_parse(const char *text, HostScriptStep *out, int max, char *erro
         memcpy(line, p, len);
         line[len] = 0;
         p = end ? end + 1 : p + len;
+        // Windows input scripts use CRLF; strip only the terminal CR.
+        if (len && line[len - 1] == '\r')
+            line[len - 1] = 0;
 
         // Comments and blank lines.
         char *hash = strchr(line, '#');
