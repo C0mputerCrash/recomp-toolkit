@@ -45,7 +45,9 @@ inline uint32_t rotl32(uint32_t v, int n) {
 void sha1(const uint8_t *data, size_t n, uint8_t out[20]) {
     uint32_t h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
     const uint64_t bits = (uint64_t)n * 8;
-    std::vector<uint8_t> m(data, data + n);
+    std::vector<uint8_t> m;
+    if (n)
+        m.assign(data, data + n);
     m.push_back(0x80);
     while (m.size() % 64 != 56)
         m.push_back(0);
@@ -114,7 +116,9 @@ void md5(const uint8_t *data, size_t n, uint8_t out[16]) {
                                    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
     uint32_t h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476;
     const uint64_t bits = (uint64_t)n * 8;
-    std::vector<uint8_t> m(data, data + n);
+    std::vector<uint8_t> m;
+    if (n)
+        m.assign(data, data + n);
     m.push_back(0x80);
     while (m.size() % 64 != 56)
         m.push_back(0);
@@ -209,8 +213,10 @@ void c_CryptHashData(X86 *c) {
         set_eax(c, 0);
         return;
     }
-    const uint8_t *p = len ? reinterpret_cast<const uint8_t *>(gm_ptr(data)) : nullptr;
-    it->second.bytes.insert(it->second.bytes.end(), p, p + len);
+    if (len) {
+        const auto *p = reinterpret_cast<const uint8_t *>(gm_ptr(data));
+        it->second.bytes.insert(it->second.bytes.end(), p, p + len);
+    }
     set_eax(c, 1);
 }
 
