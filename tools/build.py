@@ -499,8 +499,8 @@ def rust_translator(build_root):
 
 
 def test_translator_libraries(build_root):
-    translator_cargo(build_root, "test", "--lib", "-p", "rk-core", "-p", "rk-ssa",
-                     "-p", "rk-global", "-p", "recomp-translate")
+    translator_cargo(build_root, "test", "--lib", "-p", "rk-core", "-p", "rk-frontend",
+                     "-p", "rk-ssa", "-p", "rk-global", "-p", "recomp-translate")
 
 
 def run_reloc_extractor(cfg):
