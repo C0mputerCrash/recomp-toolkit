@@ -7,6 +7,20 @@ use std::sync::{Arc, Mutex, mpsc};
 pub const COPY_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 const STAGING_CHUNK: u64 = 1 << 20;
 
+// Batch neighboring volume slices to amortize submission, polling and mapping.
+// Never allocate more than 16 MiB for a batch unless a single slice needs it.
+fn readback_batch_slices(slice_bytes: u64, device_limit: u64, slices: u32) -> Option<u32> {
+    if slice_bytes == 0 || slices == 0 {
+        return None;
+    }
+    let limit = device_limit.min(usize::MAX as u64);
+    if slice_bytes > limit {
+        return None;
+    }
+    let budget = (16 * 1024 * 1024u64).max(slice_bytes).min(limit);
+    Some((budget / slice_bytes).min(u64::from(slices)) as u32)
+}
+
 fn align_up(value: u32, align: u32) -> Option<u32> {
     if align == 0 {
         return None;
@@ -1034,12 +1048,17 @@ impl D3d9Gpu {
         } else {
             wgpu::TextureAspect::All
         };
-        for slice in 0..slices {
-            let z = if is_3d { slice } else { layer };
+        let batch_limit = readback_batch_slices(buffer_bytes, self.device.limits().max_buffer_size, slices)
+            .ok_or_else(|| RenderError::invalid("ReadbackTexture", "invalid staging layout"))?;
+        let mut first = 0;
+        while first < slices {
+            let batch = (slices - first).min(batch_limit);
+            let batch_bytes = buffer_bytes * u64::from(batch);
+            let z = if is_3d { first } else { layer };
             self.validate("ReadbackTexture", || {
                 let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("d3d9-readback"),
-                    size: buffer_bytes,
+                    size: batch_bytes,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 });
@@ -1066,33 +1085,37 @@ impl D3d9Gpu {
                     wgpu::Extent3d {
                         width: copy_w,
                         height: copy_h,
-                        depth_or_array_layers: 1,
+                        depth_or_array_layers: batch,
                     },
                 );
                 self.queue().submit(std::iter::once(encoder.finish()));
-                self.map_buffer(&buffer, buffer_bytes)?;
+                self.map_buffer(&buffer, batch_bytes)?;
                 {
                     let mapped = buffer
-                        .slice(0..buffer_bytes)
+                        .slice(0..batch_bytes)
                         .get_mapped_range()
                         .map_err(|error| RenderError::new("ReadbackTexture", error.to_string()))?;
-                    let base = slice as usize * slice_size as usize;
-                    for row in 0..copy_rows as usize {
-                        let src = row * padded as usize;
-                        let dst = base + row * pitch as usize;
-                        let row_len = pitch as usize;
-                        if src + row_len > mapped.len() || dst + row_len > out.len() {
-                            return Err(RenderError::invalid(
-                                "ReadbackTexture",
-                                "readback row lies outside the destination",
-                            ));
+                    for slice in 0..batch as usize {
+                        let src_base = slice * buffer_bytes as usize;
+                        let dst_base = (first as usize + slice) * slice_size as usize;
+                        for row in 0..copy_rows as usize {
+                            let src = src_base + row * padded as usize;
+                            let dst = dst_base + row * pitch as usize;
+                            let row_len = pitch as usize;
+                            if src + row_len > mapped.len() || dst + row_len > out.len() {
+                                return Err(RenderError::invalid(
+                                    "ReadbackTexture",
+                                    "readback row lies outside the destination",
+                                ));
+                            }
+                            out[dst..dst + row_len].copy_from_slice(&mapped[src..src + row_len]);
                         }
-                        out[dst..dst + row_len].copy_from_slice(&mapped[src..src + row_len]);
                     }
                 }
                 buffer.unmap();
                 Ok(())
             })?;
+            first += batch;
         }
         Ok(())
     }
@@ -1351,5 +1374,41 @@ mod readback_alignment_tests {
         assert_eq!(align_up(u32::MAX - 255, 256), Some(u32::MAX - 255));
         assert_eq!(align_up(u32::MAX - 254, 256), None);
         assert_eq!(align_up(1, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod volume_readback_tests {
+    use super::*;
+
+    #[test]
+    fn readback_batch_respects_staging_budget() {
+        let mib = 1024 * 1024;
+        assert_eq!(readback_batch_slices(mib, 64 * mib, 30), Some(16));
+        assert_eq!(readback_batch_slices(mib, 3 * mib, 30), Some(3));
+        assert_eq!(readback_batch_slices(20 * mib, 64 * mib, 4), Some(1));
+        assert_eq!(readback_batch_slices(mib, 64 * mib, 2), Some(2));
+        assert_eq!(readback_batch_slices(0, 64 * mib, 2), None);
+        assert_eq!(readback_batch_slices(mib, mib - 1, 2), None);
+    }
+
+    #[test]
+    fn volume_readback_preserves_slice_and_row_order() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let texture = gpu.create_texture(
+            3, 2, 5, 1, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureDimension::D3,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        ).expect("volume texture");
+        let bytes: Vec<u8> = (0..120).map(|i| (i * 13 + 7) as u8).collect();
+        gpu.write_texture(&texture, format::D3DFMT_A8R8G8B8, 0, 3, 2, 5, 0, true, &bytes)
+            .expect("upload all slices");
+        let mut out = vec![0xa5; bytes.len() + 8];
+        gpu.read_texture(&texture, format::D3DFMT_A8R8G8B8, 0, 3, 2, 5, 0, true, &mut out)
+            .expect("read all slices");
+        assert_eq!(&out[..bytes.len()], bytes.as_slice());
+        assert_eq!(&out[bytes.len()..], &[0xa5; 8]);
+        assert!(gpu.read_texture(&texture, format::D3DFMT_A8R8G8B8, 0, 3, 2, 5, 0, true,
+                                 &mut out[..119]).is_err());
     }
 }
