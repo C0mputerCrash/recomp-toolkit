@@ -594,6 +594,13 @@ void boot_run() {
     if (g_opt.signal_handlers && !os_install_fault_handlers(fault_handler))
         fprintf(stderr, "[host] fault reporting is not available on this platform\n");
 
+    // Opt-in A/B only: do not shorten guest deadlines or alter pinned time.
+    const char *timer_option = recomp_env("HOST_TIMER_1MS");
+    const bool timer_requested = timer_option && strcmp(timer_option, "1") == 0;
+    const bool timer_active = timer_requested && os_timer_resolution_begin(1);
+    if (timer_requested)
+        fprintf(stderr, "[host] timer resolution 1ms: %s\n",
+                timer_active ? "requested" : "unavailable");
     g_t0 = now_seconds();
     os_thread_prefer_performance();
     g_guest_thread = os_thread_self();
@@ -661,6 +668,8 @@ void boot_run() {
     // The drive left this thread registered and holding the baton on purpose:
     // the exits above are mod code and need it. This is where it goes back.
     sched_drive_release();
+    if (timer_active)
+        os_timer_resolution_end(1);
     if (!torn_down)
         LOGW("boot: %s; mod exits and reclamation did not run",
              sched_guest_threads_stopped() ? "a mod callback is still on some thread's stack"
