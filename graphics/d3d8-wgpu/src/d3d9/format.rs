@@ -1404,8 +1404,12 @@ pub fn upload_bytes(
             "unsupported texture format",
         ));
     };
-    let pixels = (width as usize) * (height as usize) * (depth as usize);
     let texel = f.bpp as usize;
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(depth as usize))
+        .filter(|n| n.checked_mul(texel.max(8)).is_some())
+        .ok_or_else(|| RenderError::invalid("UploadTexture", "texture layout overflows"))?;
     match f.conversion {
         Conversion::Direct | Conversion::DepthDirect => copy_bytes(src),
         Conversion::BgraOpaque | Conversion::RgbaOpaque => {
@@ -1612,8 +1616,12 @@ pub fn readback_bytes(
             "unsupported texture format",
         ));
     };
-    let pixels = (width as usize) * (height as usize) * (depth as usize);
     let texel = f.bpp as usize;
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(depth as usize))
+        .filter(|n| n.checked_mul(texel.max(8)).is_some())
+        .ok_or_else(|| RenderError::invalid("ReadbackTexture", "texture layout overflows"))?;
     match f.conversion {
         Conversion::Direct
         | Conversion::DepthDirect
@@ -1697,5 +1705,19 @@ mod signed_normalized_feature_tests {
         }
         assert_eq!(required_feature(D3DFMT_V8U8), None);
         assert_eq!(required_feature(D3DFMT_Q8W8V8U8), None);
+    }
+}
+
+#[cfg(test)]
+mod conversion_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_rejects_overflowing_layouts() {
+        assert!(upload_bytes(D3DFMT_L16, u32::MAX, u32::MAX, 2, &[]).is_err());
+        assert!(readback_bytes(D3DFMT_L16, u32::MAX, u32::MAX, 2, &[]).is_err());
+        assert!(upload_bytes(D3DFMT_L16, u32::MAX, u32::MAX, 1, &[]).is_err());
+        assert!(readback_bytes(D3DFMT_L16, u32::MAX, u32::MAX, 1, &[]).is_err());
+        assert_eq!(upload_bytes(D3DFMT_L16, 1, 1, 1, &[1, 2]).unwrap(), vec![1, 2, 1, 2, 1, 2, 255, 255]);
     }
 }
