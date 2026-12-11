@@ -507,7 +507,7 @@ pub(crate) fn evaluate(
             write_component(&mut output, &mut temp, &ins.output, 0, sum)?;
             continue;
         }
-        let mut results = Vec::with_capacity(ins.count as usize);
+        let mut results = [0.0f64; 4];
         for component in 0..ins.count {
             let mut args = [0.0f64; MAX_INPUTS];
             for (slot, operand) in ins.inputs.iter().enumerate() {
@@ -518,9 +518,9 @@ pub(crate) fn evaluate(
                 };
                 args[slot] = read_component(preshader, inputs, &output, &temp, operand, lane)?;
             }
-            results.push(eval_op(ins.op, &args)?);
+            results[component as usize] = eval_op(ins.op, &args)?;
         }
-        for (component, value) in results.into_iter().enumerate() {
+        for (component, value) in results.into_iter().take(ins.count as usize).enumerate() {
             write_component(&mut output, &mut temp, &ins.output, component as u32, value)?;
         }
     }
