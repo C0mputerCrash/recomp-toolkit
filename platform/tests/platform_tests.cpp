@@ -269,8 +269,8 @@ int main(int argc, char **argv) {
         const uint64_t elapsed = os_monotonic_ns() - start;
         if (active)
             os_timer_resolution_end(1);
-        printf("timer probe: mode=%d active=%d 100x1ms=%.3fms\n",
-               mode, int(active), double(elapsed) / 1e6);
+        printf("timer probe: mode=%d active=%d 100x1ms=%.3fms\n", mode, int(active),
+               double(elapsed) / 1e6);
     }
     test_vm();
     test_paths_and_descriptors();

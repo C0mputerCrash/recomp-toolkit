@@ -781,20 +781,21 @@ uint64_t os_wall_time_us(void) {
     return u.QuadPart / 10ull - 11644473600000000ull;
 }
 namespace {
-using TimerPeriodFn = UINT (WINAPI *)(UINT);
+using TimerPeriodFn = UINT(WINAPI *)(UINT);
 struct TimerPeriodApi {
     HMODULE module = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    TimerPeriodFn begin = module ? reinterpret_cast<TimerPeriodFn>(
-        GetProcAddress(module, "timeBeginPeriod")) : nullptr;
-    TimerPeriodFn end = module ? reinterpret_cast<TimerPeriodFn>(
-        GetProcAddress(module, "timeEndPeriod")) : nullptr;
+    TimerPeriodFn begin =
+        module ? reinterpret_cast<TimerPeriodFn>(GetProcAddress(module, "timeBeginPeriod"))
+               : nullptr;
+    TimerPeriodFn end =
+        module ? reinterpret_cast<TimerPeriodFn>(GetProcAddress(module, "timeEndPeriod")) : nullptr;
 };
 const TimerPeriodApi &timer_period_api() {
     // Keep the system module loaded for the process lifetime.
     static const TimerPeriodApi api;
     return api;
 }
-}
+} // namespace
 bool os_timer_resolution_begin(uint32_t ms) {
     const auto &api = timer_period_api();
     return ms && api.begin && api.end && api.begin(ms) == 0;

@@ -789,7 +789,9 @@ uint64_t os_wall_time_us(void) {
     gettimeofday(&tv, nullptr);
     return (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec;
 }
-bool os_timer_resolution_begin(uint32_t) { return false; }
+bool os_timer_resolution_begin(uint32_t) {
+    return false;
+}
 void os_timer_resolution_end(uint32_t) {}
 
 void os_sleep_us(uint64_t us) {
