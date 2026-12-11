@@ -282,7 +282,7 @@ fn check_reg(
         }
         R_CONST => {
             let limit = if !pixel {
-                255
+                crate::d3d9::state::VS_CONST_F as u32 - 1
             } else if major >= 3 {
                 223
             } else if major >= 2 {

@@ -8,7 +8,11 @@ pub const MAX_ACTIVE_LIGHTS: usize = 8;
 pub const MAX_CLIP_PLANES: usize = 6;
 pub const MAX_STREAM_STRIDE: u32 = 0xffff;
 
-pub const VS_CONST_F: usize = 256;
+// Storage for vertex float constants. The device reports 256 in its caps, but
+// a title that sizes constant arrays from those caps can compile a vs_2_0
+// shader that reads past c255 (D3DX accepts it); the reference D3D9 layers
+// do not reject such a shader, and registers nobody set read as zero.
+pub const VS_CONST_F: usize = 512;
 pub const VS_CONST_I: usize = 16;
 pub const VS_CONST_B: usize = 16;
 pub const PS_CONST_F: usize = 224;
