@@ -64,6 +64,40 @@ std::chrono::seconds report_period() {
     }
     return std::chrono::seconds(0);
 }
+// Keep the full prior snapshot, not merely its displayed top-N rows.
+// The sampler is the only live-report caller; the final report runs after join.
+void report_interval(const std::vector<ProfileSample> &rows, size_t limit) {
+    static std::map<uint32_t, uint64_t> previous;
+    std::map<uint32_t, uint64_t> current;
+    std::vector<ProfileSample> delta;
+    uint64_t total = 0;
+    for (auto row : rows) {
+        current.emplace(row.index, row.samples);
+        auto it = previous.find(row.index);
+        uint64_t before = it == previous.end() ? 0 : it->second;
+        if (row.samples > before) {
+            uint64_t count = row.samples - before;
+            delta.push_back({row.index, count});
+            total += count;
+        }
+    }
+    previous.swap(current);
+    std::sort(delta.begin(), delta.end(), [](auto a, auto b) {
+        return a.samples != b.samples ? a.samples > b.samples : a.index < b.index;
+    });
+    fprintf(stderr, "profile interval: attributed=%llu\n", (unsigned long long)total);
+    for (size_t i = 0; i < delta.size() && i < limit; ++i) {
+        auto row = delta[i];
+        const char *name = recomp_profile_name(row.index);
+        if (name)
+            fprintf(stderr, "profile interval: %s %.2f%% %llu\n", name,
+                    total ? 100.0 * row.samples / total : 0.0, (unsigned long long)row.samples);
+        else
+            fprintf(stderr, "profile interval: unresolved index=%u samples=%llu\n", row.index,
+                    (unsigned long long)row.samples);
+    }
+}
+
 void report(bool live) {
     if (live)
         fprintf(stderr, "profile: live cumulative snapshot begin\n");
@@ -114,6 +148,9 @@ void report(bool live) {
     else
         fprintf(stderr, "profile: guest_ms_per_frame omitted: no phase stats supplied\n");
     if (live) {
+        const char *interval = recomp_env("PROFILE_INTERVAL");
+        if (interval && std::strcmp(interval, "1") == 0)
+            report_interval(rows, limit);
         fprintf(stderr, "profile: live cumulative snapshot end\n");
         fflush(stderr);
     }
