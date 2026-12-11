@@ -7,8 +7,11 @@ use std::sync::{Arc, Mutex, mpsc};
 pub const COPY_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 const STAGING_CHUNK: u64 = 1 << 20;
 
-fn align_up(value: u32, align: u32) -> u32 {
-    value.div_ceil(align) * align
+fn align_up(value: u32, align: u32) -> Option<u32> {
+    if align == 0 {
+        return None;
+    }
+    value.div_ceil(align).checked_mul(align)
 }
 
 #[derive(Clone, Default)]
@@ -1000,18 +1003,23 @@ impl D3d9Gpu {
     ) -> Result<(), RenderError> {
         let (pitch, slice_size) = format::physical_layout(d3d_format, width, height)
             .ok_or_else(|| RenderError::invalid("ReadbackTexture", "invalid texture layout"))?;
-        let (_, _, copy_rows) = format::physical_copy_extent(d3d_format, width, height);
-        let (copy_w, copy_h, _) = format::physical_copy_extent(d3d_format, width, height);
+        let (copy_w, copy_h, copy_rows) = format::physical_copy_extent(d3d_format, width, height);
         let slices = if is_3d { depth.max(1) } else { 1 };
-        let required = slice_size as usize * slices as usize;
+        let required = (slice_size as usize)
+            .checked_mul(slices as usize)
+            .ok_or_else(|| RenderError::invalid("ReadbackTexture", "texture byte size overflow"))?;
         if out.len() < required {
             return Err(RenderError::invalid(
                 "ReadbackTexture",
                 "destination is shorter than the logical level",
             ));
         }
-        let padded = align_up(pitch, COPY_ALIGN);
+        let padded = align_up(pitch, COPY_ALIGN)
+            .ok_or_else(|| RenderError::invalid("ReadbackTexture", "aligned row pitch overflow"))?;
         let buffer_bytes = padded as u64 * copy_rows as u64;
+        if usize::try_from(buffer_bytes).is_err() || buffer_bytes > self.device.limits().max_buffer_size {
+            return Err(RenderError::invalid("ReadbackTexture", "staging buffer exceeds limits"));
+        }
         if format::is_depth(d3d_format) && !format::depth_readback_supported(d3d_format) {
             return Err(RenderError::new(
                 "ReadbackTexture",
@@ -1326,3 +1334,19 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @builtin(frag_depth) f32 {
     return textureLoad(src_tex, vec2<i32>(i32(frag.x), i32(frag.y)), 0).r;
 }
 "#;
+
+#[cfg(test)]
+mod readback_alignment_tests {
+    use super::*;
+
+    #[test]
+    fn checked_alignment_rejects_overflow() {
+        assert_eq!(align_up(0, 256), Some(0));
+        assert_eq!(align_up(1, 256), Some(256));
+        assert_eq!(align_up(256, 256), Some(256));
+        assert_eq!(align_up(257, 256), Some(512));
+        assert_eq!(align_up(u32::MAX - 255, 256), Some(u32::MAX - 255));
+        assert_eq!(align_up(u32::MAX - 254, 256), None);
+        assert_eq!(align_up(1, 0), None);
+    }
+}
