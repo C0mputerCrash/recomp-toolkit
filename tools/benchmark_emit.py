@@ -23,13 +23,14 @@ def hashes(root):
     return result
 
 
-def run(exe, args, root, env):
+def run(exe, args, root, env, extra=()):
     root.mkdir()
     out = root / "gen"
     command = [str(exe.resolve()), "--input", str(args.input.resolve()),
                "--out", str(out), "--jobs", str(args.jobs)]
     if args.module:
         command += ["--module", args.module]
+    command.extend(extra)
     with (root / "translator.log").open("wb") as log:
         started = time.perf_counter()
         subprocess.run(command, env=env, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -46,6 +47,8 @@ def main():
     parser.add_argument("--jobs", type=int, required=True)
     parser.add_argument("--module")
     parser.add_argument("--candidate-env", action="append", default=[])
+    parser.add_argument("--proof-cache", action="store_true",
+                        help="Measure candidate cold and warm proof-cache runs")
     args = parser.parse_args()
     args.work_dir = args.work_dir.resolve()
     args.work_dir.mkdir(parents=True, exist_ok=False)
@@ -65,10 +68,20 @@ def main():
               "speedup": base_time / candidate_time, "jobs": args.jobs,
               "baseline_files": len(base), "candidate_files": len(candidate),
               "changed_files": changed}
+    if args.proof_cache:
+        cache_args = ["--emit-proof-cache", str(args.work_dir / "proof-cache")]
+        cold_time, cold = run(args.candidate, args, args.work_dir / "cold", candidate_env, cache_args)
+        warm_time, warm = run(args.candidate, args, args.work_dir / "warm", candidate_env, cache_args)
+        result.update(cold_seconds=cold_time, warm_seconds=warm_time,
+                      cold_warm_speedup=cold_time / warm_time)
+        for name, output in (("cold", cold), ("warm", warm)):
+            result[name + "_changed_files"] = sorted(
+                key for key in candidate.keys() | output.keys()
+                if candidate.get(key) != output.get(key))
     text = json.dumps(result, indent=2)
     (args.work_dir / "comparison.json").write_text(text + "\n", encoding="utf-8")
     print(text)
-    return int(bool(changed))
+    return int(bool(changed or result.get("cold_changed_files") or result.get("warm_changed_files")))
 
 
 if __name__ == "__main__":
