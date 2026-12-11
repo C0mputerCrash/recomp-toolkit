@@ -110,7 +110,20 @@ pub unsafe fn present_lease_ready(lease: usize) -> u32 {
     {
         return 2;
     }
-    let _ = lease.context.device.poll(wgpu::PollType::Poll);
+    // A terminal lease does not need another device poll. Pending leases
+    // still drive the completion callback; propagate a failed poll instead
+    // of reporting an indefinitely pending frame.
+    let state = lease.readiness.state.load(Ordering::Acquire);
+    if state != 0 {
+        return state;
+    }
+    if let Err(error) = lease.context.device.poll(wgpu::PollType::Poll) {
+        log::error!("present readiness poll failed: {error}");
+        return 2;
+    }
+    if lease.readiness.loss.as_ref().is_some_and(PhysicalLoss::is_lost) {
+        return 2;
+    }
     lease.readiness.state.load(Ordering::Acquire)
 }
 pub unsafe fn release_present_lease(lease: usize) {
