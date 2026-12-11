@@ -3115,9 +3115,19 @@ fn caps_image(probe: &D3d9Probe) -> Vec<u8> {
     put_u32(&mut caps, 184, D3D_MAX_VERTEX_INDEX);
     put_u32(&mut caps, 188, 16);
     put_u32(&mut caps, 192, state::MAX_STREAM_STRIDE);
-    put_u32(&mut caps, 196, D3DVS_VERSION_2_0);
+    let experimental_sm3 = std::env::var("RECOMP_D3D9_EXPERIMENTAL_SM3")
+        .is_ok_and(|value| value == "1");
+    put_u32(
+        &mut caps,
+        196,
+        if experimental_sm3 { 0xfffe_0300 } else { D3DVS_VERSION_2_0 },
+    );
     put_u32(&mut caps, 200, 256);
-    put_u32(&mut caps, 204, D3DPS_VERSION_2_0);
+    put_u32(
+        &mut caps,
+        204,
+        if experimental_sm3 { 0xffff_0300 } else { D3DPS_VERSION_2_0 },
+    );
     put_u32(&mut caps, 212, D3DDEVCAPS2_STREAMOFFSET);
     put_u32(&mut caps, 232, 1);
     put_u32(&mut caps, 236, 0x1ffff);
@@ -3137,6 +3147,10 @@ fn caps_image(probe: &D3d9Probe) -> Vec<u8> {
     );
     put_u32(&mut caps, 272, 32);
     put_u32(&mut caps, 280, 512);
+    if experimental_sm3 {
+        put_u32(&mut caps, 296, 512);
+        put_u32(&mut caps, 300, 512);
+    }
     caps
 }
 
