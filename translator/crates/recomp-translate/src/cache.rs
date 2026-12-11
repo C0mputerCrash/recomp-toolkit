@@ -24,7 +24,11 @@ impl Cache {
     }
 
     pub fn read(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
-        let file = std::fs::File::open(self.path(key)).ok()?;
+        self.read_slot(key, key)
+    }
+
+    pub(crate) fn read_slot(&self, slot: &[u8; 32], key: &[u8; 32]) -> Option<Vec<u8>> {
+        let file = std::fs::File::open(self.path(slot)).ok()?;
         let mut bytes = Vec::new();
         file.take((MAX_RECORD + 70) as u64)
             .read_to_end(&mut bytes)
@@ -45,10 +49,19 @@ impl Cache {
     }
 
     pub fn write(&self, key: &[u8; 32], payload: &[u8]) -> std::io::Result<()> {
+        self.write_slot(key, key, payload)
+    }
+
+    pub(crate) fn write_slot(
+        &self,
+        slot: &[u8; 32],
+        key: &[u8; 32],
+        payload: &[u8],
+    ) -> std::io::Result<()> {
         if payload.len() > MAX_RECORD {
             return Ok(());
         }
-        let path = self.path(key);
+        let path = self.path(slot);
         let parent = path.parent().expect("cache shard");
         std::fs::create_dir_all(parent)?;
         let temp = parent.join(format!(

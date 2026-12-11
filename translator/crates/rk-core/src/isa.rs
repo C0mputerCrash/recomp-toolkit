@@ -3,18 +3,18 @@ use std::sync::OnceLock;
 use crate::ir::{Operand, Repeat};
 use crate::{mask, parse_hex, Addr, Error, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Isa {
     X86,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Endian {
     Little,
     Big,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Target {
     pub isa: Isa,
     pub address_bytes: u8,

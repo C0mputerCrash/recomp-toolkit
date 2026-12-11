@@ -235,6 +235,7 @@ pub fn translate(
                     local_size: program.image.size,
                 }),
                 return_stack_inputs: Some(&stack_inputs),
+                proof_cache_dir: None,
             },
         )?;
         let (bodies, stats, _) = built;

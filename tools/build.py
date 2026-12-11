@@ -818,7 +818,8 @@ def build_diff_harness(build_root, out):
     print("built diff harness: %s" % out)
 
 
-def run_rust_translator(stage, cfg, build_root, aux_modules=(), main=True, reloc_only=False):
+def run_rust_translator(stage, cfg, build_root, aux_modules=(), main=True, reloc_only=False,
+                        emit_proof_cache=False):
     binary = rust_translator(build_root)
     source = write_translation_input(cfg, build_root)
     if reloc_only:
@@ -836,6 +837,8 @@ def run_rust_translator(stage, cfg, build_root, aux_modules=(), main=True, reloc
                    "--report", str(Path(build_root) / report)]
         if key is not None:
             command += ["--module", key]
+        if emit_proof_cache:
+            command += ["--emit-proof-cache", str(Path(build_root) / "recomp/emit-proof-cache")]
         subprocess.run(command, cwd=ROOT, check=True)
 
 
@@ -852,6 +855,8 @@ def parse_args(argv, system=None):
     parser.add_argument("--regenerate", nargs="?", const="all", default=None, metavar="MODULES",
                         help="Regenerate translated C: all images, or only the named auxiliary modules "
                              "(comma-separated; 'main' names the game image, 'reloc' the relocatable templates)")
+    parser.add_argument("--emit-proof-cache", action="store_true",
+                        help="Cache return-slot planning proofs when regenerating")
     parser.add_argument("--target", choices=sorted(TARGETS), default="app")
     parser.add_argument("--renderer-cargo-target", default="", metavar="TRIPLE",
                         help="Explicit native Cargo target triple for the renderer")
@@ -1076,7 +1081,8 @@ def main():
                     else:
                         publish_generated(args.build_root,
                                           lambda stage: run_rust_translator(stage, cfg, args.build_root,
-                                                                       aux_modules=cfg["aux_modules"]))
+                                                                       aux_modules=cfg["aux_modules"],
+                                                                       emit_proof_cache=args.emit_proof_cache))
                         write_translation_stamp(stamp, fingerprints)
                 else:
                     if not translated:
@@ -1093,7 +1099,8 @@ def main():
                         aux = [module for module in cfg["aux_modules"] if module["key"] in selection]
                         publish_generated(args.build_root,
                                           lambda stage: run_rust_translator(stage, cfg, args.build_root,
-                                                                       aux_modules=aux, main=main_image),
+                                                                       aux_modules=aux, main=main_image,
+                                                                       emit_proof_cache=args.emit_proof_cache),
                                           partial=True, main=main_image)
                         stamped.update((key, fingerprints[key]) for key in selection if key in fingerprints)
                         write_translation_stamp(stamp, {key: value for key, value in stamped.items()

@@ -62,7 +62,7 @@ pub struct ImportFacts {
     pub evidence: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Summary {
     pub target_sets: usize,
     pub target_entries: usize,

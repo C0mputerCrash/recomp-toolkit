@@ -44,7 +44,7 @@ pub struct RelocEmit {
 
 /// A COM method a guarded direct call can reach: the catalog identity, the
 /// named shim entry from `tools/gen_com_host_slots.py` and the stdcall pop.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct HostMethod {
     pub identity: String,
     pub symbol: String,
@@ -53,7 +53,7 @@ pub struct HostMethod {
 
 /// Sites with a method fact, each with its slot in `methods` when it can take
 /// a guarded direct call.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct HostCalls {
     pub sites: BTreeMap<Addr, Option<u32>>,
     pub methods: Vec<HostMethod>,
@@ -76,12 +76,53 @@ pub struct EmitContext<'a> {
     pub call_hooks: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EmitReport {
     pub c_field_residency_violations: usize,
     pub fallbacks: BTreeSet<(Addr, String)>,
     pub slow_ops: BTreeSet<(Addr, String)>,
     pub promotion_failure: Option<String>,
+    #[serde(deserialize_with = "deserialize_return_slot")]
     pub return_slot: std::result::Result<(), &'static str>,
+}
+
+fn deserialize_return_slot<'de, D>(
+    deserializer: D,
+) -> std::result::Result<std::result::Result<(), &'static str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const REASONS: &[&str] = &[
+        "unanalysed",
+        "private-stack-disabled",
+        "multiple-or-interior-entries",
+        "unmodelled-memory-effect",
+        "opaque-or-external-control-flow",
+        "return-target-not-a-load",
+        "return-esp-after-unbounded-call",
+        "return-esp-from-value",
+        "return-esp-unbalanced",
+        "return-esp-unknown",
+        "memory-chain-budget",
+        "slot-written",
+        "call-may-write",
+        "store-may-write",
+        "effect-may-write",
+        "unknown-memory-root",
+        "no-return",
+    ];
+    let result =
+        <std::result::Result<(), String> as serde::Deserialize>::deserialize(deserializer)?;
+    match result {
+        Ok(()) => Ok(Ok(())),
+        Err(reason) => REASONS
+            .iter()
+            .copied()
+            .find(|&known| known == reason)
+            .map(Err)
+            .ok_or_else(|| serde::de::Error::custom("unknown return-slot proof reason")),
+    }
 }
 
 pub fn argument_parameters(arguments: DirectArguments) -> Vec<(String, String)> {

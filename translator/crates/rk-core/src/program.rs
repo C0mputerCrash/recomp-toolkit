@@ -16,7 +16,7 @@ pub struct Image {
     pub relocations: Vec<Relocation>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Import {
     pub dll: String,
     pub name: String,
@@ -28,7 +28,7 @@ impl Import {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Relocation {
     pub target: Addr,
     pub site: Addr,
@@ -79,7 +79,7 @@ impl Image {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Span {
     pub start: Addr,
     pub size: u32,
@@ -92,7 +92,7 @@ impl Span {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Function {
     pub addr: Addr,
     pub spans: Vec<Span>,

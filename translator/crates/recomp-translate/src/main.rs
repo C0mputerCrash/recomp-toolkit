@@ -45,6 +45,8 @@ struct Args {
     quiet: bool,
     #[arg(long)]
     jobs: Option<usize>,
+    #[arg(long, help = "opt in to the return-slot proof cache in this directory")]
+    emit_proof_cache: Option<PathBuf>,
     #[arg(long, value_parser = parse_addr, help = "restrict dumps to these functions or entries")]
     only: Vec<Addr>,
     #[arg(
@@ -603,6 +605,7 @@ fn main() -> Result<()> {
             only,
             reloc: None,
             return_stack_inputs: Some(&stack_inputs),
+            proof_cache_dir: args.emit_proof_cache.as_deref(),
         };
         if let Some(path) = &args.stack_return_report {
             job.stack_return_report(&analysis, owned, &global, &facts, options, path)?;

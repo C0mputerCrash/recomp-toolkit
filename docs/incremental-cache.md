@@ -1,26 +1,27 @@
 # Incremental translator cache
 
-The first implementation should be opt-in and limited to the ordinary two-pass
-path in `recomp-translate/src/lib.rs::build_bodies`. Direct variants and
-stack-return reports bypass it until their dependencies are audited.
+The return-slot proof cache is opt-in. Pass `--emit-proof-cache` to
+`tools/build.py` when regenerating, or `--emit-proof-cache PATH` directly to
+`recomp-translate`. Direct variants, relocation templates, partial function
+selections and stack-return reports bypass it. A build with a current
+translation stamp can reuse the generated tree without invoking the translator.
 
 ## Two independent cache layers
 
-* Pass 1: cache the successful return-slot proof, keyed by function IR and
-  every planning input. On a miss run plan_one as before. Initially do not
-  cache failures. Assemble proven_returns from both hits and misses before
-  starting pass 2.
-* Pass 2: cache successful BodyRow records, keyed by the planning key plus
+* Pass 1: cache the outcome of each successful plan, including a conservative
+  unproven result. Planning errors are retried. The packed proof record
+  contains one result per function address and is replaced atomically once
+  per module. Both hits and misses contribute to `proven_returns` before
+  emission starts.
+* Pass 2 (pending): cache successful BodyRow records, keyed by the planning key plus
   emission dependencies, including the complete proven_returns set initially.
   A hit must reconstruct Body (text, address, instruction range, requirements,
   declarations) and EmitReport (fallbacks, slow ops, residency violations,
   promotion failure, return-slot result). Do not cache text alone.
   Preserve account(), ordering and output generation for hits and misses.
 
-EmitReport currently has a static string in its return-slot result. Define a
-validated owned wire representation; do not leak strings to recover static
-lifetimes. Reject unknown reason codes. Audit Body and nested types before
-choosing the serialization format.
+`EmitReport` can round-trip through serde alongside `Body`. Its return-slot
+decoder maps known wire strings to static reasons and rejects unknown reasons.
 
 ## Keys and invalidation
 
@@ -39,6 +40,12 @@ all global inputs until a complete dependency audit proves a narrower key
 safe. Do not use
 Debug formatting, pointer identities, mtimes or incomplete report dumps as
 semantic fingerprints. If an input cannot be represented, bypass caching.
+
+The proof cache fingerprints the executable of the translator, the loaded
+program and image, resolved settings, native replacements, loaded facts and
+planning switches. These are the inputs to lifting and global analysis, which
+still run on a warm translation. This first version invalidates the entire
+module's proof record when any of those inputs change.
 
 Later, track individual call facts, direct targets/arguments, x87 modes,
 return proofs, entry and relocation dependencies, including negative

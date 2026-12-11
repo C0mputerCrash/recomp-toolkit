@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 pub struct CacheKey(Sha256);
@@ -29,6 +29,25 @@ impl CacheKey {
             digest.update(&buffer[..count]);
         }
         self.field(&digest.finalize());
+        Ok(())
+    }
+
+    pub(crate) fn value(&mut self, value: &impl serde::Serialize) -> serde_json::Result<()> {
+        struct HashWriter(Sha256);
+        impl Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut writer, value)?;
+        self.field(&writer.0.finalize());
         Ok(())
     }
 

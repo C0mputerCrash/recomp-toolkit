@@ -36,7 +36,7 @@ struct Input {
     import_memory: BTreeMap<String, ImportMemory>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StackCleanup {
     pub call: Option<Addr>,
@@ -45,7 +45,7 @@ pub struct StackCleanup {
     pub evidence: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReturnStackPolicy {
     #[default]
@@ -91,7 +91,7 @@ pub struct Translate {
     pub native: Native,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dispatch {
     pub shift: u8,
@@ -104,7 +104,7 @@ pub struct Native {
     pub header: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FaultState {
     #[default]
@@ -119,7 +119,7 @@ pub enum Assumption {
     StackPointerBases,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct CallEffect {
     pub site: Option<Addr>,
     pub import: Option<String>,
@@ -127,7 +127,7 @@ pub struct CallEffect {
     pub x87: Option<X87Effect>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportMemory {
     #[default]
@@ -136,7 +136,7 @@ pub enum ImportMemory {
     NoGuestWrites,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum RegsEffect {
     Abi,
     Unknown,
@@ -225,14 +225,14 @@ impl<'de> Deserialize<'de> for RegsEffect {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum X87Effect {
     Named(X87Named),
     Masked(X87Mask),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct X87Mask {
     pub preserved: u16,
@@ -240,7 +240,7 @@ pub struct X87Mask {
     pub value: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum X87Named {
     Preserve,
@@ -261,7 +261,7 @@ impl X87Effect {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Global {
     pub addr: Addr,
     pub size: Option<u64>,
@@ -269,7 +269,7 @@ pub struct Global {
     pub count: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Curated {
     pub alternates: BTreeMap<String, Addr>,
@@ -278,7 +278,7 @@ pub struct Curated {
     pub events: BTreeMap<String, Addr>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Module {
     pub key: String,
     pub name: String,
@@ -291,13 +291,13 @@ pub struct Module {
     pub entry_points: Vec<Addr>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct CallEffects {
     pub sites: BTreeMap<Addr, CallEffect>,
     pub imports: BTreeMap<String, CallEffect>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct Settings {
     pub game_dir: PathBuf,
     pub exe: PathBuf,
@@ -567,7 +567,11 @@ impl Settings {
             direct_variants: t.direct_variants && main,
             direct_arguments,
             discover: t.discover.unwrap_or(true),
-            discover_exclude: t.discover_exclude.iter().map(|&[start, end]| (start, end)).collect(),
+            discover_exclude: t
+                .discover_exclude
+                .iter()
+                .map(|&[start, end]| (start, end))
+                .collect(),
             fault_state: t.fault_state,
             msvc_x87_convention: t.msvc_x87_convention,
             x87_cw_clone: t.x87_cw_clone,

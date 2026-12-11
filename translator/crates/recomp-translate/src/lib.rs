@@ -13,6 +13,7 @@ use rk_emit::{Body, Requires};
 pub mod cache;
 pub mod cache_key;
 pub mod facts;
+mod proof_cache;
 mod stack_policy;
 mod stack_returns;
 
@@ -508,6 +509,7 @@ fn build_bodies(
     stack_return_report: Option<&std::path::Path>,
     return_stack_inputs: &serde_json::Value,
     native: &BTreeSet<Addr>,
+    proof_cache: Option<proof_cache::ProofCache>,
 ) -> Result<(Vec<Body>, EmitStats, BTreeSet<Addr>)> {
     let known_entries: BTreeSet<Addr> = program
         .functions
@@ -614,14 +616,17 @@ fn build_bodies(
     let profile_functions = std::env::var_os("RK_PROFILE_EMIT_FUNCTIONS").is_some();
     let phase_started = std::time::Instant::now();
     if !settings.direct_variants && stack_return_report.is_none() {
-        let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool), BodyRow>> = sources
+        let pass1: Vec<std::result::Result<(Addr, FunctionIr, bool, bool), BodyRow>> = sources
             .into_par_iter()
             .map(|(addr, ir)| {
                 let Some(ir) = ir else {
                     return Err((addr, trap_body(program, addr, None), None, None));
                 };
+                if let Some(proven) = proof_cache.as_ref().and_then(|cache| cache.get(addr)) {
+                    return Ok((addr, ir, proven, true));
+                }
                 match profile_function(profile_functions, "plan1", addr, || plan_one(&ctx, &ir)) {
-                    Ok(planned) => Ok((addr, ir, planned.ssa.return_slot.is_ok())),
+                    Ok(planned) => Ok((addr, ir, planned.ssa.return_slot.is_ok(), false)),
                     Err(error) => Err(error_row(&ctx, addr, &ir, &error)),
                 }
             })
@@ -634,15 +639,32 @@ fn build_bodies(
         }
         let mut proven_returns = BTreeSet::new();
         let mut deferred = Vec::with_capacity(pass1.len());
+        let mut proofs = proof_cache.as_ref().map(|_| BTreeMap::new());
+        let mut hits = 0;
+        let mut misses = 0;
         for item in pass1 {
             match item {
-                Err(row) => deferred.push(Err(row)),
-                Ok((addr, ir, proven)) => {
+                Err(row) => {
+                    misses += 1;
+                    deferred.push(Err(row));
+                }
+                Ok((addr, ir, proven, cached)) => {
                     if proven {
                         proven_returns.insert(addr);
                     }
+                    if let Some(proofs) = &mut proofs {
+                        proofs.insert(addr, proven);
+                        hits += usize::from(cached);
+                        misses += usize::from(!cached);
+                    }
                     deferred.push(Ok((addr, ir)));
                 }
+            }
+        }
+        if let Some((cache, proofs)) = proof_cache.zip(proofs) {
+            eprintln!("emit proof cache: {hits} hits, {misses} misses");
+            if !cache.save(&proofs) {
+                eprintln!("emit proof cache: could not publish the record");
             }
         }
         let ctx2 = make_ctx(proven_returns, direct_arguments.clone());
@@ -880,6 +902,7 @@ pub struct EmitOptions<'a> {
     pub only: &'a [Addr],
     pub reloc: Option<rk_emit::RelocEmit>,
     pub return_stack_inputs: Option<&'a serde_json::Value>,
+    pub proof_cache_dir: Option<&'a std::path::Path>,
 }
 
 impl Default for Switches {
@@ -901,6 +924,7 @@ impl Default for EmitOptions<'_> {
             only: &[],
             reloc: None,
             return_stack_inputs: None,
+            proof_cache_dir: None,
         }
     }
 }
@@ -952,6 +976,18 @@ impl Job<'_> {
         facts: &facts::Facts,
         options: EmitOptions<'_>,
     ) -> Result<(Vec<Body>, EmitStats, BTreeSet<Addr>)> {
+        let proof_cache = options.proof_cache_dir.and_then(|path| {
+            if self.settings.direct_variants || options.reloc.is_some() || !options.only.is_empty()
+            {
+                eprintln!("emit proof cache: bypassed for this translation");
+                return None;
+            }
+            let cache = proof_cache::ProofCache::load(path, self, facts, options);
+            if cache.is_none() {
+                eprintln!("emit proof cache: could not fingerprint the inputs");
+            }
+            cache
+        });
         build_bodies(
             self.program,
             analysis,
@@ -969,6 +1005,7 @@ impl Job<'_> {
                 .return_stack_inputs
                 .unwrap_or(&serde_json::Value::Null),
             self.native,
+            proof_cache,
         )
     }
 
@@ -998,6 +1035,7 @@ impl Job<'_> {
                 .return_stack_inputs
                 .unwrap_or(&serde_json::Value::Null),
             self.native,
+            None,
         )?;
         Ok(())
     }

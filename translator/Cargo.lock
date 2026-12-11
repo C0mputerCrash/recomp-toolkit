@@ -750,6 +750,7 @@ dependencies = [
  "rk-ssa",
  "rk-x86",
  "rk-x87",
+ "serde",
  "serde_json",
  "sha2",
 ]
