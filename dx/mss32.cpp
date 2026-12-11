@@ -2412,26 +2412,62 @@ void ail_stream_playback_rate(X86 *c) {
 
 // AIL_stream_ms_position(HSTREAM, S32 *total_ms, S32 *current_ms): the track's
 // length and how far the host has played into it, wrapped for a looping stream.
-void ail_stream_ms_position(X86 *c) {
-    std::lock_guard<std::mutex> lock(g_stream_mutex);
-    Stream *s = stream_for(arg(c, 0));
-    uint32_t total_p = arg(c, 1), current_p = arg(c, 2);
-    uint64_t total_ms = 0, current_ms = 0;
-    if (s && s->source.rate()) {
-        uint32_t rate = s->source.rate(), frame_bytes = s->source.channels() * 2;
-        uint64_t total = s->source.total_frames();
-        uint64_t played = s->playing || s->paused
-                              ? s->base_frames + host_audio_played_bytes(s->channel) / frame_bytes
-                              : s->start_frames;
-        if (total)
-            played %= total;
-        total_ms = total * 1000 / rate;
-        current_ms = played * 1000 / rate;
-    }
+// Caller holds g_stream_mutex.
+void stream_ms_position(Stream *s, uint64_t &total_ms, uint64_t &current_ms) {
+    total_ms = current_ms = 0;
+    if (!s || !s->source.rate())
+        return;
+    uint32_t rate = s->source.rate(), frame_bytes = s->source.channels() * 2;
+    uint64_t total = s->source.total_frames();
+    uint64_t played = s->playing || s->paused
+                          ? s->base_frames + host_audio_played_bytes(s->channel) / frame_bytes
+                          : s->start_frames;
+    if (total)
+        played %= total;
+    total_ms = total * 1000 / rate;
+    current_ms = played * 1000 / rate;
+}
+
+void write_ms_position(uint32_t total_p, uint32_t current_p, uint64_t total_ms,
+                       uint64_t current_ms) {
     if (total_p && gm_valid(total_p, 4))
         wr32(total_p, (uint32_t)total_ms);
     if (current_p && gm_valid(current_p, 4))
         wr32(current_p, (uint32_t)current_ms);
+}
+
+void ail_stream_ms_position(X86 *c) {
+    std::lock_guard<std::mutex> lock(g_stream_mutex);
+    uint64_t total_ms, current_ms;
+    stream_ms_position(stream_for(arg(c, 0)), total_ms, current_ms);
+    write_ms_position(arg(c, 1), arg(c, 2), total_ms, current_ms);
+    set_eax(c, 0);
+}
+
+// AIL_sample_ms_position(HSAMPLE, S32 *total_ms, S32 *current_ms): the length
+// of the sample's PCM and how far the host has played it; a sample that
+// carries a stream reports the stream's position.
+void ail_sample_ms_position(X86 *c) {
+    std::lock_guard<std::mutex> lock(g_stream_mutex);
+    uint64_t total_ms = 0, current_ms = 0;
+    Sample *s = sample_for(arg(c, 0));
+    if (s && s->stream >= 0) {
+        stream_ms_position(stream_for((uint32_t)s->stream + 1), total_ms, current_ms);
+    } else if (s) {
+        uint32_t rate = s->rate ? s->rate : s->wave.rate;
+        uint32_t frame_bytes = s->wave.channels * (s->wave.bits / 8u);
+        if (rate && frame_bytes) {
+            uint64_t total = s->wave.pcm_bytes / frame_bytes;
+            uint64_t played = s->playing && s->channel >= 0
+                                  ? host_audio_played_bytes(s->channel) / frame_bytes
+                                  : 0;
+            if (total)
+                played %= total;
+            total_ms = total * 1000 / rate;
+            current_ms = played * 1000 / rate;
+        }
+    }
+    write_ms_position(arg(c, 1), arg(c, 2), total_ms, current_ms);
     set_eax(c, 0);
 }
 
@@ -2580,7 +2616,7 @@ const ImportShim g_mss32_shims[] = {
     AIL(mem_use_free, 4, ail_mem_use_free),
     AIL(close_digital_driver, 4, ail_close_digital_driver),
     AIL(get_DirectSound_info, 12, ail_get_dsound_info),
-    AIL(sample_ms_position, 12, imports_unsupported),
+    AIL(sample_ms_position, 12, ail_sample_ms_position),
     AIL(sample_playback_rate, 4, ail_sample_playback_rate),
     AIL(sample_position, 4, imports_unsupported),
     AIL(sample_reverb_levels, 12, ail_sample_reverb_levels),
