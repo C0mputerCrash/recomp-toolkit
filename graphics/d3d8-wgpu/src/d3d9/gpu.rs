@@ -1111,13 +1111,10 @@ impl D3d9Gpu {
             return Ok(());
         }
         let mut state = self.mipgen.lock().expect("mipgen mutex poisoned");
-        self.validate("GenerateMipSubLevels", || {
-            state.ensure(&self.device, format, linear)
-        })?;
-        let cached = state.cached.as_ref().expect("mipgen cache present");
-        let pipeline = cached.pipeline.clone();
-        let layout = cached.layout.clone();
-        let sampler = cached.sampler.clone();
+        let cached = state.get(self, format, linear)?;
+        let pipeline = cached.pipeline;
+        let layout = cached.layout;
+        let sampler = cached.sampler;
         drop(state);
 
         self.validate("GenerateMipSubLevels", || {
@@ -1188,9 +1185,10 @@ struct DepthUpload {
 
 #[derive(Default)]
 struct MipGenState {
-    cached: Option<MipGen>,
+    cached: Vec<MipGen>,
 }
 
+#[derive(Clone)]
 struct MipGen {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -1200,15 +1198,35 @@ struct MipGen {
 }
 
 impl MipGenState {
-    fn ensure(
+    const CAPACITY: usize = 8;
+
+    fn get(
         &mut self,
-        device: &wgpu::Device,
+        gpu: &D3d9Gpu,
         format: wgpu::TextureFormat,
         linear: bool,
-    ) -> Result<(), RenderError> {
-        if matches!(&self.cached, Some(c) if c.format == format && c.linear == linear) {
-            return Ok(());
+    ) -> Result<MipGen, RenderError> {
+        if gpu.is_physical() {
+            return Err(RenderError::new("GenerateMipSubLevels", gpu.loss.physical_message()));
         }
+        if let Some(index) = self.cached.iter().position(|c| c.format == format && c.linear == linear) {
+            let entry = self.cached.remove(index);
+            let result = entry.clone();
+            self.cached.push(entry);
+            return Ok(result);
+        }
+        let entry = gpu.validate("GenerateMipSubLevels", || {
+            Ok(Self::build(&gpu.device, format, linear))
+        })?;
+        // Do not cache a pipeline until the device's error scopes have passed.
+        if self.cached.len() == Self::CAPACITY {
+            self.cached.remove(0);
+        }
+        self.cached.push(entry.clone());
+        Ok(entry)
+    }
+
+    fn build(device: &wgpu::Device, format: wgpu::TextureFormat, linear: bool) -> MipGen {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("d3d9-mipgen"),
             source: wgpu::ShaderSource::Wgsl(MIPGEN_WGSL.into()),
@@ -1280,14 +1298,13 @@ impl MipGenState {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
-        self.cached = Some(MipGen {
+        MipGen {
             pipeline,
             layout,
             sampler,
             format,
             linear,
-        });
-        Ok(())
+        }
     }
 }
 
@@ -1351,5 +1368,40 @@ mod readback_alignment_tests {
         assert_eq!(align_up(u32::MAX - 255, 256), Some(u32::MAX - 255));
         assert_eq!(align_up(u32::MAX - 254, 256), None);
         assert_eq!(align_up(1, 0), None);
+    }
+}
+
+#[cfg(test)]
+mod mipgen_cache_tests {
+    use super::*;
+
+    #[test]
+    fn alternating_formats_and_filters_reuse_mip_pipelines() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let clone = gpu.clone();
+        for (physical, d3d, linear, pixel) in [
+            (wgpu::TextureFormat::Bgra8Unorm, format::D3DFMT_A8R8G8B8, false, [12u8, 34, 56, 255]),
+            (wgpu::TextureFormat::Rgba8Unorm, format::D3DFMT_A8B8G8R8, true, [67u8, 89, 10, 255]),
+            (wgpu::TextureFormat::Bgra8Unorm, format::D3DFMT_A8R8G8B8, true, [24u8, 48, 96, 255]),
+            (wgpu::TextureFormat::Bgra8Unorm, format::D3DFMT_A8R8G8B8, false, [90u8, 20, 40, 255]),
+        ] {
+            let texture = clone.create_texture(
+                4, 4, 1, 3, physical, wgpu::TextureDimension::D2,
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST |
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ).expect("mip texture");
+            clone.write_texture(&texture, d3d, 0, 4, 4, 1, 0, false, &pixel.repeat(16))
+                .expect("upload mip base");
+            clone.generate_mips(&texture, physical, 3, 4, 4, 1, linear).expect("generate mips");
+            let mut last = [0; 4];
+            clone.read_texture(&texture, d3d, 2, 1, 1, 1, 0, false, &mut last)
+                .expect("read final mip");
+            assert_eq!(last, pixel);
+        }
+        let state = gpu.mipgen.lock().unwrap();
+        assert_eq!(state.cached.len(), 3);
+        assert_eq!(state.cached.last().unwrap().format, wgpu::TextureFormat::Bgra8Unorm);
+        assert!(!state.cached.last().unwrap().linear);
     }
 }
