@@ -45,7 +45,8 @@ impl Cache {
         if Sha256::digest(payload)[..] != bytes[MAGIC.len() + 32..header] {
             return None;
         }
-        Some(payload.to_vec())
+        bytes.drain(..header);
+        Some(bytes)
     }
 
     pub fn write(&self, key: &[u8; 32], payload: &[u8]) -> std::io::Result<()> {
