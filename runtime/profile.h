@@ -7,6 +7,8 @@
 constexpr uint32_t PROFILE_IDLE = UINT32_MAX;
 struct ProfileSlot {
     std::atomic<uint32_t> top{PROFILE_IDLE};
+    // Set before publishing the slot under the scheduler mutex; immutable thereafter.
+    uint32_t guest_tid = 0;
 };
 struct ProfileSample {
     uint32_t index;

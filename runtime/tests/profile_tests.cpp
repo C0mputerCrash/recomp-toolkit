@@ -77,6 +77,7 @@ static void worker(X86 *c, uint32_t i) {
     CHECK(recomp_profile_depth() == 1);
     worker_slot = sched_current_holder_slot();
     CHECK(worker_slot && worker_slot->top.load() == i);
+    CHECK(worker_slot && worker_slot->guest_tid == import_call(c, "GetCurrentThreadId", {}));
     import_call(c, "Sleep", {1});
     CHECK(sched_current_holder_slot() == worker_slot);
     CHECK(worker_slot->top.load() == i);
@@ -210,6 +211,7 @@ int main(int argc, char **argv) {
         CHECK(recomp_profile_depth() == 1);
         CHECK(sched_current_holder_slot()->top.load() == 0xfffffffe);
         ProfileSlot *main_slot = sched_current_holder_slot();
+        CHECK(main_slot && main_slot->guest_tid == import_call(&c, "GetCurrentThreadId", {}));
         recomp_hook_ptrs[index_] = worker;
         recomp_hooked[index_] = 1;
         uint32_t worker_handle = import_call(&c, "CreateThread", {0, 0, target, 0, 0, 0});
