@@ -2923,6 +2923,70 @@ bool sched_guest_threads_stopped() {
     return all_done;
 }
 
+// Snapshot scheduler-owned metadata only. The running worker's X86 registers
+// can change outside the mutex, so do not read its context or guest memory.
+void sched_dump_live_workers(FILE *out) {
+    if (!out)
+        return;
+    struct WorkerSnapshot {
+        uint32_t id, start, handle;
+        bool holder, blocked, modal, timed;
+        int32_t suspend_count;
+        WaitKind kind;
+        bool wait_all;
+        uint32_t cs;
+        double remaining_ms;
+        std::vector<uint32_t> handles;
+    };
+    std::vector<WorkerSnapshot> live;
+    {
+        std::lock_guard<std::mutex> lock(g_sched_m);
+        const double now = sched_now();
+        for (const GuestThread *t : threads()) {
+            if (!t->spawned || t->finished)
+                continue;
+            WorkerSnapshot row{};
+            row.id = t->id;
+            row.start = t->start;
+            row.handle = t->handle;
+            row.holder = g_baton == t->index;
+            row.blocked = t->blocked;
+            row.modal = t->host_modal;
+            row.suspend_count = t->suspend_count;
+            row.kind = t->blocked ? t->wait_kind : W_NONE;
+            row.timed = t->blocked && t->has_deadline;
+            row.remaining_ms = row.timed ? std::max(0.0, (t->deadline - now) * 1000.0) : 0.0;
+            if (row.kind == W_OBJECTS) {
+                row.wait_all = t->wait_all;
+                row.handles.assign(t->wait_h, t->wait_h + std::min(t->wait_n, uint32_t(MAXIMUM_WAIT_OBJECTS_)));
+            } else if (row.kind == W_CRITSEC) {
+                row.cs = t->wait_cs;
+            }
+            live.push_back(std::move(row));
+        }
+    }
+    // Never hold the scheduler mutex across logging or potentially slow I/O.
+    fprintf(out, "shutdown: live_workers=%zu\n", live.size());
+    for (const auto &row : live) {
+        const char *wait = row.kind == W_OBJECTS ? "objects" :
+                           row.kind == W_CRITSEC ? "critical_section" :
+                           row.timed ? "sleep_or_timer" : "none";
+        fprintf(out, "shutdown: tid=%u start=%08x handle=%08x holder=%u blocked=%u "
+                     "modal=%u suspended=%d wait=%s timed=%u remaining_ms=%.3f",
+                row.id, row.start, row.handle, unsigned(row.holder), unsigned(row.blocked),
+                unsigned(row.modal), row.suspend_count, wait, unsigned(row.timed), row.remaining_ms);
+        if (row.kind == W_OBJECTS) {
+            fprintf(out, " wait_all=%u", unsigned(row.wait_all));
+            for (uint32_t h : row.handles)
+                fprintf(out, " object=%08x", h);
+        } else if (row.kind == W_CRITSEC) {
+            fprintf(out, " cs=%08x", row.cs);
+        }
+        fputc('\n', out);
+    }
+    fflush(out);
+}
+
 bool sched_guest_entry_begun_locked() {
     return g_guest_entry_begun;
 }
