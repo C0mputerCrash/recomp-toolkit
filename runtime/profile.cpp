@@ -36,6 +36,7 @@ struct State {
     std::thread sampler;
     std::mutex mutex;
     std::map<uint32_t, uint64_t> counts;
+    std::map<uint32_t, uint64_t> interval_previous;
     uint64_t idle = 0;
     double guest_ms = 0;
     uint64_t guest_frames = 0;
@@ -64,10 +65,8 @@ std::chrono::seconds report_period() {
     }
     return std::chrono::seconds(0);
 }
-// Keep the full prior snapshot, not merely its displayed top-N rows.
-// The sampler is the only live-report caller; the final report runs after join.
 void report_interval(const std::vector<ProfileSample> &rows, size_t limit) {
-    static std::map<uint32_t, uint64_t> previous;
+    auto &previous = state().interval_previous;
     std::map<uint32_t, uint64_t> current;
     std::vector<ProfileSample> delta;
     uint64_t total = 0;
