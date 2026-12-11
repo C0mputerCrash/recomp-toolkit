@@ -2958,7 +2958,8 @@ void sched_dump_live_workers(FILE *out) {
             row.remaining_ms = row.timed ? std::max(0.0, (t->deadline - now) * 1000.0) : 0.0;
             if (row.kind == W_OBJECTS) {
                 row.wait_all = t->wait_all;
-                row.handles.assign(t->wait_h, t->wait_h + std::min(t->wait_n, uint32_t(MAXIMUM_WAIT_OBJECTS_)));
+                row.handles.assign(
+                    t->wait_h, t->wait_h + std::min(t->wait_n, uint32_t(MAXIMUM_WAIT_OBJECTS_)));
             } else if (row.kind == W_CRITSEC) {
                 row.cs = t->wait_cs;
             }
@@ -2968,13 +2969,16 @@ void sched_dump_live_workers(FILE *out) {
     // Never hold the scheduler mutex across logging or potentially slow I/O.
     fprintf(out, "shutdown: live_workers=%zu\n", live.size());
     for (const auto &row : live) {
-        const char *wait = row.kind == W_OBJECTS ? "objects" :
-                           row.kind == W_CRITSEC ? "critical_section" :
-                           row.timed ? "sleep_or_timer" : "none";
-        fprintf(out, "shutdown: tid=%u start=%08x handle=%08x holder=%u blocked=%u "
-                     "modal=%u suspended=%d wait=%s timed=%u remaining_ms=%.3f",
+        const char *wait = row.kind == W_OBJECTS   ? "objects"
+                           : row.kind == W_CRITSEC ? "critical_section"
+                           : row.timed             ? "sleep_or_timer"
+                                                   : "none";
+        fprintf(out,
+                "shutdown: tid=%u start=%08x handle=%08x holder=%u blocked=%u "
+                "modal=%u suspended=%d wait=%s timed=%u remaining_ms=%.3f",
                 row.id, row.start, row.handle, unsigned(row.holder), unsigned(row.blocked),
-                unsigned(row.modal), row.suspend_count, wait, unsigned(row.timed), row.remaining_ms);
+                unsigned(row.modal), row.suspend_count, wait, unsigned(row.timed),
+                row.remaining_ms);
         if (row.kind == W_OBJECTS) {
             fprintf(out, " wait_all=%u", unsigned(row.wait_all));
             for (uint32_t h : row.handles)
