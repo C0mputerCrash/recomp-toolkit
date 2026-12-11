@@ -94,6 +94,29 @@ impl ProofCache {
         })
     }
 
+    // Separate record namespace; conservative module-wide invalidation.
+    pub(crate) fn body_record(&self, proven: &std::collections::BTreeSet<Addr>) -> Option<([u8; 32], [u8; 32])> {
+        let mut slot = CacheKey::new(b"emitted-body-slot");
+        slot.field(&self.slot);
+        let mut key = CacheKey::new(b"emitted-body-v1");
+        key.field(&self.key);
+        key.value(proven).ok()?;
+        Some((slot.finish(), key.finish()))
+    }
+
+    pub(crate) fn load_bodies(&self, proven: &std::collections::BTreeSet<Addr>) -> Option<Vec<crate::BodyRow>> {
+        let (slot, key) = self.body_record(proven)?;
+        serde_json::from_slice(&self.cache.read_slot(&slot, &key)?).ok()
+    }
+
+    pub(crate) fn save_bodies(&self, proven: &std::collections::BTreeSet<Addr>, rows: &[crate::BodyRow]) -> bool {
+        let Some((slot, key)) = self.body_record(proven) else {
+            return false;
+        };
+        serde_json::to_vec(rows)
+            .is_ok_and(|bytes| self.cache.write_slot(&slot, &key, &bytes).is_ok())
+    }
+
     pub(crate) fn get(&self, address: Addr) -> Option<bool> {
         self.proofs.get(&address).copied()
     }
