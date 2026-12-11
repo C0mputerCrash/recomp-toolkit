@@ -54,8 +54,19 @@ std::chrono::milliseconds sample_period() {
     }
     return std::chrono::milliseconds(1);
 }
-void report() {
-    profile_stop();
+std::chrono::seconds report_period() {
+    if (const char *value = recomp_env("PROFILE_REPORT_SECONDS")) {
+        char *end = nullptr;
+        unsigned long parsed = std::strtoul(value, &end, 10);
+        if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' && parsed >= 1 &&
+            parsed <= 3600)
+            return std::chrono::seconds(parsed);
+    }
+    return std::chrono::seconds(0);
+}
+void report(bool live) {
+    if (live)
+        fprintf(stderr, "profile: live cumulative snapshot begin\n");
     auto rows = profile_snapshot();
     uint64_t total = 0;
     for (auto row : rows)
@@ -64,8 +75,13 @@ void report() {
             "profile: %lld ms nominal period; baton-holder wall samples; includes shims/host waits "
             "in caller\n",
             static_cast<long long>(sample_period().count()));
+    uint64_t idle;
+    {
+        std::lock_guard<std::mutex> lock(state().mutex);
+        idle = state().idle;
+    }
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
-            (unsigned long long)state().idle);
+            (unsigned long long)idle);
     size_t limit = 30;
     if (const char *value = recomp_env("PROFILE_TOP")) {
         char *end = nullptr;
@@ -86,19 +102,35 @@ void report() {
                 total ? 100.0 * row.samples / total : 0.0, (unsigned long long)row.samples);
     }
     auto &s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.guest_frames)
-        fprintf(stderr, "profile: guest_ms_per_frame=%.3f\n", s.guest_ms / s.guest_frames);
+    double guest_ms;
+    uint64_t guest_frames;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        guest_ms = s.guest_ms;
+        guest_frames = s.guest_frames;
+    }
+    if (guest_frames)
+        fprintf(stderr, "profile: guest_ms_per_frame=%.3f\n", guest_ms / guest_frames);
     else
         fprintf(stderr, "profile: guest_ms_per_frame omitted: no phase stats supplied\n");
+    if (live) {
+        fprintf(stderr, "profile: live cumulative snapshot end\n");
+        fflush(stderr);
+    }
+}
+void report_at_exit() {
+    profile_stop();
+    report(false);
 }
 void start() {
     static const bool started = [] {
-        std::atexit(report);
+        std::atexit(report_at_exit);
         state().sampler = std::thread([] {
             auto &s = state();
             const auto period = sample_period();
             auto next = std::chrono::steady_clock::now();
+            const auto reporting = report_period();
+            auto next_report = next + reporting;
             while (!s.stop.load(std::memory_order_relaxed)) {
                 next += period;
                 std::this_thread::sleep_until(next);
@@ -106,11 +138,17 @@ void start() {
                     break;
                 auto *slot = sched_current_holder_slot();
                 uint32_t top = slot ? slot->top.load(std::memory_order_relaxed) : PROFILE_IDLE;
-                std::lock_guard<std::mutex> lock(s.mutex);
-                if (top == PROFILE_IDLE)
-                    ++s.idle;
-                else
-                    ++s.counts[top];
+                {
+                    std::lock_guard<std::mutex> lock(s.mutex);
+                    if (top == PROFILE_IDLE)
+                        ++s.idle;
+                    else
+                        ++s.counts[top];
+                }
+                if (reporting.count() && std::chrono::steady_clock::now() >= next_report) {
+                    report(true);
+                    next_report = std::chrono::steady_clock::now() + reporting;
+                }
                 // A stalled sampler must not manufacture catch-up samples.
                 auto now = std::chrono::steady_clock::now();
                 if (now > next + period)
