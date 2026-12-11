@@ -44,6 +44,16 @@ State &state() {
     static State *s = new State;
     return *s;
 }
+std::chrono::milliseconds sample_period() {
+    if (const char *value = recomp_env("PROFILE_PERIOD_MS")) {
+        char *end = nullptr;
+        unsigned long parsed = std::strtoul(value, &end, 10);
+        if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' &&
+            parsed >= 1 && parsed <= 100)
+            return std::chrono::milliseconds(parsed);
+    }
+    return std::chrono::milliseconds(1);
+}
 void report() {
     profile_stop();
     auto rows = profile_snapshot();
@@ -51,7 +61,8 @@ void report() {
     for (auto row : rows)
         total += row.samples;
     fprintf(stderr,
-            "profile: 1000 Hz baton-holder wall samples; includes shims/host waits in caller\n");
+            "profile: %lld ms nominal period; baton-holder wall samples; includes shims/host waits in caller\n",
+            static_cast<long long>(sample_period().count()));
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
             (unsigned long long)state().idle);
     size_t limit = 30;
@@ -85,10 +96,13 @@ void start() {
         std::atexit(report);
         state().sampler = std::thread([] {
             auto &s = state();
+            const auto period = sample_period();
             auto next = std::chrono::steady_clock::now();
             while (!s.stop.load(std::memory_order_relaxed)) {
-                next += std::chrono::milliseconds(1);
+                next += period;
                 std::this_thread::sleep_until(next);
+                if (s.stop.load(std::memory_order_relaxed))
+                    break;
                 auto *slot = sched_current_holder_slot();
                 uint32_t top = slot ? slot->top.load(std::memory_order_relaxed) : PROFILE_IDLE;
                 std::lock_guard<std::mutex> lock(s.mutex);
@@ -98,7 +112,7 @@ void start() {
                     ++s.counts[top];
                 // A stalled sampler must not manufacture catch-up samples.
                 auto now = std::chrono::steady_clock::now();
-                if (now > next + std::chrono::milliseconds(1))
+                if (now > next + period)
                     next = now;
             }
         });
