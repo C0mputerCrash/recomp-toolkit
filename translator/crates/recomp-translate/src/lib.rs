@@ -661,15 +661,22 @@ fn build_bodies(
                 }
             }
         }
-        if let Some((cache, proofs)) = proof_cache.zip(proofs) {
+        if let Some((cache, proofs)) = proof_cache.as_ref().zip(proofs) {
             eprintln!("emit proof cache: {hits} hits, {misses} misses");
             if !cache.save(&proofs) {
                 eprintln!("emit proof cache: could not publish the record");
             }
         }
-        let ctx2 = make_ctx(proven_returns, direct_arguments.clone());
+        let ctx2 = make_ctx(proven_returns.clone(), direct_arguments.clone());
         let second_started = std::time::Instant::now();
-        let phase2: Vec<BodyRow> = deferred
+        let cached_rows = proof_cache.as_ref().and_then(|cache| cache.load_bodies(&proven_returns));
+        let expected: Vec<Addr> = deferred.iter().map(|item| match item { Ok((addr, _)) => *addr, Err(row) => row.0 }).collect();
+        let cached_rows = cached_rows.filter(|rows| rows.iter().map(|row| row.0).eq(expected.iter().copied()));
+        let phase2: Vec<BodyRow> = if let Some(rows) = cached_rows {
+            eprintln!("emit body cache: {} hits", rows.len());
+            rows
+        } else {
+            let rows: Vec<BodyRow> = deferred
             .into_par_iter()
             .map(|item| match item {
                 Err(row) => row,
@@ -683,6 +690,14 @@ fn build_bodies(
                 },
             })
             .collect();
+            if let Some(cache) = &proof_cache {
+                eprintln!("emit body cache: {} misses", rows.len());
+                if !cache.save_bodies(&proven_returns, &rows) {
+                    eprintln!("emit body cache: could not publish the record");
+                }
+            }
+            rows
+        };
         if profile {
             eprintln!(
                 "emit pass 2 planning and emission: {:.3}s",
