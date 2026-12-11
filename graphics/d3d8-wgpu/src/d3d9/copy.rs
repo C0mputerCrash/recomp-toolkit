@@ -707,6 +707,20 @@ pub(crate) fn copy_to_cpu(
     }
     let (face, level, slice) = src.subresource;
     let layer = if src.volume { slice } else { face };
+    // For byte-compatible color formats the GPU can copy the requested rectangle
+    // directly into the caller's packed output. No full-size intermediate Vec,
+    // no second CPU copy. Keep depth, BC and converted formats on the old path.
+    if !format::is_block(src.format) && !format::is_depth(src.format)
+        && matches!(format::info(src.format).map(|f| f.conversion),
+                    Some(format::Conversion::Direct | format::Conversion::BgraOpaque |
+                         format::Conversion::RgbaOpaque))
+        && format::physical_bpp(src.format) == format::bpp(src.format)
+        && format::d3d_to_wgpu(src.format) == Some(src.texture.format())
+    {
+        let origin = region.map_or((0, 0), |r| (r.left, r.top));
+        return gpu.read_texture_region(&src.texture, src.format, level, layer, origin,
+                                       (width, height), &mut out[..needed]);
+    }
     let physical = format::physical_total(src.format, src.width, src.height, 1)
         .ok_or_else(|| RenderError::new(OP, "source layout overflow"))?;
     let mut raw = Vec::new();
@@ -976,6 +990,57 @@ mod gpu_copy_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn direct_color_region_reads_nonzero_origin_and_padded_rows() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let source = surface(&gpu, 131, 3);
+        let mut pixels = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..131u8 {
+                pixels.extend_from_slice(&[x, y, x ^ y, 77]);
+            }
+        }
+        gpu.write_texture(&source.texture, source.format, 0, 131, 3, 1, 0, false, &pixels)
+            .expect("upload distinct source texels");
+        let mut out = vec![0xa5; 65 * 2 * 4 + 8];
+        copy_to_cpu(&gpu, &source, Some(TargetRect {
+            left: 2, top: 1, right: 67, bottom: 3,
+        }), &mut out).expect("read cropped rows");
+        let expected: Vec<u8> = (1..3usize).flat_map(|y| {
+            pixels[(y * 131 + 2) * 4..(y * 131 + 67) * 4].iter().copied()
+        }).collect();
+        assert_eq!(&out[..expected.len()], expected.as_slice());
+        assert_eq!(&out[expected.len()..], &[0xa5; 8]);
+        let mut full = vec![0xa5; pixels.len() + 8];
+        copy_to_cpu(&gpu, &source, None, &mut full).expect("direct full readback");
+        assert_eq!(&full[..pixels.len()], pixels.as_slice());
+        assert_eq!(&full[pixels.len()..], &[0xa5; 8]);
+        assert!(gpu.read_texture_region(&source.texture, source.format, 0, 0,
+                                         (130, 0), (2, 1), &mut out).is_err());
+    }
+
+    #[test]
+    fn direct_region_keeps_cube_face_and_mip() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let texture = gpu.create_texture(
+            8, 8, 6, 2, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureDimension::D2,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        ).expect("cube backing");
+        let face = 3;
+        let level = 1;
+        let pixel = [10, 20, 30, 40];
+        gpu.write_texture(&texture, format::D3DFMT_A8R8G8B8, level, 4, 4, 1, face,
+                          false, &pixel.repeat(16)).expect("upload selected face/mip");
+        let mut out = [0; 8];
+        gpu.read_texture_region(&texture, format::D3DFMT_A8R8G8B8, level, face,
+                                (2, 1), (2, 1), &mut out).expect("read selected face/mip");
+        assert_eq!(out.as_slice(), pixel.repeat(2).as_slice());
+        assert!(gpu.read_texture_region(&texture, format::D3DFMT_A8R8G8B8, 2, face,
+                                         (0, 0), (1, 1), &mut out).is_err());
     }
 
     #[test]
