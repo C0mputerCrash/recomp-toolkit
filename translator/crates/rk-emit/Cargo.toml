@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+serde = { workspace = true }
 rk-core = { workspace = true }
 rk-ir = { workspace = true }
 rk-plan = { workspace = true }

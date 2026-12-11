@@ -1,9 +1,10 @@
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use rk_core::contract::DirectArguments;
 use rk_core::Addr;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Declaration {
     Raw(Addr),
     Region(Addr),
@@ -22,7 +23,7 @@ pub struct Preludes {
     pub float_helpers: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Requires {
     pub arena: bool,
     pub return_fast: bool,
@@ -30,7 +31,7 @@ pub struct Requires {
     pub seh_call: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Body {
     pub addr: Addr,
     pub insns: usize,
