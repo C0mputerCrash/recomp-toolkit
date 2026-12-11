@@ -2527,8 +2527,8 @@ bool trace_sync() {
 void trace_event(const char *op, uint32_t handle, bool valid, bool previous) {
     if (trace_sync())
         fprintf(stderr, "sync: ns=%llu tid=%u %s h=%08x valid=%u previous=%u\n",
-                (unsigned long long)os_monotonic_ns(), cur_thread_id(), op, handle,
-                unsigned(valid), unsigned(previous));
+                (unsigned long long)os_monotonic_ns(), cur_thread_id(), op, handle, unsigned(valid),
+                unsigned(previous));
 }
 
 void k_ResetEvent(X86 *c) {
