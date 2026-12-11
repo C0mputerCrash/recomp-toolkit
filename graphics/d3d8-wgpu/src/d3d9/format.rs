@@ -1690,7 +1690,10 @@ mod signed_normalized_feature_tests {
     #[test]
     fn signed_16bit_formats_require_optional_feature() {
         for fmt in [D3DFMT_V16U16, D3DFMT_Q16W16V16U16] {
-            assert_eq!(required_feature(fmt), Some(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+            assert_eq!(
+                required_feature(fmt),
+                Some(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+            );
         }
         assert_eq!(required_feature(D3DFMT_V8U8), None);
         assert_eq!(required_feature(D3DFMT_Q8W8V8U8), None);

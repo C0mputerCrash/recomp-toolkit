@@ -48,8 +48,8 @@ std::chrono::milliseconds sample_period() {
     if (const char *value = recomp_env("PROFILE_PERIOD_MS")) {
         char *end = nullptr;
         unsigned long parsed = std::strtoul(value, &end, 10);
-        if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' &&
-            parsed >= 1 && parsed <= 100)
+        if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' && parsed >= 1 &&
+            parsed <= 100)
             return std::chrono::milliseconds(parsed);
     }
     return std::chrono::milliseconds(1);
@@ -61,7 +61,8 @@ void report() {
     for (auto row : rows)
         total += row.samples;
     fprintf(stderr,
-            "profile: %lld ms nominal period; baton-holder wall samples; includes shims/host waits in caller\n",
+            "profile: %lld ms nominal period; baton-holder wall samples; includes shims/host waits "
+            "in caller\n",
             static_cast<long long>(sample_period().count()));
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
             (unsigned long long)state().idle);
