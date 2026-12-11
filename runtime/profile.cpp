@@ -102,9 +102,15 @@ void report(bool live) {
                 total ? 100.0 * row.samples / total : 0.0, (unsigned long long)row.samples);
     }
     auto &s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.guest_frames)
-        fprintf(stderr, "profile: guest_ms_per_frame=%.3f\n", s.guest_ms / s.guest_frames);
+    double guest_ms;
+    uint64_t guest_frames;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        guest_ms = s.guest_ms;
+        guest_frames = s.guest_frames;
+    }
+    if (guest_frames)
+        fprintf(stderr, "profile: guest_ms_per_frame=%.3f\n", guest_ms / guest_frames);
     else
         fprintf(stderr, "profile: guest_ms_per_frame omitted: no phase stats supplied\n");
     if (live) {
