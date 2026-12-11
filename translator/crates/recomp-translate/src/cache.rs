@@ -60,7 +60,10 @@ impl Cache {
         payload: &[u8],
     ) -> std::io::Result<()> {
         if payload.len() > MAX_RECORD {
-            return Ok(());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache payload exceeds 64 MiB record limit",
+            ));
         }
         let path = self.path(slot);
         let parent = path.parent().expect("cache shard");
