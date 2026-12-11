@@ -2499,6 +2499,55 @@ void X_D3DXGetShaderInputSemantics(X86 *c) {
     com_ret(c, D3D_OK9);
 }
 
+uint32_t d3dx_create_constant_table(X86 *c, const uint32_t *code, size_t count,
+                                    uint32_t &view) {
+    view = 0;
+    auto host = std::make_shared<D3dxConstantTableHost>();
+    recomp::d3d::D3dxConstantTableResult result = recomp::d3d::d3dx_constant_table_create(
+        *host->value, rust::Slice<const uint32_t>(code, count));
+    if (result.invalid_bytecode)
+        return D3D_OK9;
+    if (result.status.code != recomp::d3d::StatusCode::Ok) {
+        // Explicit GetShaderConstantTable retains its existing fatal-unsupported
+        // policy. A compile request reports a failed reflection result instead.
+        return c ? bridge_result(c, result.status)
+                 : recomp::d3d::guest_status_hresult(result.status);
+    }
+    uint32_t buffer = 0;
+    if (!result.buffer.empty()) {
+        buffer = heap_alloc((uint32_t)result.buffer.size(), true, 16);
+        if (!buffer) {
+            return E_OUTOFMEMORY;
+        }
+        memcpy(gm_ptr(buffer), result.buffer.data(), result.buffer.size());
+    }
+    uint32_t handles = 0;
+    if (result.node_count) {
+        handles = heap_alloc(result.node_count * 4, true, 16);
+        if (!handles) {
+            heap_free(buffer);
+            return E_OUTOFMEMORY;
+        }
+    }
+    ComObj *o = com_new(K_D3DXCONSTANTTABLE);
+    if (!o) {
+        heap_free(buffer);
+        heap_free(handles);
+        return E_OUTOFMEMORY;
+    }
+    o->d3dx_ctab = host;
+    o->d3dx_ctab_buffer = buffer;
+    o->d3dx_ctab_size = (uint32_t)result.buffer.size();
+    o->d3dx_ctab_handles = handles;
+    o->d3dx_ctab_nodes = result.node_count;
+    view = com_view(o, IF_D3DXCONSTANTTABLE);
+    if (!view) {
+        com_release(o);
+        return E_OUTOFMEMORY;
+    }
+    return D3D_OK9;
+}
+
 void X_D3DXGetShaderConstantTable(X86 *c) {
     uint32_t code_addr = arg(c, 0), out_addr = arg(c, 1);
     if (!out_addr || !gm_valid(out_addr, 4)) {
@@ -2515,55 +2564,11 @@ void X_D3DXGetShaderConstantTable(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    auto host = std::make_shared<D3dxConstantTableHost>();
-    recomp::d3d::D3dxConstantTableResult result = recomp::d3d::d3dx_constant_table_create(
-        *host->value, rust::Slice<const uint32_t>(code.data(), code.size()));
-    if (result.invalid_bytecode) {
-        com_ret(c, D3D_OK9);
-        return;
-    }
-    if (result.status.code != recomp::d3d::StatusCode::Ok) {
-        com_ret(c, bridge_result(c, result.status));
-        return;
-    }
-    uint32_t buffer = 0;
-    if (!result.buffer.empty()) {
-        buffer = heap_alloc((uint32_t)result.buffer.size(), true, 16);
-        if (!buffer) {
-            com_ret(c, E_OUTOFMEMORY);
-            return;
-        }
-        memcpy(gm_ptr(buffer), result.buffer.data(), result.buffer.size());
-    }
-    uint32_t handles = 0;
-    if (result.node_count) {
-        handles = heap_alloc(result.node_count * 4, true, 16);
-        if (!handles) {
-            heap_free(buffer);
-            com_ret(c, E_OUTOFMEMORY);
-            return;
-        }
-    }
-    ComObj *o = com_new(K_D3DXCONSTANTTABLE);
-    if (!o) {
-        heap_free(buffer);
-        heap_free(handles);
-        com_ret(c, E_OUTOFMEMORY);
-        return;
-    }
-    o->d3dx_ctab = host;
-    o->d3dx_ctab_buffer = buffer;
-    o->d3dx_ctab_size = (uint32_t)result.buffer.size();
-    o->d3dx_ctab_handles = handles;
-    o->d3dx_ctab_nodes = result.node_count;
-    uint32_t view = com_view(o, IF_D3DXCONSTANTTABLE);
-    if (!view) {
-        com_release(o);
-        com_ret(c, E_OUTOFMEMORY);
-        return;
-    }
-    com_out_ptr(out_addr, view);
-    com_ret(c, D3D_OK9);
+    uint32_t view = 0;
+    uint32_t hr = d3dx_create_constant_table(c, code.data(), code.size(), view);
+    if (hr == D3D_OK9 && view)
+        com_out_ptr(out_addr, view);
+    com_ret(c, hr);
 }
 
 static std::map<std::string, uint32_t> &d3dx_profile_strings() {
