@@ -176,6 +176,9 @@ int os_localtime(int64_t seconds, struct tm *out);
 int os_gmtime(int64_t seconds, struct tm *out);
 uint64_t os_wall_time_us(void); // microseconds since the Unix epoch
 void os_sleep_us(uint64_t us);
+// Optional process timer-resolution request. Match each successful begin with end.
+bool os_timer_resolution_begin(uint32_t ms);
+void os_timer_resolution_end(uint32_t ms);
 
 // ---------------------------------------------------------------------------
 // Strings.
