@@ -4959,8 +4959,28 @@ void k_CompareStringW(X86 *c) {
 // A minimal en-US locale: the CRT asks for decimal separators and date order.
 const char *locale_info(uint32_t lctype) {
     switch (lctype & 0xffff) {
+    case 0x0001:
+        return "0409"; // LOCALE_ILANGUAGE
     case 0x0002:
         return "en-US"; // LOCALE_SLANGUAGE (abbreviated)
+    case 0x0003:
+        return "ENU"; // LOCALE_SABBREVLANGNAME
+    case 0x0005:
+        return "1"; // LOCALE_ICOUNTRY
+    case 0x0006:
+        return "United States"; // LOCALE_SCOUNTRY
+    case 0x0007:
+        return "USA"; // LOCALE_SABBREVCTRYNAME
+    case 0x000b:
+        return "437"; // LOCALE_IDEFAULTCODEPAGE (OEM)
+    case 0x0059:
+        return "en"; // LOCALE_SISO639LANGNAME
+    case 0x005a:
+        return "US"; // LOCALE_SISO3166CTRYNAME
+    case 0x1001:
+        return "English"; // LOCALE_SENGLANGUAGE
+    case 0x1002:
+        return "United States"; // LOCALE_SENGCOUNTRY
     case 0x000e:
         return "."; // LOCALE_SDECIMAL
     case 0x000f:
@@ -5036,9 +5056,26 @@ void k_IsValidLocale(X86 *c) {
     uint32_t lcid = arg(c, 0);
     set_eax(c, (lcid == 0x0409 || lcid == 0x0009 || lcid == 0x0400 || lcid == 0x0800) ? 1 : 0);
 }
+// EnumLocalesProcA receives each installed locale as eight hex digits. The
+// runtime offers the one locale GetLocaleInfo and IsValidLocale describe, as
+// EnumSystemLocalesW does: a library that maps a locale name back to its LCID
+// (STLport's named locales) finds nothing without it and fails the creation.
 void k_EnumSystemLocalesA(X86 *c) {
-    // The CRT enumerates to find a locale matching a name it was given; with
-    // none offered it falls back to the default, so no callback is made.
+    uint32_t callback = arg(c, 0);
+    if (!callback) {
+        set_last_error(87);
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t text = heap_alloc(9, true);
+    if (!text) {
+        set_last_error(8);
+        set_eax(c, 0);
+        return;
+    }
+    gm_put_str(text, "00000409", 9);
+    guest_call(c, callback, text);
+    heap_free(text);
     set_eax(c, 1);
 }
 
