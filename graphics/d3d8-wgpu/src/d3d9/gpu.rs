@@ -1393,6 +1393,45 @@ mod volume_readback_tests {
     }
 
     #[test]
+    fn volume_readback_spans_multiple_bounded_batches() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let (w, h, depth) = (129u32, 129u32, 180u32);
+        let pitch = w * 4;
+        let padded = align_up(pitch, COPY_ALIGN).unwrap();
+        let batch = readback_batch_slices(u64::from(padded) * u64::from(h),
+                                          gpu.device.limits().max_buffer_size, depth).unwrap();
+        assert!(batch < depth, "fixture crosses the staging batch boundary");
+        let texture = gpu.create_texture(
+            w, h, depth, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureDimension::D3,
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        ).expect("multi-batch volume texture");
+        let slice_bytes = (pitch * h) as usize;
+        let mut bytes = vec![0u8; slice_bytes * depth as usize];
+        for (z, slice) in bytes.chunks_exact_mut(slice_bytes).enumerate() {
+            for (i, pixel) in slice.chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[z as u8, (i % w as usize) as u8,
+                                       (i / w as usize) as u8, 255]);
+            }
+        }
+        gpu.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: depth },
+        );
+        let mut out = vec![0u8; bytes.len()];
+        gpu.read_texture(&texture, format::D3DFMT_A8B8G8R8, 0, w, h, depth, 0, true, &mut out)
+            .expect("multi-batch readback");
+        assert!(out == bytes, "all volume slices survive the batch boundary");
+    }
+
+    #[test]
     fn volume_readback_preserves_slice_and_row_order() {
         let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
         let gpu = D3d9Gpu::from_context(&context);
