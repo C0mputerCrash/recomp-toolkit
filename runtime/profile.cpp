@@ -71,8 +71,8 @@ uint32_t profile_guest_tid() {
         if (const char *value = recomp_env("PROFILE_GUEST_TID")) {
             char *end = nullptr;
             unsigned long long parsed = std::strtoull(value, &end, 10);
-            if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' &&
-                parsed > 0 && parsed <= UINT32_MAX)
+            if (value[0] >= '0' && value[0] <= '9' && end && *end == '\0' && parsed > 0 &&
+                parsed <= UINT32_MAX)
                 return static_cast<uint32_t>(parsed);
         }
         return uint32_t(0);
@@ -129,8 +129,7 @@ void report(bool live) {
         filtered = state().filtered;
     }
     if (uint32_t tid = profile_guest_tid())
-        fprintf(stderr, "profile: guest_tid=%u filtered=%llu\n", tid,
-                (unsigned long long)filtered);
+        fprintf(stderr, "profile: guest_tid=%u filtered=%llu\n", tid, (unsigned long long)filtered);
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
             (unsigned long long)idle);
     size_t limit = 30;

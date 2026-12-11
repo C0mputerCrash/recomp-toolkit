@@ -1167,8 +1167,8 @@ void Dev_Present(X86 *c) {
         }
         // Keep the latest presented image available to GDI on demand,
         // exactly as for native texture handoff.
-        gdi_present_external(dev->id, dev->hwnd, (int)result.width, (int)result.height,
-                             fullscreen, !fullscreen, fetch_presented);
+        gdi_present_external(dev->id, dev->hwnd, (int)result.width, (int)result.height, fullscreen,
+                             !fullscreen, fetch_presented);
         host_display_note_d3d9_present((int)result.width, (int)result.height);
         presented = true;
     }

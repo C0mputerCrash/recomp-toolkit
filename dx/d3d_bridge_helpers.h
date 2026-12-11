@@ -184,9 +184,9 @@ struct D3d9HostDevice {
                     rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
         return recomp::d3d::d3d9_present_handoff(*value, src_rect, dst_rect);
     }
-    recomp::d3d::D3d9FrameResult present_deferred(
-        rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
-        rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
+    recomp::d3d::D3d9FrameResult
+    present_deferred(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
+                     rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
         return recomp::d3d::d3d9_present_deferred(*value, src_rect, dst_rect);
     }
     recomp::d3d::D3d9FrameResult present_readback() const {

@@ -198,8 +198,8 @@ int main(int argc, char **argv) {
     const auto stats = g_frames.size();
     host_set_time_source_pinned(100, 50);
     host_display_note_d3d9_present(2, 1);
-    check(g_present_count == count + 1 && g_present32 == depth + 1 &&
-          g_deferred_d3d9_frames == 1, "deferred present counted once");
+    check(g_present_count == count + 1 && g_present32 == depth + 1 && g_deferred_d3d9_frames == 1,
+          "deferred present counted once");
     check(g_frames_written == written && g_frames.size() == stats,
           "deferred present does not invent pixels");
     check(host_pinned_clock_value() == 150, "deferred present advances pinned clock once");

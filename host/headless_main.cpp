@@ -626,7 +626,8 @@ void print_report(FILE *out, bool abnormal) {
            g_seen_max_nonbg
                ? "a frame with non-uniform content was presented"
                : (g_deferred_d3d9_frames ? "no non-uniform content in sampled frames"
-                                         : (g_present_count ? "every presented frame was uniform" : "nothing was presented")));
+                                         : (g_present_count ? "every presented frame was uniform"
+                                                            : "nothing was presented")));
     printf("front end reached:  not established by this run. A presented frame\n"
            "                    with content is what it can show; whether that\n"
            "                    frame is the front end is for a person to confirm\n"

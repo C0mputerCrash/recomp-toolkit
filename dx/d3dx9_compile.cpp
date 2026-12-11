@@ -345,10 +345,11 @@ void X_D3DXCompileShader(X86 *c) {
         return;
     }
     if (trace_shader_sources())
-        std::fprintf(stderr,
-                     "d3dx source: shader raw=%016llx bytes=%u entry=%s profile=%s flags=%08x include=%u\n",
-                     (unsigned long long)source_fingerprint(gm_ptr(source), source_size),
-                     source_size, entry.c_str(), profile.c_str(), flags, unsigned(arg(c, 3) != 0));
+        std::fprintf(
+            stderr,
+            "d3dx source: shader raw=%016llx bytes=%u entry=%s profile=%s flags=%08x include=%u\n",
+            (unsigned long long)source_fingerprint(gm_ptr(source), source_size), source_size,
+            entry.c_str(), profile.c_str(), flags, unsigned(arg(c, 3) != 0));
     std::vector<MacroDefinition> definitions;
     if (!read_macros(arg(c, 2), definitions)) {
         fail(c, kEInvalidArg, errors_output, "D3DXCompileShader: invalid macro table");
@@ -556,7 +557,8 @@ void EfxCompiler_CompileEffect(X86 *c) {
         if (auto create = native_effect_compiler()) {
             LOGV("ID3DXEffectCompiler::CompileEffect: native d3dx9_40 backend");
             if (trace_shader_sources())
-                std::fprintf(stderr, "d3dx source: compile fx raw=%016llx backend=native flags=%08x\n",
+                std::fprintf(stderr,
+                             "d3dx source: compile fx raw=%016llx backend=native flags=%08x\n",
                              (unsigned long long)compiler.source_id, flags);
             compile_native_effect(create, c, compiler.source, flags, out, errors);
             return;
