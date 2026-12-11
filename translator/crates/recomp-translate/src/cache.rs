@@ -105,6 +105,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_record_reports_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "rk-cache-oversize-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let cache = Cache::new(&root);
+        let key = [7; 32];
+        let payload = vec![0; MAX_RECORD + 1];
+        let error = cache.write(&key, &payload).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(cache.read(&key).is_none());
+        assert!(!root.exists());
+    }
+
+    #[test]
     fn record_roundtrip_and_rejection() {
         let root = std::env::temp_dir().join(format!(
             "rk-cache-test-{}-{}",
