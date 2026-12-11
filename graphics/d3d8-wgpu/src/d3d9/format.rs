@@ -1490,16 +1490,27 @@ pub fn decode_bc_level(
     let (w, h, d) = (width as usize, height as usize, depth as usize);
     let blocks_w = w.div_ceil(4);
     let blocks_h = h.div_ceil(4);
-    let guest_slice = blocks_w * blocks_h * block;
-    if src.len() < guest_slice * d {
+    let invalid_layout = || RenderError::invalid("UploadTexture", "invalid BC layout");
+    if block == 0 || w == 0 || h == 0 || d == 0 {
+        return Err(invalid_layout());
+    }
+    let guest_slice = blocks_w
+        .checked_mul(blocks_h)
+        .and_then(|n| n.checked_mul(block))
+        .ok_or_else(invalid_layout)?;
+    let guest_total = guest_slice.checked_mul(d).ok_or_else(invalid_layout)?;
+    if src.len() < guest_total {
         return Err(RenderError::invalid(
             "UploadTexture",
             "source level is shorter than its layout",
         ));
     }
-    let slice_pixels = w * h * 4;
-    let mut out = fallible_vec(slice_pixels * d)?;
-    out.resize(slice_pixels * d, 0);
+    let slice_pixels = w.checked_mul(h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(invalid_layout)?;
+    let total = slice_pixels.checked_mul(d).ok_or_else(invalid_layout)?;
+    let mut out = fallible_vec(total)?;
+    out.resize(total, 0);
     for slice in 0..d {
         let src_slice = &src[slice * guest_slice..(slice + 1) * guest_slice];
         let dst_slice = &mut out[slice * slice_pixels..(slice + 1) * slice_pixels];
@@ -1697,5 +1708,19 @@ mod signed_normalized_feature_tests {
         }
         assert_eq!(required_feature(D3DFMT_V8U8), None);
         assert_eq!(required_feature(D3DFMT_Q8W8V8U8), None);
+    }
+}
+
+#[cfg(test)]
+mod bc_layout_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_bc_layouts() {
+        assert!(decode_bc_level(D3DFMT_A8, 4, 4, 1, &[]).is_err());
+        assert!(decode_bc_level(D3DFMT_DXT1, 0, 4, 1, &[]).is_err());
+        assert!(decode_bc_level(D3DFMT_DXT5, u32::MAX, u32::MAX, u32::MAX, &[]).is_err());
+        assert!(decode_bc_level(D3DFMT_DXT1, 4, 4, 1, &[0; 7]).is_err());
+        assert_eq!(decode_bc_level(D3DFMT_DXT1, 3, 2, 1, &[0; 8]).unwrap().len(), 24);
     }
 }
