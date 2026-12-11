@@ -55,3 +55,38 @@ impl CacheKey {
         self.0.finalize().into()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(domain: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+        let mut key = CacheKey::new(domain);
+        for field in fields {
+            key.field(field);
+        }
+        key.finish()
+    }
+
+    #[test]
+    fn cache_keys_separate_domains_and_field_boundaries() {
+        let original = key(b"body", &[b"ab", b"c"]);
+        assert_eq!(original, key(b"body", &[b"ab", b"c"]));
+        assert_ne!(original, key(b"proof", &[b"ab", b"c"]));
+        assert_ne!(original, key(b"body", &[b"a", b"bc"]));
+        assert_ne!(original, key(b"body", &[b"ab", b"c", b""]));
+    }
+
+    #[test]
+    fn serialized_dependencies_invalidate_key() {
+        let fingerprint = |dependencies: &[(u32, bool)]| {
+            let mut key = CacheKey::new(b"body-dependencies");
+            key.value(&dependencies).unwrap();
+            key.finish()
+        };
+        let original = fingerprint(&[(0x1000, true), (0x2000, false)]);
+        assert_eq!(original, fingerprint(&[(0x1000, true), (0x2000, false)]));
+        assert_ne!(original, fingerprint(&[(0x1000, true), (0x2000, true)]));
+        assert_ne!(original, fingerprint(&[(0x1000, true)]));
+    }
+}
