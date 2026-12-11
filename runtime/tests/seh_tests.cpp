@@ -339,6 +339,39 @@ static void leave_before_stack_pop() {
     recomp_seh_reset(&c);
 }
 
+// Reproduce a split epilogue that restores FS:[0] but misses frame_leave.
+// Re-entering the same stack slot must not accumulate stale checkpoints.
+static void repeated_uninstrumented_restore() {
+    X86 c;
+    loader_init_context(&c);
+    const uint32_t outer = c.r[R_ESP] - 12, inner = outer - 32;
+    c.r[R_ESP] = outer;
+    registration(&c, outer, 0xffffffff, handler_search);
+    recomp_seh_frame_enter(&c);
+    bool bounded = true;
+    for (unsigned i = 0; i < 50000; ++i) {
+        c.r[R_ESP] = inner - 8;
+        registration(&c, inner, outer, handler_search);
+        recomp_seh_frame_enter(&c);
+        if (recomp_seh_test_frame_count(&c) != 2) {
+            bounded = false;
+            break;
+        }
+        wr32(c.fs_base, outer); // intentionally omit frame_leave
+        c.r[R_ESP] = outer;
+    }
+    CHECK(bounded);
+    wr32(c.fs_base, outer);
+    c.r[R_ESP] = outer;
+    recomp_seh_frame_leave(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 1); // live outer checkpoint survived
+    wr32(c.fs_base, 0xffffffff);
+    c.r[R_ESP] = outer + 12;
+    recomp_seh_frame_leave(&c);
+    CHECK(recomp_seh_test_frame_count(&c) == 0);
+    recomp_seh_reset(&c);
+}
+
 static void unwind_and_leave() {
     X86 c;
     loader_init_context(&c);
@@ -760,6 +793,7 @@ int main(int argc, char **argv) {
     chain_walk();
     div_error_faults();
     leave_before_stack_pop();
+    repeated_uninstrumented_restore();
     unwind_and_leave();
     landing();
     adopted_landing();
