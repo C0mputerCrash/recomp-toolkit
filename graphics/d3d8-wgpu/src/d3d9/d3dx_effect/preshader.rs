@@ -177,8 +177,9 @@ fn parse_operand(words: &[u32], at: &mut usize) -> Result<Operand, RenderError> 
 
 fn op_inputs(op: u32) -> Option<u32> {
     Some(match op {
-        0x100 | 0x101 | 0x103 | 0x104 | 0x105 | 0x106 | 0x107 => 1,
-        0x200 | 0x201 | 0x202 | 0x203 | 0x204 | 0x205 | 0x208 | 0x500 => 2,
+        0x100 | 0x101 | 0x103 | 0x104 | 0x105 | 0x106 | 0x107 | 0x108 | 0x109 | 0x10a | 0x10b
+        | 0x10c => 1,
+        0x200 | 0x201 | 0x202 | 0x203 | 0x204 | 0x205 | 0x206 | 0x208 | 0x500 => 2,
         0x300 | 0x301 => 3,
         _ => return None,
     })
@@ -420,7 +421,11 @@ fn eval_op(op: u32, args: &[f64; MAX_INPUTS]) -> Result<f64, RenderError> {
         0x105 => 2f64.powf(args[0]),
         0x106 => {
             let v = args[0].abs();
-            if v == 0.0 { 0.0 } else { v.log2() }
+            if v == 0.0 {
+                0.0
+            } else {
+                v.log2()
+            }
         }
         0x107 => {
             let v = args[0].abs();
@@ -430,6 +435,11 @@ fn eval_op(op: u32, args: &[f64; MAX_INPUTS]) -> Result<f64, RenderError> {
                 1.0 / v.sqrt()
             }
         }
+        0x108 => args[0].sin(),
+        0x109 => args[0].cos(),
+        0x10a => args[0].asin(),
+        0x10b => args[0].acos(),
+        0x10c => args[0].atan(),
         0x200 => args[0].min(args[1]),
         0x201 => args[0].max(args[1]),
         0x202 => {
@@ -448,6 +458,7 @@ fn eval_op(op: u32, args: &[f64; MAX_INPUTS]) -> Result<f64, RenderError> {
         }
         0x204 => args[0] + args[1],
         0x205 => args[0] * args[1],
+        0x206 => args[0].atan2(args[1]),
         0x208 => args[0] / args[1],
         0x300 => {
             if args[0] >= 0.0 {
