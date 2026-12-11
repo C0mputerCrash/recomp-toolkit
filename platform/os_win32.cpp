@@ -780,6 +780,31 @@ uint64_t os_wall_time_us(void) {
     u.HighPart = ft.dwHighDateTime;
     return u.QuadPart / 10ull - 11644473600000000ull;
 }
+namespace {
+using TimerPeriodFn = UINT (WINAPI *)(UINT);
+struct TimerPeriodApi {
+    HMODULE module = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    TimerPeriodFn begin = module ? reinterpret_cast<TimerPeriodFn>(
+        GetProcAddress(module, "timeBeginPeriod")) : nullptr;
+    TimerPeriodFn end = module ? reinterpret_cast<TimerPeriodFn>(
+        GetProcAddress(module, "timeEndPeriod")) : nullptr;
+};
+const TimerPeriodApi &timer_period_api() {
+    // Keep the system module loaded for the process lifetime.
+    static const TimerPeriodApi api;
+    return api;
+}
+}
+bool os_timer_resolution_begin(uint32_t ms) {
+    const auto &api = timer_period_api();
+    return ms && api.begin && api.end && api.begin(ms) == 0;
+}
+void os_timer_resolution_end(uint32_t ms) {
+    const auto &api = timer_period_api();
+    if (ms && api.end)
+        api.end(ms);
+}
+
 void os_sleep_us(uint64_t us) {
     Sleep((DWORD)((us + 999) / 1000));
 }
