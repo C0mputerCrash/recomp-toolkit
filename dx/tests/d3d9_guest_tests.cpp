@@ -85,6 +85,15 @@ static void compile_shader_constant_table() {
         call_method(table, 2);
     if (rd32(errors))
         call_method(rd32(errors), 2);
+    gm_put_str(name, "SCALE", 16); // restore macro name after reflection lookup
+    // The historical shader-only path must still compile the same input.
+    check(call_shim(compile, {src, sizeof source - 1, macro, 0, entry, profile, 0,
+                              shader_out, errors, 0}) == 0 && rd32(shader_out),
+          "compile without requesting reflection still succeeds");
+    if (rd32(shader_out))
+        call_method(rd32(shader_out), 2);
+    if (rd32(errors))
+        call_method(rd32(errors), 2);
     // Without macro definition the source is invalid; neither object may leak
     // through stale caller outputs.
     wr32(shader_out, 0xabcdef01);
