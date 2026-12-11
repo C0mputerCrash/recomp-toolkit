@@ -3082,3 +3082,28 @@ pub fn store_readback(
     level.dirty_hi = 0;
     Ok(())
 }
+
+#[cfg(test)]
+mod depth_usage_tests {
+    use super::*;
+
+    #[test]
+    fn depth_textures_support_sampling_and_attachment() {
+        for fmt in [
+            format::D3DFMT_D16,
+            format::D3DFMT_D24S8,
+            format::D3DFMT_D24X8,
+            format::D3DFMT_INTZ,
+            format::D3DFMT_DF24,
+            format::D3DFMT_DF16,
+        ] {
+            let usage = texture_wgpu_usage(fmt, D3DUSAGE_DEPTHSTENCIL, false);
+            assert!(
+                usage.contains(
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+                ),
+                "depth texture format {fmt:#x}: {usage:?}"
+            );
+        }
+    }
+}
