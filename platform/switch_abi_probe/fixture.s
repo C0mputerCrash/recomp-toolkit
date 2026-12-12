@@ -6,7 +6,7 @@ switch_abi_fixture:
     mov edi, [esp + 8]
     mov eax, 5
     call add_seven
-    mov edx, offset add_seven_va
+    mov edx, [edi + 8]
     call edx
     mov [edi + 1], eax
     movups xmm0, [edi + 16]
@@ -25,4 +25,3 @@ add_seven:
     add eax, 7
     ret
 .size add_seven, .-add_seven
-.set add_seven_va, TEXT_BASE + (add_seven - case_start)
