@@ -870,6 +870,12 @@ def parse_args(argv, system=None):
                         help="Generated C source MB per macOS translation dylib (CMake default: 160)")
     parser.add_argument("--preset", default=default_preset(system), help="CMake configure preset")
     parser.add_argument("--config", choices=("Release", "Debug"), default="Release")
+    parser.add_argument("--guest-opt-level", choices=(2, 3), type=int, default=2,
+                        help="Generated guest C optimization level; changing it recompiles guest objects")
+    parser.add_argument("--headless-opt-level", choices=(1, 2, 3), type=int, default=1,
+                        help="Headless host optimization level (does not retranslate guest C)")
+    parser.add_argument("--host-common-opt-level", choices=(1, 2, 3), type=int, default=1,
+                        help="Shared host optimization level")
     parser.add_argument("--package-toolkit", action="store_true")
     parser.add_argument("--toolkit-python-root", type=Path)
     game_config.add_game_args(parser)
@@ -1049,6 +1055,9 @@ def main():
     preset = preset_name(args.preset, args.config, stub=args.stub, target=args.target)
     build_dir = build_dir_for(args.build_root, preset)
     defines = game_defines(args.game_dir, args.build_root) + [
+        "-DRECOMP_GUEST_OPT_LEVEL=" + str(args.guest_opt_level),
+        "-DRECOMP_HEADLESS_OPT_LEVEL=" + str(args.headless_opt_level),
+        "-DRECOMP_HOST_COMMON_OPT_LEVEL=" + str(args.host_common_opt_level),
         "-DRECOMP_RENDERER_CARGO_TARGET=" + args.renderer_cargo_target,
         "-DRECOMP_CHECK_CALL_FACTS=" + ("ON" if args.check_call_facts else "OFF"),
         "-DRECOMP_OBSERVE=" + ("OFF" if args.no_observe else "ON")]
