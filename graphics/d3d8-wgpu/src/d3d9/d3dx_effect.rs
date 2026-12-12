@@ -3827,7 +3827,9 @@ fn apply_shader_constants(
         .as_ref()
         .map_err(Clone::clone)?;
     if let Some(compiled) = compiled {
-        if compiled.params.iter().any(|&index| stale(index)) {
+        // Full bindings must upload literal-only preshaders too: they have
+        // no parameter versions, but previous draws may have overwritten cN.
+        if changed.is_none() || compiled.params.iter().any(|&index| stale(index)) {
             evaluate_preshader(effect, compiled, |values| {
                 for &register in &compiled.outputs {
                     let start = register as usize * 4;
@@ -4737,6 +4739,79 @@ pub fn d3dx_effect_shutdown(effect: &mut D3dxEffect, _device: &mut D3d9Device) {
 #[cfg(test)]
 mod corpus_tests {
     use super::*;
+
+    #[test]
+    fn literal_only_shader_preshader_uploads_on_full_binding() {
+        // PRES: mov scalar literal 2.5 to all four lanes of output c3.
+        // No CTAB and no effect parameters.
+        let literal = 2.5f64.to_bits();
+        let pre = [
+            0x4658_0200,
+            0x0004_fffe,
+            preshader::FOURCC_CLIT,
+            1,
+            literal as u32,
+            (literal >> 32) as u32,
+            0x000a_fffe,
+            preshader::FOURCC_FXLC,
+            1,
+            0x9000_0004,
+            1,
+            0,
+            1,
+            0,
+            0,
+            4,
+            12,
+            0x0000_ffff,
+        ];
+        let mut words = vec![
+            0xfffe_0200,
+            ((pre.len() as u32 + 1) << 16) | 0xfffe,
+            0x5345_5250,
+        ];
+        words.extend_from_slice(&pre);
+        words.push(0x0000_ffff);
+        let object = EfxObject {
+            data: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            param: Vec::new(),
+            ctab: OnceLock::new(),
+            saved_outputs: OnceLock::new(),
+            ctab_params: OnceLock::new(),
+            preshader: OnceLock::new(),
+            layouts: OnceLock::new(),
+            const_version: Cell::new(0),
+        };
+        let effect = D3dxEffect::default();
+        let mut commands = Vec::new();
+        let mut values = Vec::new();
+        for full in [true, false, true] {
+            commands.clear();
+            values.clear();
+            let changed = (!full).then(|| object.const_version.get());
+            let ctx = Apply {
+                since: changed,
+                now: next_version(),
+                commit: !full,
+            };
+            let mut sink = StateSink::Commands(&mut commands, &mut values);
+            apply_shader_constants(&effect, &mut sink, false, &object, ctx, changed).unwrap();
+            if full {
+                assert_eq!(commands.len(), 1);
+                assert!(matches!(
+                    commands[0].kind,
+                    D3dxEffectCommandKind::SetVertexShaderConstantF
+                ));
+                assert_eq!(commands[0].index, 3);
+                assert_eq!(commands[0].count, 4);
+                assert_eq!(values, vec![2.5; 4]);
+            } else {
+                assert!(commands.is_empty());
+                assert!(values.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn empty_effect_and_invalid_header() {
         let words = [FX_TAG, 0, 0, 0, 0, 0, 0, 0];
