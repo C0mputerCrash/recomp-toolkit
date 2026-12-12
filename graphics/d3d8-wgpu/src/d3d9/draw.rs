@@ -2465,8 +2465,24 @@ impl D3d9DrawState {
         }
         let started = Instant::now();
         let result = gpu.validate("Draw", || {
-            Ok(self.create_pipeline(gpu, key.clone(), recipe))
+            Ok(recipe
+                .prepare(key.modules.clone(), key.layout.clone())
+                .create(
+                    &gpu.device,
+                    "d3d9-cached",
+                    gpu.driver_cache.as_ref().map(|cache| &cache.handle),
+                ))
         });
+        if let Ok(pipeline) = &result {
+            self.cache_pipeline(
+                recipe,
+                CompiledPipeline {
+                    pipeline: pipeline.clone(),
+                    modules: key.modules.clone(),
+                    layout: key.layout.clone(),
+                },
+            );
+        }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.pipeline_ms += ms;
         if trace_compilation() || ms >= 50.0 || result.is_err() {
@@ -2486,29 +2502,6 @@ impl D3d9DrawState {
         result
     }
 
-    fn create_pipeline(
-        &mut self,
-        gpu: &D3d9Gpu,
-        key: PipelineKey,
-        recipe: PipelineRecipe,
-    ) -> wgpu::RenderPipeline {
-        let pipeline = recipe
-            .prepare(key.modules.clone(), key.layout.clone())
-            .create(
-                &gpu.device,
-                "d3d9-cached",
-                gpu.driver_cache.as_ref().map(|cache| &cache.handle),
-            );
-        self.cache_pipeline(
-            recipe,
-            CompiledPipeline {
-                pipeline: pipeline.clone(),
-                modules: key.modules,
-                layout: key.layout,
-            },
-        );
-        pipeline
-    }
     fn cache_pipeline(&mut self, recipe: PipelineRecipe, compiled: CompiledPipeline) {
         let bytes = recipe.retained_bytes() * 2;
         let evicted = self
@@ -5043,5 +5036,82 @@ mod index_expansion_cache_tests {
             IndexExpansion::Owned(_)
         ));
         assert!(cache.is_none());
+    }
+}
+
+#[cfg(test)]
+mod pipeline_validation_tests {
+    use super::super::*;
+    use super::*;
+
+    #[test]
+    fn failed_pipeline_creation_does_not_poison_cache() {
+        let request = DeviceRequest {
+            adapter: 0,
+            device_type: D3DDEVTYPE_HAL,
+            behavior_flags: D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+            full_detail_mips: false,
+            present: PresentParams {
+                width: 4,
+                height: 4,
+                format: D3DFMT_A8R8G8B8,
+                count: 1,
+                swap_effect: D3DSWAPEFFECT_DISCARD,
+                windowed: 1,
+                ..Default::default()
+            },
+            display_mode: DisplayMode {
+                width: 4,
+                height: 4,
+                format: D3DFMT_X8R8G8B8,
+                ..Default::default()
+            },
+        };
+        let (device, _) = D3d9Device::new_owned(&request).expect("headless D3D9 device");
+        let gpu = device.resource_gpu().unwrap();
+        let mut draw = D3d9DrawState::default();
+        let source = "@vertex fn vs_main()->@builtin(position) vec4<f32>{return vec4<f32>(0.0,0.0,0.0,1.0);}\n@fragment fn ps_main()->@location(0) vec4<f32>{return vec4<f32>(1.0);}";
+        let shader = draw.shader(gpu, source).unwrap();
+        let layout = BindingLayouts::create(&gpu.device, &[], false, "pipeline-cache-test");
+        let key = PipelineKey {
+            entry_points: ["vs_main", "ps_main"],
+            modules: [shader.clone(), shader],
+            layout,
+            buffers: SmallVec::new(),
+            target: Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            primitive: Default::default(),
+            depth: None,
+            multisample: Default::default(),
+        };
+        let recipe = PipelineRecipe {
+            shaders: [
+                ShaderRecipe::Source(source.into()),
+                ShaderRecipe::Source(source.into()),
+            ],
+            interface: InterfaceKey {
+                bindings: Arc::from([]),
+                material: false,
+                vertex_buffers: key.buffers.clone(),
+            },
+            descriptor: key.descriptor(),
+        };
+        let valid = draw.pipeline(gpu, key.clone(), recipe.clone()).unwrap();
+        assert_eq!(draw.pipelines.len(), 1);
+        let before = draw.pipelines.bytes();
+        let mut bad = key.clone();
+        bad.target.as_mut().unwrap().format = wgpu::TextureFormat::Depth32Float;
+        let mut bad_recipe = recipe.clone();
+        bad_recipe.descriptor = bad.descriptor();
+        for _ in 0..2 {
+            assert!(draw.pipeline(gpu, bad.clone(), bad_recipe.clone()).is_err());
+            assert_eq!(draw.pipelines.len(), 1);
+            assert_eq!(draw.pipelines.bytes(), before);
+            assert!(draw.pipelines.get(&bad_recipe.key()).is_none());
+        }
+        assert_eq!(draw.pipeline(gpu, key, recipe).unwrap(), valid);
     }
 }
