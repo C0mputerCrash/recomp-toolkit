@@ -166,6 +166,7 @@ def render_cmake(cfg):
     lines.append("set(RECOMP_AUDIO_MIDI %d)" % int(cfg["audio"]["midi"]))
     lines.append("set(RECOMP_D3D9_ADVERTISE_PIXEL_SHADERS %d)" %
                  int(cfg["render"]["d3d9_advertise_pixel_shaders"]))
+    lines.append("set(RECOMP_D3D9_SHADER_MODEL %d)" % cfg["render"]["d3d9_shader_model"])
     lines.append("set(RECOMP_D3D9_PACE_FULLSCREEN_PRESENT %d)" %
                  int(cfg["render"]["d3d9_pace_fullscreen_present"]))
     lines.append("set(RECOMP_D3D9_FULL_DETAIL_MIPS %d)" % int(cfg["render"]["d3d9_full_detail_mips"]))

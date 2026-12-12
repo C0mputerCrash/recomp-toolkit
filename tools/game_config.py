@@ -668,6 +668,9 @@ def load(game_dir, build_root=None):
         raise ValueError("%s: [fonts] files must be a list of nonempty paths" % source)
     if not isinstance(render.setdefault("d3d8_wgpu", False), bool):
         raise ValueError("%s: [render] d3d8_wgpu must be a boolean" % source)
+    shader_model = render.setdefault("d3d9_shader_model", 2)
+    if type(shader_model) is not int or shader_model not in (2, 3):
+        raise ValueError("%s: [render] d3d9_shader_model must be 2 or 3" % source)
     if not isinstance(render.setdefault("d3d9_advertise_pixel_shaders", True), bool):
         raise ValueError("%s: [render] d3d9_advertise_pixel_shaders must be a boolean" % source)
     if not isinstance(render.setdefault("d3d9_pace_fullscreen_present", False), bool):

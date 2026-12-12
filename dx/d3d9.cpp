@@ -600,13 +600,39 @@ void D9_CheckDeviceFormatConversion(X86 *c) {
 }
 
 static void write_device_caps(uint32_t out, const recomp::d3d::D3d9CapsResult &result) {
+    constexpr uint32_t vertex_shader_version = 196;
     constexpr uint32_t pixel_shader_version = 204;
     constexpr uint32_t pixel_shader_20_caps = 264;
+    constexpr uint32_t max_vertex_shader_instructions = 296;
+    constexpr uint32_t max_pixel_shader_instructions = 300;
     memcpy(gm_ptr(out), result.caps.data(), 304);
+    const char *shader_model_override = os_getenv("RECOMP_D3D9_EXPERIMENTAL_SM3");
+    const bool shader_model_3 = shader_model_override ? strcmp(shader_model_override, "1") == 0
+                                                      : RECOMP_D3D9_SHADER_MODEL >= 3;
+    if (shader_model_3) {
+        wr32(out + vertex_shader_version, 0xfffe0300u);
+        wr32(out + pixel_shader_version, 0xffff0300u);
+        wr32(out + max_vertex_shader_instructions, 512);
+        wr32(out + max_pixel_shader_instructions, 512);
+    }
     if (!RECOMP_D3D9_ADVERTISE_PIXEL_SHADERS) {
         wr32(out + pixel_shader_version, 0);
         memset(gm_ptr(out + pixel_shader_20_caps), 0, 5 * sizeof(uint32_t));
     }
+}
+
+static void configure_d3d9_shader_model() {
+    const char *shader_model_override = os_getenv("RECOMP_D3D9_EXPERIMENTAL_SM3");
+    const bool explicit_override = shader_model_override && *shader_model_override;
+    if (!explicit_override && RECOMP_D3D9_SHADER_MODEL >= 3) {
+        os_setenv("RECOMP_D3D9_EXPERIMENTAL_SM3", "1");
+        shader_model_override = os_getenv("RECOMP_D3D9_EXPERIMENTAL_SM3");
+    }
+    const bool shader_model_3 = shader_model_override ? strcmp(shader_model_override, "1") == 0
+                                                      : RECOMP_D3D9_SHADER_MODEL >= 3;
+    const char *source = explicit_override ? "environment" : "game_config";
+    fprintf(stderr, "[d3d9] shader capabilities: model=%d source=%s\n", shader_model_3 ? 3 : 2,
+            source);
 }
 
 void D9_GetDeviceCaps(X86 *c) {
@@ -7014,6 +7040,7 @@ void d3d9_register() {
     static bool done = false;
     if (done)
         return;
+    configure_d3d9_shader_model();
     done = true;
 
     d3d9_IDirect3D9_host::define("d3d9.dll", "IDirect3D9");
