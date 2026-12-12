@@ -2467,9 +2467,10 @@ impl D3d9DrawState {
                 return Ok(pipeline.clone());
             }
         }
-        let pipeline = match self.pipelines.get(&recipe.key()) {
+        let recipe_key = recipe.key();
+        let pipeline = match self.pipelines.get(&recipe_key) {
             Some((compiled, _)) => compiled.pipeline.clone(),
-            None => self.compile_pipeline(gpu, key.clone(), recipe)?,
+            None => self.compile_pipeline(gpu, key.clone(), recipe, recipe_key)?,
         };
         self.pipeline_memo = Some((key, pipeline.clone()));
         Ok(pipeline)
@@ -2480,9 +2481,12 @@ impl D3d9DrawState {
         gpu: &D3d9Gpu,
         key: PipelineKey,
         recipe: PipelineRecipe,
+        recipe_key: PipelineRecipeKey,
     ) -> Result<wgpu::RenderPipeline, RenderError> {
-        let (recipe_id, sources, layout) = trace::recipe(self, &key, &recipe);
-        if trace_compilation() {
+        let recipe_id = recipe_key.fingerprint();
+        let tracing = trace_compilation();
+        let metadata = tracing.then(|| trace::recipe_metadata(self, &key));
+        if let Some((sources, layout)) = metadata {
             eprintln!(
                 "[d3d9-compile] pipeline-begin frame={} recipe={recipe_id:016x} sources={sources:x?} layout={layout:x?} cached={}",
                 self.frame,
@@ -2504,6 +2508,7 @@ impl D3d9DrawState {
                 cache.mark_compiled();
             }
             self.cache_pipeline(
+                recipe_key,
                 recipe,
                 CompiledPipeline {
                     pipeline: pipeline.clone(),
@@ -2514,7 +2519,8 @@ impl D3d9DrawState {
         }
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.pipeline_ms += ms;
-        if trace_compilation() || ms >= 50.0 || result.is_err() {
+        if tracing || ms >= 50.0 || result.is_err() {
+            let (sources, layout) = metadata.unwrap_or_else(|| trace::recipe_metadata(self, &key));
             eprintln!(
                 "[d3d9-compile] pipeline-end frame={} recipe={recipe_id:016x} sources={sources:x?} layout={layout:x?} ms={ms:.3} ok={} cached={} buffers={:016x} vertex_layouts={:?} target={:?} primitive={:?} depth={:?} multisample={:?}",
                 self.frame,
@@ -2531,11 +2537,16 @@ impl D3d9DrawState {
         result
     }
 
-    fn cache_pipeline(&mut self, recipe: PipelineRecipe, compiled: CompiledPipeline) {
+    fn cache_pipeline(
+        &mut self,
+        recipe_key: PipelineRecipeKey,
+        recipe: PipelineRecipe,
+        compiled: CompiledPipeline,
+    ) {
         let bytes = recipe.retained_bytes() * 2;
         let evicted = self
             .pipelines
-            .insert(recipe.key(), (compiled, Arc::new(recipe)), bytes);
+            .insert(recipe_key, (compiled, Arc::new(recipe)), bytes);
         warn_cache_eviction("pipelines", evicted);
     }
 }
@@ -3054,7 +3065,7 @@ fn execute_inner(
             draw.pipeline_memo = None;
         }
         for (recipe, compiled) in ready {
-            draw.cache_pipeline(recipe, compiled);
+            draw.cache_pipeline(recipe.key(), recipe, compiled);
         }
     }
     if trace_compilation() && !draw.trace_identity {
