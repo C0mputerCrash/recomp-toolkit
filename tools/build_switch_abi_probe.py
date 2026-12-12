@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -17,6 +18,50 @@ def load_fixture_runner():
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
     return runner
+
+
+def validate_original(runner, exe, entry, helper):
+    d = runner.diff
+    emu = d.Emu(d.Image(exe))
+    u = emu.u
+    out = 0x01001000
+    esp = d.ESP_INIT
+    u.mem_map(out, 4096, d.UC_PROT_READ | d.UC_PROT_WRITE)
+    data = bytearray([0xa5] * 80)
+    struct.pack_into("<I", data, 8, helper)
+    struct.pack_into("<8I", data, 16, 0x3fc00000, 0x40000000, 0xc0800000, 0,
+                     0x40200000, 0x40800000, 0x3f800000, 0xbf800000)
+    u.mem_write(out, bytes(data))
+    u.mem_write(esp, struct.pack("<II", d.MAGIC_RET, out))
+    regs = [0, 0, 0, 0x24681357, esp, 0x13572468, 0xfedcba98, 0x87654321]
+    for reg, value in zip(d.REGS, regs):
+        u.reg_write(reg, value)
+    u.mem_write(d.FPU_CW_SLOT, struct.pack("<H", 0x037f))
+    u.emu_start(d.FPU_RESET, d.FPU_RESET + 8)
+    u.reg_write(d.UC_X86_REG_EFLAGS, 2)
+    u.emu_start(entry, d.MAGIC_RET, count=1000)
+    actual = [u.reg_read(reg) for reg in d.REGS]
+    memory = bytes(u.mem_read(out, 80))
+    flags = u.reg_read(d.UC_X86_REG_EFLAGS)
+    returned = u.reg_read(d.UC_X86_REG_EIP) == d.MAGIC_RET
+    saved_fpu = d.fnsave(u)
+    checks = {
+        "returned": returned,
+        "eax": actual[0] == 19,
+        "esp": actual[4] == esp + 8,
+        "callee_saved": all(actual[i] == regs[i] for i in (3, 5, 6, 7)),
+        "unaligned_store": memory[:6] == b"\xa5" + struct.pack("<I", 19) + b"\xa5",
+        "sse": struct.unpack_from("<4I", memory, 48) ==
+               (0x40800000, 0x40c00000, 0xc0400000, 0xbf800000),
+        "x87": struct.unpack_from("<I", memory, 64)[0] == 0x40800000 and
+               struct.unpack_from("<H", saved_fpu, 8)[0] == 0xffff and
+               struct.unpack_from("<H", saved_fpu, 4)[0] & 0x3800 == 0,
+        "zf": bool(flags & 0x40),
+        "sentinel": bytes(u.mem_read(esp, 4)) == struct.pack("<I", d.MAGIC_RET),
+    }
+    if not all(checks.values()):
+        raise ValueError(f"original x86 fixture did not match expected results: {checks}")
+    return checks
 
 
 def compile_commands(sdk, devkit, work, gen, generated, opt):
@@ -75,6 +120,8 @@ def build_abi_probe(output, opt):
     layout.write_text(f"#define FIXTURE_ENTRY 0x{entry:08x}u\n#define FIXTURE_HELPER 0x{helper:08x}u\n")
     exe = work / "fixture.exe"
     runner.pe_image(cases, exe)
+    oracle = validate_original(runner, exe, entry, helper)
+    (work / "original-oracle.json").write_text(json.dumps(oracle, indent=2) + "\n")
     runner.write_map(cases, exe, work / "map")
     game = runner.game_dir(work, exe, work / "map", runner.DEFAULT_TRANSLATE)
     cfg = runner.game_config.load(game, output)
@@ -106,6 +153,7 @@ def build_abi_probe(output, opt):
         "translator_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "fixture_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
         "fixture_layout_sha256": hashlib.sha256(layout.read_bytes()).hexdigest(),
+        "original_oracle": oracle,
         "generated_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                              for path in generated},
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
