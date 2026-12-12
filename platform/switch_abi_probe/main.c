@@ -1,6 +1,7 @@
 #include <switch.h>
 
 #include "x86.h"
+#include "fixture_layout.h"
 #include "platform/os.h"
 
 #include <inttypes.h>
@@ -58,6 +59,7 @@ static void fixture(bool ordinary) {
     memset(g_mem + esp - 256, 0, 512);
     memcpy(g_mem + out + 16, a, sizeof a);
     memcpy(g_mem + out + 32, b, sizeof b);
+    wr32(out + 8, FIXTURE_HELPER);
     wr32(esp, 0x0deac000u);
     wr32(esp + 4, out);
     DiffState cpu = {0};
@@ -70,7 +72,7 @@ static void fixture(bool ordinary) {
     cpu.fpu_cw = 0x037f;
     diff_set_hooks_ever(ordinary);
     LOG("fixture mode=%s\n", ordinary ? "ordinary" : "specialized");
-    const char *escape = diff_run(0x00401000u, &cpu, GUEST_TEB_BASE);
+    const char *escape = diff_run(FIXTURE_ENTRY, &cpu, GUEST_TEB_BASE);
     if (escape) {
         LOG("FAIL guest escape=%s addr=%08x\n", escape, cpu.escape_addr);
         ++failures;
