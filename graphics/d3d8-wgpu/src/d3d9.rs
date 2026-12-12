@@ -5149,7 +5149,174 @@ fn resolve_draw_views(
     Ok(Box::new(DrawViews { key, target, depth }))
 }
 
+fn instance_stream_offset(
+    stream: &draw::StreamData,
+    instance: u32,
+    divisor: u32,
+) -> Result<u32, RenderError> {
+    instance
+        .checked_div(divisor)
+        .and_then(|index| index.checked_mul(stream.stride))
+        .and_then(|offset| stream.offset.checked_add(offset))
+        .ok_or_else(|| invalid("DrawIndexedPrimitive", "instance stream offset overflow"))
+}
+
+fn instance_stream_plan(
+    state: &state::D3d9State,
+    declaration: &[shader::VertexElement],
+    command: &draw::DrawCommand,
+    count: u32,
+) -> Result<Vec<(usize, u32)>, RenderError> {
+    let last = count.checked_sub(1)
+        .ok_or_else(|| invalid("DrawIndexedPrimitive", "zero instance count"))?;
+    let mut plan = Vec::new();
+    for (index, stream) in command.streams.iter().enumerate() {
+        let frequency = state.stream_freq(stream.stream)?;
+        if frequency & state::D3DSTREAMSOURCE_INSTANCEDATA == 0 {
+            continue;
+        }
+        let divisor = frequency & !state::D3DSTREAMSOURCE_MASK;
+        let offset = instance_stream_offset(stream, last, divisor)?;
+        let mut element_end = 0u32;
+        for element in declaration.iter().filter(|element| u32::from(element.stream) == stream.stream) {
+            let size = draw::element_size(element.element_type)
+                .ok_or_else(|| unsupported("DrawIndexedPrimitive", "unsupported instance vertex element"))?;
+            element_end = element_end.max(u32::from(element.offset) + size);
+        }
+        if u64::from(offset) + u64::from(element_end) > stream.bytes.len() as u64 {
+            return Err(invalid("DrawIndexedPrimitive", "instance stream is too short"));
+        }
+        plan.push((index, divisor));
+    }
+    for element in declaration {
+        let stream = u32::from(element.stream);
+        if state.stream_freq(stream)? & state::D3DSTREAMSOURCE_INSTANCEDATA != 0
+            && !command.streams.iter().any(|data| data.stream == stream)
+        {
+            return Err(invalid("DrawIndexedPrimitive", "instance stream is not bound"));
+        }
+    }
+    Ok(plan)
+}
+
+fn instance_command(
+    command: &draw::DrawCommand,
+    plan: &[(usize, u32)],
+    instance: u32,
+) -> Result<draw::DrawCommand, RenderError> {
+    let mut expanded = command.clone();
+    for &(index, divisor) in plan {
+        let stream = &mut expanded.streams[index];
+        stream.offset = instance_stream_offset(stream, instance, divisor)?;
+        // Existing packed vertex fetches support a zero stride: each vertex
+        // in this draw reads the same instance record. Native layouts reject
+        // zero stride and fall back to the packed path.
+        stream.stride = 0;
+    }
+    Ok(expanded)
+}
+
+fn dispatch_indexed_draw(
+    device: &mut D3d9Device,
+    command: draw::DrawCommand,
+) -> Result<(), RenderError> {
+    if !device.state.has_instancing() {
+        return dispatch_single_draw(device, command);
+    }
+    let count = device.state.indexed_instance_count()?;
+    if device.state.shader(false) == 0 {
+        return Err(unsupported("DrawIndexedPrimitive", "instancing requires a programmable vertex shader"));
+    }
+    // Reference fallback: bound the work before submitting any instances.
+    // The native GPU instancing path can remove this limit when implemented.
+    let vertices = draw::primitive_vertex_count(command.primitive, command.primitive_count)?;
+    if count > 65_536 || u64::from(count) * u64::from(vertices) > 16_777_216 {
+        return Err(unsupported("DrawIndexedPrimitive", "instancing exceeds reference fallback work limit"));
+    }
+    let declaration = device.objects.declaration(device.state.declaration())?;
+    let plan = instance_stream_plan(&device.state, declaration, &command, count)?;
+    if command.primitive_count == 0 {
+        return Ok(());
+    }
+    for instance in 0..count {
+        dispatch_single_draw(device, instance_command(&command, &plan, instance)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod indexed_instancing_tests {
+    use super::*;
+    use state::{D3DSTREAMSOURCE_INDEXEDDATA as INDEXED, D3DSTREAMSOURCE_INSTANCEDATA as INSTANCE};
+
+    #[test]
+    fn frequency_flags_and_reset() {
+        let mut state = state::D3d9State::default();
+        for (stream, frequency) in [
+            (0, 0), (0, INDEXED), (1, INSTANCE), (0, INSTANCE | 1),
+            (1, INDEXED | 1), (0, INDEXED | INSTANCE | 1),
+        ] {
+            assert!(state.set_stream_freq(stream, frequency).is_err());
+        }
+        assert!(!state.has_instancing());
+        state.set_stream_freq(1, INSTANCE | 2).unwrap();
+        assert!(state.indexed_instance_count().is_err());
+        state.set_stream_freq(0, INDEXED | 3).unwrap();
+        assert_eq!(state.indexed_instance_count().unwrap(), 3);
+        assert_eq!(state.stream_freq(1).unwrap(), INSTANCE | 2);
+        state.set_stream_freq(0, 1).unwrap();
+        state.set_stream_freq(1, 1).unwrap();
+        assert!(!state.has_instancing());
+        assert_eq!(state.indexed_instance_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn divisor_and_offset_feed_constant_instance_vertices() {
+        let mut state = state::D3d9State::default();
+        state.set_stream_freq(0, INDEXED | 3).unwrap();
+        state.set_stream_freq(1, INSTANCE | 2).unwrap();
+        let declaration = [shader::VertexElement {
+            stream: 1, offset: 4, element_type: 0, method: 0, usage: 5, usage_index: 0,
+        }];
+        let command = draw::DrawCommand {
+            primitive: draw::D3DPT_TRIANGLELIST, primitive_count: 1, start_vertex: 0,
+            base_vertex: 0, indexed: true, index_format: 101, index_bytes: Arc::new(vec![0, 0, 1, 0, 2, 0]),
+            min_vertex: 0, num_vertices: 3,
+            streams: smallvec::smallvec![
+                draw::StreamData { stream: 0, stride: 12, offset: 0, bytes: Arc::new(vec![0; 36]) },
+                draw::StreamData { stream: 1, stride: 8, offset: 4, bytes: Arc::new((0u8..20).collect()) },
+            ],
+        };
+        let plan = instance_stream_plan(&state, &declaration, &command, 3).unwrap();
+        for (instance, expected) in [(0, 8), (1, 8), (2, 16)] {
+            let expanded = instance_command(&command, &plan, instance).unwrap();
+            assert_eq!(expanded.streams[0].stride, 12);
+            let stream = &expanded.streams[1];
+            assert_eq!(stream.stride, 0);
+            assert!(Arc::ptr_eq(&stream.bytes, &command.streams[1].bytes));
+            let value = draw::vertex_element_bytes(&stream.bytes, 1, stream.stride, stream.offset, 4, 4, 99).unwrap();
+            assert_eq!(value[0], expected);
+        }
+        assert_eq!(command.streams[1].stride, 8);
+        let mut short = command.clone();
+        short.streams[1].bytes = Arc::new(vec![0; 19]);
+        assert!(instance_stream_plan(&state, &declaration, &short, 3).is_err());
+        short.streams.pop();
+        assert!(instance_stream_plan(&state, &declaration, &short, 3).is_err());
+        let mut overflow = command.clone();
+        overflow.streams[1].offset = u32::MAX;
+        assert!(instance_stream_plan(&state, &declaration, &overflow, 3).is_err());
+    }
+}
+
 fn dispatch_draw(device: &mut D3d9Device, command: draw::DrawCommand) -> Result<(), RenderError> {
+    if device.state.has_instancing() {
+        return Err(unsupported("Draw", "instance stream frequencies require DrawIndexedPrimitive"));
+    }
+    dispatch_single_draw(device, command)
+}
+
+fn dispatch_single_draw(device: &mut D3d9Device, command: draw::DrawCommand) -> Result<(), RenderError> {
     stats::record(|s| s.draws += 1);
     device.resource_gpu()?;
     require_unlocked(device, device.render_target_id, "D3D9 surface")?;
@@ -5608,7 +5775,7 @@ pub fn d3d9_draw_indexed_primitive(
         num_vertices,
         streams,
     };
-    match dispatch_draw(device, command) {
+    match dispatch_indexed_draw(device, command) {
         Ok(()) => status(StatusCode::Ok, ""),
         Err(error) => bridge_error(error),
     }
