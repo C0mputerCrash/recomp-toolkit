@@ -6,6 +6,7 @@
 #include "d3dx9shader_shim.h"
 #include "d3dx9_effect_cache.h"
 #include "d3dx9_effect_disk_cache.h"
+#include "d3dx9_effect_failure_capture.h"
 #ifndef RECOMP_NULL_HOST
 #include <vkd3d_shader.h>
 #endif
@@ -51,6 +52,7 @@ struct D3dxEffectCompilerHost {
     std::string source;
     uint32_t flags = 0;
     uint64_t source_id = 0;
+    bool source_id_known = false;
 };
 
 namespace {
@@ -82,6 +84,33 @@ uint64_t source_fingerprint(const void *data, size_t size) {
         hash *= 1099511628211ull;
     }
     return hash;
+}
+
+EffectFailureCapture &effect_failure_capture() {
+    static EffectFailureCapture capture(recomp_env("D3DX_FAILURE_DIR"));
+    return capture;
+}
+
+void record_effect_failure(X86 *c, const D3dxEffectCompilerHost &fx, const char *backend,
+                           const char *stage, uint32_t flags, uint32_t result) {
+    const uint64_t id = source_fingerprint(fx.source.data(), fx.source.size());
+    const uint32_t sp = c->r[R_ESP];
+    const uint32_t caller = gm_valid(sp, 4) ? rd32(sp) : 0;
+    std::fprintf(stderr,
+                 "[d3dx-effect-failure] backend=%s stage=%s hr=%08x flags=%08x caller=%08x "
+                 "raw_known=%u raw=%016llx preprocessed=%016llx bytes=%zu\n",
+                 backend, stage, result, flags, caller, unsigned(fx.source_id_known),
+                 (unsigned long long)fx.source_id, (unsigned long long)id, fx.source.size());
+    auto &capture = effect_failure_capture();
+    if (capture.enabled()) {
+        auto path = capture.save(id, fx.source);
+        if (path)
+            std::fprintf(stderr, "[d3dx-effect-failure] captured preprocessed=%016llx path=%s\n",
+                         (unsigned long long)id, path->c_str());
+        else
+            std::fprintf(stderr, "[d3dx-effect-failure] capture-skipped preprocessed=%016llx\n",
+                         (unsigned long long)id);
+    }
 }
 
 bool guest_string(uint32_t address, size_t limit, std::string &value) {
@@ -309,9 +338,10 @@ void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *da
     com_ret(c, 0);
 }
 
-void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &source, uint32_t flags,
-                           uint32_t out, uint32_t errors, EffectCompileCache *cache,
+void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompilerHost &fx,
+                           uint32_t flags, uint32_t out, uint32_t errors, EffectCompileCache *cache,
                            const EffectCompileDiskCache *disk, const EffectCompileKey *key) {
+    const auto &source = fx.source;
     if (source.size() > std::numeric_limits<uint32_t>::max()) {
         com_ret(c, kEInvalidArg);
         return;
@@ -322,7 +352,8 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &sou
     NativeD3dxObject compiler(raw_compiler, release_d3dx_native);
     NativeD3dxObject parse_messages(raw_messages, release_d3dx_native);
     raw_messages = nullptr;
-    if (result >= 0 && compiler) {
+    const bool entered_compile = result >= 0 && compiler;
+    if (entered_compile) {
         constexpr unsigned compile_effect_slot = 59;
         using Compile = int32_t (*)(void *, uint32_t, void **, void **);
         result = d3dx_native_method<Compile>(compiler.get(), compile_effect_slot)(
@@ -338,7 +369,9 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &sou
         const char *message =
             diagnostics.empty() ? "D3DX9: no effect bytecode" : diagnostics.c_str();
         LOGW("ID3DXEffectCompiler::CompileEffect (native d3dx9_40): %s", message);
-        fail(c, result < 0 ? uint32_t(result) : kEFail, errors, message);
+        const uint32_t hr = result < 0 ? uint32_t(result) : kEFail;
+        record_effect_failure(c, fx, "native", entered_compile ? "compile" : "parse", flags, hr);
+        fail(c, hr, errors, message);
         return;
     }
     if (key)
@@ -515,7 +548,8 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
         return;
     }
     const bool trace = trace_shader_sources();
-    const uint64_t id = trace ? source_fingerprint(gm_ptr(source), size) : 0;
+    const bool identify = trace || effect_failure_capture().enabled();
+    const uint64_t id = identify ? source_fingerprint(gm_ptr(source), size) : 0;
     if (trace)
         std::fprintf(stderr, "d3dx source: fx raw=%016llx bytes=%u flags=%08x include=%u\n",
                      (unsigned long long)id, size, flags, unsigned(arg(c, 3) != 0));
@@ -569,6 +603,7 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
                             preprocessed.code.size);
     compiler->flags = flags;
     compiler->source_id = id;
+    compiler->source_id_known = identify;
     if (trace)
         std::fprintf(stderr, "d3dx source: fx raw=%016llx preprocessed=%016llx bytes=%zu\n",
                      (unsigned long long)id,
@@ -658,7 +693,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
                 std::fprintf(stderr,
                              "d3dx source: compile fx raw=%016llx backend=native flags=%08x\n",
                              (unsigned long long)compiler.source_id, flags);
-            compile_native_effect(create, c, compiler.source, flags, out, errors, cache, disk,
+            compile_native_effect(create, c, compiler, flags, out, errors, cache, disk,
                                   &key);
             return;
         }
@@ -700,7 +735,9 @@ void EfxCompiler_CompileEffect(X86 *c) {
                                   ? compiled.messages
                                   : "ID3DXEffectCompiler::CompileEffect: no effect bytecode";
         LOGW("ID3DXEffectCompiler::CompileEffect (vkd3d): %s", message);
-        fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
+        const uint32_t hr = result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail;
+        record_effect_failure(c, compiler, "vkd3d", "compile", flags, hr);
+        fail(c, hr, errors, message);
         return;
     }
     cache_effect_result(cache, disk, key, compiled.code.code, compiled.code.size,
