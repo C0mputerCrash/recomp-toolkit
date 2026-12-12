@@ -23,7 +23,7 @@ class HostInputScript {
         return !steps_.empty() && steps_.back().op == HOST_SCRIPT_PROBE;
     }
     bool completed_visual_gate() const {
-        return ends_with_visual_gate() && finished() && !failed_;
+        return terminal_gate_matched_ && finished() && !failed_;
     }
     bool finished() const {
         return next_ == steps_.size() && !held_;
@@ -42,6 +42,7 @@ class HostInputScript {
     int best_gate_matches_ = -1;
     unsigned gate_diagnostics_ = 0;
     bool failed_ = false;
+    bool terminal_gate_matched_ = false;
 };
 
 // Called before boot and under the guest scheduler baton, respectively.
