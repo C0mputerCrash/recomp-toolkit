@@ -4,6 +4,7 @@
 #include "../runtime/memory.h"
 #include "d3dx9effect_shim.h"
 #include "d3dx9shader_shim.h"
+#include "d3dx9_effect_cache.h"
 #ifndef RECOMP_NULL_HOST
 #include <vkd3d_shader.h>
 #endif
@@ -255,6 +256,19 @@ uint32_t native_blob_size(void *blob) {
     return d3dx_native_method<uint32_t (*)(void *)>(blob, 4)(blob);
 }
 
+// Opt-in for A/B tests. The compiler backend is fixed within a process.
+// Thread-local ownership avoids sharing mutable cache state between callers.
+EffectCompileCache *effect_cache() {
+    static const bool enabled = [] {
+        const char *v = recomp_env("D3DX_EFFECT_CACHE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!enabled)
+        return nullptr;
+    static thread_local EffectCompileCache cache;
+    return &cache;
+}
+
 void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *data, uint32_t size,
                            const char *messages) {
     uint32_t view = d3dx_make_buffer(data, size);
@@ -269,7 +283,8 @@ void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *da
 }
 
 void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &source, uint32_t flags,
-                           uint32_t out, uint32_t errors) {
+                           uint32_t out, uint32_t errors, EffectCompileCache *cache,
+                           const EffectCompileKey *key) {
     if (source.size() > std::numeric_limits<uint32_t>::max()) {
         com_ret(c, kEInvalidArg);
         return;
@@ -299,6 +314,9 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &sou
         fail(c, result < 0 ? uint32_t(result) : kEFail, errors, message);
         return;
     }
+    if (cache && key)
+        cache->insert(*key, native_blob_data(bytecode.get()), native_blob_size(bytecode.get()),
+                      diagnostics.c_str());
     write_effect_bytecode(c, out, errors, native_blob_data(bytecode.get()),
                           native_blob_size(bytecode.get()), diagnostics.c_str());
 }
@@ -571,14 +589,33 @@ void EfxCompiler_CompileEffect(X86 *c) {
     }
     const char *force = recomp_env("D3DX_FORCE_VKD3D");
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
+    const auto create = force_vkd3d ? NativeFxCreate{} : native_effect_compiler();
+    auto *cache = effect_cache();
+    // Never cache unprocessed source or bypass guest macro/include callbacks.
+    const EffectCompileKey key{compiler.source, flags, create != nullptr};
+    if (cache && compiler.source.size() <= (16u << 20)) {
+        if (const auto *hit = cache->find(key)) {
+            if (trace_shader_sources())
+                std::fprintf(stderr, "[d3dx-effect-cache] hit backend=%s entries=%zu bytes=%zu\n",
+                             create ? "native" : "vkd3d", cache->size(), cache->bytes());
+            write_effect_bytecode(c, out, errors, hit->bytes.data(), uint32_t(hit->bytes.size()),
+                                  hit->diagnostics.c_str());
+            return;
+        }
+        if (trace_shader_sources())
+            std::fprintf(stderr, "[d3dx-effect-cache] miss backend=%s entries=%zu bytes=%zu\n",
+                         create ? "native" : "vkd3d", cache->size(), cache->bytes());
+    } else {
+        cache = nullptr;
+    }
     if (!force_vkd3d) {
-        if (auto create = native_effect_compiler()) {
+        if (create) {
             LOGV("ID3DXEffectCompiler::CompileEffect: native d3dx9_40 backend");
             if (trace_shader_sources())
                 std::fprintf(stderr,
                              "d3dx source: compile fx raw=%016llx backend=native flags=%08x\n",
                              (unsigned long long)compiler.source_id, flags);
-            compile_native_effect(create, c, compiler.source, flags, out, errors);
+            compile_native_effect(create, c, compiler.source, flags, out, errors, cache, &key);
             return;
         }
     }
@@ -622,6 +659,8 @@ void EfxCompiler_CompileEffect(X86 *c) {
         fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
         return;
     }
+    if (cache)
+        cache->insert(key, compiled.code.code, compiled.code.size, compiled.messages);
     write_effect_bytecode(c, out, errors, compiled.code.code, uint32_t(compiled.code.size),
                           compiled.messages);
 }
