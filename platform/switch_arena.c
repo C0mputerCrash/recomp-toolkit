@@ -5,9 +5,8 @@
 #include <string.h>
 
 static bool valid_range(const SwitchArena *arena, size_t offset, size_t bytes) {
-    return arena && arena->reservation && bytes &&
-           !(offset % SWITCH_ARENA_PAGE) && !(bytes % SWITCH_ARENA_PAGE) &&
-           offset < arena->bytes && bytes <= arena->bytes - offset;
+    return arena && arena->reservation && bytes && !(offset % SWITCH_ARENA_PAGE) &&
+           !(bytes % SWITCH_ARENA_PAGE) && offset < arena->bytes && bytes <= arena->bytes - offset;
 }
 
 int switch_arena_reserve(SwitchArena *arena, size_t bytes) {

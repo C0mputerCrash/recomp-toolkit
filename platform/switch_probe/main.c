@@ -55,8 +55,8 @@ static bool memory_info(const char *stage, uint64_t *total, uint64_t *used) {
     u64 t = 0, u = 0;
     Result a = svcGetInfo(&t, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     Result b = svcGetInfo(&u, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    line("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n",
-         stage, (uint64_t)t, (uint64_t)u, (unsigned)a, (unsigned)b);
+    line("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n", stage, (uint64_t)t,
+         (uint64_t)u, (unsigned)a, (unsigned)b);
     *total = t;
     *used = u;
     return R_SUCCEEDED(a) && R_SUCCEEDED(b) && u <= t;
@@ -87,18 +87,18 @@ static void exercise_ranges(SwitchArena *arena) {
     if (!map_checked(arena, middle, page) || !map_checked(arena, high, 2 * page))
         return;
     check("distinct physical range accounting", arena->mapped_bytes == MAP_BYTES + 3 * page);
-    check("overlapping map rejected", switch_arena_map(arena, page, page, NULL) ==
-          SWITCH_ARENA_OVERLAP);
-    check("partial unmap rejected", switch_arena_unmap(arena, high, page, NULL) ==
-          SWITCH_ARENA_INVALID);
+    check("overlapping map rejected",
+          switch_arena_map(arena, page, page, NULL) == SWITCH_ARENA_OVERLAP);
+    check("partial unmap rejected",
+          switch_arena_unmap(arena, high, page, NULL) == SWITCH_ARENA_INVALID);
     volatile uint8_t *bytes = arena->base;
     bool zero = true, readback = true;
     for (size_t off = 0; off < MAP_BYTES; off += page) {
         zero &= bytes[off] == 0;
         bytes[off] = (uint8_t)((off / page) ^ 0xa5);
     }
-    zero &= bytes[middle] == 0 && bytes[high + page - 1] == 0 &&
-            bytes[high + page] == 0 && bytes[ARENA_BYTES - 1] == 0;
+    zero &= bytes[middle] == 0 && bytes[high + page - 1] == 0 && bytes[high + page] == 0 &&
+            bytes[ARENA_BYTES - 1] == 0;
     bytes[middle] = 0x36;
     const uint32_t marker = UINT32_C(0x89abcdef);
     uint32_t actual = 0;
@@ -122,8 +122,7 @@ static void exercise_ranges(SwitchArena *arena) {
     for (size_t off = high; off < ARENA_BYTES; ++off)
         remap_zero &= bytes[off] == 0;
     check("remapped high pages zero-filled", remap_zero);
-    check("other mapped ranges survive remap",
-          bytes[middle] == 0x36 && bytes[0] == 0xa5);
+    check("other mapped ranges survive remap", bytes[middle] == 0x36 && bytes[0] == 0xa5);
 }
 
 static void arena_probe(bool can_map) {
@@ -132,12 +131,13 @@ static void arena_probe(bool can_map) {
     check("2GiB virtual address reservation (unmapped)", status == SWITCH_ARENA_OK);
     if (status != SWITCH_ARENA_OK)
         return;
-    check("unaligned map rejected", switch_arena_map(&arena, 1, SWITCH_ARENA_PAGE, NULL) ==
-          SWITCH_ARENA_INVALID);
-    check("out-of-arena map rejected", switch_arena_map(&arena, ARENA_BYTES, SWITCH_ARENA_PAGE,
-          NULL) == SWITCH_ARENA_INVALID);
-    check("overflowing range rejected", switch_arena_map(&arena, ARENA_BYTES - SWITCH_ARENA_PAGE,
-          2 * SWITCH_ARENA_PAGE, NULL) == SWITCH_ARENA_INVALID);
+    check("unaligned map rejected",
+          switch_arena_map(&arena, 1, SWITCH_ARENA_PAGE, NULL) == SWITCH_ARENA_INVALID);
+    check("out-of-arena map rejected",
+          switch_arena_map(&arena, ARENA_BYTES, SWITCH_ARENA_PAGE, NULL) == SWITCH_ARENA_INVALID);
+    check("overflowing range rejected",
+          switch_arena_map(&arena, ARENA_BYTES - SWITCH_ARENA_PAGE, 2 * SWITCH_ARENA_PAGE, NULL) ==
+              SWITCH_ARENA_INVALID);
     uint64_t total, used;
     if (!memory_info("reserved", &total, &used) || !can_map ||
         total - used < MAP_BYTES + 3 * SWITCH_ARENA_PAGE + HEADROOM_BYTES ||
@@ -149,8 +149,7 @@ static void arena_probe(bool can_map) {
     uint32_t rc = 0;
     status = switch_arena_release(&arena, &rc);
     line("release status=%d rc=%08x remaining=%zu\n", status, rc, arena.mapped_bytes);
-    check("arena release", status == SWITCH_ARENA_OK && !arena.reservation &&
-          !arena.mapped_bytes);
+    check("arena release", status == SWITCH_ARENA_OK && !arena.reservation && !arena.mapped_bytes);
     if (status != SWITCH_ARENA_OK)
         line("reservation retained after failed unmap until process exit\n");
     memory_info("released", &total, &used);
@@ -180,8 +179,8 @@ static void thread_probe(void) {
     pthread_attr_destroy(&attrs);
     if (rc == 0) {
         rc = pthread_join(thread, &result);
-        check("pthread join and visibility", rc == 0 && result == &value &&
-              value == UINT32_C(0x1234abcd));
+        check("pthread join and visibility",
+              rc == 0 && result == &value && value == UINT32_C(0x1234abcd));
         if (rc != 0)
             svcExitProcess();
     }
@@ -229,8 +228,7 @@ static void file_probe(void) {
         return;
     const uint8_t data[] = {0, 0x23, 0xfe, 0xff};
     uint8_t readback[sizeof data] = {0};
-    bool ok = write(fd, data, sizeof data) == (ssize_t)sizeof data &&
-              lseek(fd, 0, SEEK_SET) == 0 &&
+    bool ok = write(fd, data, sizeof data) == (ssize_t)sizeof data && lseek(fd, 0, SEEK_SET) == 0 &&
               read(fd, readback, sizeof readback) == (ssize_t)sizeof readback &&
               memcmp(data, readback, sizeof data) == 0;
     check("SD binary write/read/seek", ok);
