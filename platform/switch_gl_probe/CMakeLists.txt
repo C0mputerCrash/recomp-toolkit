@@ -18,7 +18,7 @@ pkg_get_variable(SDL2_INCLUDEDIR sdl2 includedir)
 add_executable(recomp_switch_gl_probe main.cpp)
 set_target_properties(recomp_switch_gl_probe PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 target_compile_definitions(recomp_switch_gl_probe PRIVATE SDL_MAIN_HANDLED)
-target_compile_options(recomp_switch_gl_probe PRIVATE ${SDL2_STATIC_CFLAGS_OTHER} -O2 -Wall -Wextra -mcpu=cortex-a57)
+target_compile_options(recomp_switch_gl_probe PRIVATE ${SDL2_STATIC_CFLAGS_OTHER} -O2 -Wall -Wextra -mtune=cortex-a57)
 target_include_directories(recomp_switch_gl_probe PRIVATE "${SDL2_INCLUDEDIR}" ${SDL2_STATIC_INCLUDE_DIRS})
 target_link_directories(recomp_switch_gl_probe PRIVATE ${SDL2_STATIC_LIBRARY_DIRS}
   "${DEVKITPRO}/portlibs/switch/lib" "${DEVKITPRO}/libnx/lib")

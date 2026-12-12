@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from build_switch_probe import commands, gl_commands
 
@@ -49,8 +50,40 @@ class SwitchProbeBuildTests(unittest.TestCase):
             lib.touch()
             configure, build = gl_commands(sdk, work, "cmake", 2)
             self.assertIn(f"-DCMAKE_TOOLCHAIN_FILE={toolchain.as_posix()}", configure)
-            self.assertIn(str(work), configure)
-            self.assertEqual(build, ["cmake", "--build", str(work), "--parallel", "2",
+            self.assertIn(work.as_posix(), configure)
+            self.assertEqual(build, ["cmake", "--build", work.as_posix(), "--parallel", "2",
+                                     "--target", "switch_gl_probe_nro"])
+
+    @unittest.skipUnless(os.name == "nt", "MSYS2 path translation is Windows-only")
+    def test_msys_cmake_uses_posix_paths(self):
+        with tempfile.TemporaryDirectory(prefix="msys sdk with spaces ") as tmp:
+            root = Path(tmp)
+            cmake_bin = root / "msys2/usr/bin"
+            cmake_bin.mkdir(parents=True)
+            cmake = cmake_bin / "cmake.exe"
+            cmake.touch()
+            (cmake_bin / "cygpath.exe").touch()
+            sdk = root / "devkitPro"
+            toolchain = sdk / "cmake/Switch.cmake"
+            toolchain.parent.mkdir(parents=True)
+            toolchain.touch()
+            sdl = sdk / "portlibs/switch/lib/libSDL2.a"
+            sdl.parent.mkdir(parents=True)
+            sdl.touch()
+            work = root / "build output"
+            converted = ["/repo/platform/switch_gl_probe", "/repo/build output",
+                         "/opt/devkitpro/cmake/Switch.cmake", "/opt/devkitpro"]
+            with patch("build_switch_probe.subprocess.check_output",
+                       side_effect=[value + "\n" for value in converted]) as cygpath:
+                configure, build = gl_commands(sdk, work, str(cmake), 2)
+
+            self.assertEqual(cygpath.call_count, 4)
+            self.assertEqual(configure[0], "cmake")
+            self.assertEqual(configure[2], converted[0])
+            self.assertEqual(configure[4], converted[1])
+            self.assertIn(f"-DCMAKE_TOOLCHAIN_FILE={converted[2]}", configure)
+            self.assertIn(f"-DDEVKITPRO={converted[3]}", configure)
+            self.assertEqual(build, ["cmake", "--build", converted[1], "--parallel", "2",
                                      "--target", "switch_gl_probe_nro"])
 
 

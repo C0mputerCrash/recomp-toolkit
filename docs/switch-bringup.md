@@ -6,6 +6,8 @@ It does not contain any game files, generated translation, runtime or shaders.
 Use an installed devkitPro Switch development environment (devkitA64, libnx and
 switch-tools). On Windows, run native Python with DEVKITPRO and DEVKITA64 set
 to Windows-accessible paths such as C:/devkitPro and C:/devkitPro/devkitA64.
+The OpenGL target launches the installed MSYS2 CMake through its sibling
+bash.exe and translates build paths with cygpath, as required by Switch.cmake.
 Build through the existing toolkit entrypoint:
 
     python tools/build.py --target switch-probe --build-root <ignored-build-dir>
