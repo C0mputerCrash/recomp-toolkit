@@ -6,9 +6,11 @@ under the build root tools/build.py chooses for it."""
 
 import argparse
 import importlib.util
+import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 
@@ -30,15 +32,61 @@ def ctest(build_dir, labels, env):
     run([build_py.cmake_tool("ctest"), "--test-dir", str(build_dir), "-L", labels, "--output-on-failure"], env)
 
 
+def ctest_inventory(build_dir, env):
+    """Return CTest metadata for a configured build tree."""
+    result = subprocess.run([build_py.cmake_tool("ctest"), "--test-dir", str(build_dir), "--show-only=json-v1"],
+                            cwd=ROOT, env=env, check=True, capture_output=True, text=True)
+    return {test["name"]: test for test in json.loads(result.stdout)["tests"]}
+
+
+def selected_native_targets(test_names, build_dir, build_root, env):
+    """Map selected CTest entries to only the executables they need."""
+    tests = ctest_inventory(build_dir, env)
+    missing = [name for name in test_names if name not in tests]
+    if missing:
+        available = ", ".join(sorted(tests))
+        raise RuntimeError("Unknown CTest name(s): %s. Available tests: %s" % (", ".join(missing), available))
+
+    build_root = Path(build_root).resolve()
+    targets = set()
+    for name in test_names:
+        command = tests[name].get("command") or []
+        if command:
+            executable = Path(command[0])
+            try:
+                executable.resolve().relative_to(build_root)
+                is_build_output = True
+            except ValueError:
+                is_build_output = False
+            if is_build_output:
+                targets.add(executable.stem)
+                continue
+        if not command:
+            targets.add(name)
+    return sorted(targets)
+
+
+def ctest_selected(build_dir, test_names, env):
+    """Run only the named CTest entries, matching their complete names."""
+    pattern = "^(%s)$" % "|".join(re.escape(name) for name in test_names)
+    run([build_py.cmake_tool("ctest"), "--test-dir", str(build_dir), "-R", pattern, "--output-on-failure"], env)
+
+
 def configure(preset, game_dir, build_root):
     build_dir = build_py.build_dir_for(build_root, preset)
     build_py.configure(preset, build_py.game_defines(game_dir, build_root), build_dir=build_dir)
     return build_dir
 
 
-def native(preset, env, jobs, run_tests, game_dir, build_root):
-    """Build every test binary this platform has; run the suites that need no snapshot."""
+def native(preset, env, jobs, run_tests, game_dir, build_root, test_names=None):
+    """Build selected tests, or the full native suite when no selection was given."""
     build_dir = configure(preset, game_dir, build_root)
+    if test_names is not None:
+        targets = selected_native_targets(test_names, build_dir, build_root, env)
+        if targets:
+            build_py.build(preset, targets, jobs, build_dir=build_dir)
+        ctest_selected(build_dir, test_names, env)
+        return
     build_py.build(preset, ["check_binaries"], jobs, build_dir=build_dir)
     if run_tests:
         ctest(build_dir, "nogame|game|gpu|device", env)
@@ -72,6 +120,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--d3d8-wgpu", choices=["test", "probe"], help="Rust D3D8 model tests or headless GPU probe")
     group.add_argument("--native", action="store_true", help="Build and run the native suites")
+    group.add_argument("--native-test", action="append", default=[], metavar="NAME",
+                       help="Build and run one CTest entry only (repeatable; skips check_binaries)")
     group.add_argument("--mods", action="store_true", help="Real game-backed mod tests")
     group.add_argument("--compile-only", action="store_true", help="Build the native test binaries only")
     group.add_argument("--translator", action="store_true", help="Run the synthetic translator cases")
@@ -118,10 +168,11 @@ def main():
                 run(["cargo", "run", "--locked", "--bin", "probe-headless", "--manifest-path", manifest], rust_env)
         elif args.mods:
             mods(args.preset, env, args.jobs, args.game_dir, build_root)
-        elif args.native or args.compile_only:
-            native(args.preset, env, args.jobs, args.native, args.game_dir, build_root)
+        elif args.native or args.compile_only or args.native_test:
+            native(args.preset, env, args.jobs, args.native, args.game_dir, build_root,
+                   test_names=args.native_test or None)
         else:
-            parser.error("Choose a suite: --native, --compile-only, --mods or --d3d8-wgpu")
+            parser.error("Choose a suite: --native, --native-test, --compile-only, --mods or --d3d8-wgpu")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError, TimeoutError) as error:
         parser.exit(1, "Tests failed: %s\n" % error)
 

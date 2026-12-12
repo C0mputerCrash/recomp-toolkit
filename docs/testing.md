@@ -8,6 +8,7 @@ resvg-py for app icons. An executable link alone does not establish a finished b
 | Command | Checks | Game needed |
 | --- | --- | --- |
 | `tools/test.py --native` | Native CTest suites (runtime, DirectX, Metal, controls) | `game`-labelled suites only |
+| `tools/test.py --native-test NAME` | Builds the selected native test executable(s) and runs only those exact CTest entries; repeat for more than one test | Depends on the selected test |
 | `tools/test.py --compile-only` | Native test binaries build | No |
 | `tools/test.py --translator` | Synthetic assembly cases compared with Unicorn and relocation binding integration | No |
 | `tools/test.py --mods` | Mod loader, hooks and replay against the translated archive | Yes |
@@ -27,6 +28,11 @@ report has zero functions and entries before exercising the runtime fallback.
 
 CTest labels: `nogame`, `game`, `gpu`, `device`, `mods`. Run a subset with
 `ctest --test-dir <build root>/cmake/macos -L nogame` or `-R dx_tests`.
+For a selected native test, use `tools/test.py --native-test headless_tests`;
+repeat the option to select several entries. The runner builds only the CMake
+targets used by those entries, including shared executables such as
+`gdi_model_tests` and `gdi_draw_tests`, instead of building `check_binaries`.
+`--native` still builds and runs the full native suite.
 The D3D9 CPU consumer disables the renderer's windowing and probe features;
 the renderer still builds its CXX bridge.
 The compositor target builds without running checks. From `stub/recomp/`, run
