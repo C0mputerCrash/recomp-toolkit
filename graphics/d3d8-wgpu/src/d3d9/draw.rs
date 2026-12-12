@@ -2178,7 +2178,7 @@ impl D3d9DrawState {
         stats::end_frame();
         self.memo_capture.end_frame(self.frame);
         if let Some(cache) = &gpu.driver_cache {
-            cache.end_frame(self.pipeline_ms != 0.0);
+            cache.end_frame();
         }
         if uber::hybrid(gpu) {
             if let Some(compiler) = &mut self.compiler {
@@ -2489,6 +2489,9 @@ impl D3d9DrawState {
                 ))
         });
         if let Ok(pipeline) = &result {
+            if let Some(cache) = &gpu.driver_cache {
+                cache.mark_compiled();
+            }
             self.cache_pipeline(
                 recipe,
                 CompiledPipeline {
