@@ -2016,6 +2016,16 @@ impl D3d9DrawState {
         self.frame
     }
 
+    pub(super) fn report_memory_inventory(&self) {
+        eprintln!(
+            "[d3d9-memory-cache] frame={} geometry_entries={} geometry_buffer_bytes={} shader_modules={} shader_module_accounted_bytes={} variants={} variant_accounted_bytes={} pipelines={} pipeline_accounted_bytes={} native_layouts={} interpreter_programs={} interpreter_accounted_bytes={} batch_capacity={} feedback_textures={}",
+            self.frame, self.geometry.len(), self.geometry_bytes, self.shaders.len(), self.shaders.bytes(),
+            self.shader_variants.len(), self.shader_variants.bytes(), self.pipelines.len(), self.pipelines.bytes(),
+            self.native_layouts.len(), self.interpreter_programs.len(), self.interpreter_programs.bytes(),
+            self.batch.data.capacity(), self.feedback_copies.len()
+        );
+    }
+
     fn log_cache_clear(&self, reason: &str) {
         eprintln!(
             "[d3d9-compile] cache-clear frame={} reason={reason} variants={} modules={} layouts={} pipelines={}",
