@@ -1,4 +1,5 @@
 #include "input_script.h"
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <set>
@@ -62,27 +63,53 @@ bool HostInputScript::parse(const char *text, std::string &error, bool visual) {
 }
 
 void HostInputScript::observe(const uint32_t *pixels, int width, int height, int pitch) {
-    if (!awaiting_pixels() || !pixels || width <= 0 || height <= 0 || pitch < 0 ||
-        uint64_t(pitch) < uint64_t(width) * 4)
+    if (!awaiting_pixels())
         return;
-    bool match = true;
+    if (!pixels || width <= 0 || height <= 0 || pitch < 0 ||
+        uint64_t(pitch) < uint64_t(width) * 4) {
+        // An invalid intervening observation cannot confirm a gate.
+        matching_frames_ = 0;
+        return;
+    }
+    int matched = 0;
+    const HostScriptStep *first_miss = nullptr;
+    uint32_t first_pixel = 0;
+    bool first_outside = false;
     const auto *bytes = reinterpret_cast<const uint8_t *>(pixels);
     for (size_t i = next_; i < gate_end_; ++i) {
         const auto &p = steps_[i];
-        if (p.x >= width || p.y >= height) {
-            match = false;
-            break;
-        }
-        uint32_t pixel;
-        std::memcpy(&pixel, bytes + size_t(p.y) * pitch + size_t(p.x) * 4, 4);
-        if (std::abs(int((pixel >> 16) & 255) - p.r) > p.tol ||
-            std::abs(int((pixel >> 8) & 255) - p.g) > p.tol ||
-            std::abs(int(pixel & 255) - p.b) > p.tol) {
-            match = false;
-            break;
+        const bool outside = p.x < 0 || p.y < 0 || p.x >= width || p.y >= height;
+        uint32_t pixel = 0;
+        if (!outside)
+            std::memcpy(&pixel, bytes + size_t(p.y) * pitch + size_t(p.x) * 4, 4);
+        if (!outside && std::abs(int((pixel >> 16) & 255) - p.r) <= p.tol &&
+            std::abs(int((pixel >> 8) & 255) - p.g) <= p.tol &&
+            std::abs(int(pixel & 255) - p.b) <= p.tol) {
+            ++matched;
+        } else if (!first_miss) {
+            first_miss = &p;
+            first_pixel = pixel;
+            first_outside = outside;
         }
     }
-    matching_frames_ = match ? (matching_frames_ < 2 ? matching_frames_ + 1 : 2) : 0;
+    // A cap can end the run before the gate's own timeout. Emit bounded
+    // near-match evidence as it improves, not only on timeout. Never loosen
+    // the AND gate or its two-consecutive-frame requirement.
+    if (matched > best_gate_matches_) {
+        best_gate_matches_ = matched;
+        if (first_miss && gate_diagnostics_ < 8) {
+            ++gate_diagnostics_;
+            const auto &p = *first_miss;
+            fprintf(stderr,
+                    "[input-gate] best step=%zu matched=%d/%zu first_miss=%d,%d "
+                    "expected=%d,%d,%d tol=%d actual=%u,%u,%u outside=%d size=%dx%d\n",
+                    next_ + 1, matched, gate_end_ - next_, p.x, p.y, p.r, p.g, p.b, p.tol,
+                    (first_pixel >> 16) & 255, (first_pixel >> 8) & 255, first_pixel & 255,
+                    int(first_outside), width, height);
+            fflush(stderr);
+        }
+    }
+    matching_frames_ = first_miss ? 0 : (matching_frames_ < 2 ? matching_frames_ + 1 : 2);
 }
 
 // A held click blocks later steps. Its time is removed from the script clock,
@@ -132,6 +159,8 @@ void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
         gate_guest_start_ = ms;
         gate_wall_start_ = wall_ms;
         matching_frames_ = 0;
+        best_gate_matches_ = -1;
+        gate_diagnostics_ = 0;
         return;
     }
     auto step = steps_[next_++];
