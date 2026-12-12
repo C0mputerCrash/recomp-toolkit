@@ -168,3 +168,28 @@ Record revision, game version, OS/GPU, workload, duration and visible failures.
 Existing guest D3D9 and presenter suites complement these runs; they do not replace
 real D3D9 gameplay. Physical device loss and other native backends remain unverified.
 Mobile/web cross-builds are currently blocked by the graphics configure guard.
+
+
+### Persistent FXO compiler cache (opt-in)
+
+The process-local exact-source effect cache can be backed by a developer-owned
+local directory. Set `RECOMP_D3DX_EFFECT_CACHE=1`,
+`RECOMP_D3DX_EFFECT_CACHE_DIR` to an existing dedicated private directory, and
+`RECOMP_D3DX_EFFECT_CACHE_ID` to an identity of the **actual compiler build**.
+For a statically linked vkd3d compiler use the headless executable SHA-256;
+for the native Windows backend include the executable SHA-256 and the SHA-256
+of the actual system d3dx9_40.dll (the 64-bit host loads System32).
+Change the identity after any compiler or executable change. Do not copy caches
+between machines or trust a user-supplied cache from another machine.
+
+The cache stores only successful FXO results, exact preprocessed input, effective
+flags, backend, identity and diagnostic text. There are 128 fixed slots of at
+most 1 MiB each; collisions replace entries and never count as hits without exact
+identity equality. Corrupt/truncated/oversized entries are misses; the checksum
+detects accidental corruption, not malicious tampering. Writes use unique temporary
+files and rename. A hard process kill can leave unused temporary files; remove them
+when no cache writers are running. There is no shutdown dependency.
+The in-process cache is still consulted first. `RECOMP_D3DX_TRACE_SOURCE=1`
+reports disk-hit/disk-miss/disk-store. Compare cold and warm starts with the same
+host, compiler, save and input. Record the identity, directory and cold/warm state.
+Cached compiled bytecode is local diagnostic data, never a repository artifact.
