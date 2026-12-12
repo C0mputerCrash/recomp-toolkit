@@ -450,6 +450,7 @@ pub(super) fn specialize(
     if draw.compiler.is_none() {
         draw.compiler = Some(crate::render::compile::Compiler::new(
             gpu.device.clone(),
+            gpu.driver_cache.clone(),
             crate::render::compile::Limits {
                 queued: 32,
                 recipe_bytes: 8 << 20,

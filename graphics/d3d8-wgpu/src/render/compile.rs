@@ -1,8 +1,8 @@
 use super::pipeline::{CompilationCache, CompiledPipeline, PipelineRecipe, PipelineRecipeKey};
-use crate::RenderError;
 use crate::fast_map::FastMap;
+use crate::RenderError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const FAILURE_BYTES: usize = 4096;
@@ -54,6 +54,7 @@ pub(crate) struct Compiler {
 impl Compiler {
     pub(crate) fn new(
         device: wgpu::Device,
+        driver_cache: Option<Arc<crate::d3d9::gpu::DriverPipelineCache>>,
         limits: Limits,
         trace: bool,
     ) -> Result<Self, RenderError> {
@@ -82,6 +83,7 @@ impl Compiler {
             .name("shader-compiler".into())
             .spawn(move || {
                 let mut cache = CompilationCache::default();
+                cache.driver_cache = driver_cache;
                 for job in received {
                     if worker_stopped.load(Ordering::Acquire) {
                         break;

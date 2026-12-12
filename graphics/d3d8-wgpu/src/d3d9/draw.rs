@@ -3,10 +3,9 @@ use super::query::D3d9Queries;
 use super::shader::VertexElement;
 use super::state::{D3d9State, MAX_ANISOTROPY, MAX_SAMPLERS};
 use super::stats;
-use super::{SurfaceView, TargetRect, wgsl};
-use crate::RenderError;
+use super::{wgsl, SurfaceView, TargetRect};
 use crate::fast_map::{FastHasher, FastMap};
-use crate::render::bindings::{DrawParameters, uniform_entry};
+use crate::render::bindings::{uniform_entry, DrawParameters};
 use crate::render::cache::LruCache;
 use crate::render::interface::{InterfaceKey, LayoutAttribute, VertexAttributes, VertexLayouts};
 use crate::render::pipeline::{
@@ -17,8 +16,9 @@ use crate::shader::identity::ProgramKey;
 use crate::shader::interface::{
     self as shader_interface, SAMPLER_BINDING, TEXTURE_BINDING, VARYINGS as V2F,
 };
-use crate::shader::recipe::{ProgramSettings, ShaderRecipe, shading_source};
-use smallvec::{SmallVec, smallvec};
+use crate::shader::recipe::{shading_source, ProgramSettings, ShaderRecipe};
+use crate::RenderError;
+use smallvec::{smallvec, SmallVec};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
@@ -161,11 +161,19 @@ fn half_to_f32(bits: u16) -> f32 {
             (frac as f32) * 2.0f32.powi(-24)
         }
     } else if exp == 0x1f {
-        if frac == 0 { f32::INFINITY } else { f32::NAN }
+        if frac == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
     } else {
         (1.0 + frac as f32 / 1024.0) * 2.0f32.powi(exp as i32 - 15)
     };
-    if sign != 0 { -value } else { value }
+    if sign != 0 {
+        -value
+    } else {
+        value
+    }
 }
 
 pub(crate) fn expand_element(element_type: u8, bytes: &[u8]) -> Result<[f32; 4], RenderError> {
@@ -2178,7 +2186,7 @@ impl D3d9DrawState {
         stats::end_frame();
         self.memo_capture.end_frame(self.frame);
         if let Some(cache) = &gpu.driver_cache {
-            cache.end_frame(self.pipeline_ms != 0.0);
+            cache.end_frame();
         }
         if uber::hybrid(gpu) {
             if let Some(compiler) = &mut self.compiler {
@@ -2492,6 +2500,9 @@ impl D3d9DrawState {
                 ))
         });
         if let Ok(pipeline) = &result {
+            if let Some(cache) = &gpu.driver_cache {
+                cache.mark_compiled();
+            }
             self.cache_pipeline(
                 recipe,
                 CompiledPipeline {
@@ -5117,15 +5128,13 @@ mod index_expansion_cache_tests {
         let changed = expand(&command, &mut cache);
         assert_ne!(first.data(), changed.data());
         command.start_vertex = u32::MAX;
-        assert!(
-            expand_indices_cached(
-                &command,
-                &mut Vec::new(),
-                &mut FastMap::default(),
-                &mut cache,
-            )
-            .is_err()
-        );
+        assert!(expand_indices_cached(
+            &command,
+            &mut Vec::new(),
+            &mut FastMap::default(),
+            &mut cache,
+        )
+        .is_err());
         assert!(cache.is_none());
     }
 
