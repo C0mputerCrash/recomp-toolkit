@@ -14523,6 +14523,23 @@ static void test_effect_compile_disk_cache() {
     CHECK(!writer.store(key, blob, 1u << 20, nullptr));
     CHECK(reader.find(key).has_value());
     const std::string path = writer.slot_path(key);
+    // Find a genuine slot collision, so this tests full-key rejection rather
+    // than merely opening a different nonexistent file.
+    std::string other;
+    for (unsigned n = 0; n < 4096; ++n) {
+        other = "collision " + std::to_string(n);
+        if (writer.slot_path({other, key.flags, key.native}) == path)
+            break;
+    }
+    const EffectCompileKey collision{other, key.flags, key.native};
+    CHECK(writer.slot_path(collision) == path);
+    if (writer.slot_path(collision) == path) {
+        CHECK(!reader.find(collision));
+        CHECK(writer.store(collision, blob, sizeof blob, nullptr));
+        CHECK(!reader.find(key));
+        CHECK(reader.find(collision).has_value());
+        CHECK(writer.store(key, blob, sizeof blob, "warning"));
+    }
     int fd = os_fd_open(path.c_str(), OS_O_RDWR);
     CHECK(fd >= 0);
     if (fd >= 0) {
@@ -14542,6 +14559,13 @@ static void test_effect_compile_disk_cache() {
     if (fd >= 0)
         os_fd_close(fd);
     CHECK(!reader.find(key));
+    fd = os_fd_open(path.c_str(), OS_O_RDWR);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(os_fd_truncate(fd, (1u << 20) + 1) == 0);
+        os_fd_close(fd);
+        CHECK(!reader.find(key));
+    }
     CHECK(os_unlink(path.c_str()) == 0);
     CHECK(os_rmdir(dir) == 0);
 }
