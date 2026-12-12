@@ -39,6 +39,7 @@ pub mod resource;
 pub mod shader;
 pub mod state;
 mod stats;
+mod draw_correlation;
 pub mod wgsl;
 
 pub use d3dx::*;
@@ -5481,6 +5482,7 @@ fn dispatch_single_draw(
         &snapshot,
     )?;
     mark_draw_fresh(device);
+    draw_correlation::record(device, &snapshot);
     Ok(())
 }
 
