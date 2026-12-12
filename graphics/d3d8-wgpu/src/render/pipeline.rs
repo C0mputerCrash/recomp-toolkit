@@ -158,6 +158,7 @@ impl PreparedPipeline {
 
 #[derive(Default)]
 pub(crate) struct CompilationCache {
+    pub(crate) driver_cache: Option<Arc<crate::d3d9::gpu::DriverPipelineCache>>,
     modules: LruCache<ShaderRecipeKey, wgpu::ShaderModule, 512, { 32 << 20 }>,
     layouts: LruCache<(Arc<[wgpu::BindGroupLayoutEntry]>, bool), BindingLayouts, 128>,
 }
@@ -252,7 +253,7 @@ impl PipelineRecipe {
             let pipeline = self.prepare(modules.clone(), layout.clone()).create(
                 device,
                 "specialization-worker",
-                None,
+                cache.driver_cache.as_ref().map(|driver| &driver.handle),
             );
             Ok(CompiledPipeline {
                 pipeline,
@@ -272,6 +273,9 @@ impl PipelineRecipe {
             return Err(RenderError::new("SpecializationCompile", error.to_string()));
         }
         if let Ok(compiled) = &result {
+            if let Some(driver) = &cache.driver_cache {
+                driver.mark_compiled();
+            }
             cache.retain(self, compiled);
         }
         result
