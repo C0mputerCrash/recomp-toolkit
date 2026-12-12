@@ -7,6 +7,7 @@
 #include "d3dx9_effect_cache.h"
 #include "d3dx9_effect_disk_cache.h"
 #include "d3dx9_effect_failure_capture.h"
+#include "d3dx9_effect_recovery.h"
 #ifndef RECOMP_NULL_HOST
 #include <vkd3d_shader.h>
 #endif
@@ -357,135 +358,6 @@ void trace_native_source_error(uint64_t source_id, const std::string &source,
     }
 }
 
-struct EffectShaderCompile {
-    std::string command;
-    size_t profile_start;
-    size_t profile_size;
-    size_t end;
-};
-
-std::string normalize_effect_compile(std::string_view line, size_t begin, size_t end) {
-    std::string normalized;
-    bool pending_space = false;
-    for (size_t i = begin; i < end; ++i) {
-        const unsigned char c = static_cast<unsigned char>(line[i]);
-        if (std::isspace(c)) {
-            pending_space = !normalized.empty();
-        } else {
-            if (pending_space)
-                normalized.push_back(' ');
-            normalized.push_back(char(c));
-            pending_space = false;
-        }
-    }
-    return normalized;
-}
-
-bool next_effect_shader_compile(std::string_view line, size_t from, EffectShaderCompile &compile) {
-    constexpr std::string_view keyword = "compile";
-    while ((from = line.find(keyword, from)) != std::string_view::npos) {
-        const size_t start = from;
-        from += keyword.size();
-        const auto word_char = [](char c) {
-            return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
-        };
-        if ((start && word_char(line[start - 1])) || (from < line.size() && word_char(line[from])))
-            continue;
-        const size_t comment = line.find("//");
-        if (comment != std::string_view::npos && start >= comment)
-            return false;
-        size_t profile_start = from;
-        while (profile_start < line.size() &&
-               std::isspace(static_cast<unsigned char>(line[profile_start])))
-            ++profile_start;
-        size_t profile_end = profile_start;
-        while (profile_end < line.size() &&
-               !std::isspace(static_cast<unsigned char>(line[profile_end])) &&
-               line[profile_end] != ';')
-            ++profile_end;
-        if (line.substr(profile_start, profile_end - profile_start) != "ps_2_0")
-            continue;
-        const size_t semicolon = line.find(';', profile_end);
-        if (semicolon == std::string_view::npos)
-            continue;
-        compile = {normalize_effect_compile(line, start, semicolon), profile_start,
-                   profile_end - profile_start, semicolon + 1};
-        return true;
-    }
-    return false;
-}
-
-std::string_view effect_source_line(const std::string &source, unsigned target) {
-    if (!target)
-        return {};
-    size_t offset = 0;
-    for (unsigned line_number = 1; offset <= source.size(); ++line_number) {
-        const size_t line_end = source.find('\n', offset);
-        if (line_number == target) {
-            const size_t length =
-                (line_end == std::string::npos ? source.size() : line_end) - offset;
-            return std::string_view(source).substr(offset, length);
-        }
-        if (line_end == std::string::npos)
-            break;
-        offset = line_end + 1;
-    }
-    return {};
-}
-
-unsigned promote_over_budget_effect_shader(std::string &source, const std::string &diagnostics,
-                                           std::string &command) {
-    if (diagnostics.find("X5608") == std::string::npos ||
-        diagnostics.find("arithmetic instruction slots") == std::string::npos)
-        return 0;
-
-    std::string failed_command;
-    const char *position = diagnostics.c_str();
-    while ((position = std::strstr(position, "memory("))) {
-        char *end = nullptr;
-        const unsigned long target = std::strtoul(position + 7, &end, 10);
-        if (end == position + 7 || *end != ',' || !target || target > UINT32_MAX) {
-            position += 7;
-            continue;
-        }
-        const auto line = effect_source_line(source, unsigned(target));
-        EffectShaderCompile compile{};
-        if (next_effect_shader_compile(line, 0, compile)) {
-            failed_command = std::move(compile.command);
-            break;
-        }
-        position = end;
-    }
-    if (failed_command.empty())
-        return 0;
-
-    std::string rewritten = source;
-    unsigned replacements = 0;
-    size_t offset = 0;
-    while (offset <= source.size()) {
-        const size_t line_end = source.find('\n', offset);
-        const size_t length = (line_end == std::string::npos ? source.size() : line_end) - offset;
-        const std::string_view line(source.data() + offset, length);
-        size_t search = 0;
-        EffectShaderCompile compile{};
-        while (next_effect_shader_compile(line, search, compile)) {
-            if (compile.command == failed_command) {
-                rewritten.replace(offset + compile.profile_start, compile.profile_size, "ps_3_0");
-                ++replacements;
-            }
-            search = compile.end;
-        }
-        if (line_end == std::string::npos)
-            break;
-        offset = line_end + 1;
-    }
-    if (replacements) {
-        source = std::move(rewritten);
-        command = std::move(failed_command);
-    }
-    return replacements;
-}
-
 // Opt-in for A/B tests. The compiler backend is fixed within a process.
 // Thread-local ownership avoids sharing mutable cache state between callers.
 EffectCompileCache *effect_cache() {
@@ -538,6 +410,14 @@ void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *da
     com_ret(c, 0);
 }
 
+bool effect_recovery_enabled() {
+    static const bool enabled = [] {
+        const char *value = recomp_env("D3DX_SM2_RECOVERY");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompilerHost &fx,
                            uint32_t flags, uint32_t out, uint32_t errors, EffectCompileCache *cache,
                            const EffectCompileDiskCache *disk, const EffectCompileKey *key) {
@@ -569,7 +449,7 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompil
         if (messages && native_blob_size(messages))
             diagnostics.assign(native_blob_data(messages), native_blob_size(messages));
         if (result < 0 || !bytecode || !native_blob_size(bytecode.get())) {
-            if (entered_compile && attempt + 1 < max_attempts) {
+            if (entered_compile && effect_recovery_enabled() && attempt + 1 < max_attempts) {
                 std::string command;
                 const unsigned replacements =
                     promote_over_budget_effect_shader(source, diagnostics, command);
@@ -887,7 +767,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
     const char *force = recomp_env("D3DX_FORCE_VKD3D");
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
     const auto create = force_vkd3d ? NativeFxCreate{} : native_effect_compiler();
-    auto *cache = effect_cache();
+    auto *cache = create && !effect_recovery_enabled() ? nullptr : effect_cache();
     const auto *disk = cache ? effect_disk_cache() : nullptr;
     // Never cache unprocessed source or bypass guest macro/include callbacks.
     const EffectCompileKey key{compiler.source, flags, create != nullptr};

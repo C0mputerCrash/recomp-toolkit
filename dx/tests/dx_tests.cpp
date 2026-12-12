@@ -15,6 +15,7 @@
 #include "../d3dx9_effect_cache.h"
 #include "../d3dx9_effect_disk_cache.h"
 #include "../d3dx9_effect_failure_capture.h"
+#include "../d3dx9_effect_recovery.h"
 #include "../dx.h"
 #include "../host_api.h"
 #include "../../runtime/display_seam.h"
@@ -14610,7 +14611,47 @@ static void test_effect_failure_capture() {
     CHECK(os_rmdir(dir) == 0);
 }
 
+static void test_effect_shader_recovery() {
+    const std::string original = "float4 color() { return 1; }\n"
+                                 "PixelShader = compile ps_2_0 shade ( 2 );\n"
+                                 "// compile ps_2_0 shade ( 2 );\n"
+                                 "/*\ncompile ps_2_0 shade ( 2 );\n*/\n"
+                                 "string Note = \"compile ps_2_0 shade ( 2 );\";\n"
+                                 "PixelShader = compile ps_2_0 shade ( 2 );\n"
+                                 "PixelShader = compile ps_2_0 shade ( 3 );\n";
+    const std::string error =
+        "C:/fixture/memory(1,4): error X5608: Compiled shader code uses too many arithmetic "
+        "instruction slots (71). Max. allowed by the target (ps_2_0) is 64.\r\n";
+    const auto expression = [](unsigned line) {
+        return "C:/fixture/memory(" + std::to_string(line) +
+               ",15): ID3DXEffectCompiler::CompileEffect: There was an error compiling "
+               "expression\n";
+    };
+    std::string source = original, command;
+    CHECK(promote_over_budget_effect_shader(source, error + expression(2), command) == 2);
+    CHECK(command == "compile ps_2_0 shade ( 2 )");
+    CHECK(effect_source_line(source, 2) == "PixelShader = compile ps_3_0 shade ( 2 );");
+    CHECK(effect_source_line(source, 8) == "PixelShader = compile ps_3_0 shade ( 2 );");
+    for (unsigned line : {3u, 5u, 7u, 9u})
+        CHECK(effect_source_line(source, line) == effect_source_line(original, line));
+    CHECK(!promote_over_budget_effect_shader(source, error + expression(2), command));
+    for (const auto &diagnostic :
+         {error, error + expression(3), error + expression(5), error + expression(7),
+          error + expression(2) + expression(9), expression(2) + error,
+          error + "memory(3,1): error X3000: syntax error\n" + expression(2),
+          std::string("error X5608: other error\n") + expression(2)}) {
+        source = original;
+        CHECK(!promote_over_budget_effect_shader(source, diagnostic, command));
+        CHECK(source == original);
+    }
+    source = "PixelShader = compile ps_2_0 a(); PixelShader = compile ps_2_0 b();\n";
+    const auto ambiguous = source;
+    CHECK(!promote_over_budget_effect_shader(source, error + expression(1), command));
+    CHECK(source == ambiguous);
+}
+
 int main() {
+    test_effect_shader_recovery();
     test_effect_failure_capture();
     test_effect_compile_cache();
     test_effect_compile_disk_cache();
