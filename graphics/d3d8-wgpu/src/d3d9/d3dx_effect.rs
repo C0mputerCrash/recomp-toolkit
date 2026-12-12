@@ -4232,11 +4232,15 @@ fn effect_fingerprint(bytes: &[u8]) -> u64 {
     })
 }
 
-fn trace_present_range(start: Option<&str>, end: Option<&str>) -> (u64, u64) {
+fn trace_frame_range(start: Option<&str>, end: Option<&str>) -> (u64, u64) {
     let parse = |value: Option<&str>, default| {
         value.and_then(|v| v.parse::<u64>().ok()).unwrap_or(default)
     };
     (parse(start, 0), parse(end, u64::MAX))
+}
+
+fn trace_frame_in_window(frame: u64, start: u64, end: u64) -> bool {
+    start <= frame && frame <= end
 }
 
 fn trace_pass_limit(value: Option<&str>) -> u32 {
@@ -4252,9 +4256,14 @@ mod trace_window_tests {
 
     #[test]
     fn defaults_and_invalid_trace_options() {
-        assert_eq!(trace_present_range(None, None), (0, u64::MAX));
-        assert_eq!(trace_present_range(Some("100"), Some("200")), (100, 200));
-        assert_eq!(trace_present_range(Some("-1"), Some("bad")), (0, u64::MAX));
+        assert_eq!(trace_frame_range(None, None), (0, u64::MAX));
+        assert_eq!(trace_frame_range(Some("100"), Some("200")), (100, 200));
+        assert_eq!(trace_frame_range(Some("-1"), Some("bad")), (0, u64::MAX));
+        assert!(!trace_frame_in_window(99, 100, 200));
+        assert!(trace_frame_in_window(100, 100, 200));
+        assert!(trace_frame_in_window(200, 100, 200));
+        assert!(!trace_frame_in_window(201, 100, 200));
+        assert!(!trace_frame_in_window(100, 200, 100));
         assert_eq!(trace_pass_limit(None), 4096);
         assert_eq!(trace_pass_limit(Some("1")), 1);
         assert_eq!(trace_pass_limit(Some("1000000")), 1_000_000);
@@ -4282,17 +4291,17 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
         return;
     }
     let &(start, end, limit) = WINDOW.get_or_init(|| {
-        let (start, end) = trace_present_range(
-            std::env::var("RECOMP_D3D9_EFFECT_TRACE_START_PRESENT").ok().as_deref(),
-            std::env::var("RECOMP_D3D9_EFFECT_TRACE_END_PRESENT").ok().as_deref(),
+        let (start, end) = trace_frame_range(
+            std::env::var("RECOMP_D3D9_EFFECT_TRACE_START_FRAME").ok().as_deref(),
+            std::env::var("RECOMP_D3D9_EFFECT_TRACE_END_FRAME").ok().as_deref(),
         );
         let limit = trace_pass_limit(
             std::env::var("RECOMP_D3D9_EFFECT_TRACE_LIMIT").ok().as_deref(),
         );
         (start, end, limit)
     });
-    let present = super::stats::completed_presents();
-    if present < start || present > end || COUNT.load(Ordering::Relaxed) >= limit {
+    let frame = device.draw.trace_frame();
+    if !trace_frame_in_window(frame, start, end) || COUNT.load(Ordering::Relaxed) >= limit {
         return;
     }
     let technique = &effect.techniques[effect.technique as usize];
@@ -4311,11 +4320,11 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
     let thread = std::thread::current().id();
     let pass = &technique.passes[index as usize];
     let bindings = device.state.bindings();
-    eprintln!("effect-pass: fx={:016x} instance={} technique={:?} pass={} name={:?} status={} manager={} vs={} ps={} textures={:?} rt={} depth={} present={} thread={:?} seq={}",
+    eprintln!("effect-pass: fx={:016x} instance={} technique={:?} pass={} name={:?} status={} manager={} vs={} ps={} textures={:?} rt={} depth={} frame={} thread={:?} seq={}",
         effect.source_hash, effect.id, name, index, String::from_utf8_lossy(&pass.name),
         if result.status.code == StatusCode::Ok { "ok" } else { "failed" },
         effect.manager_mode, bindings.vertex_shader, bindings.pixel_shader, bindings.textures,
-        device.render_target_id, device.depth_target_id, present, thread, sequence);
+        device.render_target_id, device.depth_target_id, frame, thread, sequence);
     // A state manager's commands have not been executed yet; the binding
     // snapshot in that case is PRE-application, not proof of draw bindings.
     for state in pass
@@ -4334,9 +4343,9 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
         };
         for id in ids {
             if let Some(object) = effect.objects.get(&id) {
-                eprintln!("effect-pass-shader: fx={:016x} instance={} technique={:?} pass={} op={} object={} handle={} hash={:016x} present={} thread={:?} seq={}",
+                eprintln!("effect-pass-shader: fx={:016x} instance={} technique={:?} pass={} op={} object={} handle={} hash={:016x} frame={} thread={:?} seq={}",
                     effect.source_hash, effect.id, name, index, state.op, id,
-                    effect.shaders.get(&id).map_or(0, |entry| entry.1), effect_fingerprint(&object.data), present, thread, sequence);
+                    effect.shaders.get(&id).map_or(0, |entry| entry.1), effect_fingerprint(&object.data), frame, thread, sequence);
             }
         }
     }
