@@ -6,6 +6,9 @@
 #include "../../runtime/imports.h"
 #include "../../runtime/memory.h"
 #include <fstream>
+#include <cstdlib>
+#include <cstring>
+#include "../shutdown_guard.h"
 #include "../../dx/com.h"
 #include "../../dx/dx.h"
 #include "../../dx/dxtypes.h"
@@ -60,8 +63,35 @@ static uint32_t frame_pixel(int x, int y) {
     return f ? uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2] : 0xffffffff;
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--shutdown-guard-live") == 0) {
+        std::atexit([] { os_exit_immediately(99); });
+        host_require_quiescent_workers(false);
+        return 98;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--shutdown-guard-stopped") == 0) {
+        host_require_quiescent_workers(true);
+        return 0;
+    }
     if (argc != 2)
         return 2;
+    char exe[4096];
+    const bool have_exe = os_exe_path(exe, sizeof exe) == 0;
+    check(have_exe, "shutdown guard test executable path");
+    if (have_exe) {
+        const char *modes[] = {"--shutdown-guard-live", "--shutdown-guard-stopped"};
+        const int expected[] = {4, 0};
+        for (int i = 0; i < 2; ++i) {
+            const char *child_argv[] = {exe, modes[i], nullptr};
+            int64_t pid = 0;
+            const bool spawned = os_spawn(child_argv, &pid) == 0;
+            check(spawned, "shutdown guard child launched");
+            if (spawned) {
+                int status = -1;
+                check(os_wait(pid, &status) == 0 && status == expected[i],
+                      "shutdown guard exits immediately for live workers only");
+            }
+        }
+    }
     g_frames_dir = argv[1];
     g_frame_every = 1;
     mkdir_p(g_frames_dir);
