@@ -1897,6 +1897,7 @@ struct StreamUpload {
 struct BatchUpload {
     bytes: Vec<u8>,
     streams: Vec<StreamUpload>,
+    deferred_ranges: FastMap<(usize, usize, usize), usize>,
     size: usize,
     retained: usize,
 }
@@ -1909,6 +1910,7 @@ impl BatchUpload {
     fn clear(&mut self) {
         self.bytes.clear();
         self.streams.clear();
+        self.deferred_ranges.clear();
         self.size = 0;
         self.retained = 0;
     }
@@ -1941,13 +1943,20 @@ impl BatchUpload {
         &mut self.bytes[start - skipped..]
     }
 
-    fn stream(&mut self, bytes: &Arc<Vec<u8>>, source: usize, size: usize) {
+    fn stream(&mut self, bytes: &Arc<Vec<u8>>, source: usize, size: usize) -> usize {
         let source = source.min(bytes.len());
+        let key = (Arc::as_ptr(bytes) as usize, source, size);
+        if let Some(&offset) = self.deferred_ranges.get(&key) {
+            stats::record(|s| s.reused_geometry_upload_bytes += size as u64);
+            return offset;
+        }
+        let offset = self.size.next_multiple_of(4);
+        self.resize(offset, 0);
         if self.retained.saturating_add(bytes.capacity()) > 8 << 20 {
             let end = self.size + size;
             self.extend_from_slice(&bytes[source..(source + size).min(bytes.len())]);
             self.resize(end, 0);
-            return;
+            return offset;
         }
         self.retained += bytes.capacity();
         self.streams.push(StreamUpload {
@@ -1958,10 +1967,16 @@ impl BatchUpload {
             resident: self.bytes.len(),
         });
         self.size += size;
+        // Only deferred ranges are indexed: their Arc keeps the immutable
+        // source alive until the batch is encoded. Bound the lookup table.
+        if self.deferred_ranges.len() < 256 {
+            self.deferred_ranges.insert(key, offset);
+        }
         stats::record(|s| {
             s.deferred_geometry_bytes += size as u64;
             s.deferred_geometry_source_bytes += bytes.len() as u64;
         });
+        offset
     }
 
     fn write_to(&mut self, destination: &mut wgpu::BufferViewMut) {
@@ -3895,10 +3910,7 @@ pub(crate) fn execute(
         let data = &mut draw.batch.data;
         let mut stream = |source: &mut GeometryData, offset: &mut u64, size: u64| {
             if let GeometryData::Stream(bytes) = source {
-                let start = data.len().next_multiple_of(4);
-                data.resize(start, 0);
-                data.stream(bytes, *offset as usize, size as usize);
-                *offset = start as u64;
+                *offset = data.stream(bytes, *offset as usize, size as usize) as u64;
                 *source = GeometryData::Upload;
             }
         };
@@ -5040,6 +5052,7 @@ mod index_expansion_cache_tests {
 }
 
 #[cfg(test)]
+
 mod pipeline_validation_tests {
     use super::super::*;
     use super::*;
@@ -5113,5 +5126,60 @@ mod pipeline_validation_tests {
             assert!(draw.pipelines.get(&bad_recipe.key()).is_none());
         }
         assert_eq!(draw.pipeline(gpu, key, recipe).unwrap(), valid);
+    }
+}
+
+#[cfg(test)]
+
+mod deferred_geometry_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn exact_deferred_ranges_reuse_the_same_aligned_upload() {
+        let mut batch = BatchUpload::default();
+        let mut source = Arc::new((0u8..32).collect::<Vec<_>>());
+        batch.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(batch.stream(&source, 4, 9), 4);
+        assert_eq!(batch.len(), 13);
+        assert_eq!(batch.stream(&source, 4, 9), 4);
+        assert_eq!(batch.len(), 13);
+        assert_eq!(batch.streams.len(), 1);
+        assert_eq!(batch.stream(&source, 4, 8), 16);
+        assert_eq!(batch.stream(&source, 5, 9), 24);
+        assert_eq!(batch.streams.len(), 3);
+        assert_eq!(batch.get(0..3), Some(&[1, 2, 3][..]));
+        assert!(batch.get(4..13).is_none());
+        let old_source = Arc::clone(&source);
+        Arc::make_mut(&mut source)[4] = 99;
+        assert_eq!(batch.stream(&source, 4, 9), 36);
+        assert_eq!(batch.stream(&old_source, 4, 9), 4);
+        assert_eq!(batch.streams[0].bytes[4], 4);
+        assert_eq!(batch.streams[3].bytes[4], 99);
+        batch.clear();
+        assert!(batch.deferred_ranges.is_empty());
+        assert_eq!(batch.stream(&old_source, 4, 9), 0);
+    }
+
+    #[test]
+    fn bounds_table_and_does_not_index_eager_copies() {
+        let mut batch = BatchUpload::default();
+        let source = Arc::new(vec![7; 512]);
+        for offset in 0..256 {
+            batch.stream(&source, offset, 1);
+        }
+        assert_eq!(batch.deferred_ranges.len(), 256);
+        let first = batch.stream(&source, 256, 1);
+        let second = batch.stream(&source, 256, 1);
+        assert_ne!(first, second);
+        assert_eq!(batch.stream(&source, 0, 1), 0);
+        batch.clear();
+
+        // Simulate the retained-source budget having already been exhausted.
+        batch.retained = 8 << 20;
+        assert_eq!(batch.stream(&source, 510, 4), 0);
+        assert_eq!(batch.bytes, [7, 7, 0, 0]);
+        assert!(batch.deferred_ranges.is_empty());
+        assert_eq!(batch.stream(&source, 510, 4), 4);
+        assert_eq!(batch.bytes, [7, 7, 0, 0, 7, 7, 0, 0]);
     }
 }

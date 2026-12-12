@@ -12,6 +12,7 @@ pub(super) struct Counters {
     pub packed_vertex_bytes: u64,
     pub streamed_geometry_bytes: u64,
     pub deferred_geometry_bytes: u64,
+    pub reused_geometry_upload_bytes: u64,
     pub deferred_geometry_source_bytes: u64,
     pub geometry_buffer_creates: u64,
     pub geometry_buffer_bytes: u64,
