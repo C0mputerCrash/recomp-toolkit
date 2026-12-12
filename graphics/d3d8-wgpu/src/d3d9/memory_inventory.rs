@@ -121,6 +121,34 @@ mod tests {
     use wgpu::{Extent3d, TextureDimension as D, TextureFormat as F};
 
     #[test]
+    fn texture_inventory_deduplicates_cloned_gpu_handles() {
+        let request = DeviceRequest {
+            adapter: 0,
+            device_type: D3DDEVTYPE_HAL,
+            behavior_flags: D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+            full_detail_mips: false,
+            present: PresentParams {
+                width: 4, height: 4, format: D3DFMT_A8R8G8B8,
+                count: 1, swap_effect: D3DSWAPEFFECT_DISCARD, windowed: 1,
+                ..Default::default()
+            },
+            display_mode: DisplayMode {
+                width: 4, height: 4, format: D3DFMT_X8R8G8B8,
+                ..Default::default()
+            },
+        };
+        let (device, _) = D3d9Device::new_owned(&request).expect("headless D3D9 device");
+        let target = &device.targets.as_ref().unwrap().target.texture;
+        let alias = target.clone();
+        let mut inventory = Inventory::default();
+        inventory.add(target);
+        inventory.add(&alias);
+        assert_eq!(inventory.seen.len(), 1);
+        assert_eq!(inventory.formats.values().map(|row| row.textures).sum::<u64>(), 1);
+        assert_eq!(inventory.formats.values().map(|row| row.known_bytes).sum::<u64>(), 64);
+    }
+
+    #[test]
     fn texture_payload_accounts_for_mips_blocks_layers_and_samples() {
         let size = |width, height, depth_or_array_layers| Extent3d { width, height, depth_or_array_layers };
         assert_eq!(texture_bytes(size(8, 4, 6), D::D2, 4, 1, F::Rgba8Unorm), Some(6 * (128 + 32 + 8 + 4)));
