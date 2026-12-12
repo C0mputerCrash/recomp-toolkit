@@ -7,6 +7,8 @@ pub(super) struct Counters {
     pub draws: u64,
     pub execute_ns: u64,
     pub draws_native: u64,
+    pub native_instanced_draws: u64,
+    pub native_instances: u64,
     pub draws_packed: u64,
     pub draws_interpreted: u64,
     pub packed_vertex_bytes: u64,
