@@ -5198,6 +5198,10 @@ fn instance_stream_plan(
         plan.push((index, divisor));
     }
     for element in declaration {
+        // D3DDECL_END uses stream 0xff and is metadata, not a stream binding.
+        if element.stream == shader::D3DDECL_END_STREAM {
+            continue;
+        }
         let stream = u32::from(element.stream);
         if state.stream_freq(stream)? & state::D3DSTREAMSOURCE_INSTANCEDATA != 0
             && !command.streams.iter().any(|data| data.stream == stream)
@@ -5290,6 +5294,51 @@ mod indexed_instancing_tests {
         state.set_stream_freq(1, 1).unwrap();
         assert!(!state.has_instancing());
         assert_eq!(state.indexed_instance_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn instance_plan_ignores_declaration_end_marker() {
+        let mut state = state::D3d9State::default();
+        state.set_stream_freq(0, INDEXED | 1).unwrap();
+        let declaration = [
+            shader::VertexElement {
+                stream: 0,
+                offset: 0,
+                element_type: 0,
+                method: 0,
+                usage: 0,
+                usage_index: 0,
+            },
+            shader::VertexElement {
+                stream: shader::D3DDECL_END_STREAM,
+                offset: 0,
+                element_type: 17,
+                method: 0,
+                usage: 0,
+                usage_index: 0,
+            },
+        ];
+        let command = draw::DrawCommand {
+            primitive: draw::D3DPT_TRIANGLELIST,
+            primitive_count: 1,
+            start_vertex: 0,
+            base_vertex: 0,
+            indexed: true,
+            index_format: 101,
+            index_bytes: Arc::new(vec![0, 0, 1, 0, 2, 0]),
+            min_vertex: 0,
+            num_vertices: 3,
+            streams: smallvec::smallvec![draw::StreamData {
+                stream: 0,
+                stride: 4,
+                offset: 0,
+                bytes: Arc::new(vec![0; 12]),
+            }],
+        };
+
+        assert!(instance_stream_plan(&state, &declaration, &command, 1)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
