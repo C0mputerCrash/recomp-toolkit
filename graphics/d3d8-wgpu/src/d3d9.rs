@@ -1805,6 +1805,10 @@ fn create_device(
     Ok(normalized)
 }
 
+fn resource_id_registered(device: &D3d9Device, id: u32) -> bool {
+    device.resources.contains_key(&id) || device.registry.contains_key(&id) || device.locks.contains_key(&id)
+}
+
 pub fn d3d9_register_resource(device: &mut D3d9Device, id: u32, resource: &D3d9Resource) -> Status {
     if !matches!((device.d3d9_gpu.as_ref(), resource.gpu.as_ref()),
         (Some(device_gpu), Some(resource_gpu)) if device_gpu.same_owner(resource_gpu))
@@ -1826,22 +1830,10 @@ pub fn d3d9_register_resource(device: &mut D3d9Device, id: u32, resource: &D3d9R
             "resource metadata is not initialized",
         );
     };
-    if device
-        .resources
-        .insert(
-            id,
-            ResourceRegistration {
-                resource_type,
-                pool,
-            },
-        )
-        .is_some()
-    {
-        return status(
-            StatusCode::InvalidArgument,
-            "resource id is already registered",
-        );
+    if resource_id_registered(device, id) {
+        return status(StatusCode::InvalidArgument, "resource id is already registered");
     }
+    device.resources.insert(id, ResourceRegistration { resource_type, pool });
     device.locks.insert(id, resource.lock_handles());
     if let Some(entry) = gpu_entry_from_resource(resource) {
         device.registry.insert(id, entry);
@@ -1954,6 +1946,14 @@ pub fn d3d9_register_resource_view(
     level: u32,
     volume: bool,
 ) -> Status {
+    if !matches!((device.d3d9_gpu.as_ref(), resource.gpu.as_ref()),
+        (Some(device_gpu), Some(resource_gpu)) if device_gpu.same_owner(resource_gpu))
+    {
+        return status(StatusCode::InvalidArgument, "resource belongs to a different device");
+    }
+    if resource_id_registered(device, id) {
+        return status(StatusCode::InvalidArgument, "resource id is already registered");
+    }
     let Some(resource::ResourceState::Texture(t)) = resource.state.as_ref() else {
         return status(StatusCode::InvalidArgument, "resource is not a texture");
     };
@@ -2998,6 +2998,40 @@ mod sparse_present_tests {
             d3d9_present_readback(&device).status.code,
             StatusCode::DeviceLost
         );
+    }
+
+
+    #[test]
+    fn duplicate_registration_preserves_metadata_and_views() {
+        let mut device = device();
+        let texture = |device: &D3d9Device, pool| {
+            let mut resource = new_d3d9_resource();
+            let request = D3d9TextureRequest {
+                kind: D3d9TextureKind::Texture2D,
+                width: 4, height: 4, depth: 1, levels: 1, usage: 0,
+                format: D3DFMT_A8R8G8B8, pool, shared_handle: false,
+            };
+            assert_eq!(d3d9_create_texture(device, &mut resource, &request).status.code, StatusCode::Ok);
+            resource
+        };
+        let original = texture(&device, resource::D3DPOOL_DEFAULT);
+        let other = texture(&device, resource::D3DPOOL_MANAGED);
+        assert_eq!(d3d9_register_resource(&mut device, 100, &original).code, StatusCode::Ok);
+        assert_eq!(d3d9_register_resource_view(&mut device, 101, &original, 0, 0, false).code, StatusCode::Ok);
+        let epoch = device.registry_epoch;
+        let expected = registry_texture(&device.registry[&100]).unwrap().clone();
+        assert_eq!(d3d9_register_resource(&mut device, 100, &other).code, StatusCode::InvalidArgument);
+        assert_eq!(device.resources[&100].pool, resource::D3DPOOL_DEFAULT);
+        assert_eq!(d3d9_register_resource_view(&mut device, 100, &other, 0, 0, false).code, StatusCode::InvalidArgument);
+        assert_eq!(d3d9_register_resource_view(&mut device, 101, &other, 0, 0, false).code, StatusCode::InvalidArgument);
+        assert_eq!(d3d9_register_resource(&mut device, 101, &other).code, StatusCode::InvalidArgument);
+        assert_eq!(device.registry_epoch, epoch);
+        assert_eq!(registry_texture(&device.registry[&100]), Some(&expected));
+        assert_eq!(registry_texture(&device.registry[&101]), Some(&expected));
+        assert!(matches!(&device.registry[&101], GpuRegistryEntry::TextureAlias { .. }));
+        assert!(!device.resources.contains_key(&101));
+        assert_eq!(d3d9_unregister_resource(&mut device, 101).code, StatusCode::Ok);
+        assert_eq!(d3d9_register_resource_view(&mut device, 101, &other, 0, 0, false).code, StatusCode::Ok);
     }
 
     fn fetched_color(r: u8, g: u8, b: u8) -> Vec<u8> {
