@@ -386,6 +386,94 @@ fn indexed_vertex_index(bytes: &[u8], index_format: u32, index: usize) -> u32 {
     }
 }
 
+type ExpandedIndices = (Vec<u32>, Option<Vec<u32>>, u32, wgpu::PrimitiveTopology);
+
+const INDEX_EXPANSION_CACHE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexExpansionKey {
+    primitive: u32,
+    primitive_count: u32,
+    start_vertex: u32,
+    base_vertex: i32,
+    index_format: u32,
+    min_vertex: u32,
+    num_vertices: u32,
+}
+
+impl From<&DrawCommand> for IndexExpansionKey {
+    fn from(command: &DrawCommand) -> Self {
+        Self {
+            primitive: command.primitive,
+            primitive_count: command.primitive_count,
+            start_vertex: command.start_vertex,
+            base_vertex: command.base_vertex,
+            index_format: command.index_format,
+            min_vertex: command.min_vertex,
+            num_vertices: command.num_vertices,
+        }
+    }
+}
+
+struct CachedIndexExpansion {
+    source: Weak<Vec<u8>>,
+    key: IndexExpansionKey,
+    data: Arc<ExpandedIndices>,
+}
+
+enum IndexExpansion {
+    Owned(ExpandedIndices),
+    Shared(Arc<ExpandedIndices>),
+}
+
+impl IndexExpansion {
+    fn data(&self) -> &ExpandedIndices {
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
+fn expand_indices_cached(
+    command: &DrawCommand,
+    dense_remap: &mut Vec<u32>,
+    slots: &mut FastMap<u32, u32>,
+    cache: &mut Option<CachedIndexExpansion>,
+) -> Result<IndexExpansion, RenderError> {
+    // Reference instancing converts instance streams to zero-stride streams.
+    // Index expansion depends on the index snapshot, not vertex stream offsets.
+    let eligible = command.indexed && command.streams.iter().any(|s| s.stride == 0);
+    if !eligible {
+        return expanded_indices(command, dense_remap, slots).map(IndexExpansion::Owned);
+    }
+    let key = IndexExpansionKey::from(command);
+    if let Some(entry) = cache.as_ref() {
+        // Holding a Weak prevents allocation-address reuse and causes
+        // Arc::make_mut to dissociate the old identity before mutation.
+        if entry.key == key && entry.source.as_ptr() == Arc::as_ptr(&command.index_bytes) {
+            return Ok(IndexExpansion::Shared(Arc::clone(&entry.data)));
+        }
+    }
+    *cache = None;
+    let data = expanded_indices(command, dense_remap, slots)?;
+    let retained_bytes = data
+        .0
+        .capacity()
+        .saturating_add(data.1.as_ref().map_or(0, Vec::capacity))
+        .saturating_mul(std::mem::size_of::<u32>());
+    if retained_bytes > INDEX_EXPANSION_CACHE_BYTES {
+        return Ok(IndexExpansion::Owned(data));
+    }
+    let data = Arc::new(data);
+    *cache = Some(CachedIndexExpansion {
+        source: Arc::downgrade(&command.index_bytes),
+        key,
+        data: Arc::clone(&data),
+    });
+    Ok(IndexExpansion::Shared(data))
+}
+
 pub(crate) fn expanded_indices(
     command: &DrawCommand,
     dense_remap: &mut Vec<u32>,
@@ -1971,6 +2059,7 @@ pub(crate) struct D3d9DrawState {
         LruCache<PipelineRecipeKey, (CompiledPipeline, Arc<PipelineRecipe>), 512, { 32 << 20 }>,
     batch: DrawBatch,
     index_remap: Vec<u32>,
+    index_expansion_cache: Option<CachedIndexExpansion>,
     geometry: FastMap<usize, CachedGeometry>,
     geometry_bytes: u64,
     geometry_seen: FastMap<usize, (Weak<Vec<u8>>, u64)>,
@@ -2055,6 +2144,7 @@ impl D3d9DrawState {
         self.geometry.clear();
         self.geometry_bytes = 0;
         self.geometry_seen.clear();
+        self.index_expansion_cache = None;
         self.index_bounds.clear();
         self.index_bounds_order.clear();
     }
@@ -3053,7 +3143,24 @@ pub(crate) fn execute(
     if interpreted {
         raw_inputs = 0;
     }
-    let (mut native_geometry, vertices, order, draw_indices, topology) =
+    let expansion = if direct.is_none() {
+        Some(expand_indices_cached(
+            &snapshot.command,
+            &mut draw.index_remap,
+            &mut draw.index_slots,
+            &mut draw.index_expansion_cache,
+        )?)
+    } else {
+        None
+    };
+    let (order, draw_indices) = match expansion.as_ref() {
+        Some(expansion) => {
+            let (order, indices, _, _) = expansion.data();
+            (order.as_slice(), indices.as_ref())
+        }
+        None => (&[][..], None),
+    };
+    let (mut native_geometry, vertices, topology) =
         if let Some(geometry) = direct {
             let topology = geometry.topology;
             (
@@ -3063,21 +3170,15 @@ pub(crate) fn execute(
                     attributes: Vec::new(),
                     stride: 0,
                 },
-                Vec::new(),
-                None,
                 topology,
             )
         } else {
-            let (order, draw_indices, _, topology) = expanded_indices(
-                &snapshot.command,
-                &mut draw.index_remap,
-                &mut draw.index_slots,
-            )?;
+            let topology = expansion.as_ref().expect("non-native index expansion").data().3;
             let vertices = if let Some(linked) = linked {
-                pack_shader_vertices(&snapshot.command, linked, &order, canonical)?
+                pack_shader_vertices(&snapshot.command, linked, order, canonical)?
             } else {
                 PackedVertices {
-                    bytes: ff_vertices(&snapshot.command, declaration, &order, state)?,
+                    bytes: ff_vertices(&snapshot.command, declaration, order, state)?,
                     attributes: (0..12)
                         .map(|i| wgpu::VertexAttribute {
                             format: wgpu::VertexFormat::Float32x4,
@@ -3088,7 +3189,7 @@ pub(crate) fn execute(
                     stride: 192,
                 }
             };
-            (None, vertices, order, draw_indices, topology)
+            (None, vertices, topology)
         };
     if let Some(started) = geometry_started {
         let ms = (started.elapsed().as_secs_f64() * 1000.0 - specialization_ms).max(0.0);
@@ -3808,7 +3909,7 @@ pub(crate) fn execute(
         .ok_or_else(|| invalid("Draw", "vertex upload offset overflow"))?;
     draw.batch.data.resize(vertex_offset, 0);
     draw.batch.data.extend_from_slice(&vertices.bytes);
-    let index_range = draw_indices.as_ref().map(|indices| {
+    let index_range = draw_indices.map(|indices| {
         let offset = draw.batch.data.len().next_multiple_of(4);
         draw.batch.data.resize(offset, 0);
         let start = draw.batch.data.len();
@@ -4791,4 +4892,117 @@ pub(crate) fn clear(
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod index_expansion_cache_tests {
+    use super::*;
+
+    fn command() -> DrawCommand {
+        DrawCommand {
+            primitive: D3DPT_TRIANGLELIST,
+            primitive_count: 2,
+            start_vertex: 0,
+            base_vertex: -1,
+            indexed: true,
+            index_format: 101,
+            index_bytes: Arc::new(
+                [1u16, 2, 3, 3, 2, 4, 2, 3, 4]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+            ),
+            min_vertex: 1,
+            num_vertices: 4,
+            streams: smallvec![StreamData {
+                stream: 1,
+                stride: 0,
+                offset: 0,
+                bytes: Arc::new(vec![0; 32]),
+            }],
+        }
+    }
+
+    fn expand(command: &DrawCommand, cache: &mut Option<CachedIndexExpansion>) -> IndexExpansion {
+        let result =
+            expand_indices_cached(command, &mut Vec::new(), &mut FastMap::default(), cache)
+                .unwrap();
+        let reference =
+            expanded_indices(command, &mut Vec::new(), &mut FastMap::default()).unwrap();
+        assert_eq!(result.data(), &reference);
+        result
+    }
+
+    #[test]
+    fn reuses_expansion_across_instance_offsets_and_invalidates_changed_arguments() {
+        let mut command = command();
+        let mut cache = None;
+        let first = expand(&command, &mut cache);
+        command.streams[0].offset = 16;
+        let second = expand(&command, &mut cache);
+        let (IndexExpansion::Shared(first), IndexExpansion::Shared(second)) = (first, second)
+        else {
+            panic!("expected cached expansions");
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+
+        for changed in [
+            DrawCommand { base_vertex: 0, ..command.clone() },
+            DrawCommand { start_vertex: 3, ..command.clone() },
+            DrawCommand { min_vertex: 0, ..command.clone() },
+            DrawCommand { num_vertices: 3, ..command.clone() },
+            DrawCommand { primitive_count: 1, ..command.clone() },
+            DrawCommand { primitive: D3DPT_TRIANGLEFAN, ..command.clone() },
+            DrawCommand {
+                index_format: 102,
+                index_bytes: Arc::new(
+                    [1u32, 2, 3, 3, 2, 4]
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect(),
+                ),
+                ..command.clone()
+            },
+        ] {
+            expand(&command, &mut cache);
+            let before = Arc::clone(&cache.as_ref().unwrap().data);
+            expand(&changed, &mut cache);
+            assert!(!Arc::ptr_eq(&before, &cache.as_ref().unwrap().data));
+        }
+    }
+
+    #[test]
+    fn mutation_and_invalid_ranges_cannot_hit_old_expansion() {
+        let mut command = command();
+        let mut cache = None;
+        let first = expand(&command, &mut cache);
+        Arc::make_mut(&mut command.index_bytes)[0] = 4;
+        let changed = expand(&command, &mut cache);
+        assert_ne!(first.data(), changed.data());
+        command.start_vertex = u32::MAX;
+        assert!(
+            expand_indices_cached(
+                &command,
+                &mut Vec::new(),
+                &mut FastMap::default(),
+                &mut cache,
+            )
+            .is_err()
+        );
+        assert!(cache.is_none());
+    }
+
+    #[test]
+    fn large_or_non_instance_expansions_are_not_retained() {
+        let mut command = command();
+        let mut cache = None;
+        command.streams[0].stride = 16;
+        assert!(matches!(expand(&command, &mut cache), IndexExpansion::Owned(_)));
+        assert!(cache.is_none());
+        command.streams[0].stride = 0;
+        command.primitive_count = 100_000;
+        command.index_bytes = Arc::new(vec![1, 0].repeat(300_000));
+        assert!(matches!(expand(&command, &mut cache), IndexExpansion::Owned(_)));
+        assert!(cache.is_none());
+    }
 }
