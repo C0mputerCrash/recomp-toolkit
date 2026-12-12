@@ -1,0 +1,324 @@
+#include <switch.h>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_opengl.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <initializer_list>
+#include <sys/stat.h>
+
+static FILE *report;
+#define LOG(...) do { std::fprintf(report, __VA_ARGS__); std::fflush(report); } while (0)
+
+#define GL_BASE(X) \
+    X(decltype(&glGetString), GetString) \
+    X(decltype(&glGetIntegerv), GetIntegerv) \
+    X(decltype(&glGetError), GetError) \
+    X(decltype(&glGenTextures), GenTextures) \
+    X(decltype(&glBindTexture), BindTexture) \
+    X(decltype(&glTexImage2D), TexImage2D) \
+    X(decltype(&glTexParameteri), TexParameteri) \
+    X(decltype(&glViewport), Viewport) \
+    X(decltype(&glClearColor), ClearColor) \
+    X(decltype(&glClear), Clear) \
+    X(decltype(&glEnable), Enable) \
+    X(decltype(&glDepthFunc), DepthFunc) \
+    X(decltype(&glReadPixels), ReadPixels)
+#define GL_MODERN(X) \
+    X(PFNGLCREATESHADERPROC, CreateShader) \
+    X(PFNGLSHADERSOURCEPROC, ShaderSource) \
+    X(PFNGLCOMPILESHADERPROC, CompileShader) \
+    X(PFNGLGETSHADERIVPROC, GetShaderiv) \
+    X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog) \
+    X(PFNGLCREATEPROGRAMPROC, CreateProgram) \
+    X(PFNGLATTACHSHADERPROC, AttachShader) \
+    X(PFNGLLINKPROGRAMPROC, LinkProgram) \
+    X(PFNGLGETPROGRAMIVPROC, GetProgramiv) \
+    X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog) \
+    X(PFNGLUSEPROGRAMPROC, UseProgram) \
+    X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) \
+    X(PFNGLUNIFORM1IPROC, Uniform1i) \
+    X(PFNGLACTIVETEXTUREPROC, ActiveTexture) \
+    X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays) \
+    X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray) \
+    X(PFNGLGENBUFFERSPROC, GenBuffers) \
+    X(PFNGLBINDBUFFERPROC, BindBuffer) \
+    X(PFNGLBUFFERDATAPROC, BufferData) \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray) \
+    X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer) \
+    X(PFNGLVERTEXATTRIBDIVISORPROC, VertexAttribDivisor) \
+    X(PFNGLDRAWELEMENTSINSTANCEDPROC, DrawElementsInstanced) \
+    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) \
+    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer) \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D) \
+    X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers) \
+    X(PFNGLBINDRENDERBUFFERPROC, BindRenderbuffer) \
+    X(PFNGLRENDERBUFFERSTORAGEPROC, RenderbufferStorage) \
+    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer) \
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) \
+    X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)
+
+#define DECLARE(type, name) static type p##name;
+GL_BASE(DECLARE)
+GL_MODERN(DECLARE)
+#undef DECLARE
+
+static bool load_gl() {
+#define LOAD(type, name) \
+    p##name = reinterpret_cast<type>(SDL_GL_GetProcAddress("gl" #name)); \
+    if (!p##name) { LOG("FAIL missing gl%s\n", #name); return false; }
+    GL_BASE(LOAD)
+    GL_MODERN(LOAD)
+#undef LOAD
+    return true;
+}
+
+static double elapsed_ms(uint64_t start) {
+    return 1000.0 * double(SDL_GetPerformanceCounter() - start) /
+           double(SDL_GetPerformanceFrequency());
+}
+
+static GLuint compile_shader(GLenum type, const char *source) {
+    uint64_t start = SDL_GetPerformanceCounter();
+    GLuint shader = pCreateShader(type);
+    if (!shader)
+        return 0;
+    pShaderSource(shader, 1, &source, nullptr);
+    pCompileShader(shader);
+    GLint ok = 0;
+    pGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    char message[2048]{};
+    pGetShaderInfoLog(shader, sizeof message, nullptr, message);
+    LOG("shader type=%x ok=%d ms=%.3f log=%s\n", unsigned(type), ok, elapsed_ms(start), message);
+    return ok ? shader : 0;
+}
+
+static bool pixel_is(int x, int y, const uint8_t expected[4]) {
+    uint8_t actual[4]{};
+    pReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual);
+    bool ok = true;
+    for (unsigned i = 0; i < 4; ++i)
+        ok &= std::abs(int(actual[i]) - int(expected[i])) <= 1;
+    LOG("%s pixel %d,%d rgba=%u,%u,%u,%u expected=%u,%u,%u,%u\n",
+        ok ? "PASS" : "FAIL", x, y, unsigned(actual[0]), unsigned(actual[1]),
+        unsigned(actual[2]), unsigned(actual[3]), unsigned(expected[0]), unsigned(expected[1]),
+        unsigned(expected[2]), unsigned(expected[3]));
+    return ok;
+}
+
+static void memory_info(const char *stage) {
+    u64 total = 0, used = 0;
+    Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    Result b = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    LOG("memory %s total=%llu used=%llu rc=%08x/%08x\n", stage,
+        (unsigned long long)total, (unsigned long long)used, unsigned(a), unsigned(b));
+}
+
+static bool exercise(SDL_Window *window) {
+    if (!load_gl())
+        return false;
+    const auto str = [](GLenum name) {
+        const auto *value = pGetString(name);
+        return value ? reinterpret_cast<const char *>(value) : "(unavailable)";
+    };
+    LOG("vendor=%s renderer=%s version=%s GLSL=%s\n", str(GL_VENDOR), str(GL_RENDERER),
+        str(GL_VERSION), str(GL_SHADING_LANGUAGE_VERSION));
+    GLint major = 0, minor = 0;
+    pGetIntegerv(GL_MAJOR_VERSION, &major);
+    pGetIntegerv(GL_MINOR_VERSION, &minor);
+    if (major < 3 || (major == 3 && minor < 3)) {
+        LOG("FAIL OpenGL 3.3 core required\n");
+        return false;
+    }
+    for (GLenum cap : {GL_MAX_TEXTURE_SIZE, GL_MAX_VERTEX_ATTRIBS, GL_MAX_UNIFORM_BLOCK_SIZE,
+                       GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_DRAW_BUFFERS, GL_MAX_SAMPLES}) {
+        GLint value = 0;
+        pGetIntegerv(cap, &value);
+        LOG("limit 0x%x=%d\n", unsigned(cap), value);
+    }
+    if (major > 4 || (major == 4 && minor >= 1) ||
+        SDL_GL_ExtensionSupported("GL_ARB_get_program_binary")) {
+        GLint formats = 0;
+        pGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+        LOG("program_binary_formats=%d\n", formats);
+    } else {
+        LOG("program_binary_formats=unsupported\n");
+    }
+    const char *vertex = R"GLSL(#version 330 core
+layout(location=0) in vec2 position;
+layout(location=1) in vec3 offset;
+layout(location=2) in vec4 color;
+out vec4 tint;
+void main() {
+    gl_Position=vec4(position+offset.xy,offset.z,1.0);
+    tint=color;
+}
+)GLSL";
+    const char *fragment = R"GLSL(#version 330 core
+in vec4 tint;
+uniform sampler2D image;
+out vec4 result;
+void main() { result=tint*texture(image,vec2(0.5)); }
+)GLSL";
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment);
+    if (!vs || !fs)
+        return false;
+    GLuint program = pCreateProgram();
+    pAttachShader(program, vs);
+    pAttachShader(program, fs);
+    uint64_t start = SDL_GetPerformanceCounter();
+    pLinkProgram(program);
+    GLint linked = 0;
+    pGetProgramiv(program, GL_LINK_STATUS, &linked);
+    char message[2048]{};
+    pGetProgramInfoLog(program, sizeof message, nullptr, message);
+    LOG("link ok=%d ms=%.3f log=%s\n", linked, elapsed_ms(start), message);
+    if (!linked)
+        return false;
+
+    constexpr int width = 64, height = 32;
+    GLuint fbo = 0, color = 0, depth = 0, image = 0;
+    pGenFramebuffers(1, &fbo);
+    pBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    pGenTextures(1, &color);
+    pBindTexture(GL_TEXTURE_2D, color);
+    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    pFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+    pGenRenderbuffers(1, &depth);
+    pBindRenderbuffer(GL_RENDERBUFFER, depth);
+    pRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    pFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth);
+    GLenum status = pCheckFramebufferStatus(GL_FRAMEBUFFER);
+    LOG("framebuffer_status=0x%x\n", unsigned(status));
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+
+    pActiveTexture(GL_TEXTURE0);
+    pGenTextures(1, &image);
+    pBindTexture(GL_TEXTURE_2D, image);
+    const uint8_t texel[4] = {128, 255, 255, 255};
+    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const float vertices[] = {-0.35f,-0.6f, 0.35f,-0.6f, 0.35f,0.6f, -0.35f,0.6f};
+    const uint16_t indices[] = {0, 1, 2, 0, 2, 3};
+    // Left red, right green, then a blue instance behind red. Depth must hide blue.
+    const float instances[][7] = {{-0.5f,0,-0.5f,1,0,0,1},
+                                  { 0.5f,0,-0.5f,0,1,0,1},
+                                  {-0.5f,0, 0.5f,0,0,1,1}};
+    GLuint vao = 0, buffers[3]{};
+    pGenVertexArrays(1, &vao);
+    pBindVertexArray(vao);
+    pGenBuffers(3, buffers);
+    pBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+    pBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, GL_STATIC_DRAW);
+    pEnableVertexAttribArray(0);
+    pVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), nullptr);
+    pBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+    pBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
+    pBindBuffer(GL_ARRAY_BUFFER, buffers[2]);
+    pBufferData(GL_ARRAY_BUFFER, sizeof instances, instances, GL_STATIC_DRAW);
+    pEnableVertexAttribArray(1);
+    pVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), nullptr);
+    pVertexAttribDivisor(1, 1);
+    pEnableVertexAttribArray(2);
+    pVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+                         reinterpret_cast<const void *>(3 * sizeof(float)));
+    pVertexAttribDivisor(2, 1);
+    pUseProgram(program);
+    GLint sampler = pGetUniformLocation(program, "image");
+    if (sampler < 0)
+        return false;
+    pUniform1i(sampler, 0);
+    pViewport(0, 0, width, height);
+    pClearColor(0, 0, 0, 1);
+    pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    pEnable(GL_DEPTH_TEST);
+    pDepthFunc(GL_LESS);
+    start = SDL_GetPerformanceCounter();
+    pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 3);
+    const uint8_t red[] = {128,0,0,255}, green[] = {0,255,0,255}, black[] = {0,0,0,255};
+    bool left = pixel_is(16, 16, red), right = pixel_is(48, 16, green),
+         background = pixel_is(0, 0, black);
+    LOG("draw+readback_ms=%.3f (smoke only)\n", elapsed_ms(start));
+    GLenum error = pGetError();
+    LOG("gl_error=0x%x\n", unsigned(error));
+    if (!left || !right || !background || error != GL_NO_ERROR)
+        return false;
+    memory_info("after-draw");
+    int w = 0, h = 0;
+    SDL_GL_GetDrawableSize(window, &w, &h);
+    if (w <= 0 || h <= 0)
+        return false;
+    pBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    pBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    pBlitFramebuffer(0, 0, width, height, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    error = pGetError();
+    LOG("blit_error=0x%x drawable=%dx%d\n", unsigned(error), w, h);
+    if (error != GL_NO_ERROR)
+        return false;
+    SDL_GL_SwapWindow(window);
+    LOG("PASS swap submitted (visual confirmation still required)\n");
+    start = SDL_GetPerformanceCounter();
+    while (appletMainLoop() && elapsed_ms(start) < 8000) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT)
+                return true;
+        }
+        SDL_Delay(16);
+    }
+    return true;
+}
+
+int main() {
+    constexpr const char *directory = "sdmc:/switch/recomp-probe";
+    mkdir(directory, 0700);
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-latest.txt", "w");
+    if (!report)
+        return 1;
+    AppletType mode = appletGetAppletType();
+    LOG("recomp Switch OpenGL probe v1 applet_type=%d\n", int(mode));
+    if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
+        LOG("SKIP application mode required\n");
+        std::fclose(report);
+        return 2;
+    }
+    memory_info("before-sdl");
+    SDL_SetMainReady();
+    SDL_Window *window = nullptr;
+    SDL_GLContext context = nullptr;
+    bool ok = false;
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        window = SDL_CreateWindow("Recomp OpenGL probe", SDL_WINDOWPOS_CENTERED,
+                                  SDL_WINDOWPOS_CENTERED, 1280, 720,
+                                  SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+        if (window)
+            context = SDL_GL_CreateContext(window);
+        if (context && SDL_GL_MakeCurrent(window, context) == 0) {
+            memory_info("after-context");
+            ok = exercise(window);
+        } else {
+            LOG("FAIL SDL window/context: %s\n", SDL_GetError());
+        }
+    } else {
+        LOG("FAIL SDL_Init: %s\n", SDL_GetError());
+    }
+    if (context)
+        SDL_GL_DeleteContext(context);
+    if (window)
+        SDL_DestroyWindow(window);
+    SDL_Quit();
+    memory_info("after-sdl-quit");
+    LOG("result=%s\n", ok ? "PASS" : "FAIL");
+    std::fclose(report);
+    return ok ? 0 : 1;
+}

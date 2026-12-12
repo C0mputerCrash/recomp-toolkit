@@ -35,6 +35,7 @@ TARGETS = {
     "toolkit": [],
     "extractors": [],
     "switch-probe": [],
+    "switch-gl-probe": [],
     "app": ["recomp_app"],
     "smoke": ["recomp_smoke"],
     "headless": ["recomp_headless"],
@@ -963,16 +964,20 @@ def parse_args(argv, system=None):
             args.build_root = ROOT / "build/manual"
     game_config.resolve_game_args(args)
     if args.target == "switch-abi-probe":
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
         if any((args.regenerate, args.stub, args.diff_harness, args.translator_harness,
                 args.renderer_consumer, args.compositor_consumer, args.stack_return_report,
                 args.produce_analysis_facts, args.config != "Release", args.guest_pgo != "off")):
             parser.error("--target switch-abi-probe is an isolated AOT Release fixture")
         return args, parser
-    if args.target == "switch-probe":
+    if args.target in {"switch-probe", "switch-gl-probe"}:
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
         if any((args.regenerate, args.stub, args.diff_harness, args.translator_harness,
                 args.renderer_consumer, args.compositor_consumer, args.stack_return_report,
                 args.produce_analysis_facts, args.config != "Release")):
-            parser.error("--target switch-probe is an isolated Release hardware probe")
+            parser.error("Switch probes are isolated Release hardware probes")
         return args, parser
     if args.renderer_consumer or args.compositor_consumer:
         if args.jobs < 1:
@@ -1029,11 +1034,14 @@ def main():
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             sys.exit(f"Switch ABI probe build failed: {error}")
         return
-    if args.target == "switch-probe":
-        from build_switch_probe import build_probe
+    if args.target in {"switch-probe", "switch-gl-probe"}:
+        from build_switch_probe import build_probe, build_gl_probe
         try:
-            with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch-probe"):
-                build_probe(args.build_root / "switch-probe")
+            with buildlock.BuildLock(args.build_root.parent, f"tools/build.py --target {args.target}"):
+                if args.target == "switch-probe":
+                    build_probe(args.build_root / "switch-probe")
+                else:
+                    build_gl_probe(args.build_root / "switch-gl-probe", cmake_tool("cmake"), args.jobs)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             sys.exit(f"Switch probe build failed: {error}")
         return
