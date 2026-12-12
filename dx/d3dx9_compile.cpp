@@ -9,9 +9,11 @@
 #ifndef RECOMP_NULL_HOST
 #include <vkd3d_shader.h>
 #endif
+#include <cctype>
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <vector>
@@ -257,6 +259,67 @@ uint32_t native_blob_size(void *blob) {
     return d3dx_native_method<uint32_t (*)(void *)>(blob, 4)(blob);
 }
 
+void trace_native_source_error(uint64_t source_id, const std::string &source,
+                               const std::string &diagnostics) {
+    if (!trace_shader_sources())
+        return;
+
+    const char *position = diagnostics.c_str();
+    unsigned emitted = 0;
+    while ((position = std::strstr(position, "memory(")) && emitted < 4) {
+        char *end = nullptr;
+        const unsigned long target = std::strtoul(position + 7, &end, 10);
+        if (end == position + 7 || *end != ',' || !target) {
+            position += 7;
+            continue;
+        }
+
+        size_t source_offset = 0;
+        unsigned source_line = 1;
+        std::string technique;
+        std::string line;
+        while (source_offset <= source.size() && source_line <= target) {
+            const size_t line_end = source.find('\n', source_offset);
+            const size_t length =
+                (line_end == std::string::npos ? source.size() : line_end) - source_offset;
+            line.assign(source, source_offset, length);
+
+            size_t token = line.find("technique");
+            if (token != std::string::npos &&
+                (token == 0 || !std::isalnum(static_cast<unsigned char>(line[token - 1])))) {
+                size_t name = token + 9;
+                while (name < line.size() &&
+                       (std::isdigit(static_cast<unsigned char>(line[name])) ||
+                        std::isspace(static_cast<unsigned char>(line[name]))))
+                    ++name;
+                size_t name_end = name;
+                while (name_end < line.size() &&
+                       (std::isalnum(static_cast<unsigned char>(line[name_end])) ||
+                        line[name_end] == '_'))
+                    ++name_end;
+                if (name_end > name)
+                    technique.assign(line, name, name_end - name);
+            }
+
+            if (source_line == target)
+                break;
+            if (line_end == std::string::npos)
+                break;
+            source_offset = line_end + 1;
+            ++source_line;
+        }
+
+        if (source_line == target) {
+            std::fprintf(
+                stderr, "d3dx source: native-error raw=%016llx line=%lu technique=%s text=%.240s\n",
+                (unsigned long long)source_id, target,
+                technique.empty() ? "unknown" : technique.c_str(), line.c_str());
+            ++emitted;
+        }
+        position = end;
+    }
+}
+
 // Opt-in for A/B tests. The compiler backend is fixed within a process.
 // Thread-local ownership avoids sharing mutable cache state between callers.
 EffectCompileCache *effect_cache() {
@@ -309,9 +372,10 @@ void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *da
     com_ret(c, 0);
 }
 
-void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &source, uint32_t flags,
-                           uint32_t out, uint32_t errors, EffectCompileCache *cache,
-                           const EffectCompileDiskCache *disk, const EffectCompileKey *key) {
+void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &source,
+                           uint64_t source_id, uint32_t flags, uint32_t out, uint32_t errors,
+                           EffectCompileCache *cache, const EffectCompileDiskCache *disk,
+                           const EffectCompileKey *key) {
     if (source.size() > std::numeric_limits<uint32_t>::max()) {
         com_ret(c, kEInvalidArg);
         return;
@@ -337,6 +401,7 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const std::string &sou
     if (result < 0 || !bytecode || !native_blob_size(bytecode.get())) {
         const char *message =
             diagnostics.empty() ? "D3DX9: no effect bytecode" : diagnostics.c_str();
+        trace_native_source_error(source_id, source, message);
         LOGW("ID3DXEffectCompiler::CompileEffect (native d3dx9_40): %s", message);
         fail(c, result < 0 ? uint32_t(result) : kEFail, errors, message);
         return;
@@ -658,8 +723,8 @@ void EfxCompiler_CompileEffect(X86 *c) {
                 std::fprintf(stderr,
                              "d3dx source: compile fx raw=%016llx backend=native flags=%08x\n",
                              (unsigned long long)compiler.source_id, flags);
-            compile_native_effect(create, c, compiler.source, flags, out, errors, cache, disk,
-                                  &key);
+            compile_native_effect(create, c, compiler.source, compiler.source_id, flags, out,
+                                  errors, cache, disk, &key);
             return;
         }
     }
