@@ -14605,6 +14605,17 @@ static void test_effect_compile_disk_cache() {
     const EffectCompileDiskCache reader(dir, "host-and-compiler-build-A");
     CHECK(!reader.find(key));
     CHECK(writer.store(key, blob, sizeof blob, "warning"));
+    auto replay = find_native_fxo_replay(reader, key.source, key.flags);
+    CHECK(replay && replay->bytes == std::vector<uint8_t>({1, 2, 3, 4}));
+    CHECK(replay && replay->diagnostics == "warning");
+    CHECK(!find_native_fxo_replay(reader, key.source, 0));
+    CHECK(!find_native_fxo_replay(reader, "other source", key.flags));
+    CHECK(!find_native_fxo_replay(EffectCompileDiskCache(dir, "wrong identity"),
+                                  key.source, key.flags));
+    CHECK(native_fxo_replay_enabled(true, false, true));
+    CHECK(!native_fxo_replay_enabled(false, false, true));
+    CHECK(!native_fxo_replay_enabled(true, true, true));
+    CHECK(!native_fxo_replay_enabled(true, false, false));
     auto hit = reader.find(key);
     CHECK(hit && hit->bytes == std::vector<uint8_t>({1, 2, 3, 4}));
     CHECK(hit && hit->diagnostics == "warning");
@@ -14615,6 +14626,13 @@ static void test_effect_compile_disk_cache() {
     CHECK(!EffectCompileDiskCache(dir, "").store(key, blob, sizeof blob, nullptr));
     CHECK(!writer.store(key, blob, 1u << 20, nullptr));
     CHECK(reader.find(key).has_value());
+    const EffectCompileKey portable{"portable only", 0, false};
+    CHECK(writer.store(portable, blob, sizeof blob, nullptr));
+    CHECK(!find_native_fxo_replay(reader, portable.source, portable.flags));
+    CHECK(reader.find(portable).has_value());
+    if (writer.slot_path(portable) != writer.slot_path(key))
+        CHECK(os_unlink(writer.slot_path(portable).c_str()) == 0);
+    CHECK(writer.store(key, blob, sizeof blob, nullptr));
     const std::string path = writer.slot_path(key);
     // Find a genuine slot collision, so this tests full-key rejection rather
     // than merely opening a different nonexistent file.
