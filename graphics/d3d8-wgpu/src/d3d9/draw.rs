@@ -2242,8 +2242,11 @@ impl D3d9DrawState {
         self.pipeline_ms = 0.0;
         self.interpreter_frame = uber::FrameCounters::default();
         self.frame += 1;
-        if self.frame % 120 == 0 && (!self.geometry.is_empty() || !self.geometry_seen.is_empty()) {
-            self.reclaim_dead_geometry();
+        if self.frame % 120 == 0 {
+            if !self.geometry.is_empty() || !self.geometry_seen.is_empty() {
+                self.reclaim_dead_geometry();
+            }
+            self.reclaim_dead_index_bounds();
         }
         self.trace_frame_draw = 0;
         self.mvp_capture.end_frame();
