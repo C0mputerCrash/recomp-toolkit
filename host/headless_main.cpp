@@ -77,6 +77,8 @@ double g_max_seconds = 180.0;
 uint32_t g_frame_every = 10;
 bool g_sparse_d3d9_readback = false;
 bool g_capture_times = false;
+int g_after_gate_seconds = -1;
+double g_gate_completed_at = -1.0;
 uint32_t g_deferred_d3d9_frames = 0;
 std::string g_frames_dir = "build/recomp/frames";
 bool g_activate = true;
@@ -584,6 +586,16 @@ namespace {
 // guest's own clock reads, which is the point at which a real process yields
 // to the system, and it is the only place this host gets to run.
 // ---------------------------------------------------------------------------
+// A negative delay disables the policy. Start the wall-time tail only after
+// the actual terminal gate has completed, never after an earlier gate.
+bool gate_tail_due(bool completed, double elapsed, int delay, double &started) {
+    if (delay < 0 || !completed)
+        return false;
+    if (started < 0.0)
+        started = elapsed;
+    return elapsed - started >= delay;
+}
+
 void headless_tick() {
     // The mixer, rendered in step with the wall clock the guest is reading.
     // This is also the only thing that moves a play cursor here, so it runs
@@ -596,11 +608,21 @@ void headless_tick() {
         boot_present_windows();
     bool over_frames = g_max_frames && g_present_count >= g_max_frames;
     bool over_time = g_max_seconds > 0 && boot_elapsed() >= g_max_seconds;
-    if (!over_frames && !over_time)
+    const double elapsed = boot_elapsed();
+    const bool first_gate_completion = g_gate_completed_at < 0.0;
+    const bool over_gate = gate_tail_due(host_input_script_completed_visual_gate(), elapsed,
+                                         g_after_gate_seconds, g_gate_completed_at);
+    if (first_gate_completion && g_gate_completed_at >= 0.0) {
+        printf("[host] terminal visual gate completed frame=%u elapsed_ms=%.3f tail_seconds=%d\n",
+               g_present_count, g_gate_completed_at * 1000.0, g_after_gate_seconds);
+        fflush(stdout);
+    }
+    if (!over_frames && !over_time && !over_gate)
         return;
 
     const char *reason = over_frames ? "frame cap reached, WM_CLOSE posted"
-                                     : "wall-clock cap reached, WM_CLOSE posted";
+                         : over_time ? "wall-clock cap reached, WM_CLOSE posted"
+                                     : "terminal visual gate tail reached, WM_CLOSE posted";
     boot_request_close(reason);
     printf("[host] %s (%u frames, %.1fs)\n", reason, g_present_count, boot_elapsed());
     fflush(stdout);
@@ -699,6 +721,15 @@ bool headless_run(BootOptions opts) {
         g_capture_times = strcmp(v, "1") == 0;
     if (const char *v = recomp_env("HEADLESS_SPARSE_D3D9_READBACK"))
         g_sparse_d3d9_readback = strcmp(v, "1") == 0;
+    if (const char *v = recomp_env("HEADLESS_AFTER_GATE_SECONDS")) {
+        char *end = nullptr;
+        const long seconds = strtol(v, &end, 10);
+        if (!*v || *end || seconds < 0 || seconds > 3600) {
+            fprintf(stderr, "headless: HEADLESS_AFTER_GATE_SECONDS must be 0..3600\n");
+            return false;
+        }
+        g_after_gate_seconds = int(seconds);
+    }
     if (const char *v = recomp_env("FRAMES"))
         g_frames_dir = v;
     if (recomp_env("NO_ACTIVATE"))
@@ -717,7 +748,7 @@ bool headless_run(BootOptions opts) {
     opts.deadline_grace = 30.0;
     opts.close_unwind_grace = 15.0;
 
-    if (!host_input_script_load(true))
+    if (!host_input_script_load(true, g_after_gate_seconds >= 0))
         return false;
     host_input_set_notify(dinput_host_input_changed);
     if (!boot_load(opts)) {
