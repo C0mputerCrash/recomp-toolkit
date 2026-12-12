@@ -32,7 +32,7 @@ static unsigned failures;
     do {                                                                                           \
         printf(__VA_ARGS__);                                                                       \
         if (report) {                                                                              \
-            fprintf(report, __VA_ARGS__);                                                           \
+            fprintf(report, __VA_ARGS__);                                                          \
             fflush(report);                                                                        \
         }                                                                                          \
         consoleUpdate(NULL);                                                                       \
@@ -78,18 +78,17 @@ static void fixture(bool ordinary) {
         ++failures;
         return;
     }
-    LOG("eax=%08x esp=%08x eflags=%08x x87=%08x\n", cpu.r[R_EAX], cpu.r[R_ESP],
-        cpu.eflags, rd32(out + 64));
+    LOG("eax=%08x esp=%08x eflags=%08x x87=%08x\n", cpu.r[R_EAX], cpu.r[R_ESP], cpu.eflags,
+        rd32(out + 64));
     check("direct and indirect CALL / EAX", cpu.r[R_EAX] == 19);
     check("stdcall RET 4 / ESP", cpu.r[R_ESP] == esp + 8);
-    check("callee-saved registers", cpu.r[R_EBP] == 0x13572468u &&
-          cpu.r[R_EBX] == 0x24681357u && cpu.r[R_ESI] == 0xfedcba98u &&
-          cpu.r[R_EDI] == 0x87654321u);
+    check("callee-saved registers", cpu.r[R_EBP] == 0x13572468u && cpu.r[R_EBX] == 0x24681357u &&
+                                        cpu.r[R_ESI] == 0xfedcba98u && cpu.r[R_EDI] == 0x87654321u);
     check("unaligned guest store and neighbor bytes",
           rd32(out + 1) == 19 && rd8(out) == 0xa5 && rd8(out + 5) == 0xa5);
     check("SSE packed arithmetic", memcmp(g_mem + out + 48, expected, sizeof expected) == 0);
-    check("x87 arithmetic and stack", rd32(out + 64) == expected[0] &&
-          cpu.fpu_tag == 0xffff && cpu.fpu_top == 0);
+    check("x87 arithmetic and stack",
+          rd32(out + 64) == expected[0] && cpu.fpu_tag == 0xffff && cpu.fpu_top == 0);
     check("guest ZF", (cpu.eflags & 0x40u) != 0);
     check("return sentinel unchanged", rd32(esp) == 0x0deac000u);
 }
@@ -101,8 +100,8 @@ int main(void) {
     padInitializeDefault(&pad);
     mkdir("sdmc:/switch/recomp-probe", 0700);
     report = fopen("sdmc:/switch/recomp-probe/abi-latest.txt", "w");
-    LOG("recomp AOT ABI probe v1 applet_type=%d pointer_bits=%zu\n",
-        (int)appletGetAppletType(), sizeof(void *) * 8);
+    LOG("recomp AOT ABI probe v1 applet_type=%d pointer_bits=%zu\n", (int)appletGetAppletType(),
+        sizeof(void *) * 8);
     check("report opened", report != NULL);
     bool skipped = false;
     if (appletGetAppletType() != AppletType_Application &&
