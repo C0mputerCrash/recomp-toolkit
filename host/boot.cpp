@@ -1,6 +1,7 @@
 // boot.cpp - see boot.h. Extracted verbatim in behaviour from the headless
 // host, which was the first program to need every part of it.
 #include "boot.h"
+#include "shutdown_guard.h"
 #include "../runtime/discovery.h"
 #include "../runtime/layout.h"
 #include "page_overlay.h"
@@ -655,8 +656,13 @@ void boot_run() {
     // twenty milliseconds would sleep for ever while the poll counted down its
     // bound. This expires deadlines and hands the baton to a thread that can
     // actually run, until every worker has stopped or the bound elapses.
-    if (!sched_drive_until_stopped(2.0))
+    const bool workers_stopped = sched_drive_until_stopped(2.0);
+    if (!workers_stopped) {
         sched_dump_live_workers(stderr);
+        if (timer_active)
+            os_timer_resolution_end(1);
+    }
+    host_require_quiescent_workers(workers_stopped);
     bool torn_down = g_opt.interpreted || mods_shutdown_complete();
     g_mods_torn_down = torn_down;
     // Every host returns from here before ending audio or other host state.
