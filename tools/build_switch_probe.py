@@ -68,3 +68,49 @@ def build_probe(output):
     (work / "build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Switch probe NRO: {nro}")
     return nro
+
+
+def gl_commands(sdk, work, cmake, jobs):
+    toolchain = sdk / "cmake/Switch.cmake"
+    if not toolchain.is_file():
+        raise ValueError(f"missing devkitPro toolchain: {toolchain}")
+    if not (sdk / "portlibs/switch/lib/libSDL2.a").is_file():
+        raise ValueError("switch-sdl2 is missing; install switch-sdl2 and switch-mesa")
+    return [
+        [cmake, "-S", str(ROOT / "platform/switch_gl_probe"), "-B", str(work),
+         "-G", "Ninja", f"-DCMAKE_TOOLCHAIN_FILE={toolchain.as_posix()}",
+         f"-DDEVKITPRO={sdk.as_posix()}", "-DCMAKE_BUILD_TYPE=Release"],
+        [cmake, "--build", str(work), "--parallel", str(jobs), "--target", "switch_gl_probe_nro"],
+    ]
+
+
+def build_gl_probe(output, cmake, jobs):
+    sdk_value = os.environ.get("DEVKITPRO")
+    if not sdk_value:
+        raise ValueError("set DEVKITPRO to the devkitPro installation directory")
+    sdk = Path(sdk_value).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
+    steps = gl_commands(sdk, work, cmake, jobs)
+    env = dict(os.environ, DEVKITPRO=sdk.as_posix())
+    for command in steps:
+        subprocess.run(command, cwd=work, env=env, check=True)
+    nro = work / "recomp-switch-gl-probe.nro"
+    if not nro.is_file():
+        raise ValueError("CMake did not produce the graphics probe NRO")
+    with nro.open("rb") as stream:
+        stream.seek(0x10)
+        if stream.read(4) != b"NRO0":
+            raise ValueError("output does not have an NRO header")
+    source = ROOT / "platform/switch_gl_probe"
+    manifest = {
+        "commands": steps,
+        "cmake_cache": "CMakeCache.txt",
+        "source_sha256": {name: hashlib.sha256((source / name).read_bytes()).hexdigest()
+                          for name in ("main.cpp", "CMakeLists.txt")},
+        "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
+        "nro_bytes": nro.stat().st_size,
+    }
+    (work / "build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Switch graphics probe NRO: {nro}")
+    return nro
