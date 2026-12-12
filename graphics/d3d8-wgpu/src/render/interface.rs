@@ -29,7 +29,7 @@ impl LayoutAttribute {
 }
 
 pub(crate) type VertexAttributes = SmallVec<[LayoutAttribute; 8]>;
-pub(crate) type VertexLayouts = SmallVec<[(u64, VertexAttributes); 2]>;
+pub(crate) type VertexLayouts = SmallVec<[(u64, VertexAttributes, wgpu::VertexStepMode); 2]>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InterfaceKey {
