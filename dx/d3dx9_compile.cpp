@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 uint32_t d3dx_make_buffer(const void *data, uint32_t size) {
@@ -349,6 +350,135 @@ void trace_native_source_error(uint64_t source_id, const std::string &source,
     }
 }
 
+struct EffectShaderCompile {
+    std::string command;
+    size_t profile_start;
+    size_t profile_size;
+    size_t end;
+};
+
+std::string normalize_effect_compile(std::string_view line, size_t begin, size_t end) {
+    std::string normalized;
+    bool pending_space = false;
+    for (size_t i = begin; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (std::isspace(c)) {
+            pending_space = !normalized.empty();
+        } else {
+            if (pending_space)
+                normalized.push_back(' ');
+            normalized.push_back(char(c));
+            pending_space = false;
+        }
+    }
+    return normalized;
+}
+
+bool next_effect_shader_compile(std::string_view line, size_t from, EffectShaderCompile &compile) {
+    constexpr std::string_view keyword = "compile";
+    while ((from = line.find(keyword, from)) != std::string_view::npos) {
+        const size_t start = from;
+        from += keyword.size();
+        const auto word_char = [](char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+        };
+        if ((start && word_char(line[start - 1])) || (from < line.size() && word_char(line[from])))
+            continue;
+        const size_t comment = line.find("//");
+        if (comment != std::string_view::npos && start >= comment)
+            return false;
+        size_t profile_start = from;
+        while (profile_start < line.size() &&
+               std::isspace(static_cast<unsigned char>(line[profile_start])))
+            ++profile_start;
+        size_t profile_end = profile_start;
+        while (profile_end < line.size() &&
+               !std::isspace(static_cast<unsigned char>(line[profile_end])) &&
+               line[profile_end] != ';')
+            ++profile_end;
+        if (line.substr(profile_start, profile_end - profile_start) != "ps_2_0")
+            continue;
+        const size_t semicolon = line.find(';', profile_end);
+        if (semicolon == std::string_view::npos)
+            continue;
+        compile = {normalize_effect_compile(line, start, semicolon), profile_start,
+                   profile_end - profile_start, semicolon + 1};
+        return true;
+    }
+    return false;
+}
+
+std::string_view effect_source_line(const std::string &source, unsigned target) {
+    if (!target)
+        return {};
+    size_t offset = 0;
+    for (unsigned line_number = 1; offset <= source.size(); ++line_number) {
+        const size_t line_end = source.find('\n', offset);
+        if (line_number == target) {
+            const size_t length =
+                (line_end == std::string::npos ? source.size() : line_end) - offset;
+            return std::string_view(source).substr(offset, length);
+        }
+        if (line_end == std::string::npos)
+            break;
+        offset = line_end + 1;
+    }
+    return {};
+}
+
+unsigned promote_over_budget_effect_shader(std::string &source, const std::string &diagnostics,
+                                           std::string &command) {
+    if (diagnostics.find("X5608") == std::string::npos ||
+        diagnostics.find("arithmetic instruction slots") == std::string::npos)
+        return 0;
+
+    std::string failed_command;
+    const char *position = diagnostics.c_str();
+    while ((position = std::strstr(position, "memory("))) {
+        char *end = nullptr;
+        const unsigned long target = std::strtoul(position + 7, &end, 10);
+        if (end == position + 7 || *end != ',' || !target || target > UINT32_MAX) {
+            position += 7;
+            continue;
+        }
+        const auto line = effect_source_line(source, unsigned(target));
+        EffectShaderCompile compile{};
+        if (next_effect_shader_compile(line, 0, compile)) {
+            failed_command = std::move(compile.command);
+            break;
+        }
+        position = end;
+    }
+    if (failed_command.empty())
+        return 0;
+
+    std::string rewritten = source;
+    unsigned replacements = 0;
+    size_t offset = 0;
+    while (offset <= source.size()) {
+        const size_t line_end = source.find('\n', offset);
+        const size_t length = (line_end == std::string::npos ? source.size() : line_end) - offset;
+        const std::string_view line(source.data() + offset, length);
+        size_t search = 0;
+        EffectShaderCompile compile{};
+        while (next_effect_shader_compile(line, search, compile)) {
+            if (compile.command == failed_command) {
+                rewritten.replace(offset + compile.profile_start, compile.profile_size, "ps_3_0");
+                ++replacements;
+            }
+            search = compile.end;
+        }
+        if (line_end == std::string::npos)
+            break;
+        offset = line_end + 1;
+    }
+    if (replacements) {
+        source = std::move(rewritten);
+        command = std::move(failed_command);
+    }
+    return replacements;
+}
+
 // Opt-in for A/B tests. The compiler backend is fixed within a process.
 // Thread-local ownership avoids sharing mutable cache state between callers.
 EffectCompileCache *effect_cache() {
@@ -404,46 +534,79 @@ void write_effect_bytecode(X86 *c, uint32_t out, uint32_t errors, const void *da
 void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompilerHost &fx,
                            uint32_t flags, uint32_t out, uint32_t errors, EffectCompileCache *cache,
                            const EffectCompileDiskCache *disk, const EffectCompileKey *key) {
-    const auto &source = fx.source;
     const uint64_t source_id = fx.source_id;
-    if (source.size() > std::numeric_limits<uint32_t>::max()) {
+    if (fx.source.size() > std::numeric_limits<uint32_t>::max()) {
         com_ret(c, kEInvalidArg);
         return;
     }
-    void *raw_compiler = nullptr, *raw_messages = nullptr, *raw_bytecode = nullptr;
-    int32_t result = create(source.data(), uint32_t(source.size()), nullptr, nullptr, flags,
-                            &raw_compiler, &raw_messages);
-    NativeD3dxObject compiler(raw_compiler, release_d3dx_native);
-    NativeD3dxObject parse_messages(raw_messages, release_d3dx_native);
-    raw_messages = nullptr;
-    const bool entered_compile = result >= 0 && compiler;
-    if (entered_compile) {
-        constexpr unsigned compile_effect_slot = 59;
-        using Compile = int32_t (*)(void *, uint32_t, void **, void **);
-        result = d3dx_native_method<Compile>(compiler.get(), compile_effect_slot)(
-            compiler.get(), flags, &raw_bytecode, &raw_messages);
-    }
-    NativeD3dxObject compile_messages(raw_messages, release_d3dx_native);
-    NativeD3dxObject bytecode(raw_bytecode, release_d3dx_native);
-    void *messages = compile_messages ? compile_messages.get() : parse_messages.get();
-    std::string diagnostics;
-    if (messages && native_blob_size(messages))
-        diagnostics.assign(native_blob_data(messages), native_blob_size(messages));
-    if (result < 0 || !bytecode || !native_blob_size(bytecode.get())) {
-        const char *message =
-            diagnostics.empty() ? "D3DX9: no effect bytecode" : diagnostics.c_str();
-        trace_native_source_error(source_id, source, message);
-        LOGW("ID3DXEffectCompiler::CompileEffect (native d3dx9_40): %s", message);
-        const uint32_t hr = result < 0 ? uint32_t(result) : kEFail;
-        record_effect_failure(c, fx, "native", entered_compile ? "compile" : "parse", flags, hr);
-        fail(c, hr, errors, message);
+    std::string source = fx.source;
+    constexpr unsigned max_attempts = 8;
+    for (unsigned attempt = 0; attempt < max_attempts; ++attempt) {
+        void *raw_compiler = nullptr, *raw_messages = nullptr, *raw_bytecode = nullptr;
+        int32_t result = create(source.data(), uint32_t(source.size()), nullptr, nullptr, flags,
+                                &raw_compiler, &raw_messages);
+        NativeD3dxObject compiler(raw_compiler, release_d3dx_native);
+        NativeD3dxObject parse_messages(raw_messages, release_d3dx_native);
+        raw_messages = nullptr;
+        const bool entered_compile = result >= 0 && compiler;
+        if (entered_compile) {
+            constexpr unsigned compile_effect_slot = 59;
+            using Compile = int32_t (*)(void *, uint32_t, void **, void **);
+            result = d3dx_native_method<Compile>(compiler.get(), compile_effect_slot)(
+                compiler.get(), flags, &raw_bytecode, &raw_messages);
+        }
+        NativeD3dxObject compile_messages(raw_messages, release_d3dx_native);
+        NativeD3dxObject bytecode(raw_bytecode, release_d3dx_native);
+        void *messages = compile_messages ? compile_messages.get() : parse_messages.get();
+        std::string diagnostics;
+        if (messages && native_blob_size(messages))
+            diagnostics.assign(native_blob_data(messages), native_blob_size(messages));
+        if (result < 0 || !bytecode || !native_blob_size(bytecode.get())) {
+            if (entered_compile && attempt + 1 < max_attempts) {
+                std::string command;
+                const unsigned replacements =
+                    promote_over_budget_effect_shader(source, diagnostics, command);
+                if (replacements) {
+                    const uint64_t preprocessed_id =
+                        source_fingerprint(fx.source.data(), fx.source.size());
+                    std::fprintf(stderr,
+                                 "[d3dx-effect-recovery] retry reason=X5608 target=ps_3_0 "
+                                 "raw_known=%u raw=%016llx preprocessed=%016llx replacements=%u "
+                                 "command=\"%s\"\n",
+                                 unsigned(fx.source_id_known), (unsigned long long)source_id,
+                                 (unsigned long long)preprocessed_id, replacements,
+                                 command.c_str());
+                    continue;
+                }
+            }
+            const char *message =
+                diagnostics.empty() ? "D3DX9: no effect bytecode" : diagnostics.c_str();
+            trace_native_source_error(source_id, source, message);
+            LOGW("ID3DXEffectCompiler::CompileEffect (native d3dx9_40): %s", message);
+            const uint32_t hr = result < 0 ? uint32_t(result) : kEFail;
+            record_effect_failure(c, fx, "native", entered_compile ? "compile" : "parse", flags,
+                                  hr);
+            fail(c, hr, errors, message);
+            return;
+        }
+        if (attempt) {
+            const uint64_t preprocessed_id = source_fingerprint(fx.source.data(), fx.source.size());
+            const uint64_t bytecode_id = source_fingerprint(native_blob_data(bytecode.get()),
+                                                            native_blob_size(bytecode.get()));
+            std::fprintf(stderr,
+                         "[d3dx-effect-recovery] success raw_known=%u raw=%016llx "
+                         "preprocessed=%016llx bytecode=%016llx bytes=%u\n",
+                         unsigned(fx.source_id_known), (unsigned long long)source_id,
+                         (unsigned long long)preprocessed_id, (unsigned long long)bytecode_id,
+                         native_blob_size(bytecode.get()));
+        }
+        if (key)
+            cache_effect_result(cache, disk, *key, native_blob_data(bytecode.get()),
+                                native_blob_size(bytecode.get()), diagnostics.c_str());
+        write_effect_bytecode(c, out, errors, native_blob_data(bytecode.get()),
+                              native_blob_size(bytecode.get()), diagnostics.c_str());
         return;
     }
-    if (key)
-        cache_effect_result(cache, disk, *key, native_blob_data(bytecode.get()),
-                            native_blob_size(bytecode.get()), diagnostics.c_str());
-    write_effect_bytecode(c, out, errors, native_blob_data(bytecode.get()),
-                          native_blob_size(bytecode.get()), diagnostics.c_str());
 }
 } // namespace
 
