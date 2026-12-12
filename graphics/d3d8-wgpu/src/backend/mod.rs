@@ -368,10 +368,21 @@ impl GpuContext {
         // Optional features are intersected with the adapter. A guest that
         // selects a feature the adapter lacks fails with a named error later
         // instead of stopping the whole device from opening.
-        let cache_path = if cfg!(target_os = "android")
+        let trusted_desktop = cfg!(any(target_os = "windows", target_os = "linux"))
+            && std::env::var("RECOMP_D3D9_TRUSTED_PIPELINE_CACHE").is_ok_and(|v| v == "1");
+        let cache_path = if (cfg!(target_os = "android") || trusted_desktop)
             && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)
         {
-            std::env::var_os("RECOMP_D3D9_PIPELINE_CACHE").map(std::path::PathBuf::from)
+            std::env::var_os("RECOMP_D3D9_PIPELINE_CACHE")
+                .map(std::path::PathBuf::from)
+                .filter(|path| {
+                    path.is_absolute()
+                        && path.file_name().is_some()
+                        && path.parent().is_some_and(|parent| {
+                            std::fs::symlink_metadata(parent)
+                                .is_ok_and(|meta| meta.file_type().is_dir())
+                        })
+                })
         } else {
             None
         };
@@ -405,7 +416,7 @@ impl GpuContext {
         );
 
         let d3d9_driver_cache = cache_path
-            .map(|path| Arc::new(crate::d3d9::gpu::DriverPipelineCache::open(&device, path)));
+            .map(|path| Arc::new(crate::d3d9::gpu::DriverPipelineCache::open(&device, path, &adapter_info)));
         let shared = Arc::new(
             recomp_gpu::SharedContext::new(adapter, device, queue)
                 .map_err(|message| RenderError::invalid("GpuContext", message))?,
