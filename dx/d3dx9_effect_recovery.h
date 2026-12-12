@@ -126,21 +126,28 @@ inline std::string mask_effect_noncode(std::string_view source) {
 inline unsigned promote_over_budget_effect_shader(std::string &source,
                                                   const std::string &diagnostics,
                                                   std::string &command) {
-    if (diagnostics.find("error X5608: Compiled shader code uses too many arithmetic instruction slots") ==
-            std::string::npos ||
-        diagnostics.find("target (ps_2_0)") == std::string::npos)
+    if (diagnostics.find("X5608") == std::string::npos)
         return 0;
 
     const std::string masked = mask_effect_noncode(source);
+    bool over_budget = false;
     std::string failed_command;
     size_t diagnostic_offset = 0;
     while (diagnostic_offset < diagnostics.size()) {
         const size_t end = diagnostics.find('\n', diagnostic_offset);
         const size_t length = (end == std::string::npos ? diagnostics.size() : end) - diagnostic_offset;
         const std::string line = diagnostics.substr(diagnostic_offset, length);
+        if (line.find("error X") != std::string::npos) {
+            if (line.find("error X5608: Compiled shader code uses too many arithmetic instruction slots") ==
+                    std::string::npos ||
+                line.find("target (ps_2_0)") == std::string::npos)
+                return 0;
+            over_budget = true;
+        }
         const size_t position = line.find("memory(");
-        if (position != std::string::npos &&
-            line.find("There was an error compiling expression") != std::string::npos) {
+        if (line.find("There was an error compiling expression") != std::string::npos) {
+            if (!over_budget || position == std::string::npos)
+                return 0;
             const char *begin = line.c_str() + position + 7;
             char *number_end = nullptr;
             const unsigned long target = std::strtoul(begin, &number_end, 10);
@@ -159,7 +166,7 @@ inline unsigned promote_over_budget_effect_shader(std::string &source,
             break;
         diagnostic_offset = end + 1;
     }
-    if (failed_command.empty())
+    if (!over_budget || failed_command.empty())
         return 0;
 
     std::string rewritten = source;
