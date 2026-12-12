@@ -2010,6 +2010,10 @@ pub(crate) struct D3d9DrawState {
     feedback_copies: FastMap<FeedbackShape, (wgpu::Texture, wgpu::TextureView)>,
 }
 impl D3d9DrawState {
+    pub(crate) fn trace_frame(&self) -> u64 {
+        self.frame
+    }
+
     fn log_cache_clear(&self, reason: &str) {
         eprintln!(
             "[d3d9-compile] cache-clear frame={} reason={reason} variants={} modules={} layouts={} pipelines={}",
