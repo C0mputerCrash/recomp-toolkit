@@ -14637,6 +14637,8 @@ static void test_effect_shader_recovery() {
     CHECK(!promote_over_budget_effect_shader(source, error + expression(2), command));
     for (const auto &diagnostic : {error, error + expression(3), error + expression(5),
                                   error + expression(7), error + expression(2) + expression(9),
+                                  expression(2) + error,
+                                  error + "memory(3,1): error X3000: syntax error\n" + expression(2),
                                   std::string("error X5608: other error\n") + expression(2)}) {
         source = original;
         CHECK(!promote_over_budget_effect_shader(source, diagnostic, command));
