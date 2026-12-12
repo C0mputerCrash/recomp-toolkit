@@ -834,7 +834,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
     }
     const auto create = (force_vkd3d || replay) ? NativeFxCreate{} : native_effect_compiler();
     auto *cache = create && !effect_recovery_enabled() ? nullptr : effect_cache();
-    const auto *disk = cache ? effect_disk_cache() : nullptr;
+    const auto *disk = cache && !replay ? effect_disk_cache() : nullptr;
     // Never cache unprocessed source or bypass guest macro/include callbacks.
     const EffectCompileKey key{compiler.source, flags, create != nullptr};
     if (cache && compiler.source.size() <= (16u << 20)) {
