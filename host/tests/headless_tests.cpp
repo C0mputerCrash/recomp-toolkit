@@ -223,6 +223,16 @@ int main(int argc, char **argv) {
     check(g_present_count == no_windows, "clock does not present without visible window surfaces");
     call(c, "GDI32.dll", "DeleteObject", {blue});
     call(c, "GDI32.dll", "DeleteObject", {red});
+    check(gate_only_frame(true, true, true, 32, false, true, 10),
+          "gate-only sample can skip full histogram");
+    check(!gate_only_frame(false, true, true, 32, false, true, 10), "default preserves stats");
+    check(!gate_only_frame(true, false, true, 32, false, true, 10), "requires sparse mode");
+    check(!gate_only_frame(true, true, false, 32, false, true, 10), "requires armed gate");
+    check(!gate_only_frame(true, true, true, 16, false, true, 10), "16-bit path unchanged");
+    check(!gate_only_frame(true, true, true, 32, true, true, 10), "capture retains stats");
+    check(!gate_only_frame(true, true, true, 32, false, false, 10),
+          "retain first content evidence");
+    check(!gate_only_frame(true, true, true, 32, false, true, 250), "retain periodic evidence");
     // Sparse mode is explicitly opt-in. Deferred boundaries count exactly
     // once but never synthesize a captured frame or content statistics.
     check(!host_display_defer_d3d9_readback(), "default readback is not deferred");

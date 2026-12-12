@@ -76,6 +76,8 @@ double g_max_seconds = 180.0;
 // all.
 uint32_t g_frame_every = 10;
 bool g_sparse_d3d9_readback = false;
+bool g_lightweight_gate_frames = false;
+uint32_t g_gate_only_frames = 0;
 bool g_capture_times = false;
 int g_after_gate_seconds = -1;
 double g_gate_completed_at = -1.0;
@@ -177,6 +179,13 @@ extern "C" void host_set_display_mode(int w, int h, int bpp) {
     fflush(stdout);
 }
 
+// Sampling never skips a capture, first-content evidence, or periodic
+// content evidence; it does not change the visual gate or present counter.
+static bool gate_only_frame(bool enabled, bool sparse, bool gate, int bpp, bool capture,
+                            bool content, uint32_t index) {
+    return enabled && sparse && gate && bpp == 32 && !capture && content && index % 250 != 0;
+}
+
 // Consume a guest present for headless capture and advance a pinned test clock.
 // Draw diagnostics on owned copies so recording never changes guest surface contents.
 extern "C" void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *palette,
@@ -190,9 +199,11 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
     // Emit even when frame writes are disabled so Samply can select frame spans.
     profile_marker_frame();
     uint32_t index;
+    bool content_established;
     {
         ReportLock held;
         index = g_present_count++;
+        content_established = g_seen_max_nonbg != 0;
         if (bpp == 8)
             ++g_present8;
         else if (bpp == 16)
@@ -240,11 +251,23 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
                                host_page_overlay(composed.data(), w, h, 32, w * 4, nullptr));
     // Inspect the same composed pixels as a capture; do not inject from
     // inside Present. The next scheduler tick consumes a matched gate.
-    if (host_input_script_awaiting_pixels()) {
+    const bool awaiting_gate = host_input_script_awaiting_pixels();
+    if (awaiting_gate) {
         if (composed_src)
             host_input_script_observe(composed_src, w, h, w * 4);
         else if (bpp == 32)
             host_input_script_observe(reinterpret_cast<const uint32_t *>(src), w, h, pitch);
+    }
+    // Gate-only readbacks need three (or more) composed pixels, not a
+    // complete histogram of the screen. Once content is established, keep
+    // full stats on capture frames and periodic evidence frames only.
+    // 8/16-bit DirectDraw and non-gate frames keep their old path.
+    // 32-bit composed GDI frames can also be gate-only samples.
+    if (gate_only_frame(g_lightweight_gate_frames, g_sparse_d3d9_readback, awaiting_gate, bpp,
+                        capture, content_established, index)) {
+        ReportLock held;
+        ++g_gate_only_frames;
+        return;
     }
     // Keep per-frame diagnostic statistics, but only materialize the RGB
     // image when it is actually going to be written.
@@ -637,6 +660,7 @@ void print_report(FILE *out, bool abnormal) {
     printf("\n== headless run ==\n");
     printf("stopped:            %s\n", boot_stop_reason());
     printf("elapsed:            %.1fs\n", boot_elapsed());
+    printf("gate-only pixel observations (full stats skipped): %u\n", g_gate_only_frames);
     printf("presented frames:   %u (%u written to %s)\n", g_present_count, g_frames_written,
            g_frames_dir.c_str());
     printf("present depth:      %u at 8bpp, %u at 16bpp, %u at 32bpp\n", g_present8, g_present16,
@@ -721,6 +745,8 @@ bool headless_run(BootOptions opts) {
         g_capture_times = strcmp(v, "1") == 0;
     if (const char *v = recomp_env("HEADLESS_SPARSE_D3D9_READBACK"))
         g_sparse_d3d9_readback = strcmp(v, "1") == 0;
+    if (const char *v = recomp_env("HEADLESS_LIGHTWEIGHT_GATE_FRAMES"))
+        g_lightweight_gate_frames = strcmp(v, "1") == 0;
     if (const char *v = recomp_env("HEADLESS_AFTER_GATE_SECONDS")) {
         char *end = nullptr;
         const long seconds = strtol(v, &end, 10);
