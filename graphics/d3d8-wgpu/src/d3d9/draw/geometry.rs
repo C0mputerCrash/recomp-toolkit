@@ -144,7 +144,7 @@ pub(super) struct NativeStream {
     pub(super) size: u64,
 }
 
-pub(super) type NativeLayoutKey = SmallVec<[(u32, u32, LayoutAttribute); 8]>;
+pub(super) type NativeLayoutKey = SmallVec<[(u32, u32, LayoutAttribute, wgpu::VertexStepMode); 8]>;
 
 pub(super) struct NativeLayout {
     pub(super) streams: SmallVec<[u32; 2]>,
@@ -162,6 +162,7 @@ pub(super) struct NativeGeometryPlan {
     pub(super) index_format: wgpu::IndexFormat,
     pub(super) base_vertex: i32,
     pub(super) count: u32,
+    pub(super) instances: u32,
 }
 
 pub(super) struct NativeGeometry {
@@ -176,6 +177,7 @@ pub(super) struct NativeGeometry {
     pub(super) first_index: u32,
     pub(super) base_vertex: i32,
     pub(super) count: u32,
+    pub(super) instances: u32,
 }
 
 impl NativeGeometry {
@@ -362,6 +364,7 @@ pub(super) fn native_layout(
     command: &DrawCommand,
     linked: &[LinkedInput],
     allow_raw_inputs: bool,
+    instance_streams: &[u32],
 ) -> Result<Option<Arc<NativeLayout>>, RenderError> {
     let mut key = NativeLayoutKey::new();
     for input in linked {
@@ -396,6 +399,11 @@ pub(super) fn native_layout(
                 offset: u32::from(input.offset),
                 location: input.location,
             },
+            if instance_streams.contains(&stream_id) {
+                wgpu::VertexStepMode::Instance
+            } else {
+                wgpu::VertexStepMode::Vertex
+            },
         ));
     }
     Ok(Some(match draw.native_layouts.get(&key) {
@@ -407,12 +415,12 @@ pub(super) fn native_layout(
             stats::record(|s| s.native_layout_misses += 1);
             let mut streams = SmallVec::new();
             let mut layouts = VertexLayouts::new();
-            for &(stream, stride, attribute) in &key {
+            for &(stream, stride, attribute, step_mode) in &key {
                 let slot = match streams.iter().position(|id| *id == stream) {
                     Some(slot) => slot,
                     None => {
                         streams.push(stream);
-                        layouts.push((u64::from(stride), VertexAttributes::new()));
+                        layouts.push((u64::from(stride), VertexAttributes::new(), step_mode));
                         streams.len() - 1
                     }
                 };
@@ -506,7 +514,7 @@ impl D3d9DrawState {
             }
         }
         let linked = Arc::clone(&plan.linked);
-        let layout = native_layout(gpu, self, command, &linked, true)?;
+        let layout = native_layout(gpu, self, command, &linked, true, &[])?;
         if let Some(shape) = shape {
             self.link_plans.get_mut(&key).unwrap().native = Some((shape, layout.clone()));
         }
@@ -538,6 +546,7 @@ pub(super) fn plan_native_geometry(
     linked: &[LinkedInput],
     topology: wgpu::PrimitiveTopology,
     layout: Arc<NativeLayout>,
+    instances: u32,
 ) -> Result<Option<NativeGeometryPlan>, RenderError> {
     if !matches!(command.index_format, 101 | 102) {
         return Err(invalid("Draw", "invalid index format"));
@@ -562,18 +571,27 @@ pub(super) fn plan_native_geometry(
         ));
     }
     let max_index = max_index as u32;
-    if !linked
-        .iter()
-        .all(|input| fetch_fits(command, input, max_index))
-    {
+    if instances == 1 {
+        if !linked.iter().all(|input| fetch_fits(command, input, max_index)) {
+            for input in linked {
+                VertexFetch::prepare(command, input.stream, input.offset, input.element_type, max_index)?;
+            }
+        }
+    } else {
         for input in linked {
-            VertexFetch::prepare(
-                command,
-                input.stream,
-                input.offset,
-                input.element_type,
-                max_index,
-            )?;
+            let slot = layout
+                .streams
+                .iter()
+                .position(|&stream| stream == u32::from(input.stream))
+                .expect("linked input has a native buffer");
+            let last = if layout.layouts[slot].2 == wgpu::VertexStepMode::Instance {
+                instances.checked_sub(1).ok_or_else(|| invalid("Draw", "zero instances"))?
+            } else {
+                max_index
+            };
+            if !fetch_fits(command, input, last) {
+                VertexFetch::prepare(command, input.stream, input.offset, input.element_type, last)?;
+            }
         }
     }
     let strip = matches!(
@@ -601,6 +619,7 @@ pub(super) fn plan_native_geometry(
         index_format,
         base_vertex: -(min_raw as i32),
         count,
+        instances,
     }))
 }
 
@@ -612,13 +631,18 @@ pub(super) fn upload_native_geometry(
 ) -> Result<Box<NativeGeometry>, RenderError> {
     let index = draw.geometry_source(gpu, &command.index_bytes)?;
     let mut vertices: SmallVec<[NativeStream; 2]> = SmallVec::new();
-    for &stream_id in &plan.layout.streams {
+    for (&stream_id, (_, _, step_mode)) in plan.layout.streams.iter().zip(&plan.layout.layouts) {
         let stream = stream_for(command, stream_id)?;
         let stride = u64::from(stream.stride);
-        let offset = u64::from(stream.offset) + plan.first * stride;
+        let (first, span) = if *step_mode == wgpu::VertexStepMode::Instance {
+            (0, u64::from(plan.instances))
+        } else {
+            (plan.first, plan.span)
+        };
+        let offset = u64::from(stream.offset) + first * stride;
         let data = draw.geometry_source(gpu, &stream.bytes)?;
         let size = if matches!(data, GeometryData::Stream(_)) {
-            plan.span * stride
+            span * stride
         } else {
             stream.bytes.len() as u64 - offset
         };
@@ -661,6 +685,7 @@ pub(super) fn upload_native_geometry(
         first_index,
         base_vertex,
         count: plan.count,
+        instances: plan.instances,
     };
     Ok(match draw.native_geometry_pool.pop() {
         Some(mut slot) => {
@@ -855,6 +880,7 @@ mod lifetime_tests {
             first_index: 0,
             base_vertex: 0,
             count: 3,
+            instances: 1,
         };
         drop(source);
         assert_eq!(weak.strong_count(), 2);
