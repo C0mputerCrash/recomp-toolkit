@@ -1281,13 +1281,19 @@ impl D3d9State {
                 "stream source frequency must be nonzero",
             ));
         }
-        if divider & D3DSTREAMSOURCE_MASK != 0 {
-            return Err(unsupported(
+        let flags = divider & D3DSTREAMSOURCE_MASK;
+        let frequency = divider & !D3DSTREAMSOURCE_MASK;
+        if frequency == 0
+            || flags == D3DSTREAMSOURCE_MASK
+            || (flags == D3DSTREAMSOURCE_INDEXEDDATA && stream != 0)
+            || (flags == D3DSTREAMSOURCE_INSTANCEDATA && stream == 0)
+        {
+            return Err(invalid(
                 "SetStreamSourceFreq",
-                "instanced stream source frequencies are not implemented",
+                "invalid indexed/instance stream frequency",
             ));
         }
-        if divider > 1 {
+        if flags == 0 && divider > 1 {
             return Err(unsupported(
                 "SetStreamSourceFreq",
                 "non-instancing stream source frequencies greater than 1 are not implemented",
@@ -1302,6 +1308,21 @@ impl D3d9State {
             self.put_stream_freq(stream as usize, divider);
         }
         Ok(())
+    }
+
+    pub(crate) fn has_instancing(&self) -> bool {
+        self.stream_freq.iter().any(|frequency| frequency & D3DSTREAMSOURCE_MASK != 0)
+    }
+
+    pub(crate) fn indexed_instance_count(&self) -> Result<u32, RenderError> {
+        if !self.has_instancing() {
+            return Ok(1);
+        }
+        let frequency = self.stream_freq[0];
+        if frequency & D3DSTREAMSOURCE_INDEXEDDATA == 0 {
+            return Err(invalid("DrawIndexedPrimitive", "instancing requires indexed data on stream zero"));
+        }
+        Ok(frequency & !D3DSTREAMSOURCE_MASK)
     }
 
     pub fn stream_freq(&self, stream: u32) -> Result<u32, RenderError> {
