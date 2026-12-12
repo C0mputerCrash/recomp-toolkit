@@ -1,6 +1,6 @@
-use super::TargetRect;
 use super::format;
 use super::gpu::D3d9Gpu;
+use super::TargetRect;
 use crate::RenderError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1563,23 +1563,36 @@ pub fn upload_dirty_buffer(b: &mut BufferState) -> Result<(), RenderError> {
     let copy_hi = (hi.next_multiple_of(align) as usize).min(b.bytes.len());
     {
         let mut uploaded = b.uploaded.lock().unwrap();
-        super::stats::record(|s| {
-            s.buffer_uploads += 1;
-            s.buffer_upload_bytes += (copy_hi - copy_lo) as u64;
-            let strong = Arc::strong_count(&uploaded);
-            let weak_detach = strong == 1 && Arc::weak_count(&uploaded) != 0;
-            s.buffer_snapshot_copies += u64::from(strong > 1);
-            if strong > 1 {
-                s.buffer_snapshot_copy_bytes += uploaded.len() as u64;
-            }
-            s.buffer_weak_detaches += u64::from(weak_detach);
-            if matches!(b.format, 101 | 102) {
-                s.index_buffer_uploads += 1;
-                s.index_buffer_snapshot_copies += u64::from(strong > 1);
-                s.index_buffer_weak_detaches += u64::from(weak_detach);
-            }
-        });
-        Arc::make_mut(&mut uploaded)[copy_lo..copy_hi].copy_from_slice(&b.bytes[copy_lo..copy_hi]);
+        let strong = Arc::strong_count(&uploaded);
+        let weak = Arc::weak_count(&uploaded);
+        let source = &b.bytes[copy_lo..copy_hi];
+        let index = matches!(b.format, 101 | 102);
+        // Keep the exact immutable snapshot identity on no-op writes, but
+        // avoid an extra comparison when no draw or cache can reuse it.
+        if (strong > 1 || weak != 0) && uploaded[copy_lo..copy_hi] == *source {
+            super::stats::record(|s| {
+                s.buffer_unchanged_uploads += 1;
+                s.buffer_unchanged_upload_bytes += source.len() as u64;
+                s.buffer_unchanged_index_uploads += u64::from(index);
+            });
+        } else {
+            super::stats::record(|s| {
+                s.buffer_uploads += 1;
+                s.buffer_upload_bytes += source.len() as u64;
+                let weak_detach = strong == 1 && weak != 0;
+                s.buffer_snapshot_copies += u64::from(strong > 1);
+                if strong > 1 {
+                    s.buffer_snapshot_copy_bytes += uploaded.len() as u64;
+                }
+                s.buffer_weak_detaches += u64::from(weak_detach);
+                if index {
+                    s.index_buffer_uploads += 1;
+                    s.index_buffer_snapshot_copies += u64::from(strong > 1);
+                    s.index_buffer_weak_detaches += u64::from(weak_detach);
+                }
+            });
+            Arc::make_mut(&mut uploaded)[copy_lo..copy_hi].copy_from_slice(source);
+        }
     }
     b.dirty_lo = 0;
     b.dirty_hi = 0;
@@ -3105,5 +3118,122 @@ mod depth_usage_tests {
                 "depth texture format {fmt:#x}: {usage:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unchanged_buffer_snapshot_tests {
+    use super::*;
+
+    fn buffer(kind: BufferKind) -> D3d9Resource {
+        let format = match kind {
+            BufferKind::Vertex => format::D3DFMT_VERTEXDATA,
+            BufferKind::Index => format::D3DFMT_INDEX16,
+        };
+        D3d9Resource::new_cpu_buffer(&BufferRequest {
+            kind,
+            size: 12,
+            usage: 0,
+            pool: D3DPOOL_SYSTEMMEM,
+            fvf: 0,
+            format,
+            shared_handle: false,
+        })
+        .unwrap()
+    }
+
+    fn snapshot(resource: &D3d9Resource) -> Arc<Vec<u8>> {
+        let Some(ResourceState::Buffer(b)) = resource.state.as_ref() else {
+            panic!("buffer");
+        };
+        Arc::clone(&b.uploaded.lock().unwrap())
+    }
+
+    fn dirty(resource: &D3d9Resource) -> (u32, u32) {
+        let Some(ResourceState::Buffer(b)) = resource.state.as_ref() else {
+            panic!("buffer");
+        };
+        (b.dirty_lo, b.dirty_hi)
+    }
+
+    fn write(resource: &mut D3d9Resource, bytes: &[u8], offset: u32, size: u32) {
+        resource
+            .commit_buffer_lock(&BufferLockRequest {
+                offset,
+                size,
+                flags: 0,
+            })
+            .unwrap();
+        let result = resource.unlock_buffer(bytes);
+        assert!(result.closed);
+        result.status.unwrap();
+        assert_eq!(dirty(resource), (0, 0));
+    }
+
+    #[test]
+    fn unchanged_lock_keeps_shared_snapshot_and_changed_lock_detaches() {
+        for kind in [BufferKind::Vertex, BufferKind::Index] {
+            let mut resource = buffer(kind);
+            let initial = snapshot(&resource);
+            let weak = Arc::downgrade(&initial);
+            write(&mut resource, &[0; 12], 3, 5);
+            let after = snapshot(&resource);
+            assert!(Arc::ptr_eq(&initial, &after));
+            assert!(Arc::ptr_eq(&initial, &weak.upgrade().unwrap()));
+            let mut changed = [0; 12];
+            changed[6] = 9;
+            write(&mut resource, &changed, 3, 5);
+            let current = snapshot(&resource);
+            assert!(!Arc::ptr_eq(&initial, &current));
+            assert_eq!(initial.as_slice(), &[0; 12]);
+            assert_eq!(current.as_slice(), &changed);
+            assert_eq!(resource.buffer_bytes(), &changed);
+        }
+    }
+
+    #[test]
+    fn weak_only_cache_identity_survives_noop_and_invalidates_on_real_write() {
+        let mut resource = buffer(BufferKind::Index);
+        let weak = Arc::downgrade(&snapshot(&resource));
+        write(&mut resource, &[0; 12], 4, 4);
+        assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &snapshot(&resource)));
+        let mut changed = [0; 12];
+        // The guest may write outside the declared range; preserve the
+        // existing whole-staging diff behavior and invalidate its snapshot.
+        changed[10] = 7;
+        write(&mut resource, &changed, 4, 4);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(snapshot(&resource).as_slice(), &changed);
+    }
+
+    #[test]
+    fn repeated_sync_of_live_writable_lock_keeps_snapshot_until_bytes_change() {
+        let mut resource = buffer(BufferKind::Vertex);
+        resource
+            .commit_buffer_lock(&BufferLockRequest {
+                offset: 0,
+                size: 12,
+                flags: 0,
+            })
+            .unwrap();
+        let mut bytes = [0; 12];
+        bytes[1] = 3;
+        resource.sync_locked_buffer(&bytes).unwrap();
+        let first = snapshot(&resource);
+        for _ in 0..3 {
+            resource.sync_locked_buffer(&bytes).unwrap();
+            assert!(Arc::ptr_eq(&first, &snapshot(&resource)));
+        }
+        bytes[5] = 4;
+        resource.sync_locked_buffer(&bytes).unwrap();
+        let second = snapshot(&resource);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first[5], 0);
+        assert_eq!(second[5], 4);
+        let result = resource.unlock_buffer(&bytes);
+        result.status.unwrap();
+        assert!(result.closed);
+        assert!(Arc::ptr_eq(&second, &snapshot(&resource)));
+        assert_eq!(dirty(&resource), (0, 0));
     }
 }
