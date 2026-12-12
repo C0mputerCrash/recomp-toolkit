@@ -34,7 +34,7 @@ def compile_commands(sdk, devkit, work, gen, generated, opt):
         "runtime/guest_strings.cpp", "platform/switch_abi_probe/main.c")]
     common = [*ARCH, "-D__SWITCH__", "-DHARNESS_HAS_ESCAPE=1", "-ffp-contract=off",
               "-ffunction-sections", "-fdata-sections", f"-O{opt}",
-              "-I", str(gen), "-I", str(ROOT), "-I", str(ROOT / "runtime"),
+              "-I", str(gen), "-I", str(work), "-I", str(ROOT), "-I", str(ROOT / "runtime"),
               "-I", str(nx / "include")]
     steps, objects = [], []
     for index, source in enumerate([*generated, *host]):
@@ -67,8 +67,12 @@ def build_abi_probe(output, opt):
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
     runner = load_fixture_runner()
     cases = runner.fixture([ROOT / "platform/switch_abi_probe/fixture.s"], work)
-    if len(cases) != 1 or cases[0]["entries"] != [0x00401000]:
-        raise ValueError("unexpected fixture entry")
+    if len(cases) != 1 or cases[0]["entries"] != [0x00401000] or len(cases[0]["spans"]) != 2:
+        raise ValueError("unexpected fixture entry or helper")
+    entry = cases[0]["entries"][0]
+    helper = next(addr for addr, _, _ in cases[0]["spans"] if addr != entry)
+    layout = work / "fixture_layout.h"
+    layout.write_text(f"#define FIXTURE_ENTRY 0x{entry:08x}u\n#define FIXTURE_HELPER 0x{helper:08x}u\n")
     exe = work / "fixture.exe"
     runner.pe_image(cases, exe)
     runner.write_map(cases, exe, work / "map")
@@ -101,6 +105,7 @@ def build_abi_probe(output, opt):
         "compiler": compiler, "guest_opt_level": opt, "commands": steps,
         "translator_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "fixture_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+        "fixture_layout_sha256": hashlib.sha256(layout.read_bytes()).hexdigest(),
         "generated_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                              for path in generated},
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
