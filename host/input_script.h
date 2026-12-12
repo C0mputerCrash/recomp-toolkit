@@ -33,6 +33,8 @@ class HostInputScript {
     uint32_t gate_guest_start_ = 0;
     uint64_t gate_wall_start_ = 0;
     unsigned matching_frames_ = 0;
+    int best_gate_matches_ = -1;
+    unsigned gate_diagnostics_ = 0;
     bool failed_ = false;
 };
 
