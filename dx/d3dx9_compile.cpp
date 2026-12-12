@@ -208,13 +208,20 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
                              parent_address,  scratch,         scratch + 4};
     uint32_t hr = guest_call(include->cpu, include->open, args, 6);
     uint32_t data = rd32(scratch), size = rd32(scratch + 4);
+    const bool valid = data && gm_valid(data, size);
+    if (trace_shader_sources())
+        std::fprintf(stderr,
+                     "d3dx include: file=%s type=%s object=%08x open=%08x parent=%08x "
+                     "hr=%08x data=%08x size=%u valid=%u\n",
+                     filename, local ? "local" : "system", include->object, include->open,
+                     parent_address, hr, data, size, unsigned(valid));
     heap_free(scratch);
     if (int32_t(hr) < 0) {
         LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
              parent_address, hr);
         return VKD3D_ERROR;
     }
-    if (!data || !gm_valid(data, size)) {
+    if (!valid) {
         guest_call(include->cpu, include->close, include->object, data);
         return VKD3D_ERROR_INVALID_ARGUMENT;
     }
