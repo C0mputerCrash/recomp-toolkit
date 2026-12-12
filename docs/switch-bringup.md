@@ -6,6 +6,8 @@ It does not contain any game files, generated translation, runtime or shaders.
 Use an installed devkitPro Switch development environment (devkitA64, libnx and
 switch-tools). On Windows, run native Python with DEVKITPRO and DEVKITA64 set
 to Windows-accessible paths such as C:/devkitPro and C:/devkitPro/devkitA64.
+The OpenGL target launches the installed MSYS2 CMake through its sibling
+bash.exe and translates build paths with cygpath, as required by Switch.cmake.
 Build through the existing toolkit entrypoint:
 
     python tools/build.py --target switch-probe --build-root <ignored-build-dir>
@@ -50,6 +52,35 @@ from native GPU shader binaries. No full guest/graphics claim from this probe.
 
 References: https://github.com/switchbrew/switch-examples/tree/master/templates/application
 and https://switchbrew.github.io/libnx/virtmem_8h.html .
+
+## OpenGL hardware probe (second stage)
+
+After the platform probe, install the same switch-sdl2/switch-mesa packages
+as the reference port and build:
+
+    python tools/build.py --target switch-gl-probe --build-root <ignored-build-dir> --jobs 2
+
+This target uses the devkitPro CMake Switch.cmake toolchain and the static
+SDL2 pkg-config dependencies, like MirapolisInvestigation. In Windows
+devkitPro/MSYS2, use the same SDK shell and accessible path conventions as
+the existing reference build; the native Python toolchain must resolve
+DEVKITPRO to the real SDK directory. See the fresh switch-gl-probe/build-*
+directory for its NRO, ELF, CMakeCache.txt and build.json.
+
+Launch the NRO in application mode on the same Switch. It requests one
+OpenGL 3.3 core context (no cross-thread/context sharing). It logs driver,
+limits, program-binary support, process memory, compile/link and draw/readback
+timing, tests an RGBA8 render target with D24S8 depth/stencil, sampled RGBA8
+texture, indexed instanced draws with per-instance vertex attributes,
+depth rejection and exact/tolerance-1 pixel values. Blits to the window and
+submits one swap; red/green blocks should be visible for up to eight seconds.
+The report is sdmc:/switch/recomp-probe/graphics-latest.txt. Preserve it and
+the build manifest. Report whether the image was actually visible.
+
+This is synthetic, not a game benchmark. No D3D9 compatibility, shared
+context, native shader translation, memory-budget or FPS proof. A successful
+probe establishes an initial renderer candidate. GL binary cache support
+may report zero formats; do not assume persistent program binaries.
 
 ### Sparse arena probe v2
 

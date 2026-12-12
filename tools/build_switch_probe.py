@@ -71,3 +71,92 @@ def build_probe(output):
     (work / "build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Switch probe NRO: {nro}")
     return nro
+
+
+def _msys2_bin(cmake):
+    if os.name != "nt":
+        return None
+    cmake_path = Path(cmake).resolve()
+    if "msys2" not in (part.lower() for part in cmake_path.parts):
+        return None
+    return cmake_path.parent
+
+
+def _cmake_path(cmake, path):
+    msys_bin = _msys2_bin(cmake)
+    if msys_bin is None:
+        return Path(path).as_posix()
+    cygpath = msys_bin / "cygpath.exe"
+    if not cygpath.is_file():
+        raise ValueError(f"MSYS2 CMake requires cygpath: {cygpath}")
+    converted = subprocess.check_output([str(cygpath), "-u", str(path)], text=True).strip()
+    if not converted.startswith("/"):
+        raise ValueError(f"cygpath did not return an MSYS path for {path}: {converted}")
+    return converted
+
+
+def gl_commands(sdk, work, cmake, jobs):
+    toolchain = sdk / "cmake/Switch.cmake"
+    if not toolchain.is_file():
+        raise ValueError(f"missing devkitPro toolchain: {toolchain}")
+    if not (sdk / "portlibs/switch/lib/libSDL2.a").is_file():
+        raise ValueError("switch-sdl2 is missing; install switch-sdl2 and switch-mesa")
+    msys_bin = _msys2_bin(cmake)
+    if os.name == "nt" and Path(cmake).is_absolute() and msys_bin is None:
+        raise ValueError("Switch CMake must be launched from the devkitPro MSYS2 environment")
+    cmake_command = "cmake" if msys_bin else cmake
+    source = _cmake_path(cmake, ROOT / "platform/switch_gl_probe")
+    build = _cmake_path(cmake, work)
+    toolchain_path = _cmake_path(cmake, toolchain)
+    sdk_path = _cmake_path(cmake, sdk)
+    return [
+        [cmake_command, "-S", source, "-B", build,
+         "-G", "Ninja", f"-DCMAKE_TOOLCHAIN_FILE={toolchain_path}",
+         f"-DDEVKITPRO={sdk_path}", "-DCMAKE_BUILD_TYPE=Release"],
+        [cmake_command, "--build", build, "--parallel", str(jobs), "--target", "switch_gl_probe_nro"],
+    ]
+
+
+def build_gl_probe(output, cmake, jobs):
+    sdk_value = os.environ.get("DEVKITPRO")
+    if not sdk_value:
+        raise ValueError("set DEVKITPRO to the devkitPro installation directory")
+    sdk = Path(sdk_value).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
+    steps = gl_commands(sdk, work, cmake, jobs)
+    msys_bin = _msys2_bin(cmake)
+    if msys_bin:
+        bash = msys_bin / "bash.exe"
+        if not bash.is_file():
+            raise ValueError(f"devkitPro MSYS2 bash is missing: {bash}")
+        env = dict(os.environ, DEVKITPRO=_cmake_path(cmake, sdk),
+                   DEVKITA64=_cmake_path(cmake, sdk / "devkitA64"))
+    else:
+        bash = None
+        env = dict(os.environ, DEVKITPRO=sdk.as_posix())
+    for command in steps:
+        if bash:
+            invocation = [str(bash), "-lc", 'exec cmake "$@"', "cmake", *command[1:]]
+            subprocess.run(invocation, env=env, check=True)
+        else:
+            subprocess.run(command, cwd=work, env=env, check=True)
+    nro = work / "recomp-switch-gl-probe.nro"
+    if not nro.is_file():
+        raise ValueError("CMake did not produce the graphics probe NRO")
+    with nro.open("rb") as stream:
+        stream.seek(0x10)
+        if stream.read(4) != b"NRO0":
+            raise ValueError("output does not have an NRO header")
+    source = ROOT / "platform/switch_gl_probe"
+    manifest = {
+        "commands": steps,
+        "cmake_cache": "CMakeCache.txt",
+        "source_sha256": {name: hashlib.sha256((source / name).read_bytes()).hexdigest()
+                          for name in ("main.cpp", "CMakeLists.txt")},
+        "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
+        "nro_bytes": nro.stat().st_size,
+    }
+    (work / "build.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"Switch graphics probe NRO: {nro}")
+    return nro
