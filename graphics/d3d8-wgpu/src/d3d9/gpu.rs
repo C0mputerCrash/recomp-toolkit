@@ -557,6 +557,77 @@ mod driver_cache_file_tests {
     }
 
     #[test]
+    fn worker_compilation_uses_driver_cache_when_supported() {
+        use crate::render::interface::InterfaceKey;
+        use crate::render::pipeline::{CompilationCache, PipelineDescriptor, PipelineRecipe};
+        use crate::shader::recipe::ShaderRecipe;
+
+        let instance = crate::kit::create_instance();
+        let adapter = pollster::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ).expect("headless GPU");
+        if !adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            eprintln!("driver cache round trip skipped: adapter has no PIPELINE_CACHE");
+            return;
+        }
+        let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("driver-cache-test"),
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        })).unwrap();
+        let dir = Directory::new();
+        let path = dir.0.join("pipeline.bin");
+        let info = adapter.get_info();
+        let driver = Arc::new(DriverPipelineCache::open(&device, path.clone(), &info));
+        let source: Arc<str> = "@vertex fn vs_main()->@builtin(position) vec4<f32>{return vec4<f32>(0.0,0.0,0.0,1.0);}\n@fragment fn ps_main()->@location(0) vec4<f32>{return vec4<f32>(1.0);}".into();
+        let recipe = PipelineRecipe {
+            shaders: [ShaderRecipe::Source(source.clone()), ShaderRecipe::Source(source)],
+            interface: InterfaceKey {
+                bindings: Arc::from([]),
+                material: false,
+                vertex_buffers: Default::default(),
+            },
+            descriptor: PipelineDescriptor {
+                entry_points: ["vs_main", "ps_main"],
+                target: Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                primitive: Default::default(),
+                depth: None,
+                multisample: Default::default(),
+            },
+        };
+        let mut worker = CompilationCache::default();
+        worker.driver_cache = Some(driver.clone());
+        let mut invalid = recipe.clone();
+        invalid.descriptor.target.as_mut().unwrap().format = wgpu::TextureFormat::Depth32Float;
+        assert!(invalid.compile(&device, &mut worker).is_err());
+        assert!(!driver.state.lock().unwrap().1);
+        recipe.compile(&device, &mut worker).unwrap();
+        assert!(driver.state.lock().unwrap().1);
+        let Some(data) = driver.handle.get_data() else {
+            eprintln!("driver cache round trip skipped: backend returned no data");
+            return;
+        };
+        if data.is_empty() || data.len() as u64 > DRIVER_CACHE_MAX_BYTES {
+            eprintln!("driver cache round trip skipped: unusable cache data size");
+            return;
+        }
+        driver.state.lock().unwrap().0 = std::time::Instant::now()
+            - std::time::Duration::from_secs(11);
+        driver.end_frame();
+        assert!(!driver.state.lock().unwrap().1);
+        assert!(load_driver_cache(&path, driver.identity.as_bytes()).is_some());
+        let reopened = Arc::new(DriverPipelineCache::open(&device, path, &info));
+        let mut fresh_worker = CompilationCache::default();
+        fresh_worker.driver_cache = Some(reopened);
+        recipe.compile(&device, &mut fresh_worker).unwrap();
+    }
+
+    #[test]
     fn concurrent_writers_leave_one_complete_record() {
         let dir = Directory::new();
         let path = dir.0.join("pipeline.bin");
