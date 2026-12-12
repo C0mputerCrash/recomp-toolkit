@@ -28,7 +28,7 @@ pub(super) fn tint_enabled(gpu: &D3d9Gpu) -> bool {
     gpu.tint
 }
 
-fn mode(gpu: &D3d9Gpu) -> Result<Mode, RenderError> {
+pub(super) fn mode(gpu: &D3d9Gpu) -> Result<Mode, RenderError> {
     if let Some(error) = &gpu.shader_mode_error {
         return Err(unsupported("InterpreterMode", error.clone()));
     }

@@ -69,16 +69,16 @@ impl PreparedPipeline {
         let attributes: Vec<Vec<_>> = self
             .buffers
             .iter()
-            .map(|(_, attributes)| attributes.iter().map(|a| a.wgpu()).collect())
+            .map(|(_, attributes, _)| attributes.iter().map(|a| a.wgpu()).collect())
             .collect();
         let buffers: Vec<_> = self
             .buffers
             .iter()
             .zip(&attributes)
-            .map(|((stride, _), attributes)| {
+            .map(|((stride, _, step_mode), attributes)| {
                 Some(wgpu::VertexBufferLayout {
                     array_stride: *stride,
-                    step_mode: wgpu::VertexStepMode::Vertex,
+                    step_mode: *step_mode,
                     attributes,
                 })
             })
@@ -199,7 +199,7 @@ impl PipelineRecipe {
                 .interface
                 .vertex_buffers
                 .iter()
-                .map(|(_, attributes)| std::mem::size_of_val(attributes.as_slice()))
+                .map(|(_, attributes, _)| std::mem::size_of_val(attributes.as_slice()))
                 .sum::<usize>()
     }
 

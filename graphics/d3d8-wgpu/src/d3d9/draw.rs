@@ -2943,6 +2943,75 @@ pub(crate) fn execute(
     objects: &super::shader::D3d9Objects,
     snapshot: &DrawSnapshot,
 ) -> Result<(), RenderError> {
+    execute_inner(gpu, draw, queries, state, objects, snapshot, None)
+}
+
+pub(crate) fn native_instancing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RECOMP_D3D9_NATIVE_INSTANCING").is_ok_and(|value| value == "1")
+    })
+}
+
+pub(crate) fn try_execute_native_instances(
+    gpu: &D3d9Gpu,
+    draw: &mut D3d9DrawState,
+    queries: &mut D3d9Queries,
+    state: &D3d9State,
+    objects: &super::shader::D3d9Objects,
+    snapshot: &DrawSnapshot,
+    instance_streams: &[u32],
+    instances: u32,
+) -> Result<bool, RenderError> {
+    if instances <= 1
+        || instance_streams.is_empty()
+        || !snapshot.command.indexed
+        || snapshot.command.primitive != D3DPT_TRIANGLELIST
+        || uber::mode(gpu)? != uber::Mode::Specialized
+        || super::trace_enabled()
+        || snapshot.textures.iter().any(|texture| {
+            texture.texture == snapshot.target.texture
+                || snapshot.depth.as_ref().is_some_and(|depth| texture.texture == depth.texture)
+        })
+    {
+        return Ok(false);
+    }
+    let declaration = objects.declaration(state.declaration())?;
+    let vs = objects.shader(false, state.shader(false))?;
+    let (linked, raw_mask) =
+        draw.link_plan((state.declaration(), state.shader(false), false), declaration, &vs.program)?;
+    if linked.is_empty()
+        || raw_mask.is_none()
+        || !linked.iter().any(|input| instance_streams.contains(&u32::from(input.stream)))
+    {
+        return Ok(false);
+    }
+    let Some(layout) = native_layout(gpu, draw, &snapshot.command, &linked, true, instance_streams)?
+    else {
+        return Ok(false);
+    };
+    let Some(plan) = plan_native_geometry(
+        draw, &snapshot.command, &linked, wgpu::PrimitiveTopology::TriangleList, layout, instances,
+    )? else {
+        return Ok(false);
+    };
+    execute_inner(gpu, draw, queries, state, objects, snapshot, Some(plan))?;
+    stats::record(|s| {
+        s.native_instanced_draws += 1;
+        s.native_instances += u64::from(instances);
+    });
+    Ok(true)
+}
+
+fn execute_inner(
+    gpu: &D3d9Gpu,
+    draw: &mut D3d9DrawState,
+    queries: &mut D3d9Queries,
+    state: &D3d9State,
+    objects: &super::shader::D3d9Objects,
+    snapshot: &DrawSnapshot,
+    preflight: Option<NativeGeometryPlan>,
+) -> Result<(), RenderError> {
     let draw_started = (trace_compilation() || stats::enabled()).then(Instant::now);
     if let Some(compiler) = &mut draw.compiler {
         let ready = compiler.publish(draw.frame)?;
@@ -3088,24 +3157,28 @@ pub(crate) fn execute(
         None => ff_key.is_some().then_some(linked_inputs.as_slice()),
     };
     let hybrid = covered && uber::hybrid(gpu);
-    let native_plan = match (
-        linked.filter(|_| !covered || hybrid),
-        native_topology(&snapshot.command),
-    ) {
+    let native_plan = if preflight.is_some() {
+        preflight
+    } else {
+        match (
+            linked.filter(|_| !covered || hybrid),
+            native_topology(&snapshot.command),
+        ) {
         (Some(linked), Some(topology)) if !linked.is_empty() => {
             let layout = if vs.is_some() {
                 draw.linked_native_layout(gpu, link_key, &snapshot.command)?
             } else {
-                native_layout(gpu, draw, &snapshot.command, linked, false)?
+                native_layout(gpu, draw, &snapshot.command, linked, false, &[])?
             };
             match layout {
                 Some(layout) => {
-                    plan_native_geometry(draw, &snapshot.command, linked, topology, layout)?
+                    plan_native_geometry(draw, &snapshot.command, linked, topology, layout, 1)?
                 }
                 None => None,
             }
         }
         _ => None,
+        }
     };
     let mut raw_inputs = if native_plan.is_some() {
         raw_mask.ok_or_else(|| invalid("Draw", "raw byte vertex input location exceeds 15"))?
@@ -3127,7 +3200,8 @@ pub(crate) fn execute(
                 attributes
                     .iter()
                     .map(LayoutAttribute::new)
-                    .collect::<Result<_, _>>()?
+                    .collect::<Result<_, _>>()?,
+                wgpu::VertexStepMode::Vertex,
             )];
             (buffers, uber::topology(snapshot), None)
         };
@@ -3600,7 +3674,8 @@ pub(crate) fn execute(
                 .attributes
                 .iter()
                 .map(LayoutAttribute::new)
-                .collect::<Result<_, _>>()?
+                .collect::<Result<_, _>>()?,
+            wgpu::VertexStepMode::Vertex,
         )]),
         None => Cow::Owned(SmallVec::new()),
     };
@@ -4577,7 +4652,7 @@ fn record_sealed_batch(
             pass.draw_indexed(
                 geometry.first_index..geometry.first_index + geometry.count,
                 geometry.base_vertex,
-                0..1,
+                0..geometry.instances,
             );
         } else if pending.index_range.is_some() {
             pass.draw_indexed(0..pending.vertex_count, 0, 0..1);

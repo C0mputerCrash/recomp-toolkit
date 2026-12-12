@@ -144,7 +144,7 @@ pub(super) struct NativeStream {
     pub(super) size: u64,
 }
 
-pub(super) type NativeLayoutKey = SmallVec<[(u32, u32, LayoutAttribute); 8]>;
+pub(super) type NativeLayoutKey = SmallVec<[(u32, u32, LayoutAttribute, wgpu::VertexStepMode); 8]>;
 
 pub(super) struct NativeLayout {
     pub(super) streams: SmallVec<[u32; 2]>,
@@ -162,6 +162,7 @@ pub(super) struct NativeGeometryPlan {
     pub(super) index_format: wgpu::IndexFormat,
     pub(super) base_vertex: i32,
     pub(super) count: u32,
+    pub(super) instances: u32,
 }
 
 pub(super) struct NativeGeometry {
@@ -176,6 +177,7 @@ pub(super) struct NativeGeometry {
     pub(super) first_index: u32,
     pub(super) base_vertex: i32,
     pub(super) count: u32,
+    pub(super) instances: u32,
 }
 
 impl NativeGeometry {
@@ -362,6 +364,7 @@ pub(super) fn native_layout(
     command: &DrawCommand,
     linked: &[LinkedInput],
     allow_raw_inputs: bool,
+    instance_streams: &[u32],
 ) -> Result<Option<Arc<NativeLayout>>, RenderError> {
     let mut key = NativeLayoutKey::new();
     for input in linked {
@@ -396,6 +399,11 @@ pub(super) fn native_layout(
                 offset: u32::from(input.offset),
                 location: input.location,
             },
+            if instance_streams.contains(&stream_id) {
+                wgpu::VertexStepMode::Instance
+            } else {
+                wgpu::VertexStepMode::Vertex
+            },
         ));
     }
     Ok(Some(match draw.native_layouts.get(&key) {
@@ -407,12 +415,12 @@ pub(super) fn native_layout(
             stats::record(|s| s.native_layout_misses += 1);
             let mut streams = SmallVec::new();
             let mut layouts = VertexLayouts::new();
-            for &(stream, stride, attribute) in &key {
+            for &(stream, stride, attribute, step_mode) in &key {
                 let slot = match streams.iter().position(|id| *id == stream) {
                     Some(slot) => slot,
                     None => {
                         streams.push(stream);
-                        layouts.push((u64::from(stride), VertexAttributes::new()));
+                        layouts.push((u64::from(stride), VertexAttributes::new(), step_mode));
                         streams.len() - 1
                     }
                 };
@@ -506,7 +514,7 @@ impl D3d9DrawState {
             }
         }
         let linked = Arc::clone(&plan.linked);
-        let layout = native_layout(gpu, self, command, &linked, true)?;
+        let layout = native_layout(gpu, self, command, &linked, true, &[])?;
         if let Some(shape) = shape {
             self.link_plans.get_mut(&key).unwrap().native = Some((shape, layout.clone()));
         }
@@ -538,6 +546,7 @@ pub(super) fn plan_native_geometry(
     linked: &[LinkedInput],
     topology: wgpu::PrimitiveTopology,
     layout: Arc<NativeLayout>,
+    instances: u32,
 ) -> Result<Option<NativeGeometryPlan>, RenderError> {
     if !matches!(command.index_format, 101 | 102) {
         return Err(invalid("Draw", "invalid index format"));
@@ -562,18 +571,27 @@ pub(super) fn plan_native_geometry(
         ));
     }
     let max_index = max_index as u32;
-    if !linked
-        .iter()
-        .all(|input| fetch_fits(command, input, max_index))
-    {
+    if instances == 1 {
+        if !linked.iter().all(|input| fetch_fits(command, input, max_index)) {
+            for input in linked {
+                VertexFetch::prepare(command, input.stream, input.offset, input.element_type, max_index)?;
+            }
+        }
+    } else {
         for input in linked {
-            VertexFetch::prepare(
-                command,
-                input.stream,
-                input.offset,
-                input.element_type,
-                max_index,
-            )?;
+            let slot = layout
+                .streams
+                .iter()
+                .position(|&stream| stream == u32::from(input.stream))
+                .expect("linked input has a native buffer");
+            let last = if layout.layouts[slot].2 == wgpu::VertexStepMode::Instance {
+                instances.checked_sub(1).ok_or_else(|| invalid("Draw", "zero instances"))?
+            } else {
+                max_index
+            };
+            if !fetch_fits(command, input, last) {
+                VertexFetch::prepare(command, input.stream, input.offset, input.element_type, last)?;
+            }
         }
     }
     let strip = matches!(
@@ -601,6 +619,7 @@ pub(super) fn plan_native_geometry(
         index_format,
         base_vertex: -(min_raw as i32),
         count,
+        instances,
     }))
 }
 
@@ -612,13 +631,18 @@ pub(super) fn upload_native_geometry(
 ) -> Result<Box<NativeGeometry>, RenderError> {
     let index = draw.geometry_source(gpu, &command.index_bytes)?;
     let mut vertices: SmallVec<[NativeStream; 2]> = SmallVec::new();
-    for &stream_id in &plan.layout.streams {
+    for (&stream_id, (_, _, step_mode)) in plan.layout.streams.iter().zip(&plan.layout.layouts) {
         let stream = stream_for(command, stream_id)?;
         let stride = u64::from(stream.stride);
-        let offset = u64::from(stream.offset) + plan.first * stride;
+        let (first, span) = if *step_mode == wgpu::VertexStepMode::Instance {
+            (0, u64::from(plan.instances))
+        } else {
+            (plan.first, plan.span)
+        };
+        let offset = u64::from(stream.offset) + first * stride;
         let data = draw.geometry_source(gpu, &stream.bytes)?;
         let size = if matches!(data, GeometryData::Stream(_)) {
-            plan.span * stride
+            span * stride
         } else {
             stream.bytes.len() as u64 - offset
         };
@@ -661,6 +685,7 @@ pub(super) fn upload_native_geometry(
         first_index,
         base_vertex,
         count: plan.count,
+        instances: plan.instances,
     };
     Ok(match draw.native_geometry_pool.pop() {
         Some(mut slot) => {
@@ -855,6 +880,7 @@ mod lifetime_tests {
             first_index: 0,
             base_vertex: 0,
             count: 3,
+            instances: 1,
         };
         drop(source);
         assert_eq!(weak.strong_count(), 2);
@@ -998,5 +1024,154 @@ mod constant_instance_pack_tests {
             let empty_short = pack_shader_vertices(&short, &linked, &[], canonical).unwrap();
             assert!(empty_short.bytes.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod native_instance_tests {
+    use super::*;
+    use crate::backend::GpuContext;
+
+    fn command() -> (DrawCommand, [LinkedInput; 3]) {
+        let mut positions = vec![0; 4];
+        append_f32_le(&mut positions, &[-0.4, -0.5, 0.4, -0.5, 0.0, 0.5]);
+        let mut instances = vec![0; 4];
+        append_f32_le(&mut instances, &[-0.5, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        append_f32_le(&mut instances, &[0.5, 0.0, 0.0, 1.0, 0.0, 1.0]);
+        (
+            DrawCommand {
+                primitive: D3DPT_TRIANGLELIST,
+                primitive_count: 1,
+                start_vertex: 1,
+                base_vertex: -1,
+                indexed: true,
+                index_format: 101,
+                index_bytes: Arc::new([0u16, 1, 2, 3].into_iter().flat_map(u16::to_le_bytes).collect()),
+                min_vertex: 1,
+                num_vertices: 3,
+                streams: smallvec![
+                    StreamData { stream: 0, stride: 8, offset: 4, bytes: Arc::new(positions) },
+                    StreamData { stream: 1, stride: 24, offset: 4, bytes: Arc::new(instances) },
+                ],
+            },
+            [
+                LinkedInput { location: 0, stream: 0, offset: 0, element_type: D3DDECLTYPE_FLOAT2 },
+                LinkedInput { location: 1, stream: 1, offset: 0, element_type: D3DDECLTYPE_FLOAT2 },
+                LinkedInput { location: 2, stream: 1, offset: 8, element_type: D3DDECLTYPE_FLOAT4 },
+            ],
+        )
+    }
+
+    #[test]
+    fn native_instance_layout_and_geometry_match_two_separate_gpu_draws() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let mut draw = D3d9DrawState::default();
+        let (command, linked) = command();
+        let layout = native_layout(&gpu, &mut draw, &command, &linked, true, &[1]).unwrap().unwrap();
+        let ordinary = native_layout(&gpu, &mut draw, &command, &linked, true, &[]).unwrap().unwrap();
+        assert_ne!(layout.layouts, ordinary.layouts);
+        assert_eq!(layout.layouts[0].2, wgpu::VertexStepMode::Vertex);
+        assert_eq!(layout.layouts[1].2, wgpu::VertexStepMode::Instance);
+        assert!(Arc::ptr_eq(&layout, &native_layout(&gpu, &mut draw, &command, &linked, true, &[1]).unwrap().unwrap()));
+        let plan = plan_native_geometry(
+            &mut draw, &command, &linked, wgpu::PrimitiveTopology::TriangleList, Arc::clone(&layout), 2
+        ).unwrap().unwrap();
+        assert_eq!(plan.first, 0);
+        assert_eq!(plan.span, 3);
+        assert_eq!(plan.instances, 2);
+        draw.geometry_buffer(&gpu, &command.index_bytes).unwrap();
+        for stream in &command.streams {
+            draw.geometry_buffer(&gpu, &stream.bytes).unwrap();
+        }
+        let geometry = upload_native_geometry(&gpu, &mut draw, &command, plan).unwrap();
+        assert_eq!(geometry.vertices[0].offset, 4);
+        assert_eq!(geometry.vertices[1].offset, 4);
+        assert_eq!(geometry.first_index, 1);
+        assert_eq!(geometry.base_vertex, -1);
+
+        let source = "struct Out { @builtin(position) p:vec4<f32>, @location(0) c:vec4<f32> } @vertex fn vs_main(@location(0) p:vec2<f32>, @location(1) d:vec2<f32>, @location(2) c:vec4<f32>)->Out { var o:Out; o.p=vec4<f32>(p+d,0.0,1.0); o.c=c; return o; } @fragment fn ps_main(input:Out)->@location(0) vec4<f32>{return input.c;}";
+        let shader = draw.shader(&gpu, source).unwrap();
+        let layout = BindingLayouts::create(&gpu.device, &[], false, "native-instance-test");
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout.uniforms,
+            entries: &[],
+        });
+        let pipeline = PipelineKey {
+            entry_points: ["vs_main", "ps_main"],
+            modules: [shader.clone(), shader],
+            layout,
+            buffers: geometry.layout.layouts.clone(),
+            target: Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            primitive: Default::default(),
+            depth: None,
+            multisample: Default::default(),
+        };
+        let pipeline = gpu.validate("native-instance-test", || Ok(pipeline.create(&gpu.device, "native-instance-test", None))).unwrap();
+        let render = |instanced: bool| {
+            let texture = gpu.create_texture(
+                32, 16, 1, 1, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureDimension::D2,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            ).unwrap();
+            let view = texture.create_view(&Default::default());
+            gpu.record(|encoder, _| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view, resolve_target: None, depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                let GeometryData::Buffer(index) = &geometry.index else { panic!("cached index"); };
+                pass.set_index_buffer(index.slice(geometry.index_offset..geometry.index_offset+geometry.index_size), geometry.index_format);
+                let GeometryData::Buffer(vertex) = &geometry.vertices[0].data else { panic!("cached vertex"); };
+                let GeometryData::Buffer(instance) = &geometry.vertices[1].data else { panic!("cached instance"); };
+                let v = &geometry.vertices[0];
+                let i = &geometry.vertices[1];
+                pass.set_vertex_buffer(0, vertex.slice(v.offset..v.offset+v.size));
+                let range = geometry.first_index..geometry.first_index+geometry.count;
+                if instanced {
+                    pass.set_vertex_buffer(1, instance.slice(i.offset..i.offset+i.size));
+                    pass.draw_indexed(range, geometry.base_vertex, 0..geometry.instances);
+                } else {
+                    for n in 0..2u64 {
+                        let start = i.offset + n * 24;
+                        pass.set_vertex_buffer(1, instance.slice(start..start+24));
+                        pass.draw_indexed(range.clone(), geometry.base_vertex, 0..1);
+                    }
+                }
+            });
+            let mut out = vec![0;32*16*4];
+            gpu.read_texture(&texture, super::super::super::D3DFMT_A8R8G8B8, 0, 32, 16, 1, 0, false, &mut out).unwrap();
+            out
+        };
+        let native = render(true);
+        assert_eq!(native, render(false));
+        assert!(native.chunks_exact(4).any(|p| p == [0, 0, 255, 255]));
+        assert!(native.chunks_exact(4).any(|p| p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn native_instance_plan_checks_instance_range_not_vertex_range() {
+        let context = pollster::block_on(GpuContext::new_headless_d3d9()).expect("headless GPU");
+        let gpu = D3d9Gpu::from_context(&context);
+        let mut draw = D3d9DrawState::default();
+        let (mut command, linked) = command();
+        let layout = native_layout(&gpu, &mut draw, &command, &linked, true, &[1]).unwrap().unwrap();
+        let plan = plan_native_geometry(&mut draw, &command, &linked, wgpu::PrimitiveTopology::TriangleList, Arc::clone(&layout), 2).unwrap().unwrap();
+        let geometry = upload_native_geometry(&gpu, &mut draw, &command, plan).unwrap();
+        assert_eq!(geometry.vertices[0].size, 24);
+        assert_eq!(geometry.vertices[1].size, 48);
+        assert!(plan_native_geometry(&mut draw, &command, &linked, wgpu::PrimitiveTopology::TriangleList, Arc::clone(&layout), 3).is_err());
+        command.streams[1].offset = 5;
+        assert!(native_layout(&gpu, &mut draw, &command, &linked, true, &[1]).unwrap().is_none());
     }
 }

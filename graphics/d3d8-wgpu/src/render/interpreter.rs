@@ -100,7 +100,8 @@ impl FamilyKey {
                             offset: location * 16,
                             location,
                         })
-                        .collect()
+                        .collect(),
+                    wgpu::VertexStepMode::Vertex,
                 )],
             },
             descriptor: PipelineDescriptor {

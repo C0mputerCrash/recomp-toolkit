@@ -5351,6 +5351,32 @@ fn dispatch_indexed_draw(
     if command.primitive_count == 0 {
         return Ok(());
     }
+    if draw::native_instancing_enabled()
+        && count > 1
+        && !plan.is_empty()
+        && plan.iter().all(|&(_, divisor)| divisor == 1)
+    {
+        let instance_streams: smallvec::SmallVec<[u32; 2]> = plan
+            .iter()
+            .map(|&(index, _)| command.streams[index].stream)
+            .collect();
+        let snapshot = prepare_draw_snapshot(device, command.clone())?;
+        let gpu = device.d3d9_gpu.as_ref().ok_or_else(|| {
+            RenderError::invalid("D3D9", "device is not initialized")
+        })?;
+        if gpu.is_physical() {
+            return Err(RenderError::new("Draw", gpu.loss().physical_message()));
+        }
+        if draw::try_execute_native_instances(
+            gpu, &mut device.draw, &mut device.queries, &device.state,
+            &device.objects, &snapshot, &instance_streams, count,
+        )? {
+            stats::record(|s| s.draws += 1);
+            mark_draw_fresh(device);
+            draw_correlation::record(device, &snapshot);
+            return Ok(());
+        }
+    }
     for instance in 0..count {
         dispatch_single_draw(device, instance_command(&command, &plan, instance)?)?;
     }
@@ -5511,11 +5537,10 @@ fn dispatch_draw(device: &mut D3d9Device, command: draw::DrawCommand) -> Result<
     dispatch_single_draw(device, command)
 }
 
-fn dispatch_single_draw(
+fn prepare_draw_snapshot(
     device: &mut D3d9Device,
     command: draw::DrawCommand,
-) -> Result<(), RenderError> {
-    stats::record(|s| s.draws += 1);
+) -> Result<draw::DrawSnapshot, RenderError> {
     device.resource_gpu()?;
     require_unlocked(device, device.render_target_id, "D3D9 surface")?;
     if device.depth_target_id != 0 {
@@ -5556,6 +5581,15 @@ fn dispatch_single_draw(
     };
     device.draw_views = Some(views);
     device.draw_textures = Some(textures);
+    Ok(snapshot)
+}
+
+fn dispatch_single_draw(
+    device: &mut D3d9Device,
+    command: draw::DrawCommand,
+) -> Result<(), RenderError> {
+    stats::record(|s| s.draws += 1);
+    let snapshot = prepare_draw_snapshot(device, command)?;
     let gpu = device
         .d3d9_gpu
         .as_ref()
