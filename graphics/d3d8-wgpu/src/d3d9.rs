@@ -34,6 +34,7 @@ pub mod draw;
 mod draw_correlation;
 pub mod format;
 pub mod gpu;
+mod memory_inventory;
 mod present;
 pub mod query;
 pub mod resource;
@@ -2605,6 +2606,7 @@ fn prepare_present(
     };
     let gpu = bridge_gpu(device).map_err(bridge_error)?;
     let result = flush_draws_with_gpu(device, &gpu);
+    memory_inventory::report_if_due(device);
     device.draw.end_frame(&gpu);
     let result = bridge_gpu_ok(&gpu, result);
     if result.code != StatusCode::Ok {
