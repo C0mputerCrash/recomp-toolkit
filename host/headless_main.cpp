@@ -259,7 +259,8 @@ extern "C" void host_present(const void *pixels, int w, int h, int bpp, const ui
     // Gate-only readbacks need three (or more) composed pixels, not a
     // complete histogram of the screen. Once content is established, keep
     // full stats on capture frames and periodic evidence frames only.
-    // 8/16-bit DirectDraw and GDI-only/non-gate frames keep their old path.
+    // 8/16-bit DirectDraw and non-gate frames keep their old path.
+    // 32-bit composed GDI frames can also be gate-only samples.
     if (gate_only_frame(g_lightweight_gate_frames, g_sparse_d3d9_readback, awaiting_gate,
                         bpp, capture, content_established, index)) {
         ReportLock held;
