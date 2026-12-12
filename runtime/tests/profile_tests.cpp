@@ -3,6 +3,7 @@
 // the game; the copy workload exercises profiling without those side effects.
 #include "game_config.h"
 #include "../profile.h"
+#include "../profile_timing.h"
 extern "C" {
 #include "funcs.h"
 }
@@ -94,7 +95,27 @@ static void sync_worker(X86 *c, uint32_t i) {
     import_call(c, "ExitThread", {0});
     CHECK(false);
 }
+static void test_profile_timing() {
+    ProfileTiming timing;
+    timing.start(1000000000);
+    auto first = timing.snapshot(3000000000, 100, 30, 20);
+    CHECK(first.elapsed_ns == 2000000000);
+    CHECK(first.interval_ns == 2000000000);
+    CHECK(first.samples == 150 && first.attributed == 100 && first.idle == 30 &&
+          first.filtered == 20);
+    auto second = timing.snapshot(4000000000, 120, 35, 21);
+    CHECK(second.elapsed_ns == 3000000000);
+    CHECK(second.interval_ns == 1000000000);
+    CHECK(second.samples == 26 && second.attributed == 20 && second.idle == 5 &&
+          second.filtered == 1);
+    auto empty = timing.snapshot(5000000000, 120, 35, 21);
+    CHECK(empty.samples == 0 && empty.interval_ns == 1000000000);
+}
+
 int main(int argc, char **argv) {
+    test_profile_timing();
+    if (failures)
+        return 1;
     bool enabled = argc > 1 && strcmp(argv[1], "enabled") == 0;
     CHECK(bool(recomp_profile_enabled) == enabled);
     mem_init();

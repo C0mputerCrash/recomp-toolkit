@@ -1,4 +1,5 @@
 #include "profile.h"
+#include "profile_timing.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -37,6 +38,7 @@ struct State {
     std::mutex mutex;
     std::map<uint32_t, uint64_t> counts;
     std::map<uint32_t, uint64_t> interval_previous;
+    ProfileTiming timing;
     uint64_t idle = 0;
     uint64_t filtered = 0;
     double guest_ms = 0;
@@ -128,6 +130,15 @@ void report(bool live) {
         idle = state().idle;
         filtered = state().filtered;
     }
+    const uint64_t now_ns = os_monotonic_ns();
+    const auto timing = state().timing.snapshot(now_ns, total, idle, filtered);
+    fprintf(stderr,
+            "profile timing: monotonic_ns=%llu elapsed_ms=%.3f interval_ms=%.3f "
+            "samples=%llu attributed=%llu idle=%llu filtered=%llu actual_hz=%.3f\n",
+            (unsigned long long)now_ns, timing.elapsed_ns / 1e6, timing.interval_ns / 1e6,
+            (unsigned long long)timing.samples, (unsigned long long)timing.attributed,
+            (unsigned long long)timing.idle, (unsigned long long)timing.filtered,
+            timing.interval_ns ? timing.samples * 1e9 / timing.interval_ns : 0.0);
     if (uint32_t tid = profile_guest_tid())
         fprintf(stderr, "profile: guest_tid=%u filtered=%llu\n", tid, (unsigned long long)filtered);
     fprintf(stderr, "profile: attributed=%llu idle=%llu\n", (unsigned long long)total,
@@ -177,6 +188,7 @@ void report_at_exit() {
 }
 void start() {
     static const bool started = [] {
+        state().timing.start(os_monotonic_ns());
         std::atexit(report_at_exit);
         state().sampler = std::thread([] {
             auto &s = state();
