@@ -2108,10 +2108,20 @@ impl D3d9DrawState {
     pub(super) fn report_memory_inventory(&self) {
         eprintln!(
             "[d3d9-memory-cache] frame={} geometry_entries={} geometry_buffer_bytes={} shader_modules={} shader_module_accounted_bytes={} variants={} variant_accounted_bytes={} pipelines={} pipeline_accounted_bytes={} native_layouts={} interpreter_programs={} interpreter_accounted_bytes={} batch_capacity={} feedback_textures={}",
-            self.frame, self.geometry.len(), self.geometry_bytes, self.shaders.len(), self.shaders.bytes(),
-            self.shader_variants.len(), self.shader_variants.bytes(), self.pipelines.len(), self.pipelines.bytes(),
-            self.native_layouts.len(), self.interpreter_programs.len(), self.interpreter_programs.bytes(),
-            self.batch.data.bytes.capacity(), self.feedback_copies.len()
+            self.frame,
+            self.geometry.len(),
+            self.geometry_bytes,
+            self.shaders.len(),
+            self.shaders.bytes(),
+            self.shader_variants.len(),
+            self.shader_variants.bytes(),
+            self.pipelines.len(),
+            self.pipelines.bytes(),
+            self.native_layouts.len(),
+            self.interpreter_programs.len(),
+            self.interpreter_programs.bytes(),
+            self.batch.data.bytes.capacity(),
+            self.feedback_copies.len()
         );
     }
 
@@ -3160,37 +3170,40 @@ pub(crate) fn execute(
         }
         None => (&[][..], None),
     };
-    let (mut native_geometry, vertices, topology) =
-        if let Some(geometry) = direct {
-            let topology = geometry.topology;
-            (
-                Some(geometry),
-                PackedVertices {
-                    bytes: Vec::new(),
-                    attributes: Vec::new(),
-                    stride: 0,
-                },
-                topology,
-            )
+    let (mut native_geometry, vertices, topology) = if let Some(geometry) = direct {
+        let topology = geometry.topology;
+        (
+            Some(geometry),
+            PackedVertices {
+                bytes: Vec::new(),
+                attributes: Vec::new(),
+                stride: 0,
+            },
+            topology,
+        )
+    } else {
+        let topology = expansion
+            .as_ref()
+            .expect("non-native index expansion")
+            .data()
+            .3;
+        let vertices = if let Some(linked) = linked {
+            pack_shader_vertices(&snapshot.command, linked, order, canonical)?
         } else {
-            let topology = expansion.as_ref().expect("non-native index expansion").data().3;
-            let vertices = if let Some(linked) = linked {
-                pack_shader_vertices(&snapshot.command, linked, order, canonical)?
-            } else {
-                PackedVertices {
-                    bytes: ff_vertices(&snapshot.command, declaration, order, state)?,
-                    attributes: (0..12)
-                        .map(|i| wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: u64::from(i) * 16,
-                            shader_location: i,
-                        })
-                        .collect(),
-                    stride: 192,
-                }
-            };
-            (None, vertices, topology)
+            PackedVertices {
+                bytes: ff_vertices(&snapshot.command, declaration, order, state)?,
+                attributes: (0..12)
+                    .map(|i| wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: u64::from(i) * 16,
+                        shader_location: i,
+                    })
+                    .collect(),
+                stride: 192,
+            }
         };
+        (None, vertices, topology)
+    };
     if let Some(started) = geometry_started {
         let ms = (started.elapsed().as_secs_f64() * 1000.0 - specialization_ms).max(0.0);
         draw.geometry_cpu_ms += ms;
@@ -3736,23 +3749,25 @@ pub(crate) fn execute(
             indices.len().checked_mul(index_stride)
         })
         .ok_or_else(|| invalid("Draw", "index upload size overflow"))?;
-    let streamed = native_geometry.as_ref().map_or(Some(0usize), |geometry| {
-        let mut size = 0usize;
-        for vertex in &geometry.vertices {
-            if matches!(vertex.data, GeometryData::Stream(_)) {
+    let streamed = native_geometry
+        .as_ref()
+        .map_or(Some(0usize), |geometry| {
+            let mut size = 0usize;
+            for vertex in &geometry.vertices {
+                if matches!(vertex.data, GeometryData::Stream(_)) {
+                    size = size
+                        .checked_add(usize::try_from(vertex.size).ok()?)?
+                        .checked_add(4)?;
+                }
+            }
+            if matches!(geometry.index, GeometryData::Stream(_)) {
                 size = size
-                    .checked_add(usize::try_from(vertex.size).ok()?)?
+                    .checked_add(usize::try_from(geometry.index_size).ok()?)?
                     .checked_add(4)?;
             }
-        }
-        if matches!(geometry.index, GeometryData::Stream(_)) {
-            size = size
-                .checked_add(usize::try_from(geometry.index_size).ok()?)?
-                .checked_add(4)?;
-        }
-        Some(size)
-    })
-    .ok_or_else(|| invalid("Draw", "streamed geometry size overflow"))?;
+            Some(size)
+        })
+        .ok_or_else(|| invalid("Draw", "streamed geometry size overflow"))?;
     let vertex_upload_size = vertices
         .bytes
         .len()
@@ -4947,12 +4962,30 @@ mod index_expansion_cache_tests {
         assert!(Arc::ptr_eq(&first, &second));
 
         for changed in [
-            DrawCommand { base_vertex: 0, ..command.clone() },
-            DrawCommand { start_vertex: 3, ..command.clone() },
-            DrawCommand { min_vertex: 0, ..command.clone() },
-            DrawCommand { num_vertices: 3, ..command.clone() },
-            DrawCommand { primitive_count: 1, ..command.clone() },
-            DrawCommand { primitive: D3DPT_TRIANGLEFAN, ..command.clone() },
+            DrawCommand {
+                base_vertex: 0,
+                ..command.clone()
+            },
+            DrawCommand {
+                start_vertex: 3,
+                ..command.clone()
+            },
+            DrawCommand {
+                min_vertex: 0,
+                ..command.clone()
+            },
+            DrawCommand {
+                num_vertices: 3,
+                ..command.clone()
+            },
+            DrawCommand {
+                primitive_count: 1,
+                ..command.clone()
+            },
+            DrawCommand {
+                primitive: D3DPT_TRIANGLEFAN,
+                ..command.clone()
+            },
             DrawCommand {
                 index_format: 102,
                 index_bytes: Arc::new(
@@ -4997,12 +5030,18 @@ mod index_expansion_cache_tests {
         let mut command = command();
         let mut cache = None;
         command.streams[0].stride = 16;
-        assert!(matches!(expand(&command, &mut cache), IndexExpansion::Owned(_)));
+        assert!(matches!(
+            expand(&command, &mut cache),
+            IndexExpansion::Owned(_)
+        ));
         assert!(cache.is_none());
         command.streams[0].stride = 0;
         command.primitive_count = 100_000;
         command.index_bytes = Arc::new(vec![1, 0].repeat(300_000));
-        assert!(matches!(expand(&command, &mut cache), IndexExpansion::Owned(_)));
+        assert!(matches!(
+            expand(&command, &mut cache),
+            IndexExpansion::Owned(_)
+        ));
         assert!(cache.is_none());
     }
 }
