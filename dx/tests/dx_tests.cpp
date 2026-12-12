@@ -14,6 +14,7 @@
 #include "../com.h"
 #include "../d3dx9_effect_cache.h"
 #include "../d3dx9_effect_disk_cache.h"
+#include "../d3dx9_effect_failure_capture.h"
 #include "../dx.h"
 #include "../host_api.h"
 #include "../../runtime/display_seam.h"
@@ -14570,7 +14571,47 @@ static void test_effect_compile_disk_cache() {
     CHECK(os_rmdir(dir) == 0);
 }
 
+static void test_effect_failure_capture() {
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-fx-failure-XXXXXX", os_temp_dir());
+    const int created = os_mkdtemp(dir);
+    CHECK(created == 0);
+    if (created)
+        return;
+    EffectFailureCapture disabled(nullptr);
+    CHECK(!disabled.save(1, "source"));
+    EffectFailureCapture missing((std::string(dir) + "/missing").c_str());
+    CHECK(!missing.save(1, "source"));
+    EffectFailureCapture capture(dir);
+    CHECK(!capture.save(1, ""));
+    CHECK(!capture.save(1, std::string(EffectFailureCapture::max_source_bytes + 1, 'x')));
+    const std::string source("abc\0def", 7);
+    std::vector<std::string> files;
+    for (unsigned i = 0; i < 16; ++i) {
+        auto path = capture.save(42, source);
+        CHECK(path.has_value());
+        if (!path)
+            break;
+        CHECK(std::find(files.begin(), files.end(), *path) == files.end());
+        files.push_back(*path);
+        const int fd = os_fd_open(path->c_str(), OS_O_RDONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            char read[8]{};
+            CHECK(os_fd_read(fd, read, sizeof read) == int64_t(source.size()));
+            CHECK(std::string_view(read, source.size()) == source);
+            CHECK(os_fd_close(fd) == 0);
+        }
+    }
+    CHECK(files.size() == 16);
+    CHECK(!capture.save(42, source));
+    for (const auto &path : files)
+        CHECK(os_unlink(path.c_str()) == 0);
+    CHECK(os_rmdir(dir) == 0);
+}
+
 int main() {
+    test_effect_failure_capture();
     test_effect_compile_cache();
     test_effect_compile_disk_cache();
     // Unbuffered, not line buffered: Windows treats _IOLBF as full buffering
