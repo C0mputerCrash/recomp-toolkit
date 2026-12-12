@@ -7,7 +7,7 @@ add_library(host_common OBJECT boot.cpp report_lock.cpp)
 target_include_directories(host_common PUBLIC ${RECOMP_ROOT} ${RECOMP_ROOT}/runtime)
 target_link_libraries(host_common PUBLIC recomp_runtime)
 target_compile_options(host_common PRIVATE ${RECOMP_WARN_HOST})
-recomp_optimize(host_common 1)
+recomp_optimize(host_common ${RECOMP_HOST_COMMON_OPT_LEVEL})
 
 # The launcher's portable core (host/launcher/): finding, checking and
 # importing the player's game. miniz reads and writes ZIPs.
@@ -215,7 +215,7 @@ endif()
 
 if(TARGET recomp_gen)
   if(NOT IOS AND NOT ANDROID)
-  recomp_host(recomp_headless GEN
+  recomp_host(recomp_headless GEN OPT ${RECOMP_HEADLESS_OPT_LEVEL}
     SOURCES ${HOST}/headless_main.cpp ${HOST}/input.cpp ${HOST}/input_gate.cpp ${HOST}/compositor.cpp
             ${HOST}/script.cpp ${HOST}/input_script.cpp ${HOST}/input_script_host.cpp ${HOST}/page_overlay.cpp ${RECOMP_AUDIO_SOURCES}
     LIBS ${RECOMP_CORE_LIBS}
