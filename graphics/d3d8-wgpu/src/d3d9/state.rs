@@ -1311,7 +1311,9 @@ impl D3d9State {
     }
 
     pub(crate) fn has_instancing(&self) -> bool {
-        self.stream_freq.iter().any(|frequency| frequency & D3DSTREAMSOURCE_MASK != 0)
+        self.stream_freq
+            .iter()
+            .any(|frequency| frequency & D3DSTREAMSOURCE_MASK != 0)
     }
 
     pub(crate) fn indexed_instance_count(&self) -> Result<u32, RenderError> {
@@ -1320,7 +1322,10 @@ impl D3d9State {
         }
         let frequency = self.stream_freq[0];
         if frequency & D3DSTREAMSOURCE_INDEXEDDATA == 0 {
-            return Err(invalid("DrawIndexedPrimitive", "instancing requires indexed data on stream zero"));
+            return Err(invalid(
+                "DrawIndexedPrimitive",
+                "instancing requires indexed data on stream zero",
+            ));
         }
         Ok(frequency & !D3DSTREAMSOURCE_MASK)
     }

@@ -1,7 +1,6 @@
-use crate::RenderError;
 use crate::backend::{DepthAttachment, GpuContext, OffscreenTarget};
 use crate::bridge::{
-    D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings as BridgeBindings,
+    status, D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings as BridgeBindings,
     D3d9BlockBindingsResult, D3d9BufferKind, D3d9BufferRequest, D3d9BufferUnlockResult,
     D3d9CapsResult, D3d9CheckDepthStencilRequest, D3d9CheckDeviceFormatRequest,
     D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest, D3d9CheckMultiSampleRequest,
@@ -13,12 +12,13 @@ use crate::bridge::{
     D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
     D3d9TextureDescriptor, D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest,
     D3d9VertexElement, FloatValuesResult, Status, StatusCode, ValueResult, ValuesResult, Viewport,
-    ViewportResult, status,
+    ViewportResult,
 };
 use crate::d3d9::gpu::{D3d9Gpu, D3d9Loss};
 pub use crate::d3d9::resource::D3d9Resource;
 use crate::d3d9::resource::StagedStorage;
 use crate::fast_map::FastMap;
+use crate::RenderError;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2957,12 +2957,10 @@ mod sparse_present_tests {
         assert!(deferred.bytes.is_empty());
         let fetched = d3d9_present_readback(&device);
         assert_eq!(fetched.status.code, StatusCode::Ok);
-        assert!(
-            fetched
-                .bytes
-                .chunks_exact(4)
-                .all(|p| p == [0x12, 0x34, 0x56, 0xff])
-        );
+        assert!(fetched
+            .bytes
+            .chunks_exact(4)
+            .all(|p| p == [0x12, 0x34, 0x56, 0xff]));
 
         clear(&device, 0xffa1b2c3);
         let normal = d3d9_present(&mut device, &[], &[]);
@@ -5167,7 +5165,8 @@ fn instance_stream_plan(
     command: &draw::DrawCommand,
     count: u32,
 ) -> Result<Vec<(usize, u32)>, RenderError> {
-    let last = count.checked_sub(1)
+    let last = count
+        .checked_sub(1)
         .ok_or_else(|| invalid("DrawIndexedPrimitive", "zero instance count"))?;
     let mut plan = Vec::new();
     for (index, stream) in command.streams.iter().enumerate() {
@@ -5178,13 +5177,23 @@ fn instance_stream_plan(
         let divisor = frequency & !state::D3DSTREAMSOURCE_MASK;
         let offset = instance_stream_offset(stream, last, divisor)?;
         let mut element_end = 0u32;
-        for element in declaration.iter().filter(|element| u32::from(element.stream) == stream.stream) {
-            let size = draw::element_size(element.element_type)
-                .ok_or_else(|| unsupported("DrawIndexedPrimitive", "unsupported instance vertex element"))?;
+        for element in declaration
+            .iter()
+            .filter(|element| u32::from(element.stream) == stream.stream)
+        {
+            let size = draw::element_size(element.element_type).ok_or_else(|| {
+                unsupported(
+                    "DrawIndexedPrimitive",
+                    "unsupported instance vertex element",
+                )
+            })?;
             element_end = element_end.max(u32::from(element.offset) + size);
         }
         if u64::from(offset) + u64::from(element_end) > stream.bytes.len() as u64 {
-            return Err(invalid("DrawIndexedPrimitive", "instance stream is too short"));
+            return Err(invalid(
+                "DrawIndexedPrimitive",
+                "instance stream is too short",
+            ));
         }
         plan.push((index, divisor));
     }
@@ -5193,7 +5202,10 @@ fn instance_stream_plan(
         if state.stream_freq(stream)? & state::D3DSTREAMSOURCE_INSTANCEDATA != 0
             && !command.streams.iter().any(|data| data.stream == stream)
         {
-            return Err(invalid("DrawIndexedPrimitive", "instance stream is not bound"));
+            return Err(invalid(
+                "DrawIndexedPrimitive",
+                "instance stream is not bound",
+            ));
         }
     }
     Ok(plan)
@@ -5225,13 +5237,19 @@ fn dispatch_indexed_draw(
     }
     let count = device.state.indexed_instance_count()?;
     if device.state.shader(false) == 0 {
-        return Err(unsupported("DrawIndexedPrimitive", "instancing requires a programmable vertex shader"));
+        return Err(unsupported(
+            "DrawIndexedPrimitive",
+            "instancing requires a programmable vertex shader",
+        ));
     }
     // Reference fallback: bound the work before submitting any instances.
     // The native GPU instancing path can remove this limit when implemented.
     let vertices = draw::primitive_vertex_count(command.primitive, command.primitive_count)?;
     if count > 65_536 || u64::from(count) * u64::from(vertices) > 16_777_216 {
-        return Err(unsupported("DrawIndexedPrimitive", "instancing exceeds reference fallback work limit"));
+        return Err(unsupported(
+            "DrawIndexedPrimitive",
+            "instancing exceeds reference fallback work limit",
+        ));
     }
     let declaration = device.objects.declaration(device.state.declaration())?;
     let plan = instance_stream_plan(&device.state, declaration, &command, count)?;
@@ -5253,8 +5271,12 @@ mod indexed_instancing_tests {
     fn frequency_flags_and_reset() {
         let mut state = state::D3d9State::default();
         for (stream, frequency) in [
-            (0, 0), (0, INDEXED), (1, INSTANCE), (0, INSTANCE | 1),
-            (1, INDEXED | 1), (0, INDEXED | INSTANCE | 1),
+            (0, 0),
+            (0, INDEXED),
+            (1, INSTANCE),
+            (0, INSTANCE | 1),
+            (1, INDEXED | 1),
+            (0, INDEXED | INSTANCE | 1),
         ] {
             assert!(state.set_stream_freq(stream, frequency).is_err());
         }
@@ -5276,15 +5298,36 @@ mod indexed_instancing_tests {
         state.set_stream_freq(0, INDEXED | 3).unwrap();
         state.set_stream_freq(1, INSTANCE | 2).unwrap();
         let declaration = [shader::VertexElement {
-            stream: 1, offset: 4, element_type: 0, method: 0, usage: 5, usage_index: 0,
+            stream: 1,
+            offset: 4,
+            element_type: 0,
+            method: 0,
+            usage: 5,
+            usage_index: 0,
         }];
         let command = draw::DrawCommand {
-            primitive: draw::D3DPT_TRIANGLELIST, primitive_count: 1, start_vertex: 0,
-            base_vertex: 0, indexed: true, index_format: 101, index_bytes: Arc::new(vec![0, 0, 1, 0, 2, 0]),
-            min_vertex: 0, num_vertices: 3,
+            primitive: draw::D3DPT_TRIANGLELIST,
+            primitive_count: 1,
+            start_vertex: 0,
+            base_vertex: 0,
+            indexed: true,
+            index_format: 101,
+            index_bytes: Arc::new(vec![0, 0, 1, 0, 2, 0]),
+            min_vertex: 0,
+            num_vertices: 3,
             streams: smallvec::smallvec![
-                draw::StreamData { stream: 0, stride: 12, offset: 0, bytes: Arc::new(vec![0; 36]) },
-                draw::StreamData { stream: 1, stride: 8, offset: 4, bytes: Arc::new((0u8..20).collect()) },
+                draw::StreamData {
+                    stream: 0,
+                    stride: 12,
+                    offset: 0,
+                    bytes: Arc::new(vec![0; 36])
+                },
+                draw::StreamData {
+                    stream: 1,
+                    stride: 8,
+                    offset: 4,
+                    bytes: Arc::new((0u8..20).collect())
+                },
             ],
         };
         let plan = instance_stream_plan(&state, &declaration, &command, 3).unwrap();
@@ -5294,7 +5337,16 @@ mod indexed_instancing_tests {
             let stream = &expanded.streams[1];
             assert_eq!(stream.stride, 0);
             assert!(Arc::ptr_eq(&stream.bytes, &command.streams[1].bytes));
-            let value = draw::vertex_element_bytes(&stream.bytes, 1, stream.stride, stream.offset, 4, 4, 99).unwrap();
+            let value = draw::vertex_element_bytes(
+                &stream.bytes,
+                1,
+                stream.stride,
+                stream.offset,
+                4,
+                4,
+                99,
+            )
+            .unwrap();
             assert_eq!(value[0], expected);
         }
         assert_eq!(command.streams[1].stride, 8);
@@ -5311,12 +5363,18 @@ mod indexed_instancing_tests {
 
 fn dispatch_draw(device: &mut D3d9Device, command: draw::DrawCommand) -> Result<(), RenderError> {
     if device.state.has_instancing() {
-        return Err(unsupported("Draw", "instance stream frequencies require DrawIndexedPrimitive"));
+        return Err(unsupported(
+            "Draw",
+            "instance stream frequencies require DrawIndexedPrimitive",
+        ));
     }
     dispatch_single_draw(device, command)
 }
 
-fn dispatch_single_draw(device: &mut D3d9Device, command: draw::DrawCommand) -> Result<(), RenderError> {
+fn dispatch_single_draw(
+    device: &mut D3d9Device,
+    command: draw::DrawCommand,
+) -> Result<(), RenderError> {
     stats::record(|s| s.draws += 1);
     device.resource_gpu()?;
     require_unlocked(device, device.render_target_id, "D3D9 surface")?;
