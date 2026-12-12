@@ -18,8 +18,9 @@ header selftests and differential harness escape mechanism. It runs one
 bounded synthetic function in ordinary and specialized routing modes,
 validating direct/indirect calls, callee-saved registers, stdcall return,
 unaligned memory, packed SSE, x87, flags and sentinel. A test failure or
-unexpected runtime escape is not success. The synthetic expected values
-are fixed; this is not the full randomized Unicorn differential suite,
+unexpected runtime escape is not success. The fixed expected values must also pass the original x86 Unicorn oracle
+before translation and packaging (original-oracle.json); this is not the
+full randomized Unicorn differential suite,
 nor does equality prove that a private route was taken.
 
 Run the NRO in application mode. It allocates a 256 MiB test arena via calloc
