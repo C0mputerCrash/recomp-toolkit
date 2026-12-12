@@ -2628,8 +2628,14 @@ static void fake_painting_wndproc(X86 *c) {
 
 // A window procedure that handles nothing itself and passes everything to
 // DefWindowProc, which is what an ordinary WNDPROC does with WM_NCCREATE.
+static bool g_defproc_quit_on_destroy = false;
 static void fake_defproc_wndproc(X86 *c) {
     uint32_t a[4] = {arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3)};
+    if (a[1] == 2 && g_defproc_quit_on_destroy) {
+        call_import(c, "USER32.dll", "PostQuitMessage", {37});
+        set_eax(c, 0);
+        return;
+    }
     uint32_t tramp = imports_resolve("USER32.dll", "DefWindowProcA");
     uint32_t entry_esp = c->r[R_ESP];
     uint32_t sp = entry_esp;
@@ -3764,10 +3770,41 @@ static void test_callbacks(X86 *c) {
     call_import(c, "USER32.dll", "DefWindowProcA", {dhwnd, 0x0112, 0xf060, 0});
     check(call_import(c, "USER32.dll", "IsWindow", {dhwnd}) == 0,
           "DefWindowProcA turns SC_CLOSE into WM_CLOSE and the window is destroyed");
-    // The close also queued WM_QUIT (and window messages); leave the queue as found.
+    check(call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0x0012, 0x0012, 1}) == 0,
+          "default close does not manufacture WM_QUIT for any thread");
+    call_import(c, "USER32.dll", "DefWindowProcA", {dhwnd, 0x0010, 0, 0});
+    check(call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0x0012, 0x0012, 1}) == 0,
+          "closing a destroyed HWND does not manufacture WM_QUIT");
+
+    // Closing a secondary window must not terminate the main window's loop.
+    uint32_t root = call_import(c, "USER32.dll", "CreateWindowExA",
+                                {0, defcls, put_str("root"), 0, 0, 0, 64, 64, 0, 0, 0x400000, 0});
+    uint32_t secondary = call_import(
+        c, "USER32.dll", "CreateWindowExA",
+        {0, defcls, put_str("secondary"), 0x80000000u, 0, 0, 32, 32, root, 0, 0x400000, 0});
+    check(root && secondary, "root and owned secondary window created");
+    call_import(c, "USER32.dll", "DefWindowProcA", {secondary, 0x0112, 0xf060, 0});
+    check(call_import(c, "USER32.dll", "IsWindow", {root}) == 1 &&
+              call_import(c, "USER32.dll", "IsWindow", {secondary}) == 0,
+          "SC_CLOSE destroys only the secondary window");
+    check(call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0x0012, 0x0012, 1}) == 0,
+          "secondary window close does not quit the main message loop");
+
+    // A real application can post its own quit from WM_DESTROY. Preserve its
+    // exit code, and do not enqueue a second synthetic quit behind it.
+    g_defproc_quit_on_destroy = true;
+    call_import(c, "USER32.dll", "DefWindowProcA", {root, 0x0112, 0xf060, 0});
+    g_defproc_quit_on_destroy = false;
+    check(call_import(c, "USER32.dll", "IsWindow", {root}) == 0,
+          "root was destroyed after application-owned WM_DESTROY processing");
+    check(call_import(c, "USER32.dll", "PeekMessageA", {msg, 0xffffffffu, 0x0200, 0x0209, 1}) ==
+                  1 &&
+              rd32(msg) == 0 && rd32(msg + 4) == 0x0012 && rd32(msg + 8) == 37,
+          "guest PostQuitMessage retains the thread queue and exit code despite a filter");
+    check(call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0x0012, 0x0012, 1}) == 0,
+          "no duplicate quit after the application's PostQuitMessage");
     while (call_import(c, "USER32.dll", "PeekMessageA", {msg, 0, 0, 0, 1})) {
     }
-    call_import(c, "USER32.dll", "DestroyWindow", {dhwnd});
 
     // WM_QUIT reaches the guest whatever the filter says.
     uint32_t qmsg = scratch_block(28);
