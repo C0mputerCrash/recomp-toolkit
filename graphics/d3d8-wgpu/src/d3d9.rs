@@ -31,6 +31,7 @@ pub mod d3dx_effect;
 pub mod d3dx_math;
 pub mod d3dx_shader;
 pub mod draw;
+mod draw_correlation;
 pub mod format;
 pub mod gpu;
 mod present;
@@ -5481,6 +5482,7 @@ fn dispatch_single_draw(
         &snapshot,
     )?;
     mark_draw_fresh(device);
+    draw_correlation::record(device, &snapshot);
     Ok(())
 }
 
