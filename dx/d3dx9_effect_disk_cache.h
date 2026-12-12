@@ -1,0 +1,160 @@
+#pragma once
+#include "d3dx9_effect_cache.h"
+#include "../platform/os.h"
+#include <cstdio>
+#include <cstring>
+#include <optional>
+#include <utility>
+
+class EffectCompileDiskCache {
+    static constexpr size_t max_file = 1u << 20;
+    static constexpr unsigned slots = 128;
+    static constexpr std::string_view magic = "RKFXO001";
+    static constexpr size_t header_size = 8 + 6 * 4;
+    std::string dir_, identity_;
+
+    static uint64_t hash(const void *data, size_t size, uint64_t h = 14695981039346656037ull) {
+        const auto *p = static_cast<const uint8_t *>(data);
+        for (size_t i = 0; i < size; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+    static void append(std::vector<uint8_t> &out, const void *data, size_t size) {
+        if (size) {
+            const auto *p = static_cast<const uint8_t *>(data);
+            out.insert(out.end(), p, p + size);
+        }
+    }
+    static void append_int(std::vector<uint8_t> &out, uint64_t value, unsigned size) {
+        for (unsigned i = 0; i < size; ++i)
+            out.push_back(uint8_t(value >> (i * 8)));
+    }
+    static uint64_t read_int(const uint8_t *p, unsigned size) {
+        uint64_t value = 0;
+        for (unsigned i = 0; i < size; ++i)
+            value |= uint64_t(p[i]) << (i * 8);
+        return value;
+    }
+    static bool read_all(int fd, uint8_t *p, size_t n) {
+        while (n) {
+            const int64_t got = os_fd_read(fd, p, n);
+            if (got <= 0 || uint64_t(got) > n)
+                return false;
+            p += size_t(got);
+            n -= size_t(got);
+        }
+        return true;
+    }
+    static bool write_all(int fd, const uint8_t *p, size_t n) {
+        while (n) {
+            const int64_t wrote = os_fd_write(fd, p, n);
+            if (wrote <= 0 || uint64_t(wrote) > n)
+                return false;
+            p += size_t(wrote);
+            n -= size_t(wrote);
+        }
+        return true;
+    }
+    bool eligible(const EffectCompileKey &key) const {
+        return !identity_.empty() && identity_.size() <= 256 && !dir_.empty() &&
+               key.source.size() <= max_file - header_size - 8 - identity_.size();
+    }
+
+  public:
+    EffectCompileDiskCache(std::string dir, std::string identity)
+        : dir_(std::move(dir)), identity_(std::move(identity)) {}
+
+    std::string slot_path(const EffectCompileKey &key) const {
+        uint64_t h = hash(identity_.data(), identity_.size());
+        h = hash(key.source.data(), key.source.size(), h);
+        h = hash(&key.flags, sizeof key.flags, h);
+        const uint8_t native = key.native;
+        h = hash(&native, sizeof native, h);
+        char name[32];
+        std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u.bin", unsigned(h % slots));
+        return dir_ + name;
+    }
+
+    std::optional<EffectCompileResult> find(const EffectCompileKey &key) const {
+        if (!eligible(key))
+            return std::nullopt;
+        const std::string path = slot_path(key);
+        OsStat st{};
+        if (os_lstat(path.c_str(), &st) || !st.is_regular || st.is_symlink ||
+            st.size < header_size + 8 || st.size > max_file)
+            return std::nullopt;
+        const int fd = os_fd_open(path.c_str(), OS_O_RDONLY);
+        if (fd < 0)
+            return std::nullopt;
+        if (os_fd_stat(fd, &st) || !st.is_regular || st.size < header_size + 8 ||
+            st.size > max_file) {
+            os_fd_close(fd);
+            return std::nullopt;
+        }
+        std::vector<uint8_t> file(size_t(st.size));
+        uint8_t extra;
+        const bool ok = read_all(fd, file.data(), file.size()) && os_fd_read(fd, &extra, 1) == 0;
+        os_fd_close(fd);
+        if (!ok || std::memcmp(file.data(), magic.data(), magic.size()) ||
+            hash(file.data(), file.size() - 8) != read_int(file.data() + file.size() - 8, 8))
+            return std::nullopt;
+        const auto *p = file.data() + magic.size();
+        const uint64_t flags = read_int(p, 4), backend = read_int(p + 4, 4);
+        const uint64_t identity = read_int(p + 8, 4), source = read_int(p + 12, 4);
+        const uint64_t bytes = read_int(p + 16, 4), diagnostics = read_int(p + 20, 4);
+        if (flags != key.flags || backend != uint64_t(key.native) || identity != identity_.size() ||
+            source != key.source.size() || !bytes ||
+            identity + source + bytes + diagnostics != file.size() - header_size - 8)
+            return std::nullopt;
+        p = file.data() + header_size;
+        if (std::string_view(reinterpret_cast<const char *>(p), size_t(identity)) != identity_)
+            return std::nullopt;
+        p += identity;
+        if (std::string_view(reinterpret_cast<const char *>(p), size_t(source)) != key.source)
+            return std::nullopt;
+        p += source;
+        return EffectCompileResult{
+            {p, p + bytes},
+            std::string(reinterpret_cast<const char *>(p + bytes), size_t(diagnostics))};
+    }
+
+    bool store(const EffectCompileKey &key, const void *bytes, size_t size,
+               const char *messages) const {
+        if (!eligible(key) || !bytes || !size)
+            return false;
+        const size_t available = max_file - header_size - 8 - identity_.size() - key.source.size();
+        if (size > available)
+            return false;
+        const std::string_view diagnostics = messages ? messages : "";
+        if (diagnostics.size() > available - size)
+            return false;
+        std::vector<uint8_t> file;
+        file.reserve(header_size + 8 + identity_.size() + key.source.size() + size +
+                     diagnostics.size());
+        append(file, magic.data(), magic.size());
+        append_int(file, key.flags, 4);
+        append_int(file, key.native, 4);
+        append_int(file, identity_.size(), 4);
+        append_int(file, key.source.size(), 4);
+        append_int(file, size, 4);
+        append_int(file, diagnostics.size(), 4);
+        append(file, identity_.data(), identity_.size());
+        append(file, key.source.data(), key.source.size());
+        append(file, bytes, size);
+        append(file, diagnostics.data(), diagnostics.size());
+        append_int(file, hash(file.data(), file.size()), 8);
+        const std::string path = slot_path(key);
+        std::string temporary = path + ".tmp-XXXXXX";
+        const int fd = os_mkstemp(temporary.data());
+        if (fd < 0)
+            return false;
+        const bool wrote = write_all(fd, file.data(), file.size()) && os_fd_fsync(fd) == 0;
+        const bool closed = os_fd_close(fd) == 0;
+        if (wrote && closed && os_rename(temporary.c_str(), path.c_str()) == 0)
+            return true;
+        os_unlink(temporary.c_str());
+        return false;
+    }
+};

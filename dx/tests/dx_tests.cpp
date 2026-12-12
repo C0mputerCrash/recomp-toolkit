@@ -13,6 +13,7 @@
 // wrong argc in a vtable shows up.
 #include "../com.h"
 #include "../d3dx9_effect_cache.h"
+#include "../d3dx9_effect_disk_cache.h"
 #include "../dx.h"
 #include "../host_api.h"
 #include "../../runtime/display_seam.h"
@@ -14498,8 +14499,80 @@ static void test_effect_compile_cache() {
     CHECK(cache.find({"temporary", 0, true}));
 }
 
+static void test_effect_compile_disk_cache() {
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-fxo-cache-XXXXXX", os_temp_dir());
+    const int created = os_mkdtemp(dir);
+    CHECK(created == 0);
+    if (created)
+        return;
+    const EffectCompileKey key{"preprocessed source", 8, true};
+    const uint8_t blob[] = {1, 2, 3, 4};
+    const EffectCompileDiskCache writer(dir, "host-and-compiler-build-A");
+    const EffectCompileDiskCache reader(dir, "host-and-compiler-build-A");
+    CHECK(!reader.find(key));
+    CHECK(writer.store(key, blob, sizeof blob, "warning"));
+    auto hit = reader.find(key);
+    CHECK(hit && hit->bytes == std::vector<uint8_t>({1, 2, 3, 4}));
+    CHECK(hit && hit->diagnostics == "warning");
+    CHECK(!reader.find({"preprocessed source", 0, true}));
+    CHECK(!reader.find({"preprocessed source", 8, false}));
+    CHECK(!reader.find({"preprocessed source ", 8, true}));
+    CHECK(!EffectCompileDiskCache(dir, "host-and-compiler-build-B").find(key));
+    CHECK(!EffectCompileDiskCache(dir, "").store(key, blob, sizeof blob, nullptr));
+    CHECK(!writer.store(key, blob, 1u << 20, nullptr));
+    CHECK(reader.find(key).has_value());
+    const std::string path = writer.slot_path(key);
+    // Find a genuine slot collision, so this tests full-key rejection rather
+    // than merely opening a different nonexistent file.
+    std::string other;
+    for (unsigned n = 0; n < 4096; ++n) {
+        other = "collision " + std::to_string(n);
+        if (writer.slot_path({other, key.flags, key.native}) == path)
+            break;
+    }
+    const EffectCompileKey collision{other, key.flags, key.native};
+    CHECK(writer.slot_path(collision) == path);
+    if (writer.slot_path(collision) == path) {
+        CHECK(!reader.find(collision));
+        CHECK(writer.store(collision, blob, sizeof blob, nullptr));
+        CHECK(!reader.find(key));
+        CHECK(reader.find(collision).has_value());
+        CHECK(writer.store(key, blob, sizeof blob, "warning"));
+    }
+    int fd = os_fd_open(path.c_str(), OS_O_RDWR);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(os_fd_seek(fd, -1, OS_SEEK_END) >= 0);
+        uint8_t last = 0;
+        CHECK(os_fd_read(fd, &last, 1) == 1);
+        CHECK(os_fd_seek(fd, -1, OS_SEEK_END) >= 0);
+        last ^= 0xff;
+        CHECK(os_fd_write(fd, &last, 1) == 1);
+        os_fd_close(fd);
+        CHECK(!reader.find(key));
+    }
+    CHECK(writer.store(key, blob, sizeof blob, nullptr));
+    CHECK(reader.find(key).has_value());
+    fd = os_fd_open(path.c_str(), OS_O_WRONLY | OS_O_TRUNC);
+    CHECK(fd >= 0);
+    if (fd >= 0)
+        os_fd_close(fd);
+    CHECK(!reader.find(key));
+    fd = os_fd_open(path.c_str(), OS_O_RDWR);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        CHECK(os_fd_truncate(fd, (1u << 20) + 1) == 0);
+        os_fd_close(fd);
+        CHECK(!reader.find(key));
+    }
+    CHECK(os_unlink(path.c_str()) == 0);
+    CHECK(os_rmdir(dir) == 0);
+}
+
 int main() {
     test_effect_compile_cache();
+    test_effect_compile_disk_cache();
     // Unbuffered, not line buffered: Windows treats _IOLBF as full buffering
     // and a fail-fast abort drops everything queued, including the name of
     // the test that died.
