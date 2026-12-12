@@ -41,6 +41,7 @@ TARGETS = {
     "headless": ["recomp_headless"],
     "run": ["recomp_run"],
     "gen": ["recomp_gen"],
+    "switch-abi-probe": [],
     "dispatch-tests": ["dispatch_tests"],
     "interp-tests": ["interp_tests"],
     "d3d9-guest-tests": ["d3d9_guest_tests"],
@@ -962,6 +963,14 @@ def parse_args(argv, system=None):
         if args.build_root is None and not args.game and args.game_dir == ROOT / "tools/recomp/manual":
             args.build_root = ROOT / "build/manual"
     game_config.resolve_game_args(args)
+    if args.target == "switch-abi-probe":
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
+        if any((args.regenerate, args.stub, args.diff_harness, args.translator_harness,
+                args.renderer_consumer, args.compositor_consumer, args.stack_return_report,
+                args.produce_analysis_facts, args.config != "Release", args.guest_pgo != "off")):
+            parser.error("--target switch-abi-probe is an isolated AOT Release fixture")
+        return args, parser
     if args.target in {"switch-probe", "switch-gl-probe"}:
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
@@ -1017,6 +1026,14 @@ def regenerate_selection(value, cfg, parser):
 def main():
     """Check inputs, translate under the build lock when needed, then configure and build."""
     args, parser = parse_args(sys.argv[1:])
+    if args.target == "switch-abi-probe":
+        from build_switch_abi_probe import build_abi_probe
+        try:
+            with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch-abi-probe"):
+                build_abi_probe(args.build_root / "switch-abi-probe", args.guest_opt_level)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f"Switch ABI probe build failed: {error}")
+        return
     if args.target in {"switch-probe", "switch-gl-probe"}:
         from build_switch_probe import build_probe, build_gl_probe
         try:
