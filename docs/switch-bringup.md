@@ -81,3 +81,24 @@ This is synthetic, not a game benchmark. No D3D9 compatibility, shared
 context, native shader translation, memory-budget or FPS proof. A successful
 probe establishes an initial renderer candidate. GL binary cache support
 may report zero formats; do not assume persistent program binaries.
+
+### Sparse arena probe v2
+
+The platform probe now exercises the separate SwitchArena primitives in
+platform/switch_arena.{c,h}. A reservation can hold up to 64 disjoint,
+page-aligned explicit mappings; exact unmaps and release track ownership
+and preserve failed mappings for a retry. The probe maps 32 MiB at the
+base, one page at 1 GiB and two pages at the very end of the 2 GiB arena.
+It checks range/overlap rejection, independent contents, a cross-page
+store, the last byte, release and zero-fill on a remap. Total simultaneously
+mapped bytes are at most 32 MiB + 12 KiB, subject to the existing memory/
+mode/syscall gate. It never accesses an unmapped interval.
+
+This is an isolated platform primitive, not an implementation of the
+existing os_vm_reserve contract. The runtime currently expects its whole
+guest arena to be readable/writable and performs raw direct-pointer accesses.
+Integrating sparse backing requires explicit guest memory commitment/lifetime
+semantics for loader, heaps, stacks, VirtualAlloc, auxiliary modules and
+direct spans. Do not substitute SwitchArena.base for g_mem in the real
+runtime before that work. A failed/unsupported physical mapping is a
+real portability finding, not grounds for assuming demand paging.

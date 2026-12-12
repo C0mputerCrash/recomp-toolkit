@@ -32,7 +32,8 @@ def commands(sdk, devkit, work):
         [cc, *ARCH, "-D__SWITCH__", "-std=gnu11", "-O2", "-g", "-Wall", "-Wextra",
          "-ffunction-sections", "-fdata-sections", f"-I{nx / 'include'}",
          f"-specs={nx / 'switch.specs'}", f"-Wl,-Map,{work / 'recomp-switch-probe.map'}",
-         str(ROOT / "platform/switch_probe/main.c"), f"-L{nx / 'lib'}", "-lnx",
+         str(ROOT / "platform/switch_probe/main.c"), str(ROOT / "platform/switch_arena.c"),
+         f"-L{nx / 'lib'}", "-lnx",
          "-o", str(elf)],
         [nacp, "--create", "Recomp platform probe", "recomp-toolkit", "0.1.0", str(meta)],
         [pack, str(elf), str(nro), f"--nacp={meta}"],
@@ -62,6 +63,8 @@ def build_probe(output):
     manifest = {
         "compiler": version, "commands": steps,
         "source_sha256": hashlib.sha256((ROOT / "platform/switch_probe/main.c").read_bytes()).hexdigest(),
+        "arena_source_sha256": {name: hashlib.sha256((ROOT / "platform" / name).read_bytes()).hexdigest()
+                                 for name in ("switch_arena.c", "switch_arena.h")},
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
         "nro_bytes": nro.stat().st_size,
     }

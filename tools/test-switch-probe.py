@@ -26,6 +26,7 @@ class SwitchProbeBuildTests(unittest.TestCase):
             self.assertIn(f"-specs={sdk / 'libnx/switch.specs'}", compile_step)
             self.assertIn("-D__SWITCH__", compile_step)
             self.assertIn("-lnx", compile_step)
+            self.assertTrue(any(Path(arg).name == "switch_arena.c" for arg in compile_step))
             self.assertEqual(pack[1], str(work / "recomp-switch-probe.elf"))
             self.assertEqual(pack[2], str(work / "recomp-switch-probe.nro"))
             self.assertEqual(pack[3], f"--nacp={nacp[-1]}")
