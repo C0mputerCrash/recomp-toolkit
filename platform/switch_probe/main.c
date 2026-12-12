@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -114,8 +115,18 @@ static void thread_probe(void) {
     pthread_t thread;
     uint32_t value = 0;
     void *result = NULL;
-    int rc = pthread_create(&thread, NULL, worker, &value);
-    check("pthread create", rc == 0);
+    pthread_attr_t attrs;
+    int rc = pthread_attr_init(&attrs);
+    check("pthread attributes", rc == 0);
+    if (rc != 0)
+        return;
+    rc = pthread_attr_setstacksize(&attrs, (size_t)MIB);
+    check("pthread 1MiB stack", rc == 0);
+    if (rc == 0) {
+        rc = pthread_create(&thread, &attrs, worker, &value);
+        check("pthread create", rc == 0);
+    }
+    pthread_attr_destroy(&attrs);
     if (rc == 0) {
         rc = pthread_join(thread, &result);
         check("pthread join and visibility", rc == 0 && result == &value &&
@@ -123,6 +134,28 @@ static void thread_probe(void) {
         if (rc != 0)
             svcExitProcess();
     }
+}
+
+static void heap_probe(bool full_application) {
+    if (!full_application) {
+        skip("32MiB allocator test (applet mode)");
+        return;
+    }
+    uint64_t total, used;
+    memory_info("before-malloc", &total, &used);
+    volatile uint8_t *bytes = malloc(MAP_BYTES);
+    check("32MiB malloc", bytes != NULL);
+    if (!bytes)
+        return;
+    for (size_t off = 0; off < MAP_BYTES; off += 4096)
+        bytes[off] = (uint8_t)(off / 4096);
+    bool ok = true;
+    for (size_t off = 0; off < MAP_BYTES; off += 4096)
+        ok &= bytes[off] == (uint8_t)(off / 4096);
+    check("malloc pages writable", ok);
+    memory_info("malloc-touched", &total, &used);
+    free((void *)bytes);
+    memory_info("malloc-freed", &total, &used);
 }
 
 static void time_probe(void) {
@@ -172,7 +205,10 @@ int main(void) {
     thread_probe();
     time_probe();
     file_probe();
-    arena_probe(mode == AppletType_Application || mode == AppletType_SystemApplication);
+    const bool full_application =
+        mode == AppletType_Application || mode == AppletType_SystemApplication;
+    heap_probe(full_application);
+    arena_probe(full_application);
     line("result failures=%u skips=%u\n", failures, skips);
     if (report) {
         fclose(report);
