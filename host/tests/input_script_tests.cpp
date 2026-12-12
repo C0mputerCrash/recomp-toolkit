@@ -126,5 +126,31 @@ int main() {
     script.tick(0, 0, 50, deliver, 300010);
     if (!require(script.failed() && presses == 0, "wall timeout with pinned clock and no frames"))
         return 1;
+    if (!require(!script.completed_visual_gate(), "timeout never completes a gate"))
+        return 1;
+    const char *terminal = "probe 0 0 17 34 51 3\nprobe 1 0 68 85 102 3\n"
+                           "probe 2 0 119 136 153 3\n";
+    if (!require(script.parse(terminal, error, true) && script.ends_with_visual_gate(),
+                 "terminal visual gate parses") ||
+        !require(!script.completed_visual_gate(), "unobserved gate not complete"))
+        return 1;
+    script.tick(0, 0, 50, deliver, 10);
+    script.observe(match, 3, 1, 12);
+    script.tick(0, 1, 50, deliver, 20);
+    if (!require(!script.completed_visual_gate(), "single observation not complete"))
+        return 1;
+    script.observe(match, 3, 1, 12);
+    script.tick(0, 2, 50, deliver, 30);
+    if (!require(script.completed_visual_gate(), "terminal gate completes after two observations"))
+        return 1;
+    std::string early_quit = std::string("quit\n") + terminal;
+    if (!require(script.parse(early_quit.c_str(), error, true), "early quit fixture parses"))
+        return 1;
+    script.tick(0, 0, 50, deliver, 10);
+    if (!require(!script.completed_visual_gate(), "early quit cannot certify terminal gate"))
+        return 1;
+    if (!require(script.parse("key F5 down\n", error) && !script.ends_with_visual_gate(),
+                 "ordinary script is not terminal gate"))
+        return 1;
     puts("input script tests passed");
 }

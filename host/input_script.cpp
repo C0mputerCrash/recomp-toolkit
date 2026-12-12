@@ -136,6 +136,7 @@ void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
             return;
         start_ += ms - gate_guest_start_;
         next_ = gate_end_;
+        terminal_gate_matched_ = next_ == steps_.size();
         gate_end_ = 0;
         matching_frames_ = 0;
         return;

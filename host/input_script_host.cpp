@@ -61,10 +61,13 @@ void deliver(const HostScriptStep &step) {
 }
 } // namespace
 
-bool host_input_script_load(bool visual) {
+bool host_input_script_load(bool visual, bool require_terminal_gate) {
     const char *path = recomp_env("INPUT_SCRIPT");
-    if (!path || !*path)
-        return true;
+    if (!path || !*path) {
+        if (require_terminal_gate)
+            fprintf(stderr, "input-script: completion cap requires a visual input script\n");
+        return !require_terminal_gate;
+    }
     std::ifstream file(path, std::ios::binary);
     if (!file) {
         fprintf(stderr, "input-script: cannot open %s\n", path);
@@ -74,6 +77,10 @@ bool host_input_script_load(bool visual) {
     std::string error;
     if (!script.parse(text.c_str(), error, visual)) {
         fprintf(stderr, "input-script: %s: %s\n", path, error.c_str());
+        return false;
+    }
+    if (require_terminal_gate && !script.ends_with_visual_gate()) {
+        fprintf(stderr, "input-script: completion cap requires a terminal visual gate\n");
         return false;
     }
     enabled = true;
@@ -88,6 +95,10 @@ bool host_input_script_awaiting_pixels() {
 void host_input_script_observe(const uint32_t *pixels, int width, int height, int pitch) {
     if (host_input_script_awaiting_pixels())
         script.observe(pixels, width, height, pitch);
+}
+
+bool host_input_script_completed_visual_gate() {
+    return enabled && script.completed_visual_gate();
 }
 
 bool host_input_script_failed() {
