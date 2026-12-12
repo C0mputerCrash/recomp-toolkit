@@ -15,6 +15,8 @@ pub(super) struct Counters {
     pub deferred_geometry_source_bytes: u64,
     pub geometry_buffer_creates: u64,
     pub geometry_buffer_bytes: u64,
+    pub geometry_reclaimed_entries: u64,
+    pub geometry_reclaimed_bytes: u64,
     pub selection_misses: u64,
     pub flushes: u64,
     pub flushed_draws: u64,

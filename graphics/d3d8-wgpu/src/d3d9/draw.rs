@@ -2127,13 +2127,17 @@ impl D3d9DrawState {
         self.pipeline_ms = 0.0;
         self.interpreter_frame = uber::FrameCounters::default();
         self.frame += 1;
+        if self.frame % 120 == 0 && (!self.geometry.is_empty() || !self.geometry_seen.is_empty()) {
+            self.reclaim_dead_geometry();
+        }
         self.trace_frame_draw = 0;
         self.mvp_capture.end_frame();
     }
 
     pub(crate) fn discard_batch(&mut self) {
         for pending in &mut self.batch.draws {
-            if let Some(geometry) = pending.native_geometry.take() {
+            if let Some(mut geometry) = pending.native_geometry.take() {
+                geometry.release_sources();
                 self.native_geometry_pool.push(geometry);
             }
         }
@@ -4104,7 +4108,8 @@ fn flush_inner(
         .and_then(|mut r| r.spare.take())
         .unwrap_or_default();
     for pending in &mut spare.draws {
-        if let Some(geometry) = pending.native_geometry.take() {
+        if let Some(mut geometry) = pending.native_geometry.take() {
+            geometry.release_sources();
             draw.native_geometry_pool.push(geometry);
         }
     }
@@ -4150,6 +4155,13 @@ fn flush_inner(
             let validation = pollster::block_on(validation.pop());
             if let Some(error) = oom.or(validation) {
                 panic!("D3D9 DrawFlush worker: {error}");
+            }
+            // The encoder owns the references needed by recorded GPU commands.
+            // Retain reusable boxes, but not their previous source buffers.
+            for pending in &mut batch.draws {
+                if let Some(geometry) = &mut pending.native_geometry {
+                    geometry.release_sources();
+                }
             }
             recorder.spare = Some(batch);
         },

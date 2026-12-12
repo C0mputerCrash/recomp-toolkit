@@ -178,6 +178,14 @@ pub(super) struct NativeGeometry {
     pub(super) count: u32,
 }
 
+impl NativeGeometry {
+    // The box is recycled, not its old geometry sources.
+    pub(super) fn release_sources(&mut self) {
+        self.vertices.clear();
+        self.index = GeometryData::Upload;
+    }
+}
+
 pub(super) struct CachedGeometry {
     pub(super) bytes: Weak<Vec<u8>>,
     pub(super) buffer: wgpu::Buffer,
@@ -741,6 +749,24 @@ impl D3d9DrawState {
         Ok(GeometryData::Stream(Arc::clone(bytes)))
     }
 
+    pub(super) fn reclaim_dead_geometry(&mut self) {
+        let before = self.geometry.len();
+        let bytes_before = self.geometry_bytes;
+        self.geometry
+            .retain(|_, cached| cached.bytes.strong_count() != 0);
+        self.geometry_bytes = self
+            .geometry
+            .values()
+            .map(|cached| cached.buffer.size())
+            .sum();
+        self.geometry_seen
+            .retain(|_, (seen, _)| seen.strong_count() != 0);
+        stats::record(|s| {
+            s.geometry_reclaimed_entries += (before - self.geometry.len()) as u64;
+            s.geometry_reclaimed_bytes += bytes_before.saturating_sub(self.geometry_bytes);
+        });
+    }
+
     fn geometry_buffer(
         &mut self,
         gpu: &D3d9Gpu,
@@ -757,13 +783,7 @@ impl D3d9DrawState {
             ));
         }
         if self.geometry_bytes.saturating_add(bytes.len() as u64) > 128 << 20 {
-            self.geometry
-                .retain(|_, cached| cached.bytes.strong_count() != 0);
-            self.geometry_bytes = self
-                .geometry
-                .values()
-                .map(|cached| cached.buffer.size())
-                .sum();
+            self.reclaim_dead_geometry();
             if self.geometry_bytes.saturating_add(bytes.len() as u64) > 128 << 20 {
                 self.geometry.clear();
                 self.geometry_bytes = 0;
@@ -793,5 +813,106 @@ impl D3d9DrawState {
             },
         );
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn recycling_native_geometry_drops_owned_source_references() {
+        let source = Arc::new(vec![1u8; 64]);
+        let weak = Arc::downgrade(&source);
+        let mut geometry = NativeGeometry {
+            vertices: smallvec![NativeStream {
+                data: GeometryData::Stream(Arc::clone(&source)),
+                offset: 0,
+                size: 64,
+            }],
+            layout: Arc::new(NativeLayout {
+                streams: SmallVec::new(),
+                layouts: VertexLayouts::new(),
+            }),
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_format: None,
+            index: GeometryData::Stream(Arc::clone(&source)),
+            index_offset: 0,
+            index_size: 6,
+            index_format: wgpu::IndexFormat::Uint16,
+            first_index: 0,
+            base_vertex: 0,
+            count: 3,
+        };
+        drop(source);
+        assert_eq!(weak.strong_count(), 2);
+        geometry.release_sources();
+        assert_eq!(weak.strong_count(), 0);
+        assert!(geometry.vertices.is_empty());
+        assert!(matches!(geometry.index, GeometryData::Upload));
+        geometry.release_sources();
+    }
+
+    #[test]
+    fn reclaim_drops_dead_gpu_cache_entries_but_keeps_live_entries() {
+        use super::super::super::*;
+        let request = DeviceRequest {
+            adapter: 0,
+            device_type: D3DDEVTYPE_HAL,
+            behavior_flags: D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+            full_detail_mips: false,
+            present: PresentParams {
+                width: 4,
+                height: 4,
+                format: D3DFMT_A8R8G8B8,
+                count: 1,
+                swap_effect: D3DSWAPEFFECT_DISCARD,
+                windowed: 1,
+                ..Default::default()
+            },
+            display_mode: DisplayMode {
+                width: 4,
+                height: 4,
+                format: D3DFMT_X8R8G8B8,
+                ..Default::default()
+            },
+        };
+        let (device, _) = D3d9Device::new_owned(&request).expect("headless D3D9 device");
+        let gpu = device.resource_gpu().unwrap();
+        let mut draw = D3d9DrawState::default();
+        let live = Arc::new(vec![1u8; 64]);
+        let dead = Arc::new(vec![2u8; 128]);
+        let live_buffer = draw.geometry_buffer(gpu, &live).unwrap();
+        let retained = draw.geometry_buffer(gpu, &dead).unwrap();
+        assert_eq!(draw.geometry.len(), 2);
+        assert_eq!(draw.geometry_bytes, live_buffer.size() + retained.size());
+        drop(dead);
+        draw.reclaim_dead_geometry();
+        assert_eq!(draw.geometry.len(), 1);
+        assert_eq!(draw.geometry_bytes, live_buffer.size());
+        assert_eq!(retained.size(), 128);
+        assert_eq!(draw.geometry_buffer(gpu, &live).unwrap(), live_buffer);
+        drop(live);
+        draw.reclaim_dead_geometry();
+        assert!(draw.geometry.is_empty());
+        assert_eq!(draw.geometry_bytes, 0);
+    }
+
+    #[test]
+    fn reclaim_removes_only_dead_seen_sources() {
+        let mut draw = D3d9DrawState::default();
+        let live = Arc::new(vec![1u8]);
+        let dead = Arc::new(vec![2u8]);
+        draw.geometry_seen
+            .insert(Arc::as_ptr(&live) as usize, (Arc::downgrade(&live), 0));
+        draw.geometry_seen
+            .insert(Arc::as_ptr(&dead) as usize, (Arc::downgrade(&dead), 0));
+        drop(dead);
+        draw.reclaim_dead_geometry();
+        assert_eq!(draw.geometry_seen.len(), 1);
+        assert!(draw
+            .geometry_seen
+            .contains_key(&(Arc::as_ptr(&live) as usize)));
+        assert_eq!(draw.geometry_bytes, 0);
     }
 }
