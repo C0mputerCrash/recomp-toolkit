@@ -13,12 +13,20 @@ fn parse_geometry_budget(value: Option<&str>) -> u64 {
 fn geometry_budget() -> u64 {
     static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        parse_geometry_budget(std::env::var("RECOMP_D3D9_GEOMETRY_CACHE_MIB").ok().as_deref())
+        parse_geometry_budget(
+            std::env::var("RECOMP_D3D9_GEOMETRY_CACHE_MIB")
+                .ok()
+                .as_deref(),
+        )
     })
 }
 
 fn geometry_allocation_size(bytes: usize) -> u64 {
-    if bytes == 0 { 16 } else { (bytes as u64).saturating_add(3) & !3 }
+    if bytes == 0 {
+        16
+    } else {
+        (bytes as u64).saturating_add(3) & !3
+    }
 }
 
 pub(super) fn stream_for<'a>(
@@ -825,7 +833,9 @@ impl D3d9DrawState {
                     return Ok(GeometryData::Stream(Arc::clone(bytes)));
                 }
                 self.geometry_seen.remove(&key);
-                return self.geometry_buffer(gpu, bytes, budget).map(GeometryData::Buffer);
+                return self
+                    .geometry_buffer(gpu, bytes, budget)
+                    .map(GeometryData::Buffer);
             }
             _ => {}
         }
@@ -835,8 +845,10 @@ impl D3d9DrawState {
 
     fn remember_geometry_source(&mut self, bytes: &Arc<Vec<u8>>) {
         if self.geometry_seen.len() < GEOMETRY_CACHE_ENTRIES {
-            self.geometry_seen
-                .insert(Arc::as_ptr(bytes) as usize, (Arc::downgrade(bytes), self.frame));
+            self.geometry_seen.insert(
+                Arc::as_ptr(bytes) as usize,
+                (Arc::downgrade(bytes), self.frame),
+            );
         }
     }
 
@@ -845,8 +857,10 @@ impl D3d9DrawState {
         if before == 0 {
             return;
         }
-        self.index_bounds.retain(|_, cached| cached.bytes.strong_count() != 0);
-        self.index_bounds_order.retain(|key| self.index_bounds.contains_key(key));
+        self.index_bounds
+            .retain(|_, cached| cached.bytes.strong_count() != 0);
+        self.index_bounds_order
+            .retain(|key| self.index_bounds.contains_key(key));
         stats::record(|s| {
             s.index_cleanup_scans += 1;
             s.index_cleanup_entries += before as u64;
@@ -994,8 +1008,12 @@ mod lifetime_tests {
         let mut draw = D3d9DrawState::default();
         let live = Arc::new(vec![1u8; 64]);
         let dead = Arc::new(vec![2u8; 128]);
-        let live_buffer = draw.geometry_buffer(gpu, &live, GEOMETRY_CACHE_DEFAULT_BYTES).unwrap();
-        let retained = draw.geometry_buffer(gpu, &dead, GEOMETRY_CACHE_DEFAULT_BYTES).unwrap();
+        let live_buffer = draw
+            .geometry_buffer(gpu, &live, GEOMETRY_CACHE_DEFAULT_BYTES)
+            .unwrap();
+        let retained = draw
+            .geometry_buffer(gpu, &dead, GEOMETRY_CACHE_DEFAULT_BYTES)
+            .unwrap();
         assert_eq!(draw.geometry.len(), 2);
         assert_eq!(draw.geometry_bytes, live_buffer.size() + retained.size());
         drop(dead);
@@ -1003,7 +1021,11 @@ mod lifetime_tests {
         assert_eq!(draw.geometry.len(), 1);
         assert_eq!(draw.geometry_bytes, live_buffer.size());
         assert_eq!(retained.size(), 128);
-        assert_eq!(draw.geometry_buffer(gpu, &live, GEOMETRY_CACHE_DEFAULT_BYTES).unwrap(), live_buffer);
+        assert_eq!(
+            draw.geometry_buffer(gpu, &live, GEOMETRY_CACHE_DEFAULT_BYTES)
+                .unwrap(),
+            live_buffer
+        );
         drop(live);
         draw.reclaim_dead_geometry();
         assert!(draw.geometry.is_empty());
@@ -1201,9 +1223,11 @@ mod native_instance_tests {
         assert_eq!(plan.first, 0);
         assert_eq!(plan.span, 3);
         assert_eq!(plan.instances, 2);
-        draw.geometry_buffer(&gpu, &command.index_bytes, GEOMETRY_CACHE_DEFAULT_BYTES).unwrap();
+        draw.geometry_buffer(&gpu, &command.index_bytes, GEOMETRY_CACHE_DEFAULT_BYTES)
+            .unwrap();
         for stream in &command.streams {
-            draw.geometry_buffer(&gpu, &stream.bytes, GEOMETRY_CACHE_DEFAULT_BYTES).unwrap();
+            draw.geometry_buffer(&gpu, &stream.bytes, GEOMETRY_CACHE_DEFAULT_BYTES)
+                .unwrap();
         }
         let geometry = upload_native_geometry(&gpu, &mut draw, &command, plan).unwrap();
         assert_eq!(geometry.vertices[0].offset, 4);
@@ -1386,26 +1410,46 @@ mod geometry_budget_tests {
         let mut draw = D3d9DrawState::default();
         let small = Arc::new(vec![1; 5]);
         let large = Arc::new(vec![2; 9]);
-        assert!(matches!(draw.geometry_source_with_budget(&gpu, &small, 8).unwrap(), GeometryData::Stream(_)));
+        assert!(matches!(
+            draw.geometry_source_with_budget(&gpu, &small, 8).unwrap(),
+            GeometryData::Stream(_)
+        ));
         draw.frame += 1;
-        assert!(matches!(draw.geometry_source_with_budget(&gpu, &small, 8).unwrap(), GeometryData::Buffer(_)));
+        assert!(matches!(
+            draw.geometry_source_with_budget(&gpu, &small, 8).unwrap(),
+            GeometryData::Buffer(_)
+        ));
         assert_eq!(draw.geometry_bytes, 8);
         for _ in 0..3 {
             draw.frame += 1;
-            assert!(matches!(draw.geometry_source_with_budget(&gpu, &large, 8).unwrap(), GeometryData::Stream(_)));
+            assert!(matches!(
+                draw.geometry_source_with_budget(&gpu, &large, 8).unwrap(),
+                GeometryData::Stream(_)
+            ));
             assert_eq!(draw.geometry_bytes, 8);
             assert!(draw.geometry_seen.is_empty());
         }
         let other = Arc::new(vec![3; 5]);
-        assert!(matches!(draw.geometry_source_with_budget(&gpu, &other, 8).unwrap(), GeometryData::Stream(_)));
+        assert!(matches!(
+            draw.geometry_source_with_budget(&gpu, &other, 8).unwrap(),
+            GeometryData::Stream(_)
+        ));
         draw.frame += 1;
-        assert!(matches!(draw.geometry_source_with_budget(&gpu, &other, 8).unwrap(), GeometryData::Buffer(_)));
+        assert!(matches!(
+            draw.geometry_source_with_budget(&gpu, &other, 8).unwrap(),
+            GeometryData::Buffer(_)
+        ));
         assert_eq!(draw.geometry_bytes, 8);
         assert_eq!(draw.geometry.len(), 1);
         let mut disabled = D3d9DrawState::default();
         for _ in 0..3 {
             disabled.frame += 1;
-            assert!(matches!(disabled.geometry_source_with_budget(&gpu, &small, 0).unwrap(), GeometryData::Stream(_)));
+            assert!(matches!(
+                disabled
+                    .geometry_source_with_budget(&gpu, &small, 0)
+                    .unwrap(),
+                GeometryData::Stream(_)
+            ));
         }
         assert!(disabled.geometry_seen.is_empty());
         assert_eq!(disabled.geometry_bytes, 0);
@@ -1421,7 +1465,11 @@ mod geometry_budget_tests {
             draw.remember_geometry_source(source);
         }
         assert_eq!(draw.geometry_seen.len(), GEOMETRY_CACHE_ENTRIES);
-        assert!(!draw.geometry_seen.contains_key(&(Arc::as_ptr(sources.last().unwrap()) as usize)));
+        assert!(
+            !draw
+                .geometry_seen
+                .contains_key(&(Arc::as_ptr(sources.last().unwrap()) as usize))
+        );
         sources.drain(..2);
         draw.reclaim_dead_geometry();
         assert_eq!(draw.geometry_seen.len(), GEOMETRY_CACHE_ENTRIES - 2);
@@ -1438,15 +1486,21 @@ mod geometry_budget_tests {
         for bytes in [&dead, &live] {
             let key = Arc::as_ptr(bytes) as usize;
             draw.index_bounds_order.push_back(key);
-            draw.index_bounds.insert(key, CachedIndexBounds {
-                bytes: Arc::downgrade(bytes),
-                ranges: FastMap::default(),
-            });
+            draw.index_bounds.insert(
+                key,
+                CachedIndexBounds {
+                    bytes: Arc::downgrade(bytes),
+                    ranges: FastMap::default(),
+                },
+            );
         }
         drop(dead);
         draw.reclaim_dead_index_bounds();
         assert_eq!(draw.index_bounds.len(), 1);
-        assert_eq!(draw.index_bounds_order.iter().copied().collect::<Vec<_>>(), vec![live_key]);
+        assert_eq!(
+            draw.index_bounds_order.iter().copied().collect::<Vec<_>>(),
+            vec![live_key]
+        );
         drop(live);
         draw.reclaim_dead_index_bounds();
         assert!(draw.index_bounds.is_empty());
