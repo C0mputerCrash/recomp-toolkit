@@ -25,7 +25,7 @@ def main():
         src.mkdir()
         (src / "CMakeLists.txt").write_text(
             'cmake_minimum_required(VERSION 3.24)\n'
-            'project(opt_test LANGUAGES C)\n'
+            'project(opt_test LANGUAGES C CXX)\n'
             f'include("{(ROOT / "cmake/Warnings.cmake").as_posix()}")\n'
             'set(CMAKE_C_FLAGS_RELEASE "-g")\n'
             'set(CMAKE_C_FLAGS_DEBUG "-g -O0")\n'
@@ -33,6 +33,7 @@ def main():
             '  add_library(${t} OBJECT ${t}.c)\n'
             'endforeach()\n'
             'recomp_optimize(guest ${RECOMP_GUEST_OPT_LEVEL})\n'
+            'recomp_guest_pgo(guest)\n'
             'recomp_optimize(headless ${RECOMP_HEADLESS_OPT_LEVEL})\n'
             'recomp_optimize(common ${RECOMP_HOST_COMMON_OPT_LEVEL})\n',
             encoding="utf-8",
@@ -44,10 +45,15 @@ def main():
             build = root / name
             command = [cmake, "-S", str(src), "-B", str(build), "-G", "Ninja",
                        f"-DCMAKE_MAKE_PROGRAM={ninja}", "-DCMAKE_C_COMPILER=clang",
+                       "-DCMAKE_CXX_COMPILER=clang++",
                        f"-DCMAKE_BUILD_TYPE={config}", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
             result = subprocess.run(command + args, capture_output=True, text=True)
             if expected is None:
-                assert result.returncode != 0 and "must be" in result.stdout + result.stderr
+                assert result.returncode != 0 and (
+                    "must be" in result.stdout + result.stderr
+                    or "requires" in result.stdout + result.stderr
+                    or "only valid" in result.stdout + result.stderr
+                ), result.stdout + result.stderr
                 return
             if result.returncode:
                 raise RuntimeError(result.stdout + result.stderr)
@@ -65,6 +71,10 @@ def main():
         configure("debug", "Debug", flags, {"guest": "-O0", "headless": "-O0", "common": "-O0"})
         configure("invalid", "Release", ["-DRECOMP_GUEST_OPT_LEVEL=9"], None)
         configure("invalid-host", "Release", ["-DRECOMP_HEADLESS_OPT_LEVEL=0"], None)
+        configure("invalid-pgo", "Release", ["-DRECOMP_GUEST_PGO_MODE=BAD"], None)
+        configure("pgo-profile-without-use", "Release", ["-DRECOMP_GUEST_PGO_PROFILE=unused"], None)
+        configure("pgo-missing-profile", "Release", ["-DRECOMP_GUEST_PGO_MODE=USE"], None)
+        configure("pgo-debug", "Debug", ["-DRECOMP_GUEST_PGO_MODE=GENERATE"], None)
     print("Performance optimization option checks passed")
 
 
