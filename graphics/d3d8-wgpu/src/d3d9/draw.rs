@@ -2022,7 +2022,7 @@ impl D3d9DrawState {
             self.frame, self.geometry.len(), self.geometry_bytes, self.shaders.len(), self.shaders.bytes(),
             self.shader_variants.len(), self.shader_variants.bytes(), self.pipelines.len(), self.pipelines.bytes(),
             self.native_layouts.len(), self.interpreter_programs.len(), self.interpreter_programs.bytes(),
-            self.batch.data.capacity(), self.feedback_copies.len()
+            self.batch.data.bytes.capacity(), self.feedback_copies.len()
         );
     }
 
