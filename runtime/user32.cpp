@@ -56,9 +56,37 @@ bool (*g_message_waiter)() = nullptr;
 void (*g_window_shown)(uint32_t) = nullptr;
 uint8_t g_key_state[256] = {0};
 
+static bool trace_close_message(uint32_t msg, uint32_t wp) {
+    if (msg != 0x0010 && msg != 0x0012 && msg != 0x0002 && msg != 0x0082 &&
+        !(msg == 0x0112 && (wp & 0xfff0u) == 0xf060u))
+        return false;
+    static const bool enabled = [] {
+        const char *value = recomp_env("TRACE_CLOSE");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+static void close_trace(const char *event, uint32_t tid, uint32_t hwnd, uint32_t msg,
+                        uint32_t wp, uint32_t lp, uint32_t proc = 0, uint32_t result = 0) {
+    if (!trace_close_message(msg, wp))
+        return;
+    static unsigned count = 0;
+    if (count >= 512)
+        return;
+    ++count;
+    fprintf(stderr,
+            "[guest-close] event=%s tid=%u hwnd=%08x msg=%04x wp=%08x lp=%08x "
+            "wndproc=%08x result=%08x\n",
+            event, tid, hwnd, msg, wp, lp, proc, result);
+    if (count == 512)
+        fprintf(stderr, "[guest-close] trace limit reached\n");
+}
+
 void post_thread_message(uint32_t tid, uint32_t msg, uint32_t wparam, uint32_t lparam) {
     thread_queues()[tid].push_back(
         Msg{0, msg, wparam, lparam, host_millis(), uint32_t(g_cursor_x), uint32_t(g_cursor_y)});
+    close_trace("post-thread", tid, 0, msg, wparam, lparam);
 }
 
 bool trace_pointer() {
@@ -138,6 +166,11 @@ void host_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lp
         host_note_cadence("WM_TIMER");
     Msg m{hwnd, msg, wparam, lparam, host_millis(), (uint32_t)g_cursor_x, (uint32_t)g_cursor_y};
     queue().push_back(m);
+    if (trace_close_message(msg, wparam)) {
+        const Window *w = find_window(hwnd ? hwnd : g_main_hwnd);
+        close_trace("post-window", w ? w->thread : 0, hwnd, msg, wparam, lparam,
+                    w ? w->wndproc : 0);
+    }
 }
 uint32_t host_main_window() {
     return g_main_hwnd;
@@ -204,11 +237,18 @@ uint32_t host_dispatch_to_wndproc(X86 *c, uint32_t hwnd, uint32_t msg, uint32_t 
                                   uint32_t lparam) {
     Window *w = find_window(hwnd);
     uint32_t proc = w ? w->wndproc : 0;
+    const bool tracing = trace_close_message(msg, wparam);
+    if (tracing)
+        close_trace("dispatch-enter", guest_current_thread_id(), hwnd, msg, wparam, lparam, proc);
     if (!proc) {
         LOGV("message %04x for window %08x has no WNDPROC", msg, hwnd);
         return 0;
     }
-    return guest_call(c, proc, hwnd, msg, wparam, lparam);
+    uint32_t result = guest_call(c, proc, hwnd, msg, wparam, lparam);
+    if (tracing)
+        close_trace("dispatch-return", guest_current_thread_id(), hwnd, msg, wparam, lparam, proc,
+                    result);
+    return result;
 }
 
 namespace user32 {
@@ -981,6 +1021,9 @@ void peek_message(X86 *c) {
                 continue;
             last_message() = *it;
             store_msg(p, *it);
+            if (trace_close_message(it->message, it->wparam))
+                close_trace(flags & 1 ? "peek-remove" : "peek-keep", guest_current_thread_id(),
+                            it->hwnd, it->message, it->wparam, it->lparam);
             if (flags & 1)
                 tq.erase(it); // PM_REMOVE
             set_eax(c, 1);
@@ -992,6 +1035,9 @@ void peek_message(X86 *c) {
             continue;
         last_message() = *it;
         store_msg(p, *it);
+        if (trace_close_message(it->message, it->wparam))
+            close_trace(flags & 1 ? "peek-remove" : "peek-keep", guest_current_thread_id(),
+                        it->hwnd, it->message, it->wparam, it->lparam);
         if (flags & 1)
             queue().erase(it); // PM_REMOVE
         set_eax(c, 1);
@@ -1032,6 +1078,9 @@ void u_GetMessageA(X86 *c) {
             tq.erase(it);
             last_message() = m;
             store_msg(p, m);
+            if (trace_close_message(m.message, m.wparam))
+                close_trace("get-remove", guest_current_thread_id(), m.hwnd, m.message, m.wparam,
+                            m.lparam);
             set_eax(c, m.message == 0x0012 ? 0 : 1);
             return;
         }
@@ -1042,6 +1091,9 @@ void u_GetMessageA(X86 *c) {
             queue().erase(it);
             last_message() = m;
             store_msg(p, m);
+            if (trace_close_message(m.message, m.wparam))
+                close_trace("get-remove", guest_current_thread_id(), m.hwnd, m.message, m.wparam,
+                            m.lparam);
             set_eax(c, m.message == 0x0012 ? 0 : 1); // WM_QUIT ends the loop
             return;
         }
@@ -1228,6 +1280,9 @@ void u_SendMessageA(X86 *c) {
 void def_window_proc(X86 *c, bool wide) {
     uint32_t hwnd = arg(c, 0), msg = arg(c, 1);
     Window *w = find_window(hwnd);
+    if (trace_close_message(msg, arg(c, 2)))
+        close_trace("default", guest_current_thread_id(), hwnd, msg, arg(c, 2), arg(c, 3),
+                    w ? w->wndproc : 0);
     switch (msg) {
     case 0x000c: // WM_SETTEXT
         if (w)
@@ -1286,6 +1341,7 @@ void u_DefWindowProcA(X86 *c) {
 }
 
 void u_PostQuitMessage(X86 *c) {
+    close_trace("PostQuitMessage", guest_current_thread_id(), 0, 0x0012, arg(c, 0), 0);
     post_thread_message(guest_current_thread_id(), 0x0012, arg(c, 0), 0);
     set_eax(c, 0);
 }
