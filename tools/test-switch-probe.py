@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from build_switch_probe import commands
+from build_switch_probe import commands, gl_commands
 
 
 class SwitchProbeBuildTests(unittest.TestCase):
@@ -31,6 +31,27 @@ class SwitchProbeBuildTests(unittest.TestCase):
             (sdk / "libnx/lib/libnx.a").unlink()
             with self.assertRaisesRegex(ValueError, "missing libnx file"):
                 commands(sdk, devkit, work)
+
+
+    def test_graphics_uses_separate_cmake_toolchain(self):
+        with tempfile.TemporaryDirectory(prefix="sdk with spaces ") as tmp:
+            sdk = Path(tmp)
+            work = sdk / "graphics output"
+            with self.assertRaisesRegex(ValueError, "missing devkitPro toolchain"):
+                gl_commands(sdk, work, "cmake", 2)
+            toolchain = sdk / "cmake/Switch.cmake"
+            toolchain.parent.mkdir()
+            toolchain.touch()
+            with self.assertRaisesRegex(ValueError, "switch-sdl2"):
+                gl_commands(sdk, work, "cmake", 2)
+            lib = sdk / "portlibs/switch/lib/libSDL2.a"
+            lib.parent.mkdir(parents=True)
+            lib.touch()
+            configure, build = gl_commands(sdk, work, "cmake", 2)
+            self.assertIn(f"-DCMAKE_TOOLCHAIN_FILE={toolchain.as_posix()}", configure)
+            self.assertIn(str(work), configure)
+            self.assertEqual(build, ["cmake", "--build", str(work), "--parallel", "2",
+                                     "--target", "switch_gl_probe_nro"])
 
 
 if __name__ == "__main__":
