@@ -281,6 +281,7 @@ pub(crate) struct BoundTexture {
     pub levels: u32,
 }
 
+#[derive(Clone)]
 pub(crate) struct StreamData {
     pub stream: u32,
     pub stride: u32,
@@ -288,6 +289,7 @@ pub(crate) struct StreamData {
     pub bytes: Arc<Vec<u8>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct DrawCommand {
     pub primitive: u32,
     pub primitive_count: u32,
