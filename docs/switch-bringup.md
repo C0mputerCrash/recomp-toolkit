@@ -1,0 +1,52 @@
+# First Switch hardware bring-up
+
+This is a standalone diagnostic homebrew NRO, not a game port or a renderer.
+It does not contain any game files, generated translation, runtime or shaders.
+
+Use an installed devkitPro Switch development environment (devkitA64, libnx and
+switch-tools). On Windows, run native Python with DEVKITPRO and DEVKITA64 set
+to Windows-accessible paths such as C:/devkitPro and C:/devkitPro/devkitA64.
+Build through the existing toolkit entrypoint:
+
+    python tools/build.py --target switch-probe --build-root <ignored-build-dir>
+
+Each attempt writes to a new switch-probe/build-* directory. Successful
+attempts contain the ELF, map, NRO, NACP and build.json (compiler, commands,
+source and NRO hashes). No automatic deployment or game regeneration.
+
+Copy only recomp-switch-probe.nro to an ordinary homebrew directory on the SD
+card of your own already homebrew-capable Switch. Start the probe normally in
+the homebrew menu. Test in application mode for representative process memory;
+an applet-mode run is also useful but has different limits. Do not compare
+the two as equivalent. Press PLUS to exit once the summary appears.
+
+The probe writes sdmc:/switch/recomp-probe/latest.txt (replaced on each run)
+and an exclusive temporary binary test file that is removed afterwards.
+Preserve the report after each run; note the NRO SHA, model, launch mode and
+firmware. No game installation, save or system settings are modified.
+
+A 2 GiB reservation is a libnx virtual address reservation only, not a
+2 GiB allocation. In application mode, only if process memory and syscall
+hints permit, map/touch/unmap 32 MiB at its base. Do not touch the rest of the
+reserved address space. The probe never requests extra heap size, JIT/code
+memory, overclocking or system-level privileges. A skipped physical mapping
+is not a successful mapping. Report failures and skips separately.
+
+The existing MirapolisInvestigation reference (c4bab9362cb0e5307763eb06b0ec3f67b01c4b87)
+uses devkitA64/libnx with switch-sdl2 and switch-mesa (OpenGL 3.3 core), and
+uses a 1 MiB pthread stack to accommodate translated code. This probe tests
+that explicit stack size and a separate bounded 32 MiB heap allocation in
+application mode. The reported process memory can include the pre-reserved
+libnx heap; mapping and malloc results therefore measure different paths.
+Neither one proves a full 2 GiB read/write guest arena.
+
+Next: isolated SDL2/OpenGL 3.3 clear/triangle/texture/depth/instanced-draw
+probe using that same toolchain, then a real generated-C fixture using the
+runtime ABI, then a Horizon platform implementation and renderer.
+Keep deko3d as a separate alternative rather than a prerequisite. The existing OS layer is Win32/POSIX,
+and the existing wgpu backend is not proven on Horizon. The Windows native
+effect compiler is not available on Switch; portable FXO inputs are distinct
+from native GPU shader binaries. No full guest/graphics claim from this probe.
+
+References: https://github.com/switchbrew/switch-examples/tree/master/templates/application
+and https://switchbrew.github.io/libnx/virtmem_8h.html .

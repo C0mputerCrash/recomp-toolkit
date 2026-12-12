@@ -34,6 +34,7 @@ import web_launcher  # noqa: E402
 TARGETS = {
     "toolkit": [],
     "extractors": [],
+    "switch-probe": [],
     "app": ["recomp_app"],
     "smoke": ["recomp_smoke"],
     "headless": ["recomp_headless"],
@@ -960,6 +961,12 @@ def parse_args(argv, system=None):
         if args.build_root is None and not args.game and args.game_dir == ROOT / "tools/recomp/manual":
             args.build_root = ROOT / "build/manual"
     game_config.resolve_game_args(args)
+    if args.target == "switch-probe":
+        if any((args.regenerate, args.stub, args.diff_harness, args.translator_harness,
+                args.renderer_consumer, args.compositor_consumer, args.stack_return_report,
+                args.produce_analysis_facts, args.config != "Release")):
+            parser.error("--target switch-probe is an isolated Release hardware probe")
+        return args, parser
     if args.renderer_consumer or args.compositor_consumer:
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
@@ -1007,6 +1014,14 @@ def regenerate_selection(value, cfg, parser):
 def main():
     """Check inputs, translate under the build lock when needed, then configure and build."""
     args, parser = parse_args(sys.argv[1:])
+    if args.target == "switch-probe":
+        from build_switch_probe import build_probe
+        try:
+            with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch-probe"):
+                build_probe(args.build_root / "switch-probe")
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f"Switch probe build failed: {error}")
+        return
     if args.renderer_consumer or args.compositor_consumer:
         from cargo_build import native_target_args
         try:
