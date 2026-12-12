@@ -1,10 +1,10 @@
 #pragma once
 #include "d3dx9_effect_cache.h"
 #include "../platform/os.h"
-#include <array>
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 class EffectCompileDiskCache {
     static constexpr size_t max_file = 1u << 20;
