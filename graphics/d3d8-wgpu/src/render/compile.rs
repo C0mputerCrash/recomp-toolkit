@@ -54,6 +54,7 @@ pub(crate) struct Compiler {
 impl Compiler {
     pub(crate) fn new(
         device: wgpu::Device,
+        driver_cache: Option<Arc<crate::d3d9::gpu::DriverPipelineCache>>,
         limits: Limits,
         trace: bool,
     ) -> Result<Self, RenderError> {
@@ -82,6 +83,7 @@ impl Compiler {
             .name("shader-compiler".into())
             .spawn(move || {
                 let mut cache = CompilationCache::default();
+                cache.driver_cache = driver_cache;
                 for job in received {
                     if worker_stopped.load(Ordering::Acquire) {
                         break;
