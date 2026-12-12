@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -119,8 +119,6 @@ impl Drop for Statistics {
 }
 
 thread_local! {
-    // Per-thread completed D3D9 presents, even with statistics disabled.
-    static PRESENTS: Cell<u64> = const { Cell::new(0) };
     static STATISTICS: RefCell<Statistics> = RefCell::new(Statistics {
         counters: Counters::default(),
         dirty: false,
@@ -160,12 +158,7 @@ fn frame_interval() -> u64 {
     })
 }
 
-pub(super) fn completed_presents() -> u64 {
-    PRESENTS.with(Cell::get)
-}
-
 pub(super) fn end_frame() {
-    PRESENTS.with(|count| count.set(count.get().saturating_add(1)));
     if enabled() {
         STATISTICS.with_borrow_mut(|s| {
             s.frames += 1;
@@ -180,21 +173,6 @@ pub(super) fn end_frame() {
 #[cfg(test)]
 mod interval_tests {
     use super::*;
-
-    #[test]
-    fn completed_present_counter_is_thread_local() {
-        std::thread::spawn(|| {
-            assert_eq!(completed_presents(), 0);
-            end_frame();
-            end_frame();
-            assert_eq!(completed_presents(), 2);
-            std::thread::spawn(|| assert_eq!(completed_presents(), 0))
-                .join()
-                .unwrap();
-        })
-        .join()
-        .unwrap();
-    }
 
     #[test]
     fn statistics_interval_is_bounded() {
