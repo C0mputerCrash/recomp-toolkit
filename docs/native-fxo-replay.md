@@ -22,8 +22,9 @@ It is not a complete replacement compiler, shader translator or GPU cache.
    the native compiler even on Windows, so it can be tested today. A hit
    requires the exact preprocessed input, merged flags, native backend tag
    and producer identity. On miss, use the normal portable compiler; errors
-   remain errors. No writes to the replay directory are performed by replay.
-   Keep it separate from any ordinary writable cache directory.
+   remain errors. Replay mode disables the ordinary disk cache, even when
+   its process-local cache is enabled, so fallback compilation cannot evict
+   native replay slots. Keep replay inputs separate from writable caches.
 3. Enable RECOMP_D3DX_TRACE_SOURCE=1 for hit/miss counts and source IDs.
    Compare a Windows native run, forced portable run, and replay run using
    the same save/input/settings and fresh game FXO profile state. A hit is
