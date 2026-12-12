@@ -32,9 +32,18 @@ reserved address space. The probe never requests extra heap size, JIT/code
 memory, overclocking or system-level privileges. A skipped physical mapping
 is not a successful mapping. Report failures and skips separately.
 
-Next: isolated deko3d clear/triangle/texture/depth/instanced-draw probe,
-then a real generated-C fixture using the runtime ABI, then a Horizon
-platform implementation and renderer. The existing OS layer is Win32/POSIX,
+The existing MirapolisInvestigation reference (c4bab9362cb0e5307763eb06b0ec3f67b01c4b87)
+uses devkitA64/libnx with switch-sdl2 and switch-mesa (OpenGL 3.3 core), and
+uses a 1 MiB pthread stack to accommodate translated code. This probe tests
+that explicit stack size and a separate bounded 32 MiB heap allocation in
+application mode. The reported process memory can include the pre-reserved
+libnx heap; mapping and malloc results therefore measure different paths.
+Neither one proves a full 2 GiB read/write guest arena.
+
+Next: isolated SDL2/OpenGL 3.3 clear/triangle/texture/depth/instanced-draw
+probe using that same toolchain, then a real generated-C fixture using the
+runtime ABI, then a Horizon platform implementation and renderer.
+Keep deko3d as a separate alternative rather than a prerequisite. The existing OS layer is Win32/POSIX,
 and the existing wgpu backend is not proven on Horizon. The Windows native
 effect compiler is not available on Switch; portable FXO inputs are distinct
 from native GPU shader binaries. No full guest/graphics claim from this probe.
