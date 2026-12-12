@@ -371,22 +371,101 @@ impl Drop for PendingWork {
     }
 }
 
+const DRIVER_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const DRIVER_CACHE_MAGIC: &[u8; 8] = b"RKPC0001";
+
+fn driver_cache_checksum(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(14695981039346656037u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(1099511628211)
+    })
+}
+
+fn load_driver_cache(path: &std::path::Path, identity: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > DRIVER_CACHE_MAX_BYTES + 8192 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(DRIVER_CACHE_MAX_BYTES + 8193).read_to_end(&mut bytes).ok()?;
+    let header = DRIVER_CACHE_MAGIC.len() + 4 + identity.len();
+    if bytes.len() < header + 8 || &bytes[..8] != DRIVER_CACHE_MAGIC {
+        return None;
+    }
+    let identity_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if identity_len != identity.len() || &bytes[12..header] != identity {
+        return None;
+    }
+    let end = bytes.len() - 8;
+    let checksum = u64::from_le_bytes(bytes[end..].try_into().ok()?);
+    if end == header || (end - header) as u64 > DRIVER_CACHE_MAX_BYTES
+        || driver_cache_checksum(&bytes[..end]) != checksum
+    {
+        return None;
+    }
+    Some(bytes[header..end].to_vec())
+}
+
+fn store_driver_cache(path: &std::path::Path, identity: &[u8], data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if identity.len() > 4096 || data.is_empty() || data.len() as u64 > DRIVER_CACHE_MAX_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "driver cache size"));
+    }
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "driver cache filename")
+    })?;
+    let mut bytes = Vec::with_capacity(20 + identity.len() + data.len());
+    bytes.extend_from_slice(DRIVER_CACHE_MAGIC);
+    bytes.extend_from_slice(&(identity.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(identity);
+    bytes.extend_from_slice(data);
+    bytes.extend_from_slice(&driver_cache_checksum(&bytes).to_le_bytes());
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut temporary_name = name.to_os_string();
+        temporary_name.push(format!(".tmp-{}-{n}", std::process::id()));
+        let temporary = path.with_file_name(temporary_name);
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|_| std::fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        return result;
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "driver cache temporary filename"))
+}
+
 pub(crate) struct DriverPipelineCache {
     pub(crate) handle: wgpu::PipelineCache,
     path: std::path::PathBuf,
+    identity: String,
     state: Mutex<(std::time::Instant, bool)>,
 }
 
 impl DriverPipelineCache {
-    const MAX_BYTES: u64 = 32 * 1024 * 1024;
-
-    pub(crate) fn open(device: &wgpu::Device, path: std::path::PathBuf) -> Self {
-        let data = std::fs::metadata(&path)
-            .ok()
-            .filter(|metadata| metadata.len() <= Self::MAX_BYTES)
-            .and_then(|_| std::fs::read(&path).ok());
-        // The Android host supplies the application's private directory.
-        // Its only writer stores bytes returned by this cache API.
+    pub(crate) fn open(device: &wgpu::Device, path: std::path::PathBuf, adapter: &wgpu::AdapterInfo) -> Self {
+        let identity = format!("{}:{adapter:?}", env!("RECOMP_RENDERER_BUILD"));
+        let data = if identity.len() <= 4096 {
+            load_driver_cache(&path, identity.as_bytes())
+        } else {
+            None
+        };
+        // SAFETY: Android uses an app-private cache, and desktop explicitly
+        // opts in with an operator-owned trusted file. The envelope is only
+        // a corruption/identity check, not authentication. Only get_data()
+        // output may be written to this location; never import external blobs.
         let handle = unsafe {
             device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
                 label: Some("D3D9 driver pipeline cache"),
@@ -401,13 +480,17 @@ impl DriverPipelineCache {
         Self {
             handle,
             path,
+            identity,
             state: Mutex::new((std::time::Instant::now(), false)),
         }
     }
 
-    pub(crate) fn end_frame(&self, compiled_pipelines: bool) {
+    pub(crate) fn mark_compiled(&self) {
+        self.state.lock().unwrap().1 = true;
+    }
+
+    pub(crate) fn end_frame(&self) {
         let mut state = self.state.lock().unwrap();
-        state.1 |= compiled_pipelines;
         if !state.1 || state.0.elapsed() < std::time::Duration::from_secs(10) {
             return;
         }
@@ -415,16 +498,83 @@ impl DriverPipelineCache {
         let Some(data) = self.handle.get_data() else {
             return;
         };
-        if data.len() as u64 > Self::MAX_BYTES {
+        if data.is_empty() || data.len() as u64 > DRIVER_CACHE_MAX_BYTES {
             return;
         }
-        let temporary = self.path.with_extension("tmp");
-        match std::fs::write(&temporary, &data)
-            .and_then(|_| std::fs::rename(&temporary, &self.path))
-        {
-            Ok(()) => state.1 = false,
+        match store_driver_cache(&self.path, self.identity.as_bytes(), &data) {
+            Ok(()) => {
+                state.1 = false;
+                eprintln!("[d3d9] driver pipeline cache saved {} bytes", data.len());
+            }
             Err(error) => eprintln!("[d3d9] could not save driver pipeline cache: {error}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod driver_cache_file_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "recomp-driver-cache-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn exact_identity_corruption_and_replacement() {
+        let dir = Directory::new();
+        let path = dir.0.join("pipeline.bin");
+        assert_eq!(load_driver_cache(&path, b"adapter-A"), None);
+        store_driver_cache(&path, b"adapter-A", b"fixture-data").unwrap();
+        assert_eq!(load_driver_cache(&path, b"adapter-A").as_deref(), Some(&b"fixture-data"[..]));
+        assert_eq!(load_driver_cache(&path, b"adapter-B"), None);
+        let mut corrupt = std::fs::read(&path).unwrap();
+        corrupt[20] ^= 1;
+        std::fs::write(&path, &corrupt).unwrap();
+        assert_eq!(load_driver_cache(&path, b"adapter-A"), None);
+        store_driver_cache(&path, b"adapter-A", b"replacement").unwrap();
+        assert_eq!(load_driver_cache(&path, b"adapter-A").as_deref(), Some(&b"replacement"[..]));
+        std::fs::write(&path, b"legacy-raw-cache").unwrap();
+        assert_eq!(load_driver_cache(&path, b"adapter-A"), None);
+        std::fs::File::create(&path).unwrap().set_len(DRIVER_CACHE_MAX_BYTES + 8193).unwrap();
+        assert_eq!(load_driver_cache(&path, b"adapter-A"), None);
+        assert!(store_driver_cache(&path, b"adapter-A", b"").is_err());
+    }
+
+    #[test]
+    fn concurrent_writers_leave_one_complete_record() {
+        let dir = Directory::new();
+        let path = dir.0.join("pipeline.bin");
+        std::thread::scope(|scope| {
+            for n in 1..=4u8 {
+                let path = &path;
+                scope.spawn(move || {
+                    // On Windows a concurrent replacement can fail while
+                    // another handle is open; successful writes stay atomic.
+                    let _ = store_driver_cache(path, b"same", &[n; 4096]);
+                });
+            }
+        });
+        let bytes = load_driver_cache(&path, b"same").unwrap();
+        assert_eq!(bytes.len(), 4096);
+        assert!((1..=4).contains(&bytes[0]));
+        assert!(bytes.iter().all(|&b| b == bytes[0]));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 }
 
