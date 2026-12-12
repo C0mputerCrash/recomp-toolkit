@@ -150,6 +150,10 @@ function(recomp_split_main_gen result)
   set(${result} ${targets} PARENT_SCOPE)
 endfunction()
 
+if(NOT RECOMP_GUEST_PGO_MODE STREQUAL "OFF" AND NOT RECOMP_HAVE_GEN)
+  message(FATAL_ERROR "Guest PGO needs a generated translation")
+endif()
+
 if(RECOMP_HAVE_GEN)
   if(APPLE AND NOT IOS AND NOT ANDROID AND RECOMP_SPLIT_TRANSLATION)
     set(RECOMP_AUX_SHARED ON)
@@ -183,6 +187,7 @@ if(RECOMP_HAVE_GEN)
     target_include_directories(recomp_gen_reloc PRIVATE ${RECOMP_RELOC_DIR} ${RECOMP_GEN_DIR} ${RECOMP_ROOT} ${RECOMP_ROOT}/runtime)
     target_compile_options(recomp_gen_reloc PRIVATE ${RECOMP_WARN_GEN})
     recomp_optimize(recomp_gen_reloc ${RECOMP_GUEST_OPT_LEVEL})
+    recomp_guest_pgo(recomp_gen_reloc)
   endif()
   # Desktop macOS keeps each auxiliary image in its own dylib: one static
   # executable of every translation exceeds the arm64 branch range. Other
@@ -213,12 +218,14 @@ if(RECOMP_HAVE_GEN)
     target_compile_options(${aux_target} PRIVATE ${RECOMP_WARN_GEN})
     recomp_translation_overrides(${aux_target} "${dir}" "${RECOMP_EFFECTIVE_OVERRIDE}")
     recomp_optimize(${aux_target} ${RECOMP_GUEST_OPT_LEVEL})
+    recomp_guest_pgo(${aux_target})
     list(APPEND RECOMP_GEN_AUX_TARGETS ${aux_target})
   endforeach()
   # The game's native replacements (game.toml [translate] native).
   if(RECOMP_NATIVE_HEADER AND NOT RECOMP_TRANSLATE STREQUAL "STUB")
     target_sources(recomp_gen PRIVATE ${RECOMP_NATIVE_SOURCES})
   endif()
+  recomp_guest_pgo(recomp_gen)
 endif()
 
 # The portable spelling of -Wl,-force_load: every generated object is kept

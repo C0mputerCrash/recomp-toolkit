@@ -872,6 +872,10 @@ def parse_args(argv, system=None):
     parser.add_argument("--config", choices=("Release", "Debug"), default="Release")
     parser.add_argument("--guest-opt-level", choices=(2, 3), type=int, default=2,
                         help="Generated guest C optimization level; changing it recompiles guest objects")
+    parser.add_argument("--guest-pgo", choices=("off", "generate", "use"), default="off",
+                        help="Clang guest-C PGO experiment (native Windows/Linux Release only)")
+    parser.add_argument("--guest-pgo-profile", type=Path,
+                        help="Merged LLVM .profdata for --guest-pgo use")
     parser.add_argument("--headless-opt-level", choices=(1, 2, 3), type=int, default=1,
                         help="Headless host optimization level (does not retranslate guest C)")
     parser.add_argument("--host-common-opt-level", choices=(1, 2, 3), type=int, default=1,
@@ -911,6 +915,19 @@ def parse_args(argv, system=None):
                         help="Android: push the configured game install minus [bundle].exclude before launch")
     parser.add_argument("--console", action="store_true", help="After launching on the device, stream its console")
     args = parser.parse_args(argv)
+    if args.guest_pgo == "use":
+        if not args.guest_pgo_profile or not args.guest_pgo_profile.is_file():
+            parser.error("--guest-pgo use requires an existing --guest-pgo-profile")
+    elif args.guest_pgo_profile:
+        parser.error("--guest-pgo-profile requires --guest-pgo use")
+    if args.guest_pgo != "off" and (args.config != "Release" or args.target != "headless"):
+        parser.error("Guest PGO is supported by tools/build.py only for Release --target headless")
+    if args.guest_pgo == "use" and args.regenerate:
+        parser.error("Use the unchanged generated C from the training build for guest PGO")
+    if args.guest_pgo != "off" and any((args.diff_harness, args.translator_harness,
+                                       args.stack_return_report, args.produce_analysis_facts,
+                                       args.renderer_consumer, args.compositor_consumer)):
+        parser.error("Guest PGO cannot be combined with isolated build modes")
     if args.stack_return_report and any((args.regenerate, args.diff_harness,
                                          args.translator_harness, args.stub,
                                          args.produce_analysis_facts, args.target != "app")):
@@ -1055,6 +1072,9 @@ def main():
     preset = preset_name(args.preset, args.config, stub=args.stub, target=args.target)
     build_dir = build_dir_for(args.build_root, preset)
     defines = game_defines(args.game_dir, args.build_root) + [
+        "-DRECOMP_GUEST_PGO_MODE=" + args.guest_pgo.upper(),
+        "-DRECOMP_GUEST_PGO_PROFILE=" + (
+            str(args.guest_pgo_profile.resolve()) if args.guest_pgo_profile else ""),
         "-DRECOMP_GUEST_OPT_LEVEL=" + str(args.guest_opt_level),
         "-DRECOMP_HEADLESS_OPT_LEVEL=" + str(args.headless_opt_level),
         "-DRECOMP_HOST_COMMON_OPT_LEVEL=" + str(args.host_common_opt_level),

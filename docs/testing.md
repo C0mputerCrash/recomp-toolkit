@@ -168,3 +168,26 @@ Record revision, game version, OS/GPU, workload, duration and visible failures.
 Existing guest D3D9 and presenter suites complement these runs; they do not replace
 real D3D9 gameplay. Physical device loss and other native backends remain unverified.
 Mobile/web cross-builds are currently blocked by the graphics configure guard.
+
+
+### Guest-C instrumentation PGO (experimental)
+
+On native Windows/Linux with matching Clang and llvm-profdata (GNU-style drivers), use
+`tools/build.py --target headless --guest-pgo generate` with the usual game/build-root arguments.
+Do not regenerate the translation or change optimization levels between generation and use.
+Set `LLVM_PROFILE_FILE` to a new absolute raw-profile path in an existing local directory for
+each training run. Run a calibrated terminal visual gate with the desired tail. A generation
+build explicitly dumps the profile when the gate tail is reached, before posting WM_CLOSE,
+and only while the caller owns the guest scheduler baton. Require
+`[guest-pgo] gate dump result=0`, the expected gate marker, and a nonempty profile readable
+by the matching llvm-profdata tool. A forced exit is still a forced exit; this marker confirms
+only the training data write. Do not use a raw profile from a missing/failed gate.
+
+Merge only profiles from the identical instrumented build:
+`llvm-profdata merge -o guest.profdata run1.profraw run2.profraw`.
+Build with `tools/build.py --target headless --guest-pgo use --guest-pgo-profile guest.profdata`
+and otherwise identical flags. The default `--guest-pgo off` clears the cached mode and profile.
+These settings instrument generated guest C only, not host/runtime/renderer C++ or Rust.
+Use independent training and measurement runs; record build/toolchain/profile hashes and
+compare uninstrumented OFF versus USE, not instrumented GENERATE versus USE. Profiles
+and instrumentation artifacts belong in the ignored build root, never in the repository.

@@ -58,6 +58,10 @@
 #include <string>
 #include <vector>
 
+#if defined(RECOMP_GUEST_PGO_GENERATE)
+extern "C" int __llvm_profile_dump(void);
+#endif
+
 namespace {
 
 // --- configuration ---------------------------------------------------------
@@ -646,6 +650,22 @@ void headless_tick() {
     const char *reason = over_frames ? "frame cap reached, WM_CLOSE posted"
                          : over_time ? "wall-clock cap reached, WM_CLOSE posted"
                                      : "terminal visual gate tail reached, WM_CLOSE posted";
+#if defined(RECOMP_GUEST_PGO_GENERATE)
+    if (over_gate && !over_frames && !over_time) {
+        const char *path = getenv("LLVM_PROFILE_FILE");
+        if (!path || !*path) {
+            fprintf(stderr, "[guest-pgo] gate dump skipped: LLVM_PROFILE_FILE not set\n");
+        } else if (!sched_holds_baton()) {
+            fprintf(stderr, "[guest-pgo] gate dump skipped: no guest baton\n");
+        } else {
+            // Generated guest C is the only instrumented code; the other guest
+            // threads cannot execute it while this thread owns the baton.
+            const int result = __llvm_profile_dump();
+            printf("[guest-pgo] gate dump result=%d\n", result);
+            fflush(stdout);
+        }
+    }
+#endif
     boot_request_close(reason);
     printf("[host] %s (%u frames, %.1fs)\n", reason, g_present_count, boot_elapsed());
     fflush(stdout);
