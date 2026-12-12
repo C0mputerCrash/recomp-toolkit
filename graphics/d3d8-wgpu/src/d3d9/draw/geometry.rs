@@ -845,6 +845,45 @@ mod lifetime_tests {
     }
 
     #[test]
+    fn reclaim_drops_dead_gpu_cache_entries_but_keeps_live_entries() {
+        use super::super::super::*;
+        let request = DeviceRequest {
+            adapter: 0,
+            device_type: D3DDEVTYPE_HAL,
+            behavior_flags: D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+            full_detail_mips: false,
+            present: PresentParams {
+                width: 4, height: 4, format: D3DFMT_A8R8G8B8,
+                count: 1, swap_effect: D3DSWAPEFFECT_DISCARD, windowed: 1,
+                ..Default::default()
+            },
+            display_mode: DisplayMode {
+                width: 4, height: 4, format: D3DFMT_X8R8G8B8,
+                ..Default::default()
+            },
+        };
+        let (device, _) = D3d9Device::new_owned(&request).expect("headless D3D9 device");
+        let gpu = device.resource_gpu().unwrap();
+        let mut draw = D3d9DrawState::default();
+        let live = Arc::new(vec![1u8; 64]);
+        let dead = Arc::new(vec![2u8; 128]);
+        let live_buffer = draw.geometry_buffer(gpu, &live).unwrap();
+        let retained = draw.geometry_buffer(gpu, &dead).unwrap();
+        assert_eq!(draw.geometry.len(), 2);
+        assert_eq!(draw.geometry_bytes, live_buffer.size() + retained.size());
+        drop(dead);
+        draw.reclaim_dead_geometry();
+        assert_eq!(draw.geometry.len(), 1);
+        assert_eq!(draw.geometry_bytes, live_buffer.size());
+        assert_eq!(retained.size(), 128);
+        assert_eq!(draw.geometry_buffer(gpu, &live).unwrap(), live_buffer);
+        drop(live);
+        draw.reclaim_dead_geometry();
+        assert!(draw.geometry.is_empty());
+        assert_eq!(draw.geometry_bytes, 0);
+    }
+
+    #[test]
     fn reclaim_removes_only_dead_seen_sources() {
         let mut draw = D3d9DrawState::default();
         let live = Arc::new(vec![1u8]);
