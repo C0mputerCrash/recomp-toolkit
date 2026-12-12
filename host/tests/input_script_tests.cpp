@@ -143,6 +143,12 @@ int main() {
     script.tick(0, 2, 50, deliver, 30);
     if (!require(script.completed_visual_gate(), "terminal gate completes after two observations"))
         return 1;
+    std::string early_quit = std::string("quit\n") + terminal;
+    if (!require(script.parse(early_quit.c_str(), error, true), "early quit fixture parses"))
+        return 1;
+    script.tick(0, 0, 50, deliver, 10);
+    if (!require(!script.completed_visual_gate(), "early quit cannot certify terminal gate"))
+        return 1;
     if (!require(script.parse("key F5 down\n", error) && !script.ends_with_visual_gate(),
                  "ordinary script is not terminal gate"))
         return 1;
