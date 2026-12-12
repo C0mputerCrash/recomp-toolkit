@@ -175,7 +175,16 @@ struct EffectIncludes {
     uint32_t source;
     uint32_t open;
     uint32_t close;
+    uint64_t source_id = 0;
+    unsigned trace_count = 0;
 };
+
+bool trace_include(EffectIncludes &include) {
+    if (!trace_shader_sources() || include.trace_count >= 128)
+        return false;
+    ++include.trace_count;
+    return true;
+}
 
 int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
                         vkd3d_shader_code *out) {
@@ -206,15 +215,31 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
     }
     const uint32_t args[] = {include->object, local ? 0u : 1u, scratch + 8,
                              parent_address,  scratch,         scratch + 4};
+    const bool trace = trace_include(*include);
+    if (trace)
+        std::fprintf(stderr,
+                     "[d3dx-include] open raw=%016llx source=%08x object=%08x callback=%08x "
+                     "parent=%08x type=%u file=\"%.240s\"\n",
+                     (unsigned long long)include->source_id, include->source, include->object,
+                     include->open, parent_address, local ? 0u : 1u, filename);
     uint32_t hr = guest_call(include->cpu, include->open, args, 6);
     uint32_t data = rd32(scratch), size = rd32(scratch + 4);
     heap_free(scratch);
+    if (trace)
+        std::fprintf(stderr,
+                     "[d3dx-include] result raw=%016llx parent=%08x hr=%08x data=%08x "
+                     "size=%u valid_span=%u file=\"%.240s\"\n",
+                     (unsigned long long)include->source_id, parent_address, hr, data, size,
+                     unsigned(data && gm_valid(data, size)), filename);
     if (int32_t(hr) < 0) {
         LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
              parent_address, hr);
         return VKD3D_ERROR;
     }
     if (!data || !gm_valid(data, size)) {
+        LOGW("D3DX include: Open returned invalid span for %.240s "
+             "(source %08x, parent %08x, type %u, HRESULT %08x, data %08x, size %u)",
+             filename, include->source, parent_address, local ? 0u : 1u, hr, data, size);
         guest_call(include->cpu, include->close, include->object, data);
         return VKD3D_ERROR_INVALID_ARGUMENT;
     }
@@ -226,7 +251,10 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
 void effect_include_close(const vkd3d_shader_code *code, void *opaque) {
     auto *include = static_cast<EffectIncludes *>(opaque);
     uint32_t data = uint32_t(static_cast<const uint8_t *>(code->code) - g_mem);
-    guest_call(include->cpu, include->close, include->object, data);
+    const uint32_t result = guest_call(include->cpu, include->close, include->object, data);
+    if (trace_include(*include))
+        std::fprintf(stderr, "[d3dx-include] close raw=%016llx data=%08x size=%zu hr=%08x\n",
+                     (unsigned long long)include->source_id, data, code->size, result);
 }
 
 struct ShaderOutput {
@@ -644,11 +672,12 @@ void X_D3DXCompileShader(X86 *c) {
              "D3DXCompileShader: invalid entry point or profile string");
         return;
     }
+    const uint64_t shader_id = trace_shader_sources() ? source_fingerprint(gm_ptr(source), source_size) : 0;
     if (trace_shader_sources())
         std::fprintf(
             stderr,
             "d3dx source: shader raw=%016llx bytes=%u entry=%s profile=%s flags=%08x include=%u\n",
-            (unsigned long long)source_fingerprint(gm_ptr(source), source_size), source_size,
+            (unsigned long long)shader_id, source_size,
             entry.c_str(), profile.c_str(), flags, unsigned(arg(c, 3) != 0));
     std::vector<MacroDefinition> definitions;
     if (!read_macros(arg(c, 2), definitions)) {
@@ -659,7 +688,7 @@ void X_D3DXCompileShader(X86 *c) {
     macros.reserve(definitions.size());
     for (const auto &macro : definitions)
         macros.push_back({macro.name.c_str(), macro.definition.c_str()});
-    EffectIncludes include{c, arg(c, 3), source, 0, 0};
+    EffectIncludes include{c, arg(c, 3), source, 0, 0, shader_id};
     if (include.object) {
         uint32_t vtable = gm_valid(include.object, 4) ? rd32(include.object) : 0;
         if (!vtable || !gm_valid(vtable, 8) || !(include.open = rd32(vtable)) ||
@@ -791,7 +820,7 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     for (const auto &macro : definitions)
         macros.push_back({macro.name.c_str(), macro.definition.c_str()});
 
-    EffectIncludes include{c, arg(c, 3), source, 0, 0};
+    EffectIncludes include{c, arg(c, 3), source, 0, 0, id};
     if (include.object) {
         uint32_t vtable = gm_valid(include.object, 4) ? rd32(include.object) : 0;
         if (!vtable || !gm_valid(vtable, 8) || !(include.open = rd32(vtable)) ||
