@@ -239,6 +239,7 @@ pub(super) fn pack_shader_vertices(
 ) -> Result<PackedVertices, RenderError> {
     struct Copy<'a> {
         fetch: VertexFetch<'a>,
+        constant: Option<[f32; 4]>,
         native: bool,
         stream: u16,
         offset: usize,
@@ -270,8 +271,17 @@ pub(super) fn pack_shader_vertices(
                     continue;
                 }
             }
+            // The indexed-instancing reference path uses stride zero for
+            // per-instance streams. Decode these once for this draw, rather
+            // than once per vertex (including repeated indices).
+            let constant = if native.is_none() && fetch.stride == 0 {
+                Some(fetch.fetch(0)?)
+            } else {
+                None
+            };
             copies.push(Copy {
                 fetch,
+                constant,
                 native: native.is_some(),
                 stream: input.stream,
                 offset: input.offset as usize,
@@ -309,6 +319,8 @@ pub(super) fn pack_shader_vertices(
         for copy in &copies {
             if copy.native {
                 bytes.extend_from_slice(copy.fetch.bytes(index));
+            } else if let Some(value) = &copy.constant {
+                append_f32_le(&mut bytes, value);
             } else {
                 append_f32_le(&mut bytes, &copy.fetch.fetch(index)?);
             }
@@ -793,5 +805,46 @@ impl D3d9DrawState {
             },
         );
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod constant_instance_pack_tests {
+    use super::*;
+
+    #[test]
+    fn zero_stride_decoded_fields_match_expanded_vertex_streams() {
+        let varying: Vec<u8> = [1.0f32, 2.0, 3.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let constant = [7u8, 21, 129, 255];
+        let command = DrawCommand {
+            primitive: D3DPT_TRIANGLELIST, primitive_count: 2, start_vertex: 0,
+            base_vertex: 0, indexed: true, index_format: 101, index_bytes: Arc::new(Vec::new()),
+            min_vertex: 0, num_vertices: 3,
+            streams: smallvec::smallvec![
+                StreamData { stream: 0, stride: 4, offset: 0, bytes: Arc::new(varying) },
+                StreamData { stream: 1, stride: 0, offset: 4, bytes: Arc::new([&[0u8; 4][..], &constant[..]].concat()) },
+            ],
+        };
+        let linked = [
+            LinkedInput { location: 0, stream: 0, offset: 0, element_type: D3DDECLTYPE_FLOAT1 },
+            LinkedInput { location: 1, stream: 1, offset: 0, element_type: D3DDECLTYPE_UBYTE4 },
+        ];
+        let order = [2, 0, 1, 2, 1, 0];
+        let mut expanded = command.clone();
+        expanded.streams[1].stride = 4;
+        expanded.streams[1].offset = 0;
+        expanded.streams[1].bytes = Arc::new(constant.repeat(3));
+        for canonical in [false, true] {
+            let actual = pack_shader_vertices(&command, &linked, &order, canonical).unwrap();
+            let expected = pack_shader_vertices(&expanded, &linked, &order, canonical).unwrap();
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(actual.stride, expected.stride);
+            assert_eq!(actual.attributes, expected.attributes);
+            let empty = pack_shader_vertices(&command, &linked, &[], canonical).unwrap();
+            assert!(empty.bytes.is_empty());
+            let mut short = command.clone();
+            short.streams[1].offset = 5;
+            assert!(pack_shader_vertices(&short, &linked, &order, canonical).is_err());
+        }
     }
 }
