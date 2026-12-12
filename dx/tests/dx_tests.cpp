@@ -13804,6 +13804,97 @@ static uint32_t float_word(float v) {
     memcpy(&w, &v, 4);
     return w;
 }
+static std::vector<std::pair<std::string, uint32_t>> fx_include_opens;
+static std::vector<uint32_t> fx_include_closes;
+static uint32_t fx_include_object = 0;
+static unsigned fx_include_failure = 0;
+
+static void fixture_fx_include_open(X86 *c) {
+    const std::string name = gm_str(arg(c, 2));
+    const uint32_t parent = arg(c, 3);
+    fx_include_opens.emplace_back(name, parent);
+    CHECK_EQ(arg(c, 0), fx_include_object);
+    CHECK_EQ(arg(c, 1), 0u);
+    if (name == "outer.fxh") {
+        CHECK_EQ(parent, 0u);
+        if (fx_include_failure == 1) {
+            set_eax(c, 0x80004005u);
+            return;
+        }
+        if (fx_include_failure == 2) {
+            wr32(arg(c, 4), uint32_t(GUEST_SIZE - 1));
+            wr32(arg(c, 5), 2);
+            set_eax(c, 0);
+            return;
+        }
+        const char *text = "#include \"inner.fxh\"\n";
+        gm_put_str(sc(0x800), text, 256);
+        wr32(arg(c, 4), sc(0x800));
+        wr32(arg(c, 5), uint32_t(strlen(text)));
+        set_eax(c, 0);
+    } else if (name == "inner.fxh") {
+        CHECK_EQ(parent, sc(0x800));
+        const char *text = "float4 color;\n";
+        gm_put_str(sc(0x900), text, 256);
+        wr32(arg(c, 4), sc(0x900));
+        wr32(arg(c, 5), uint32_t(strlen(text)));
+        set_eax(c, 0);
+    } else {
+        CHECK(false);
+        set_eax(c, 0x80004005u);
+    }
+}
+
+static void fixture_fx_include_close(X86 *c) {
+    CHECK_EQ(arg(c, 0), fx_include_object);
+    fx_include_closes.push_back(arg(c, 1));
+    set_eax(c, 0);
+}
+
+static void test_effect_include_callbacks() {
+    cpu_reset();
+    const auto create = tramp("d3dx9_40.dll", "D3DXCreateEffectCompiler");
+    CHECK(create != 0);
+    if (!create)
+        return;
+    fx_include_object = sc(0x100);
+    wr32(fx_include_object, sc(0x120));
+    wr32(sc(0x120), imports_alloc_trampoline("TEST", "FxIncludeOpen", fixture_fx_include_open, 6));
+    wr32(sc(0x124),
+         imports_alloc_trampoline("TEST", "FxIncludeClose", fixture_fx_include_close, 2));
+    const char *source = "#include \"outer.fxh\"\n";
+    gm_put_str(sc(0x200), source, 256);
+    for (unsigned failure : {0u, 1u, 2u}) {
+        fx_include_failure = failure;
+        fx_include_opens.clear();
+        fx_include_closes.clear();
+        wr32(sc(0x300), 0xffffffffu);
+        wr32(sc(0x304), 0xffffffffu);
+        const uint32_t hr = call_shim(create, {sc(0x200), uint32_t(strlen(source)), 0,
+                                               fx_include_object, 0, sc(0x300), sc(0x304)});
+        const uint32_t compiler = rd32(sc(0x300)), errors = rd32(sc(0x304));
+        if (failure == 0) {
+            CHECK_EQ(hr, 0u);
+            CHECK(compiler != 0);
+            CHECK_EQ(fx_include_opens.size(), 2u);
+            CHECK(fx_include_closes == std::vector<uint32_t>({sc(0x900), sc(0x800)}));
+        } else {
+            CHECK(int32_t(hr) < 0);
+            CHECK_EQ(compiler, 0u);
+            CHECK_EQ(fx_include_opens.size(), 1u);
+            if (failure == 1)
+                CHECK(fx_include_closes.empty());
+            else
+                CHECK(fx_include_closes == std::vector<uint32_t>({uint32_t(GUEST_SIZE - 1)}));
+        }
+        if (compiler && compiler != 0xffffffffu)
+            call_method(compiler, 2);
+        if (errors && errors != 0xffffffffu)
+            call_method(errors, 2);
+    }
+    fx_include_failure = 0;
+}
+
 static void test_d3dx_math() {
     cpu_reset();
     if (!tramp("d3dx10_41.dll", "D3DXMatrixTranslation")) {
@@ -14690,6 +14781,7 @@ int main() {
         {"overlapping self-blit", test_overlapping_self_blit},
         {"lock write tracking", test_lock_write_tracking},
         {"D3DX math", test_d3dx_math},
+        {"D3DX effect include callbacks", test_effect_include_callbacks},
         {"vtable integrity", test_vtable_integrity},
         {"resolution depth lifetime", test_resolution_depth_lifetime},
         {"gradient, flip, present", test_gradient_flip},
