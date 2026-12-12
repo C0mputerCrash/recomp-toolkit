@@ -99,6 +99,26 @@ int main() {
     script.tick(4101, 11, 50, deliver, 501);
     if (!require(keys == 1 && script.finished(), "visual script completes"))
         return 1;
+    // An invalid observation between two matching captures cannot satisfy
+    // the two-consecutive-valid-frames rule.
+    for (int bad_pitch : {0, 8, 12}) {
+        if (!script.parse(visual, error, true))
+            return 1;
+        presses = 0;
+        script.tick(1000, 0, 50, deliver, 10);
+        script.observe(match, 3, 1, 12);
+        script.observe(bad_pitch == 12 ? nullptr : match, 3, 1, bad_pitch);
+        script.observe(match, 3, 1, 12);
+        script.tick(1100, 2, 50, deliver, 110);
+        if (!require(script.awaiting_pixels() && presses == 0,
+                     "invalid observation resets consecutive confirmation"))
+            return 1;
+        script.observe(match, 3, 1, 12);
+        script.tick(1150, 3, 50, deliver, 160);
+        script.tick(1151, 4, 50, deliver, 161);
+        if (!require(!script.awaiting_pixels() && presses == 1, "fresh valid pair unlocks gate"))
+            return 1;
+    }
     if (!script.parse(visual, error, true))
         return 1;
     presses = 0;
