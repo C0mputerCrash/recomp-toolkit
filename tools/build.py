@@ -915,6 +915,19 @@ def parse_args(argv, system=None):
                         help="Android: push the configured game install minus [bundle].exclude before launch")
     parser.add_argument("--console", action="store_true", help="After launching on the device, stream its console")
     args = parser.parse_args(argv)
+    if args.guest_pgo == "use":
+        if not args.guest_pgo_profile or not args.guest_pgo_profile.is_file():
+            parser.error("--guest-pgo use requires an existing --guest-pgo-profile")
+    elif args.guest_pgo_profile:
+        parser.error("--guest-pgo-profile requires --guest-pgo use")
+    if args.guest_pgo != "off" and (args.config != "Release" or args.target != "headless"):
+        parser.error("Guest PGO is supported by tools/build.py only for Release --target headless")
+    if args.guest_pgo == "use" and args.regenerate:
+        parser.error("Use the unchanged generated C from the training build for guest PGO")
+    if args.guest_pgo != "off" and any((args.diff_harness, args.translator_harness,
+                                       args.stack_return_report, args.produce_analysis_facts,
+                                       args.renderer_consumer, args.compositor_consumer)):
+        parser.error("Guest PGO cannot be combined with isolated build modes")
     if args.stack_return_report and any((args.regenerate, args.diff_harness,
                                          args.translator_harness, args.stub,
                                          args.produce_analysis_facts, args.target != "app")):
@@ -1056,13 +1069,6 @@ def main():
         return
     if args.regenerate and not cfg["developer_exe_path"].is_file():
         parser.error("Prepare your own game installation with tools/setup.py first")
-    if args.guest_pgo == "use":
-        if not args.guest_pgo_profile or not args.guest_pgo_profile.is_file():
-            parser.error("--guest-pgo use requires an existing --guest-pgo-profile")
-    elif args.guest_pgo_profile:
-        parser.error("--guest-pgo-profile requires --guest-pgo use")
-    if args.guest_pgo != "off" and (args.config != "Release" or args.target != "headless"):
-        parser.error("Guest PGO is supported by tools/build.py only for Release --target headless")
     preset = preset_name(args.preset, args.config, stub=args.stub, target=args.target)
     build_dir = build_dir_for(args.build_root, preset)
     defines = game_defines(args.game_dir, args.build_root) + [
