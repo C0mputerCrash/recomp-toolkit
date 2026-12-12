@@ -74,6 +74,17 @@ int main(int argc, char **argv) {
     }
     if (argc != 2)
         return 2;
+    double gate_start = -1.0;
+    check(!gate_tail_due(false, 50, 15, gate_start) && gate_start < 0,
+          "no deadline before gate completion");
+    check(!gate_tail_due(true, 60, -1, gate_start) && gate_start < 0,
+          "disabled gate tail has no deadline");
+    check(!gate_tail_due(true, 100, 15, gate_start) && gate_start == 100,
+          "terminal gate starts wall tail");
+    check(!gate_tail_due(true, 114.999, 15, gate_start), "wall tail not elapsed");
+    check(gate_tail_due(true, 115, 15, gate_start), "wall tail elapsed");
+    gate_start = -1.0;
+    check(gate_tail_due(true, 30, 0, gate_start), "zero tail closes immediately");
     char exe[4096];
     const bool have_exe = os_exe_path(exe, sizeof exe) == 0;
     check(have_exe, "shutdown guard test executable path");
