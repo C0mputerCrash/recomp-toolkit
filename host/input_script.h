@@ -19,6 +19,12 @@ class HostInputScript {
     bool failed() const {
         return failed_;
     }
+    bool ends_with_visual_gate() const {
+        return !steps_.empty() && steps_.back().op == HOST_SCRIPT_PROBE;
+    }
+    bool completed_visual_gate() const {
+        return ends_with_visual_gate() && finished() && !failed_;
+    }
     bool finished() const {
         return next_ == steps_.size() && !held_;
     }
@@ -39,7 +45,8 @@ class HostInputScript {
 };
 
 // Called before boot and under the guest scheduler baton, respectively.
-bool host_input_script_load(bool visual = false);
+bool host_input_script_load(bool visual = false, bool require_terminal_gate = false);
+bool host_input_script_completed_visual_gate();
 bool host_input_script_awaiting_pixels();
 void host_input_script_observe(const uint32_t *pixels, int width, int height, int pitch);
 bool host_input_script_failed();
