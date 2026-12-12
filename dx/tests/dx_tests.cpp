@@ -12,6 +12,7 @@
 // That means the tests also check the stack discipline, which is where a
 // wrong argc in a vtable shows up.
 #include "../com.h"
+#include "../d3dx9_effect_cache.h"
 #include "../dx.h"
 #include "../host_api.h"
 #include "../../runtime/display_seam.h"
@@ -14464,7 +14465,42 @@ static void test_mf_media_decode(const char *path) {
            media.width(), media.height(), pcm.size(), last);
 }
 
+
+// No game or compiler DLL required for the exact cache key and budget test.
+static void test_effect_compile_cache() {
+    EffectCompileCache cache(64, 2);
+    EffectCompileKey a{"source A", 0, true};
+    EffectCompileKey b{"source B", 0, true};
+    EffectCompileKey c{"source C", 0, true};
+    const uint8_t blob[] = {1, 2, 3, 4};
+    CHECK(cache.find(a) == nullptr);
+    CHECK(cache.insert(a, blob, sizeof blob, "warning"));
+    CHECK(cache.find(a) && cache.find(a)->bytes == std::vector<uint8_t>({1, 2, 3, 4}));
+    CHECK(cache.find(a) && cache.find(a)->diagnostics == "warning");
+    CHECK(cache.find({"source A", 8, true}) == nullptr);
+    CHECK(cache.find({"source A", 0, false}) == nullptr);
+    CHECK(cache.find({"source A ", 0, true}) == nullptr);
+    CHECK(cache.insert(b, blob, sizeof blob, nullptr));
+    CHECK(cache.find(a) != nullptr);
+    CHECK(cache.insert(c, blob, sizeof blob, nullptr));
+    CHECK(cache.find(b) == nullptr && cache.find(a) && cache.find(c));
+    CHECK(cache.size() == 2 && cache.bytes() <= 64);
+    CHECK(!cache.insert({"too big", 0, true}, blob, 65, nullptr));
+    CHECK(!cache.insert({"empty", 0, true}, blob, 0, nullptr));
+    CHECK(cache.size() == 2);
+    EffectCompileCache byte_limited(15, 128);
+    CHECK(byte_limited.insert(a, blob, sizeof blob, nullptr));
+    CHECK(byte_limited.insert(b, blob, sizeof blob, nullptr));
+    CHECK(byte_limited.find(a) == nullptr && byte_limited.find(b));
+    CHECK(byte_limited.bytes() == 12);
+    std::string owned = "temporary";
+    CHECK(cache.insert({owned, 0, true}, blob, sizeof blob, nullptr));
+    owned.clear();
+    CHECK(cache.find({"temporary", 0, true}));
+}
+
 int main() {
+    test_effect_compile_cache();
     // Unbuffered, not line buffered: Windows treats _IOLBF as full buffering
     // and a fail-fast abort drops everything queued, including the name of
     // the test that died.
