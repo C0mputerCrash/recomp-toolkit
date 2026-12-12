@@ -1,6 +1,7 @@
+use crate::RenderError;
 use crate::backend::{DepthAttachment, GpuContext, OffscreenTarget};
 use crate::bridge::{
-    status, D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings as BridgeBindings,
+    D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings as BridgeBindings,
     D3d9BlockBindingsResult, D3d9BufferKind, D3d9BufferRequest, D3d9BufferUnlockResult,
     D3d9CapsResult, D3d9CheckDepthStencilRequest, D3d9CheckDeviceFormatRequest,
     D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest, D3d9CheckMultiSampleRequest,
@@ -12,13 +13,12 @@ use crate::bridge::{
     D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
     D3d9TextureDescriptor, D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest,
     D3d9VertexElement, FloatValuesResult, Status, StatusCode, ValueResult, ValuesResult, Viewport,
-    ViewportResult,
+    ViewportResult, status,
 };
 use crate::d3d9::gpu::{D3d9Gpu, D3d9Loss};
 pub use crate::d3d9::resource::D3d9Resource;
 use crate::d3d9::resource::StagedStorage;
 use crate::fast_map::FastMap;
-use crate::RenderError;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -2977,10 +2977,12 @@ mod sparse_present_tests {
         assert!(deferred.bytes.is_empty());
         let fetched = d3d9_present_readback(&device);
         assert_eq!(fetched.status.code, StatusCode::Ok);
-        assert!(fetched
-            .bytes
-            .chunks_exact(4)
-            .all(|p| p == [0x12, 0x34, 0x56, 0xff]));
+        assert!(
+            fetched
+                .bytes
+                .chunks_exact(4)
+                .all(|p| p == [0x12, 0x34, 0x56, 0xff])
+        );
 
         clear(&device, 0xffa1b2c3);
         let normal = d3d9_present(&mut device, &[], &[]);
@@ -5361,15 +5363,22 @@ fn dispatch_indexed_draw(
             .map(|&(index, _)| command.streams[index].stream)
             .collect();
         let snapshot = prepare_draw_snapshot(device, command.clone())?;
-        let gpu = device.d3d9_gpu.as_ref().ok_or_else(|| {
-            RenderError::invalid("D3D9", "device is not initialized")
-        })?;
+        let gpu = device
+            .d3d9_gpu
+            .as_ref()
+            .ok_or_else(|| RenderError::invalid("D3D9", "device is not initialized"))?;
         if gpu.is_physical() {
             return Err(RenderError::new("Draw", gpu.loss().physical_message()));
         }
         if draw::try_execute_native_instances(
-            gpu, &mut device.draw, &mut device.queries, &device.state,
-            &device.objects, &snapshot, &instance_streams, count,
+            gpu,
+            &mut device.draw,
+            &mut device.queries,
+            &device.state,
+            &device.objects,
+            &snapshot,
+            &instance_streams,
+            count,
         )? {
             stats::record(|s| s.draws += 1);
             mark_draw_fresh(device);
@@ -5453,9 +5462,11 @@ mod indexed_instancing_tests {
             }],
         };
 
-        assert!(instance_stream_plan(&state, &declaration, &command, 1)
-            .unwrap()
-            .is_empty());
+        assert!(
+            instance_stream_plan(&state, &declaration, &command, 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

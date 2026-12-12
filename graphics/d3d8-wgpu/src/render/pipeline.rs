@@ -249,9 +249,11 @@ impl PipelineRecipe {
                         "specialization-worker",
                     )
                 });
-            let pipeline = self
-                .prepare(modules.clone(), layout.clone())
-                .create(device, "specialization-worker", None);
+            let pipeline = self.prepare(modules.clone(), layout.clone()).create(
+                device,
+                "specialization-worker",
+                None,
+            );
             Ok(CompiledPipeline {
                 pipeline,
                 modules,

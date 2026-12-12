@@ -2971,28 +2971,49 @@ pub(crate) fn try_execute_native_instances(
         || super::trace_enabled()
         || snapshot.textures.iter().any(|texture| {
             texture.texture == snapshot.target.texture
-                || snapshot.depth.as_ref().is_some_and(|depth| texture.texture == depth.texture)
+                || snapshot
+                    .depth
+                    .as_ref()
+                    .is_some_and(|depth| texture.texture == depth.texture)
         })
     {
         return Ok(false);
     }
     let declaration = objects.declaration(state.declaration())?;
     let vs = objects.shader(false, state.shader(false))?;
-    let (linked, raw_mask) =
-        draw.link_plan((state.declaration(), state.shader(false), false), declaration, &vs.program)?;
+    let (linked, raw_mask) = draw.link_plan(
+        (state.declaration(), state.shader(false), false),
+        declaration,
+        &vs.program,
+    )?;
     if linked.is_empty()
         || raw_mask.is_none()
-        || !linked.iter().any(|input| instance_streams.contains(&u32::from(input.stream)))
+        || !linked
+            .iter()
+            .any(|input| instance_streams.contains(&u32::from(input.stream)))
     {
         return Ok(false);
     }
-    let Some(layout) = native_layout(gpu, draw, &snapshot.command, &linked, true, instance_streams)?
+    let Some(layout) = native_layout(
+        gpu,
+        draw,
+        &snapshot.command,
+        &linked,
+        true,
+        instance_streams,
+    )?
     else {
         return Ok(false);
     };
     let Some(plan) = plan_native_geometry(
-        draw, &snapshot.command, &linked, wgpu::PrimitiveTopology::TriangleList, layout, instances,
-    )? else {
+        draw,
+        &snapshot.command,
+        &linked,
+        wgpu::PrimitiveTopology::TriangleList,
+        layout,
+        instances,
+    )?
+    else {
         return Ok(false);
     };
     execute_inner(gpu, draw, queries, state, objects, snapshot, Some(plan))?;
@@ -3164,20 +3185,20 @@ fn execute_inner(
             linked.filter(|_| !covered || hybrid),
             native_topology(&snapshot.command),
         ) {
-        (Some(linked), Some(topology)) if !linked.is_empty() => {
-            let layout = if vs.is_some() {
-                draw.linked_native_layout(gpu, link_key, &snapshot.command)?
-            } else {
-                native_layout(gpu, draw, &snapshot.command, linked, false, &[])?
-            };
-            match layout {
-                Some(layout) => {
-                    plan_native_geometry(draw, &snapshot.command, linked, topology, layout, 1)?
+            (Some(linked), Some(topology)) if !linked.is_empty() => {
+                let layout = if vs.is_some() {
+                    draw.linked_native_layout(gpu, link_key, &snapshot.command)?
+                } else {
+                    native_layout(gpu, draw, &snapshot.command, linked, false, &[])?
+                };
+                match layout {
+                    Some(layout) => {
+                        plan_native_geometry(draw, &snapshot.command, linked, topology, layout, 1)?
+                    }
+                    None => None,
                 }
-                None => None,
             }
-        }
-        _ => None,
+            _ => None,
         }
     };
     let mut raw_inputs = if native_plan.is_some() {
