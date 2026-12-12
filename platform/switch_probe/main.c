@@ -1,4 +1,5 @@
 #include <switch.h>
+#include "../switch_arena.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -61,47 +62,97 @@ static bool memory_info(const char *stage, uint64_t *total, uint64_t *used) {
     return R_SUCCEEDED(a) && R_SUCCEEDED(b) && u <= t;
 }
 
-static void arena_probe(bool can_map) {
-    virtmemLock();
-    void *base = virtmemFindAslr((size_t)ARENA_BYTES, 0x1000);
-    VirtmemReservation *reservation = base ? virtmemAddReservation(base, (size_t)ARENA_BYTES) : NULL;
-    virtmemUnlock();
-    check("2GiB virtual address reservation (unmapped)", reservation != NULL);
-    if (!reservation)
-        return;
+static bool map_checked(SwitchArena *arena, size_t offset, size_t bytes) {
+    uint32_t rc = 0;
+    int status = switch_arena_map(arena, offset, bytes, &rc);
+    line("map offset=%zx bytes=%zu status=%d rc=%08x\n", offset, bytes, status, rc);
+    check("physical mapping", status == SWITCH_ARENA_OK);
+    return status == SWITCH_ARENA_OK;
+}
 
+static bool unmap_checked(SwitchArena *arena, size_t offset, size_t bytes) {
+    uint32_t rc = 0;
+    int status = switch_arena_unmap(arena, offset, bytes, &rc);
+    line("unmap offset=%zx bytes=%zu status=%d rc=%08x\n", offset, bytes, status, rc);
+    check("physical mapping release", status == SWITCH_ARENA_OK);
+    return status == SWITCH_ARENA_OK;
+}
+
+static void exercise_ranges(SwitchArena *arena) {
+    const size_t page = SWITCH_ARENA_PAGE;
+    const size_t high = ARENA_BYTES - 2 * page;
+    const size_t middle = 1024 * MIB;
+    if (!map_checked(arena, 0, MAP_BYTES))
+        return;
+    if (!map_checked(arena, middle, page) || !map_checked(arena, high, 2 * page))
+        return;
+    check("distinct physical range accounting", arena->mapped_bytes == MAP_BYTES + 3 * page);
+    check("overlapping map rejected", switch_arena_map(arena, page, page, NULL) ==
+          SWITCH_ARENA_OVERLAP);
+    check("partial unmap rejected", switch_arena_unmap(arena, high, page, NULL) ==
+          SWITCH_ARENA_INVALID);
+    volatile uint8_t *bytes = arena->base;
+    bool zero = true, readback = true;
+    for (size_t off = 0; off < MAP_BYTES; off += page) {
+        zero &= bytes[off] == 0;
+        bytes[off] = (uint8_t)((off / page) ^ 0xa5);
+    }
+    zero &= bytes[middle] == 0 && bytes[high + page - 1] == 0 &&
+            bytes[high + page] == 0 && bytes[ARENA_BYTES - 1] == 0;
+    bytes[middle] = 0x36;
+    const uint32_t marker = UINT32_C(0x89abcdef);
+    uint32_t actual = 0;
+    uint8_t *cross = (uint8_t *)arena->base + high + page - 2;
+    memcpy(cross, &marker, sizeof marker);
+    memcpy(&actual, cross, sizeof actual);
+    bytes[ARENA_BYTES - 1] = 0xd4;
+    for (size_t off = 0; off < MAP_BYTES; off += page)
+        readback &= bytes[off] == (uint8_t)((off / page) ^ 0xa5);
+    check("new mapped pages zero and writable", zero && readback);
+    check("disjoint high offsets and cross-page access",
+          bytes[middle] == 0x36 && actual == marker && bytes[ARENA_BYTES - 1] == 0xd4);
+    uint64_t total, used;
+    memory_info("mapped", &total, &used);
+    if (!unmap_checked(arena, high, 2 * page))
+        return;
+    check("unmapped range accounting", arena->mapped_bytes == MAP_BYTES + page);
+    if (!map_checked(arena, high, 2 * page))
+        return;
+    bool remap_zero = true;
+    for (size_t off = high; off < ARENA_BYTES; ++off)
+        remap_zero &= bytes[off] == 0;
+    check("remapped high pages zero-filled", remap_zero);
+    check("other mapped ranges survive remap",
+          bytes[middle] == 0x36 && bytes[0] == 0xa5);
+}
+
+static void arena_probe(bool can_map) {
+    SwitchArena arena = {0};
+    int status = switch_arena_reserve(&arena, ARENA_BYTES);
+    check("2GiB virtual address reservation (unmapped)", status == SWITCH_ARENA_OK);
+    if (status != SWITCH_ARENA_OK)
+        return;
+    check("unaligned map rejected", switch_arena_map(&arena, 1, SWITCH_ARENA_PAGE, NULL) ==
+          SWITCH_ARENA_INVALID);
+    check("out-of-arena map rejected", switch_arena_map(&arena, ARENA_BYTES, SWITCH_ARENA_PAGE,
+          NULL) == SWITCH_ARENA_INVALID);
+    check("overflowing range rejected", switch_arena_map(&arena, ARENA_BYTES - SWITCH_ARENA_PAGE,
+          2 * SWITCH_ARENA_PAGE, NULL) == SWITCH_ARENA_INVALID);
     uint64_t total, used;
     if (!memory_info("reserved", &total, &used) || !can_map ||
-        total - used < MAP_BYTES + HEADROOM_BYTES || !envIsSyscallHinted(0x2c) ||
-        !envIsSyscallHinted(0x2d)) {
-        skip("32MiB physical mapping (memory/mode/syscall gate)");
+        total - used < MAP_BYTES + 3 * SWITCH_ARENA_PAGE + HEADROOM_BYTES ||
+        !envIsSyscallHinted(0x2c) || !envIsSyscallHinted(0x2d)) {
+        skip("physical mapping (memory/mode/syscall gate)");
     } else {
-        Result rc = svcMapPhysicalMemory(base, MAP_BYTES);
-        line("map rc=%08x\n", (unsigned)rc);
-        check("32MiB physical mapping", R_SUCCEEDED(rc));
-        if (R_SUCCEEDED(rc)) {
-            volatile uint8_t *bytes = base;
-            bool zero = true, readback = true;
-            for (size_t off = 0; off < MAP_BYTES; off += 4096) {
-                zero &= bytes[off] == 0;
-                bytes[off] = (uint8_t)((off / 4096) ^ 0xa5);
-            }
-            for (size_t off = 0; off < MAP_BYTES; off += 4096)
-                readback &= bytes[off] == (uint8_t)((off / 4096) ^ 0xa5);
-            check("new mapped pages zero and writable", zero && readback);
-            memory_info("mapped", &total, &used);
-            rc = svcUnmapPhysicalMemory(base, MAP_BYTES);
-            line("unmap rc=%08x\n", (unsigned)rc);
-            check("physical mapping release", R_SUCCEEDED(rc));
-            if (R_FAILED(rc)) {
-                line("reservation retained after failed unmap until process exit\n");
-                return;
-            }
-        }
+        exercise_ranges(&arena);
     }
-    virtmemLock();
-    virtmemRemoveReservation(reservation);
-    virtmemUnlock();
+    uint32_t rc = 0;
+    status = switch_arena_release(&arena, &rc);
+    line("release status=%d rc=%08x remaining=%zu\n", status, rc, arena.mapped_bytes);
+    check("arena release", status == SWITCH_ARENA_OK && !arena.reservation &&
+          !arena.mapped_bytes);
+    if (status != SWITCH_ARENA_OK)
+        line("reservation retained after failed unmap until process exit\n");
     memory_info("released", &total, &used);
 }
 
@@ -196,7 +247,7 @@ int main(void) {
     if (mkdir(REPORT_DIR, 0700) == 0 || errno == EEXIST)
         report = fopen(REPORT_DIR "/latest.txt", "w");
 
-    line("recomp Switch probe v1\n");
+    line("recomp Switch probe v2\n");
     check("report opened", report != NULL);
     const AppletType mode = appletGetAppletType();
     line("applet_type=%d pointer_bits=%zu\n", (int)mode, sizeof(void *) * 8);
