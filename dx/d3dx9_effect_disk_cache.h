@@ -158,3 +158,12 @@ class EffectCompileDiskCache {
         return false;
     }
 };
+
+inline bool native_fxo_replay_enabled(bool requested, bool force_vkd3d, bool recovery_enabled) {
+    return requested && !force_vkd3d && recovery_enabled;
+}
+
+inline std::optional<EffectCompileResult>
+find_native_fxo_replay(const EffectCompileDiskCache &disk, std::string_view source, uint32_t flags) {
+    return disk.find({source, flags, true});
+}

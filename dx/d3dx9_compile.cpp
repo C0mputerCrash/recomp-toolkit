@@ -445,6 +445,19 @@ bool effect_recovery_enabled() {
     return enabled;
 }
 
+const EffectCompileDiskCache *native_fxo_replay_disk() {
+    static const auto disk = []() -> std::optional<EffectCompileDiskCache> {
+        const char *dir = recomp_env("D3DX_NATIVE_FXO_REPLAY_DIR");
+        const char *identity = recomp_env("D3DX_NATIVE_FXO_REPLAY_ID");
+        OsStat st{};
+        if (!dir || !*dir || !identity || !*identity || std::strlen(identity) > 256 ||
+            os_lstat(dir, &st) || !st.is_dir || st.is_symlink)
+            return std::nullopt;
+        return EffectCompileDiskCache(dir, identity);
+    }();
+    return disk ? &*disk : nullptr;
+}
+
 void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompilerHost &fx,
                            uint32_t flags, uint32_t out, uint32_t errors, EffectCompileCache *cache,
                            const EffectCompileDiskCache *disk, const EffectCompileKey *key) {
@@ -795,9 +808,33 @@ void EfxCompiler_CompileEffect(X86 *c) {
     }
     const char *force = recomp_env("D3DX_FORCE_VKD3D");
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
-    const auto create = force_vkd3d ? NativeFxCreate{} : native_effect_compiler();
+    const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
+    const bool replay = native_fxo_replay_enabled(
+        replay_option && std::strcmp(replay_option, "1") == 0, force_vkd3d,
+        effect_recovery_enabled());
+    if (replay) {
+        const auto *replay_disk = native_fxo_replay_disk();
+        if (!replay_disk) {
+            fail(c, kEInvalidArg, errors, "D3DX native FXO replay: invalid directory or identity");
+            return;
+        }
+        auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags);
+        if (trace_shader_sources() || !hit)
+            std::fprintf(stderr,
+                         "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu\n",
+                         hit ? "hit" : "miss",
+                         (unsigned long long)source_fingerprint(compiler.source.data(),
+                                                                compiler.source.size()),
+                         flags, hit ? hit->bytes.size() : size_t(0));
+        if (hit) {
+            write_effect_bytecode(c, out, errors, hit->bytes.data(), uint32_t(hit->bytes.size()),
+                                  hit->diagnostics.c_str());
+            return;
+        }
+    }
+    const auto create = (force_vkd3d || replay) ? NativeFxCreate{} : native_effect_compiler();
     auto *cache = create && !effect_recovery_enabled() ? nullptr : effect_cache();
-    const auto *disk = cache ? effect_disk_cache() : nullptr;
+    const auto *disk = cache && !replay ? effect_disk_cache() : nullptr;
     // Never cache unprocessed source or bypass guest macro/include callbacks.
     const EffectCompileKey key{compiler.source, flags, create != nullptr};
     if (cache && compiler.source.size() <= (16u << 20)) {
@@ -830,7 +867,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
         cache = nullptr;
         disk = nullptr;
     }
-    if (!force_vkd3d) {
+    if (!force_vkd3d && !replay) {
         if (create) {
             LOGV("ID3DXEffectCompiler::CompileEffect: native d3dx9_40 backend");
             if (trace_shader_sources())
