@@ -25,7 +25,9 @@ def validate_original(runner, exe, entry, helper, out=0x01001000):
     emu = d.Emu(d.Image(exe))
     u = emu.u
     esp = d.ESP_INIT
-    u.mem_map(out, 4096, d.UC_PROT_READ | d.UC_PROT_WRITE)
+    start = out & ~0xfff
+    end = (out + 80 + 0xfff) & ~0xfff
+    u.mem_map(start, end - start, d.UC_PROT_READ | d.UC_PROT_WRITE)
     data = bytearray([0xa5] * 80)
     struct.pack_into("<I", data, 8, helper)
     struct.pack_into("<8I", data, 16, 0x3fc00000, 0x40000000, 0xc0800000, 0,
@@ -134,9 +136,11 @@ def build_abi_probe(output, opt):
     runner.pe_image(cases, exe)
     locations = [heap_base + 0x1000]
     if size == 0x80000000:
-        locations.append(size - 4096)
-    oracle = {f"{out:08x}": validate_original(runner, exe, entry, helper, out)
-              for out in locations}
+        locations.extend((size - 4096, size - 4096 - 2))
+    results = {f"{out:08x}": validate_original(runner, exe, entry, helper, out)
+               for out in locations}
+    # Preserve the original single-location oracle format for the default build.
+    oracle = results if len(locations) > 1 else next(iter(results.values()))
     (work / "original-oracle.json").write_text(json.dumps(oracle, indent=2) + "\n")
     runner.write_map(cases, exe, work / "map")
     game = runner.game_dir(work, exe, work / "map", runner.DEFAULT_TRANSLATE)
@@ -177,7 +181,7 @@ def build_abi_probe(output, opt):
         "translator_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "fixture_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
         "fixture_layout_sha256": hashlib.sha256(layout.read_bytes()).hexdigest(),
-        "original_oracle": oracle,
+        "oracle_locations": locations, "original_oracle": oracle,
         "generated_sha256": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                              for path in generated},
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
