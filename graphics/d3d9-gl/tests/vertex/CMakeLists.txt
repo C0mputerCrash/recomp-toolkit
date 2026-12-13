@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(d3d9_gl_vertex_tests CXX)
+enable_testing()
+add_executable(vertex_draw_plan_test vertex_draw_plan_test.cpp)
+set_target_properties(vertex_draw_plan_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+add_test(NAME vertex_draw_plan_test COMMAND vertex_draw_plan_test)
