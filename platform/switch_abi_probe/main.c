@@ -43,10 +43,31 @@ static void check(const char *label, bool pass) {
     failures += !pass;
 }
 
-// The desktop randomized harness's 4 GiB mapping is not used by this probe.
-void *os_vm_reserve(size_t bytes) {
-    LOG("FAIL unexpected harness reserve of %zu bytes\n", bytes);
-    return NULL;
+static void os_arena_contract(void) {
+    check("zero-size arena rejected", os_vm_reserve(0) == NULL);
+    check("overflow-size arena rejected", os_vm_reserve(SIZE_MAX) == NULL);
+    check("newlib single-request limit rejected", os_vm_reserve((size_t)0x80000000u) == NULL);
+    void *p = os_vm_reserve(4097);
+    check("small arena allocated", p != NULL);
+    if (!p)
+        return;
+    uint8_t *b = p;
+    check("small arena alignment and zeroing",
+          ((uintptr_t)p & 4095u) == 0 && b[0] == 0 && b[4096] == 0);
+    b[0] = 0x37;
+    b[4096] = 0x91;
+    void *fixed = os_vm_reserve_at(p, 4096);
+    check("fixed request fails without changing existing region",
+          fixed == NULL && b[0] == 0x37 && b[4096] == 0x91);
+    os_vm_release(p, 4097);
+    p = os_vm_reserve(4097);
+    check("arena reallocation", p != NULL);
+    if (p) {
+        b = p;
+        check("reallocated arena zero-filled", b[0] == 0 && b[4096] == 0);
+        os_vm_release(p, 4097);
+    }
+    os_vm_release(NULL, 0);
 }
 
 static void fixture(bool ordinary, uint32_t out) {
@@ -118,13 +139,12 @@ static void exercise_flat_arena(void) {
         memory_sample("headroom-witness");
     }
     LOG("allocating flat zeroed arena bytes=%zu alignment=%d\n", arena_bytes, PAGE);
-    uint8_t *raw = calloc(1, arena_bytes + PAGE - 1);
-    check("flat fixture arena allocation", raw != NULL);
-    if (!raw) {
+    g_mem = os_vm_reserve(arena_bytes);
+    check("OS flat fixture arena allocation", g_mem != NULL);
+    if (!g_mem) {
         free(guard);
         return;
     }
-    g_mem = (uint8_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
     check("page-aligned arena", ((uintptr_t)g_mem & (PAGE - 1)) == 0);
     memory_sample("arena-allocated");
     if (guard_bytes) {
@@ -146,7 +166,7 @@ static void exercise_flat_arena(void) {
             *first = 0;
             *last = 0;
         }
-        check("all pages sampled zero after calloc", zero);
+        check("all pages sampled zero after OS reserve", zero);
         check("all pages sampled independent writable", readback);
         LOG("pages_sampled=%zu\n", arena_bytes / PAGE);
     }
@@ -166,7 +186,7 @@ static void exercise_flat_arena(void) {
         check("independent headroom witness survived arena use",
               sample[0] == 0x37 && sample[guard_bytes - 1] == 0x91);
     }
-    free(raw);
+    os_vm_release(g_mem, arena_bytes);
     g_mem = NULL;
     free(guard);
     LOG("arena and headroom witness released\n");
@@ -179,10 +199,10 @@ int main(void) {
     PadState pad;
     padInitializeDefault(&pad);
     mkdir("sdmc:/switch/recomp-probe", 0700);
-    report = fopen(GUEST_SIZE == 0x80000000u ? "sdmc:/switch/recomp-probe/abi-flat2g-latest.txt"
+    report = fopen(GUEST_SIZE == 0x50000000u ? "sdmc:/switch/recomp-probe/abi-flat1280-latest.txt"
                                              : "sdmc:/switch/recomp-probe/abi-latest.txt",
                    "w");
-    LOG("recomp AOT ABI probe v2 applet_type=%d pointer_bits=%zu guest_bytes=%" PRIu64
+    LOG("recomp AOT ABI probe v3 applet_type=%d pointer_bits=%zu guest_bytes=%" PRIu64
         " heap_base=%08x heap_end=%08x hos_version=%08x loader_override=%d override_bytes=%" PRIu64
         "\n",
         (int)appletGetAppletType(), sizeof(void *) * 8, (uint64_t)GUEST_SIZE,
@@ -197,8 +217,9 @@ int main(void) {
         skipped = true;
     } else {
         _Static_assert(sizeof(void *) == 8, "ARM64 host required");
-        _Static_assert(GUEST_SIZE == 0x10000000u || GUEST_SIZE == 0x80000000u,
+        _Static_assert(GUEST_SIZE == 0x10000000u || GUEST_SIZE == 0x50000000u,
                        "only validated fixture layouts are supported");
+        os_arena_contract();
         exercise_flat_arena();
     }
     LOG("result=%s failures=%u\n", skipped ? "SKIP" : failures ? "FAIL" : "PASS", failures);

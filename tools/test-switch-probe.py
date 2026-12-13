@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from build_switch_probe import commands, gl_commands, probe_heap_mib
+from build_switch_abi_probe import abi_layout, abi_locations, compile_commands
 
 
 class SwitchProbeBuildTests(unittest.TestCase):
@@ -41,6 +42,43 @@ class SwitchProbeBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing libnx file"):
                 commands(sdk, devkit, work)
 
+
+    def test_selected_flat_abi_layout(self):
+        default = abi_layout("256")
+        selected = abi_layout("1280")
+        self.assertEqual(default, (0x10000000, 0x01000000, 0x0e000000))
+        self.assertEqual(selected, (0x50000000, 0x11000000, 0x50000000))
+        self.assertEqual(abi_locations(default), [0x01001000])
+        self.assertEqual(abi_locations(selected), [0x11001000, 0x4ffff000, 0x4fffeffe])
+        self.assertEqual(selected[2] - selected[1], 1008 * 1024 * 1024)
+        for invalid in ("", "0", "1536", "2048", "-1"):
+            with self.assertRaisesRegex(ValueError, "must be 256 or 1280"):
+                abi_layout(invalid)
+
+        with tempfile.TemporaryDirectory(prefix="sdk with spaces ") as tmp:
+            sdk = Path(tmp)
+            devkit = sdk / "devkitA64"
+            suffix = ".exe" if os.name == "nt" else ""
+            for path in (devkit / "bin" / ("aarch64-none-elf-gcc" + suffix),
+                         devkit / "bin" / ("aarch64-none-elf-g++" + suffix),
+                         sdk / "tools/bin" / ("elf2nro" + suffix),
+                         sdk / "tools/bin" / ("nacptool" + suffix),
+                         sdk / "libnx/switch.specs", sdk / "libnx/include/switch.h",
+                         sdk / "libnx/lib/libnx.a"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            work = sdk / "isolated output"
+            for layout in (default, selected):
+                steps, _ = compile_commands(sdk, devkit, work, work / "gen",
+                                            [work / "gen/chunk_0.c"], 2, layout)
+                compile_steps = [step for step in steps if "-c" in step]
+                self.assertTrue(any(Path(step[step.index("-c") + 1]).name == "os_switch.cpp"
+                                    for step in compile_steps))
+                for step in compile_steps:
+                    for name, value in zip(("GUEST_SIZE", "GUEST_HEAP_BASE", "GUEST_HEAP_END"),
+                                           layout):
+                        self.assertIn(f"-D{name}=0x{value:08x}u", step)
+                    self.assertIn("-DRECOMP_ARENA_ADDRESS=0", step)
 
     def test_graphics_uses_separate_cmake_toolchain(self):
         with tempfile.TemporaryDirectory(prefix="sdk with spaces ") as tmp:
