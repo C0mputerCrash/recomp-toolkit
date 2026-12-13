@@ -30,7 +30,7 @@ struct V2F {
     float fog;
     float fogz;
 };
-layout(std140, binding = 2) uniform type_8_block_0Fragment { vec4 _group_0_binding_2_fs[1]; };
+layout(std140, binding = 4) uniform type_8_block_0Fragment { vec4 _group_0_binding_2_fs[1]; };
 
 layout(location = 0) smooth in vec4 _vs2fs_location0;
 layout(location = 1) smooth in vec4 _vs2fs_location1;

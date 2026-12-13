@@ -148,10 +148,15 @@ pub fn translate_variant(
     let mut options = glsl::Options::default();
     options.version = glsl::Version::Desktop(430);
     options.writer_flags |= glsl::WriterFlags::ADJUST_COORDINATE_SPACE;
-    for binding in 0..6 {
+    let uniform_bindings = if pixel {
+        [(2, 4), (3, 5), (4, 6), (5, 7)]
+    } else {
+        [(0, 0), (1, 1), (2, 2), (3, 3)]
+    };
+    for (binding, gl_binding) in uniform_bindings {
         options
             .binding_map
-            .insert(naga::ResourceBinding { group: 0, binding }, binding as u8);
+            .insert(naga::ResourceBinding { group: 0, binding }, gl_binding);
     }
     for stage in 0..16 {
         options.binding_map.insert(
@@ -387,6 +392,22 @@ mod tests {
         ]
     }
 
+    fn vertex_constant(register_type: u32) -> Vec<u32> {
+        vec![
+            0xfffe_0300,
+            (2 << 24) | 31,
+            0,
+            dst(1, 0),
+            (2 << 24) | 31,
+            0,
+            dst(6, 0),
+            (2 << 24) | 1,
+            dst(6, 0),
+            src(register_type, 0),
+            END,
+        ]
+    }
+
     fn pixel_sample_2d() -> Vec<u32> {
         vec![
             0xffff_0200,
@@ -598,10 +619,35 @@ mod tests {
             ..GlslShaderVariant::default()
         };
         let integer = translate_variant(&pixel_constant(7), true, variant).unwrap();
-        assert!(integer.source.contains("binding = 4"));
+        assert!(integer.source.contains("binding = 6"));
         let boolean = translate_variant(&pixel_constant(14), true, variant).unwrap();
-        assert!(boolean.source.contains("binding = 5"));
+        assert!(boolean.source.contains("binding = 7"));
         assert!(boolean.source.contains("!= 0u"));
+    }
+
+    #[test]
+    fn vertex_and_pixel_constant_blocks_have_distinct_gl_bindings() {
+        let variant = GlslShaderVariant {
+            dynamic_int: true,
+            dynamic_bool: true,
+            ..GlslShaderVariant::default()
+        };
+        let vertex_float = translate_variant(&vertex_constant(2), false, variant).unwrap();
+        let vertex_int = translate_variant(&vertex_constant(7), false, variant).unwrap();
+        let vertex_bool = translate_variant(&vertex_constant(14), false, variant).unwrap();
+        let pixel_float = translate_variant(&pixel_constant(2), true, variant).unwrap();
+        let pixel_int = translate_variant(&pixel_constant(7), true, variant).unwrap();
+        let pixel_bool = translate_variant(&pixel_constant(14), true, variant).unwrap();
+
+        assert!(vertex_float.source.contains("binding = 0"));
+        assert!(vertex_float.source.contains("binding = 1"));
+        assert!(vertex_int.source.contains("binding = 2"));
+        assert!(vertex_bool.source.contains("binding = 3"));
+        assert!(pixel_float.source.contains("binding = 4"));
+        let pixel_sampler_state = translate(&pixel_sample_2d(), true).unwrap();
+        assert!(pixel_sampler_state.source.contains("binding = 5"));
+        assert!(pixel_int.source.contains("binding = 6"));
+        assert!(pixel_bool.source.contains("binding = 7"));
     }
 
     #[test]
