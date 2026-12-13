@@ -102,3 +102,26 @@ semantics for loader, heaps, stacks, VirtualAlloc, auxiliary modules and
 direct spans. Do not substitute SwitchArena.base for g_mem in the real
 runtime before that work. A failed/unsupported physical mapping is a
 real portability finding, not grounds for assuming demand paging.
+
+### Probe v3: distinguish kernel headroom from the existing heap
+
+Build the ordinary probe first (unset RECOMP_SWITCH_PROBE_HEAP_MIB or set 0).
+It retains the existing allocation policy and writes latest.txt. The report
+now identifies loader heap override/size, firmware version, malloc mapping
+size and each independent physical mapping gate, including both syscall hints
+even when memory headroom is insufficient.
+
+For a separate application-mode diagnostic build set the build-time environment
+variable RECOMP_SWITCH_PROBE_HEAP_MIB=128, then run the same switch-probe
+target. Unset the variable afterward. Use a separate NRO/build manifest; this
+variant writes heap128-latest.txt. It defines libnx's documented weak heap
+size setting, not a runtime heap shrink. If the loader supplies an override,
+libnx uses that instead and the report explicitly says so. Do not modify the
+loader, firmware, system settings, or force a mapping to make this work.
+The physical mapping gate is unchanged: at least 32 MiB + 12 KiB plus 64 MiB
+unallocated process headroom and both syscall hints. A low total-minus-used
+does not measure free space inside an already allocated newlib heap. A skipped
+map is still a skip. Do not use the bounded-heap binary in applet mode.
+
+See libnx v4.12.0 nx/source/runtime/init.c (heap initialization precedence):
+https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/init.c

@@ -19,7 +19,15 @@ def tool(directory, name):
     return str(candidate)
 
 
-def commands(sdk, devkit, work):
+def probe_heap_mib(value):
+    if value not in ("0", "128"):
+        raise ValueError("RECOMP_SWITCH_PROBE_HEAP_MIB must be 0 or 128")
+    return int(value)
+
+
+def commands(sdk, devkit, work, heap_mib=0):
+    if heap_mib not in (0, 128):
+        raise ValueError("unsupported diagnostic heap size")
     nx = sdk / "libnx"
     cc = tool(devkit / "bin", "aarch64-none-elf-gcc")
     pack = tool(sdk / "tools/bin", "elf2nro")
@@ -29,7 +37,8 @@ def commands(sdk, devkit, work):
             raise ValueError(f"missing libnx file: {path}")
     elf, nro, meta = (work / f"recomp-switch-probe.{suffix}" for suffix in ("elf", "nro", "nacp"))
     return [
-        [cc, *ARCH, "-D__SWITCH__", "-std=gnu11", "-O2", "-g", "-Wall", "-Wextra",
+        [cc, *ARCH, "-D__SWITCH__", f"-DRECOMP_PROBE_HEAP_MIB={heap_mib}",
+         "-std=gnu11", "-O2", "-g", "-Wall", "-Wextra",
          "-ffunction-sections", "-fdata-sections", f"-I{nx / 'include'}",
          f"-specs={nx / 'switch.specs'}", f"-Wl,-Map,{work / 'recomp-switch-probe.map'}",
          str(ROOT / "platform/switch_probe/main.c"), str(ROOT / "platform/switch_arena.c"),
@@ -49,7 +58,8 @@ def build_probe(output):
     output.mkdir(parents=True, exist_ok=True)
     # A new directory per attempt avoids reporting a stale NRO after failure.
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
-    steps = commands(sdk, devkit, work)
+    heap_mib = probe_heap_mib(os.environ.get("RECOMP_SWITCH_PROBE_HEAP_MIB", "0"))
+    steps = commands(sdk, devkit, work, heap_mib)
     version = subprocess.check_output([steps[0][0], "--version"], text=True).splitlines()[0]
     for command in steps:
         subprocess.run(command, cwd=work, check=True)
@@ -61,7 +71,7 @@ def build_probe(output):
         if stream.read(4) != b"NRO0":
             raise ValueError("output does not have an NRO header")
     manifest = {
-        "compiler": version, "commands": steps,
+        "compiler": version, "commands": steps, "requested_heap_mib": heap_mib,
         "source_sha256": hashlib.sha256((ROOT / "platform/switch_probe/main.c").read_bytes()).hexdigest(),
         "arena_source_sha256": {name: hashlib.sha256((ROOT / "platform" / name).read_bytes()).hexdigest()
                                  for name in ("switch_arena.c", "switch_arena.h")},

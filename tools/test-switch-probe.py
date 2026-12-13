@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from build_switch_probe import commands, gl_commands
+from build_switch_probe import commands, gl_commands, probe_heap_mib
 
 
 class SwitchProbeBuildTests(unittest.TestCase):
@@ -25,6 +25,13 @@ class SwitchProbeBuildTests(unittest.TestCase):
             self.assertEqual(compile_step[0], str(devkit / "bin" / ("aarch64-none-elf-gcc" + suffix)))
             self.assertIn(f"-specs={sdk / 'libnx/switch.specs'}", compile_step)
             self.assertIn("-D__SWITCH__", compile_step)
+            self.assertIn("-DRECOMP_PROBE_HEAP_MIB=0", compile_step)
+            limited, _, _ = commands(sdk, devkit, work, probe_heap_mib("128"))
+            self.assertIn("-DRECOMP_PROBE_HEAP_MIB=128", limited)
+            self.assertEqual(probe_heap_mib("0"), 0)
+            for invalid in ("", "32", "129", "-1", "2048"):
+                with self.assertRaisesRegex(ValueError, "must be 0 or 128"):
+                    probe_heap_mib(invalid)
             self.assertIn("-lnx", compile_step)
             self.assertTrue(any(Path(arg).name == "switch_arena.c" for arg in compile_step))
             self.assertEqual(pack[1], str(work / "recomp-switch-probe.elf"))
