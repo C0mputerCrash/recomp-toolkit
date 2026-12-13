@@ -124,6 +124,8 @@ class RenderTarget {
     // Drop host-side names only after the owning GL context has irreversibly
     // disappeared. No GL entry point is called.
     void abandon_context() noexcept;
+    // Only after permanent context loss; no GL calls.
+    void forget_context_objects() noexcept;
 
     RtUInt framebuffer() const {
         return framebuffer_;

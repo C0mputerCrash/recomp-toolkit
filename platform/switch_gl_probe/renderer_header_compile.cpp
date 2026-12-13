@@ -1,0 +1,6 @@
+#include "../../graphics/d3d9-gl/live_sampler_bindings.h"
+#include "../../graphics/d3d9-gl/programmable_session.h"
+
+static_assert(sizeof(d3d9_gl::LiveSamplerPlan) > 0);
+static_assert(sizeof(d3d9_gl::SessionConfig) > 0);
+static_assert(sizeof(d3d9_gl::ProgrammableSession) > 0);

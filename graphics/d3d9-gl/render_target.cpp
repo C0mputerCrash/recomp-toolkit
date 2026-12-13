@@ -528,6 +528,10 @@ RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height
 void RenderTarget::release() {
     if (framebuffer_ || owned_color_texture_ || depth_renderbuffer_)
         destroy_objects(framebuffer_, owned_color_texture_, depth_renderbuffer_);
+    forget_context_objects();
+}
+
+void RenderTarget::forget_context_objects() noexcept {
     framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
     color_textures_.fill(0);
     color_attachment_count_ = 0;
@@ -536,11 +540,7 @@ void RenderTarget::release() {
 }
 
 void RenderTarget::abandon_context() noexcept {
-    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
-    color_textures_.fill(0);
-    color_attachment_count_ = 0;
-    color_formats_.fill(0);
-    width_ = height_ = depth_format_ = 0;
+    forget_context_objects();
 }
 
 } // namespace d3d9_gl

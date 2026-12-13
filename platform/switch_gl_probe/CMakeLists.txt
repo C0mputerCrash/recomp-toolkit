@@ -45,6 +45,13 @@ target_compile_features(recomp_switch_d3d9_gl_frame PRIVATE cxx_std_17)
 target_compile_options(recomp_switch_d3d9_gl_frame PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
 add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_frame)
 
+# Compile the live sampler and programmable session headers with devkitA64;
+# they remain separate from the probe NRO until the game host owns a GL device.
+add_library(recomp_switch_d3d9_gl_headers OBJECT renderer_header_compile.cpp)
+target_compile_features(recomp_switch_d3d9_gl_headers PRIVATE cxx_std_17)
+target_compile_options(recomp_switch_d3d9_gl_headers PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
+add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_headers)
+
 # Separate target; the original graphics-only NRO does not link the VM/OS
 # implementation or inherit the large arena allocation.
 add_executable(recomp_switch_host_probe ../switch_host_probe/main.cpp
