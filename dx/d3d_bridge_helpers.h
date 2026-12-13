@@ -4,6 +4,7 @@
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
+#include "../graphics/d3d9-gl/shader_pair_tracker.h"
 #endif
 
 #include <array>
@@ -65,6 +66,7 @@ struct D3d9HostDevice {
 #if defined(_WIN32)
     std::unique_ptr<d3d9_gl::ShaderDiagnostics> gl_shader_diagnostics;
     std::mutex gl_shader_diagnostics_mutex;
+    d3d9_gl::ShaderPairTracker<> gl_shader_pairs;
 #endif
 
     D3d9HostDevice() : value(recomp::d3d::new_d3d9_device()) {}
@@ -86,42 +88,57 @@ struct D3d9HostDevice {
         return {};
     }
 
-    std::string validate_gl_program() {
+    struct GlPairValidation {
+        d3d9_gl::PairObservation observation = d3d9_gl::PairObservation::skip;
+        uint32_t vertex = 0, pixel = 0;
+        std::string error;
+    };
+
+    // Query the live Rust binding state, including effect/stateblock changes.
+    // Diagnostic only: the actual draw remains on the existing WGPU device.
+    GlPairValidation validate_gl_program() {
         std::lock_guard lock(gl_shader_diagnostics_mutex);
-        const auto vertex_handle = recomp::d3d::d3d9_get_shader(*value, false);
-        const auto fragment_handle = recomp::d3d::d3d9_get_shader(*value, true);
-        if (vertex_handle.status.code != recomp::d3d::StatusCode::Ok ||
-            fragment_handle.status.code != recomp::d3d::StatusCode::Ok)
-            return "could not read current D3D9 shader handles";
-        if (!vertex_handle.value || !fragment_handle.value)
-            return {};
-
-        const auto vertex_code =
-            recomp::d3d::d3d9_shader_function(*value, false, vertex_handle.value);
-        const auto fragment_code =
-            recomp::d3d::d3d9_shader_function(*value, true, fragment_handle.value);
+        GlPairValidation result;
+        const auto vs = shader(false);
+        const auto ps = shader(true);
+        if (vs.status.code != recomp::d3d::StatusCode::Ok ||
+            ps.status.code != recomp::d3d::StatusCode::Ok)
+            return result;
+        result.vertex = vs.value;
+        result.pixel = ps.value;
+        result.observation = gl_shader_pairs.observe(vs.value, ps.value);
+        if (result.observation != d3d9_gl::PairObservation::first)
+            return result;
+        const auto vertex_code = shader_function(false, vs.value);
+        const auto pixel_code = shader_function(true, ps.value);
         if (vertex_code.status.code != recomp::d3d::StatusCode::Ok ||
-            fragment_code.status.code != recomp::d3d::StatusCode::Ok)
-            return "could not read current D3D9 shader bytecode";
-
+            pixel_code.status.code != recomp::d3d::StatusCode::Ok) {
+            result.error = "could not retrieve the bound shader bytecode";
+            return result;
+        }
         const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
-            false,
-            rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
+            false, rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
             recomp::d3d::D3d9GlslVariant{});
-        const auto fragment = recomp::d3d::d3d9_translate_glsl_source(
-            true,
-            rust::Slice<const uint32_t>(fragment_code.values.data(), fragment_code.values.size()),
+        const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
+            true, rust::Slice<const uint32_t>(pixel_code.values.data(), pixel_code.values.size()),
             recomp::d3d::D3d9GlslVariant{});
         if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
-            fragment.status.code != recomp::d3d::StatusCode::Ok)
-            return "D3D9-to-GLSL translation failed for the current shader pair";
-
+            pixel.status.code != recomp::d3d::StatusCode::Ok) {
+            const bool vertex_failed = vertex.status.code != recomp::d3d::StatusCode::Ok;
+            const auto &status = vertex_failed ? vertex.status : pixel.status;
+            result.error = std::string(vertex_failed ? "vertex translation: " : "pixel translation: ") +
+                           std::string(status.message.data(), status.message.size());
+            return result;
+        }
         if (!gl_shader_diagnostics)
             gl_shader_diagnostics = std::make_unique<d3d9_gl::ShaderDiagnostics>();
-        auto result = gl_shader_diagnostics->link(
+        const auto linked = gl_shader_diagnostics->link(
             std::string_view(vertex.source.data(), vertex.source.size()),
-            std::string_view(fragment.source.data(), fragment.source.size()));
-        return result ? std::string{} : std::move(result.error);
+            std::string_view(pixel.source.data(), pixel.source.size()));
+        if (!linked)
+            result.error = linked.error.empty() ? "shader pair validation failed without a diagnostic"
+                                                : linked.error;
+        return result;
     }
 #endif
 
