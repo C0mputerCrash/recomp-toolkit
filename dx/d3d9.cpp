@@ -878,8 +878,9 @@ void D9_CreateDevice(X86 *c) {
                                                             rust::String(error.c_str())}));
             return;
         }
-        LOGW("d3d9: selected experimental OpenGL frame backend (%ux%u, format=%u, depth=%u); "
-             "draw submission is not enabled yet",
+        LOGW("d3d9: selected experimental OpenGL backend (%ux%u, format=%u, depth=%u); "
+             "bound-buffer DrawPrimitive paths are enabled; UP draws and non-backbuffer targets "
+             "remain unsupported",
              result.present.width, result.present.height, result.present.format, depth_format);
     }
     uint32_t view = com_view(dev, IF_D3DDEVICE9);
@@ -5287,11 +5288,21 @@ void Dev_DrawPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
-    d3d9_validate_gl_geometry(dev, {arg(c, 1), prim_count, false, arg(c, 2), 0, 0, 0});
+    const d3d9_gl::BoundDrawRequest request{arg(c, 1), prim_count, false, arg(c, 2), 0, 0, 0};
+    d3d9_validate_gl_geometry(dev, request);
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
-    recomp::d3d::Status status = dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
+    const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
+        const ComObj *resource = com_get(id);
+        if (!resource || resource->dev_d3d != dev->id)
+            return nullptr;
+        return resource->d3d9_resource.get();
+    };
+    recomp::d3d::Status status =
+        dev->d3d9_device->gl_renderer_enabled()
+            ? dev->d3d9_device->draw_gl_bound(lookup, request)
+            : dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
     if (status.code == recomp::d3d::StatusCode::Ok)
         d3d9_refresh_bindings(dev);
     com_ret(c, bridge_result(c, status));
@@ -5314,13 +5325,23 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
-    d3d9_validate_gl_geometry(
-        dev, {arg(c, 1), prim_count, true, arg(c, 5), (int32_t)arg(c, 2), arg(c, 3), arg(c, 4)});
+    const d3d9_gl::BoundDrawRequest request{arg(c, 1),          prim_count, true,     arg(c, 5),
+                                            (int32_t)arg(c, 2), arg(c, 3),  arg(c, 4)};
+    d3d9_validate_gl_geometry(dev, request);
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
-    recomp::d3d::Status status = dev->d3d9_device->draw_indexed_primitive(
-        arg(c, 1), (int32_t)arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), prim_count);
+    const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
+        const ComObj *resource = com_get(id);
+        if (!resource || resource->dev_d3d != dev->id)
+            return nullptr;
+        return resource->d3d9_resource.get();
+    };
+    recomp::d3d::Status status =
+        dev->d3d9_device->gl_renderer_enabled()
+            ? dev->d3d9_device->draw_gl_bound(lookup, request)
+            : dev->d3d9_device->draw_indexed_primitive(arg(c, 1), (int32_t)arg(c, 2), arg(c, 3),
+                                                       arg(c, 4), arg(c, 5), prim_count);
     com_ret(c, bridge_result(c, status));
 }
 

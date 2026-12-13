@@ -2,6 +2,8 @@
 
 #include "d3d_bridge.h"
 #include "../graphics/d3d9-gl/frame_device.h"
+#include "../graphics/d3d9-gl/live_raster.h"
+#include "../graphics/d3d9-gl/live_sampler_bindings.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "../graphics/d3d9-gl/programmable_session.h"
 
@@ -12,6 +14,7 @@
 #endif
 
 #include <array>
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -75,6 +78,13 @@ struct D3d9HostDevice {
     std::unique_ptr<d3d9_gl::WglContext> gl_context;
     std::unique_ptr<d3d9_gl::FrameDevice> gl_frame_device;
     std::unique_ptr<d3d9_gl::ProgrammableSession> gl_session;
+    std::unique_ptr<d3d9_gl::TextureSnapshotCache> gl_texture_cache;
+    std::unique_ptr<d3d9_gl::LiveSamplerBindings> gl_sampler_bindings;
+    d3d9_gl::RasterApi gl_raster_api{};
+    d3d9_gl::SamplerCaps gl_sampler_caps{false, false, 1.f, 2.f};
+    mutable std::mutex gl_device_mutex;
+    std::vector<uint32_t> gl_pending_texture_release;
+    bool gl_texture_flush_pending = false;
 #endif
 #if defined(_WIN32)
     std::unique_ptr<d3d9_gl::ShaderDiagnostics> gl_shader_diagnostics;
@@ -89,13 +99,17 @@ struct D3d9HostDevice {
     }
 
     bool gl_renderer_enabled() const {
+#if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+#endif
         return gl_renderer;
     }
 
     bool enable_gl_renderer(uint32_t width, uint32_t height, uint32_t color_format,
                             uint32_t depth_format, std::string &error) {
 #if defined(_WIN32)
-        if (gl_renderer || gl_context || gl_frame_device || gl_session) {
+        if (gl_renderer || gl_context || gl_frame_device || gl_session || gl_texture_cache ||
+            gl_sampler_bindings) {
             error = "D3D9 GL renderer was already initialized";
             return false;
         }
@@ -129,6 +143,49 @@ struct D3d9HostDevice {
         if (!gl_context->make_current(error)) {
             error =
                 "D3D9 GL context could not be made current for session initialization: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        const auto resolve = [](void *context, const char *name) -> void * {
+            return static_cast<d3d9_gl::WglContext *>(context)->proc_address(name);
+        };
+        d3d9_gl::TextureSnapshotApi texture_api{};
+        if (!d3d9_gl::load_texture_snapshot_api(resolve, gl_context.get(), texture_api, error) ||
+            !d3d9_gl::load_raster_api(resolve, gl_context.get(), gl_raster_api, error)) {
+            error = "D3D9 GL state API loading failed: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        d3d9_gl::LiveSamplerApi sampler_api{};
+        if (!d3d9_gl::load_live_sampler_api(resolve, gl_context.get(), sampler_api, error)) {
+            error = "D3D9 GL sampler API loading failed: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        try {
+            gl_pending_texture_release.reserve(512);
+            gl_texture_cache = std::make_unique<d3d9_gl::TextureSnapshotCache>(
+                texture_api,
+                [](void *context) {
+                    return static_cast<d3d9_gl::WglContext *>(context)->current();
+                },
+                gl_context.get(), false, 512, size_t(256) * 1024u * 1024u);
+            gl_sampler_bindings = std::make_unique<d3d9_gl::LiveSamplerBindings>(
+                sampler_api,
+                [](void *context) {
+                    return static_cast<d3d9_gl::WglContext *>(context)->current();
+                },
+                gl_context.get());
+        } catch (const std::bad_alloc &) {
+            error = "D3D9 GL texture/sampler cache allocation failed";
+            shutdown_gl_renderer();
+            return false;
+        }
+        const auto sampler_result = gl_sampler_bindings->initialize();
+        if (sampler_result.status != d3d9_gl::LiveSamplerStatus::ok) {
+            error = "D3D9 GL sampler initialization failed (status=" +
+                    std::to_string(unsigned(sampler_result.status)) +
+                    ", GL error=" + std::to_string(sampler_result.gl_error) + ")";
             shutdown_gl_renderer();
             return false;
         }
@@ -189,37 +246,61 @@ struct D3d9HostDevice {
 
     void shutdown_gl_renderer() {
 #if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+        std::string error;
+        const bool current = gl_context && gl_context->make_current(error);
+        if (!current && gl_context)
+            LOGW("d3d9: abandoning GL renderer objects after context-current failure: %s",
+                 error.c_str());
+        if (gl_sampler_bindings) {
+            if (current) {
+                const auto result = gl_sampler_bindings->shutdown();
+                if (result.status != d3d9_gl::LiveSamplerStatus::ok)
+                    LOGW("d3d9: GL sampler shutdown failed (status=%u, GL error=0x%x)",
+                         unsigned(result.status), result.gl_error);
+            }
+            if (!current)
+                gl_sampler_bindings->abandon_context();
+            gl_sampler_bindings.reset();
+        }
+        if (gl_texture_cache) {
+            if (current) {
+                const auto result = gl_texture_cache->shutdown();
+                if (result.status != d3d9_gl::TextureSnapshotStatus::ok)
+                    LOGW("d3d9: GL texture-cache shutdown failed (status=%u, GL error=0x%x)",
+                         unsigned(result.status), result.gl_error);
+            }
+            if (!current)
+                gl_texture_cache->abandon_context();
+            gl_texture_cache.reset();
+        }
         if (gl_session) {
-            std::string error;
-            if (gl_context && gl_context->make_current(error)) {
+            if (current) {
                 const auto result = gl_session->shutdown();
                 if (result.status != d3d9_gl::SessionStatus::ok)
                     LOGW("d3d9: GL programmable session shutdown failed (status=%u, GL error=0x%x)",
                          unsigned(result.status), result.gl_error);
             } else {
-                LOGW("d3d9: abandoning GL session after context-current failure: %s",
-                     error.c_str());
                 gl_session->abandon_context();
             }
             gl_session.reset();
         }
         if (gl_frame_device) {
-            std::string error;
-            if (gl_context && gl_context->make_current(error)) {
+            if (current) {
                 const auto result = gl_frame_device->shutdown();
                 if (result.status != d3d9_gl::FrameDeviceStatus::ok)
                     LOGW("d3d9: GL renderer shutdown failed (status=%u, GL error=0x%x)",
                          unsigned(result.status), result.gl_error);
-                if (!gl_context->release_current(error))
-                    LOGW("d3d9: GL renderer context release failed during shutdown: %s",
-                         error.c_str());
             } else {
-                LOGW("d3d9: abandoning GL renderer objects after context-current failure: %s",
-                     error.c_str());
                 gl_frame_device->abandon_context();
             }
             gl_frame_device.reset();
         }
+        gl_raster_api = {};
+        gl_pending_texture_release.clear();
+        gl_texture_flush_pending = false;
+        if (current && !gl_context->release_current(error))
+            LOGW("d3d9: GL renderer context release failed during shutdown: %s", error.c_str());
         gl_renderer = false;
         gl_context.reset();
 #else
@@ -234,6 +315,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status gl_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil,
                                  rust::Slice<const recomp::d3d::D3d9Rect> rects) {
 #if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device)
             return gl_failure(recomp::d3d::StatusCode::Unsupported,
                               "D3D9 GL Clear requested without an initialized GL device");
@@ -289,6 +371,7 @@ struct D3d9HostDevice {
                                             rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
         recomp::d3d::D3d9FrameResult frame{};
 #if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device) {
             frame.status = gl_failure(recomp::d3d::StatusCode::Unsupported,
                                       "D3D9 GL Present requested without an initialized GL device");
@@ -443,7 +526,13 @@ struct D3d9HostDevice {
 
     recomp::d3d::Status register_resource(uint32_t id, const D3d9HostResource &resource);
     void unregister_resource(uint32_t id) {
+#if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+#endif
         recomp::d3d::d3d9_unregister_resource(*value, id);
+#if defined(_WIN32)
+        queue_gl_texture_release_unlocked(id);
+#endif
     }
     recomp::d3d::Status register_resource_view(uint32_t id, const D3d9HostResource &resource,
                                                uint32_t face, uint32_t level, bool volume);
@@ -474,7 +563,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status clear(uint32_t flags, uint32_t color, float z, uint32_t stencil,
                               rust::Slice<const recomp::d3d::D3d9Rect> rects) {
-        if (gl_renderer)
+        if (gl_renderer_enabled())
             return gl_clear(flags, color, z, stencil, rects);
         return recomp::d3d::d3d9_clear(*value, flags, color, z, stencil, rects);
     }
@@ -537,23 +626,233 @@ struct D3d9HostDevice {
                                 return prepare_state(target, program, vertex, pixel);
                             });
     }
+    void queue_gl_texture_release_unlocked(uint32_t id) {
+#if defined(_WIN32)
+        if (!gl_renderer || !gl_texture_cache || gl_texture_flush_pending)
+            return;
+        if (std::find(gl_pending_texture_release.begin(), gl_pending_texture_release.end(), id) !=
+            gl_pending_texture_release.end())
+            return;
+        if (gl_pending_texture_release.size() == gl_pending_texture_release.capacity()) {
+            gl_texture_flush_pending = true;
+            gl_pending_texture_release.clear();
+            return;
+        }
+        gl_pending_texture_release.push_back(id);
+#else
+        (void)id;
+#endif
+    }
+    d3d9_gl::TextureSnapshotResult drain_gl_texture_releases() {
+#if defined(_WIN32)
+        using Status = d3d9_gl::TextureSnapshotStatus;
+        if (!gl_texture_cache)
+            return {Status::missing_entrypoint};
+        if (gl_texture_flush_pending) {
+            const auto result = gl_texture_cache->shutdown();
+            if (result.status == Status::ok) {
+                gl_texture_flush_pending = false;
+                gl_pending_texture_release.clear();
+            }
+            return result;
+        }
+        while (!gl_pending_texture_release.empty()) {
+            const auto result = gl_texture_cache->release(gl_pending_texture_release.front());
+            if (result.status != Status::ok)
+                return result;
+            gl_pending_texture_release.erase(gl_pending_texture_release.begin());
+        }
+        return {};
+#else
+        return {d3d9_gl::TextureSnapshotStatus::missing_entrypoint};
+#endif
+    }
+    template <class Lookup>
+    recomp::d3d::Status draw_gl_bound(Lookup lookup, const d3d9_gl::BoundDrawRequest &request) {
+#if defined(_WIN32)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+        using Code = recomp::d3d::StatusCode;
+        if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session || !gl_texture_cache ||
+            !gl_sampler_bindings)
+            return gl_failure(Code::Unsupported,
+                              "D3D9 GL Draw requested without a complete GL device");
+        if (!request.primitive_count)
+            return gl_failure(Code::Ok, {});
+        const auto active_target = render_target();
+        if (active_target.status.code != Code::Ok)
+            return gl_failure(Code::Backend, "D3D9 GL Draw could not read the render target");
+        if (active_target.value != 0)
+            return gl_failure(Code::Unsupported,
+                              "D3D9 GL Draw currently supports only the implicit backbuffer");
+
+        std::string error;
+        if (!gl_context->make_current(error))
+            return gl_failure(Code::Backend,
+                              "D3D9 GL Draw could not make its context current: " + error);
+        const auto finish = [&](Code code, const std::string &message) {
+            std::string release_error;
+            if (!gl_context->release_current(release_error))
+                return gl_failure(Code::Backend,
+                                  message + "; context release failed: " + release_error);
+            return gl_failure(code, message);
+        };
+
+        const auto released = drain_gl_texture_releases();
+        if (released.status != d3d9_gl::TextureSnapshotStatus::ok)
+            return finish(Code::Backend,
+                          "D3D9 GL Draw could not release retired texture snapshots (status=" +
+                              std::to_string(unsigned(released.status)) +
+                              ", GL error=" + std::to_string(released.gl_error) + ")");
+
+        try {
+            const auto vs = shader(false);
+            const auto ps = shader(true);
+            if (vs.status.code != Code::Ok || ps.status.code != Code::Ok || !vs.value || !ps.value)
+                return finish(Code::Unsupported,
+                              "D3D9 GL Draw requires bound programmable vertex and pixel shaders");
+            const auto vc = shader_function(false, vs.value);
+            const auto pc = shader_function(true, ps.value);
+            if (vc.status.code != Code::Ok || pc.status.code != Code::Ok)
+                return finish(Code::Backend, "D3D9 GL Draw could not read shader bytecode");
+            const auto vertex_probe = recomp::d3d::d3d9_translate_glsl_source(
+                false, rust::Slice<const uint32_t>(vc.values.data(), vc.values.size()),
+                recomp::d3d::D3d9GlslVariant{});
+            const auto pixel_probe = recomp::d3d::d3d9_translate_glsl_source(
+                true, rust::Slice<const uint32_t>(pc.values.data(), pc.values.size()),
+                recomp::d3d::D3d9GlslVariant{});
+            if (vertex_probe.status.code != Code::Ok || pixel_probe.status.code != Code::Ok)
+                return finish(Code::Unsupported,
+                              "D3D9 GL Draw could not translate the bound shaders");
+
+            struct SamplingMetadata {
+                uint16_t sampled_stages = 0;
+                uint16_t bound_stages = 0;
+                uint16_t cube_stages = 0;
+                uint16_t volume_stages = 0;
+                uint16_t depth_stages = 0;
+            } sampling;
+            sampling.sampled_stages = vertex_probe.sampled_stages | pixel_probe.sampled_stages;
+            sampling.bound_stages = sampling.sampled_stages;
+            sampling.cube_stages = vertex_probe.cube_stages | pixel_probe.cube_stages;
+            sampling.volume_stages = vertex_probe.volume_stages | pixel_probe.volume_stages;
+            sampling.depth_stages = vertex_probe.depth_stages | pixel_probe.depth_stages;
+            d3d9_gl::LiveSamplerPlan samplers;
+            const auto captured =
+                d3d9_gl::capture_live_samplers(*this, lookup, sampling, gl_sampler_caps, samplers);
+            if (captured.status != d3d9_gl::LiveSamplerStatus::ok)
+                return finish(Code::Unsupported,
+                              "D3D9 GL Draw rejected live texture/sampler state (status=" +
+                                  std::to_string(unsigned(captured.status)) +
+                                  ", stage=" + std::to_string(captured.stage) +
+                                  ", state=" + std::to_string(captured.state) +
+                                  ", value=" + std::to_string(captured.value) + ")");
+
+            recomp::d3d::D3d9GlslVariant vertex_variant{};
+            recomp::d3d::D3d9GlslVariant pixel_variant{};
+            vertex_variant.unbound = pixel_variant.unbound = samplers.unbound;
+            std::string state_error;
+            bool state_unsupported = false;
+            const auto prepare_state = [&](d3d9_gl::RenderTarget &target, uint32_t program,
+                                           const auto &vertex, const auto &pixel) {
+                if (!program || (vertex.bound_stages | pixel.bound_stages) != samplers.bound) {
+                    state_error = "translated shader sampler mask does not match live bindings";
+                    state_unsupported = true;
+                    return false;
+                }
+                d3d9_gl::RasterPlan raster;
+                const auto raster_state = d3d9_gl::capture_raster(
+                    *this, request.type, true, target.width(), target.height(), raster);
+                if (raster_state.status != d3d9_gl::RasterStatus::ok) {
+                    state_error = "D3D9 GL Draw rejected live raster state (status=" +
+                                  std::to_string(unsigned(raster_state.status)) +
+                                  ", state=" + std::to_string(raster_state.state) +
+                                  ", value=" + std::to_string(raster_state.value) + ")";
+                    state_unsupported = true;
+                    return false;
+                }
+                const auto applied = d3d9_gl::apply_raster(gl_raster_api, target, raster);
+                if (applied.status != d3d9_gl::RasterStatus::ok) {
+                    state_error = "D3D9 GL Draw raster application failed (status=" +
+                                  std::to_string(unsigned(applied.status)) +
+                                  ", GL error=" + std::to_string(applied.gl_error) + ")";
+                    return false;
+                }
+                d3d9_gl::TextureSnapshotResult texture_error;
+                const auto bound = gl_sampler_bindings->bind(
+                    samplers, samplers.bound, [&](uint32_t id) -> uint32_t {
+                        const auto *resource = lookup(id);
+                        if (!resource) {
+                            texture_error.status = d3d9_gl::TextureSnapshotStatus::invalid_resource;
+                            return 0;
+                        }
+                        texture_error = resource->resolve_gl_texture(*gl_texture_cache, id);
+                        return texture_error.status == d3d9_gl::TextureSnapshotStatus::ok
+                                   ? texture_error.object
+                                   : 0;
+                    });
+                if (bound.status != d3d9_gl::LiveSamplerStatus::ok) {
+                    state_error = "D3D9 GL Draw texture/sampler bind failed (status=" +
+                                  std::to_string(unsigned(bound.status)) +
+                                  ", stage=" + std::to_string(bound.stage) + ", texture status=" +
+                                  std::to_string(unsigned(texture_error.status)) +
+                                  ", GL error=" + std::to_string(bound.gl_error) + ")";
+                    state_unsupported =
+                        bound.gl_error == 0 &&
+                        texture_error.status != d3d9_gl::TextureSnapshotStatus::driver_error;
+                    return false;
+                }
+                return true;
+            };
+            const auto geometry_lookup = [&](uint32_t id, d3d9_gl::BufferSnapshotKind) {
+                return lookup(id);
+            };
+            const auto result = draw_gl_session(*gl_session, geometry_lookup, request,
+                                                vertex_variant, pixel_variant, prepare_state);
+            if (result)
+                return finish(Code::Ok, {});
+            std::string message =
+                "D3D9 GL Draw failed (session=" + std::to_string(unsigned(result.status)) +
+                ", geometry=" + std::to_string(unsigned(result.geometry.status)) +
+                ", GL error=" + std::to_string(result.gl_error) + ")";
+            if (!state_error.empty())
+                message += ": " + state_error;
+            else if (!result.message.empty())
+                message += ": " + result.message;
+            const bool driver_failure =
+                result.gl_error != 0 || result.geometry.gl_error != 0 ||
+                result.status == d3d9_gl::SessionStatus::driver_error ||
+                (result.status == d3d9_gl::SessionStatus::state_failed && !state_unsupported);
+            return finish(driver_failure ? Code::Backend : Code::Unsupported, message);
+        } catch (const std::bad_alloc &) {
+            return finish(Code::OutOfMemory, "D3D9 GL Draw allocation failed");
+        } catch (const std::exception &exception) {
+            return finish(Code::Backend,
+                          std::string("D3D9 GL Draw exception: ") + exception.what());
+        }
+#else
+        (void)lookup;
+        (void)request;
+        return gl_failure(recomp::d3d::StatusCode::Unsupported,
+                          "D3D9 GL Draw is unavailable on this platform");
+#endif
+    }
     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
                                        uint32_t primitive_count) {
-        if (gl_renderer)
+        if (gl_renderer_enabled())
             return gl_draw_unsupported("DrawPrimitive");
         return recomp::d3d::d3d9_draw_primitive(*value, primitive, start_vertex, primitive_count);
     }
     recomp::d3d::Status draw_indexed_primitive(uint32_t primitive, int32_t base_vertex,
                                                uint32_t min_index, uint32_t num_vertices,
                                                uint32_t start_index, uint32_t primitive_count) {
-        if (gl_renderer)
+        if (gl_renderer_enabled())
             return gl_draw_unsupported("DrawIndexedPrimitive");
         return recomp::d3d::d3d9_draw_indexed_primitive(*value, primitive, base_vertex, min_index,
                                                         num_vertices, start_index, primitive_count);
     }
     recomp::d3d::Status draw_primitive_up(uint32_t primitive, uint32_t primitive_count,
                                           rust::Slice<const uint8_t> vertices, uint32_t stride) {
-        if (gl_renderer)
+        if (gl_renderer_enabled())
             return gl_draw_unsupported("DrawPrimitiveUP");
         return recomp::d3d::d3d9_draw_primitive_up(*value, primitive, primitive_count, vertices,
                                                    stride);
@@ -564,7 +863,7 @@ struct D3d9HostDevice {
                                                   uint32_t index_format,
                                                   rust::Slice<const uint8_t> vertices,
                                                   uint32_t stride) {
-        if (gl_renderer)
+        if (gl_renderer_enabled())
             return gl_draw_unsupported("DrawIndexedPrimitiveUP");
         return recomp::d3d::d3d9_draw_indexed_primitive_up(*value, primitive, min_vertex,
                                                            num_vertices, primitive_count, indices,
@@ -628,7 +927,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::D3d9FrameResult present(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
                                          rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
-        if (gl_renderer)
+        if (gl_renderer_enabled())
             return gl_present(src_rect, dst_rect);
         return recomp::d3d::d3d9_present(*value, src_rect, dst_rect);
     }
@@ -1069,7 +1368,13 @@ D3d9HostDevice::prepare_resource_reset(uint32_t id, const D3d9HostResource &reso
 }
 
 inline void D3d9HostDevice::commit_resource_reset(uint32_t id, D3d9HostResource &resource) {
+#if defined(_WIN32)
+    std::lock_guard<std::mutex> lock(gl_device_mutex);
+#endif
     recomp::d3d::d3d9_commit_resource_reset(*value, id, *resource.value);
+#if defined(_WIN32)
+    queue_gl_texture_release_unlocked(id);
+#endif
 }
 
 inline recomp::d3d::Status D3d9HostDevice::register_resource_view(uint32_t id,
