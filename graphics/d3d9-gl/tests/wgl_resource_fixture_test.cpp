@@ -7,6 +7,7 @@
 #include "../mip_chain.h"
 #include "../render_state.h"
 #include "../sampler_state.h"
+#include "../live_sampler_bindings.h"
 #include "../shader_vertex_plan.h"
 #include "../arena_draw.h"
 #include "../geometry_device.h"
@@ -729,6 +730,67 @@ bool exercise_geometry_device(const std::array<std::array<float, 4>, 3> &vertice
     return ok;
 }
 
+bool exercise_live_sampler_bindings() {
+    using namespace d3d9_gl;
+    LiveSamplerApi api;
+    std::string error;
+    if (!load_live_sampler_api([](void *, const char *name) {
+            return reinterpret_cast<void *>(load_gl(name));
+        }, nullptr, api, error)) {
+        LOG("FAIL GL sampler binding resolver: %s\n", error.c_str());
+        return false;
+    }
+    using GetSamplerParameter = void(WINAPI *)(GLuint, GLenum, GLint *);
+    auto get_sampler = reinterpret_cast<GetSamplerParameter>(load_gl("glGetSamplerParameteriv"));
+    if (!get_sampler) return false;
+    LiveSamplerBindings owner(api, [](void *p) {
+        return wglGetCurrentContext() == static_cast<HGLRC>(p);
+    }, wglGetCurrentContext());
+    if (owner.initialize().status != LiveSamplerStatus::ok) return false;
+    GLuint texture = 0;
+    pGenTextures(1, &texture);
+    pActiveTexture(GL_TEXTURE0);
+    pBindTexture(GL_TEXTURE_2D, texture);
+    constexpr uint8_t rgba[] = {51, 102, 153, 255};
+    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    LiveSamplerPlan plan;
+    plan.sampled = plan.bound = 0x81;
+    plan.stages[0].id = plan.stages[7].id = 11;
+    plan.stages[0].levels = plan.stages[7].levels = 1;
+    plan.stages[7].sampler.mag = 0x2601;
+    unsigned resolves = 0;
+    auto resolve = [&](uint32_t id) {
+        if (id != 11) return 0u;
+        ++resolves;
+        return texture;
+    };
+    bool ok = texture && owner.bind(plan, plan.bound, resolve).status == LiveSamplerStatus::ok;
+    GLint sampler0 = 0, sampler7 = 0, bound = 0, mag0 = 0, mag7 = 0;
+    pGetIntegerv(0x8919, &sampler0); // GL_SAMPLER_BINDING for current texture unit
+    pActiveTexture(GL_TEXTURE0 + 7);
+    pGetIntegerv(0x8919, &sampler7);
+    pGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    if (sampler0 && sampler7) {
+        get_sampler(sampler0, GL_TEXTURE_MAG_FILTER, &mag0);
+        get_sampler(sampler7, GL_TEXTURE_MAG_FILTER, &mag7);
+    }
+    ok = ok && resolves == 1 && sampler0 && sampler7 && sampler0 != sampler7 &&
+         uint32_t(bound) == texture && mag0 == 0x2600 && mag7 == 0x2601;
+    plan.bound = 1;
+    plan.unbound = 0x80;
+    ok = ok && owner.bind(plan, plan.bound, resolve).status == LiveSamplerStatus::ok;
+    pActiveTexture(GL_TEXTURE0 + 7);
+    pGetIntegerv(0x8919, &sampler7);
+    pGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+    ok = ok && resolves == 2 && !sampler7 && !bound;
+    pActiveTexture(GL_TEXTURE0);
+    const auto stopped = owner.shutdown();
+    pDeleteTextures(1, &texture);
+    ok = ok && stopped.status == LiveSamplerStatus::ok && pGetError() == GL_NO_ERROR;
+    if (ok) LOG("PASS live GL per-stage sampler objects and unbound transition\n");
+    return ok;
+}
+
 bool exercise_buffer_arena() {
     using namespace d3d9_gl;
     const BufferArenaApi api{pGenBuffers, pDeleteBuffers,  pBindBuffer, pBufferData, pBufferSubData,
@@ -952,7 +1014,7 @@ int main() {
             }
             pViewport(0, 0, 64, 32);
             if (!result && (!exercise_resource_fixture() || !exercise_texture_formats() ||
-                            !exercise_buffer_arena() || pGetError() != GL_NO_ERROR))
+                            !exercise_buffer_arena() || !exercise_live_sampler_bindings() || pGetError() != GL_NO_ERROR))
                 result = 7;
             pBindFramebuffer(GL_FRAMEBUFFER, 0);
             pDeleteRenderbuffers(1, &depth);

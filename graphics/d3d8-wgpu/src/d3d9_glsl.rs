@@ -13,6 +13,11 @@ pub struct GlslShaderSource {
     pub uses_vpos: bool,
     pub uses_viewport_size: bool,
     pub inputs: Vec<GlslShaderInput>,
+    pub sampled_stages: u16,
+    pub bound_stages: u16,
+    pub cube_stages: u16,
+    pub volume_stages: u16,
+    pub depth_stages: u16,
     pub source: String,
 }
 
@@ -137,7 +142,10 @@ pub fn translate_variant(
     variant: GlslShaderVariant,
 ) -> Result<GlslShaderSource, RenderError> {
     let program = Program::decode(bytecode, pixel)?;
-    let wgsl = specialize::translate(&program, &variant.into())?;
+    let (wgsl, samplers) = specialize::translate_with_sampler_usage(&program, &variant.into())?;
+    if !pixel && samplers.sampled != 0 {
+        return Err(RenderError::invalid_data("D3D9ToGLSL", "vertex texture sampling is not implemented"));
+    }
     let module = naga::front::wgsl::parse_str(&wgsl).map_err(|error| {
         RenderError::invalid_data(
             "D3D9ToGLSL",
@@ -240,6 +248,11 @@ pub fn translate_variant(
         uses_vpos,
         uses_viewport_size,
         inputs,
+        sampled_stages: samplers.sampled,
+        bound_stages: samplers.bound,
+        cube_stages: samplers.cube,
+        volume_stages: samplers.volume,
+        depth_stages: samplers.depth,
         source,
     })
 }
@@ -672,6 +685,29 @@ mod tests {
             .source
             .contains("layout(binding = 0) uniform sampler2D"));
         assert!(result.source.contains("texture("));
+    }
+
+    #[test]
+    fn sampler_usage_tracks_sampled_not_declared_and_unbound_variants() {
+        let code = pixel_sample_2d();
+        let base = translate(&code, true).unwrap();
+        assert_eq!((base.sampled_stages, base.bound_stages), (1, 1));
+        assert_eq!(base.cube_stages | base.volume_stages | base.depth_stages, 0);
+        let unbound = translate_variant(&code, true, GlslShaderVariant {
+            unbound: 1, ..GlslShaderVariant::default()
+        }).unwrap();
+        assert_eq!((unbound.sampled_stages, unbound.bound_stages), (1, 0));
+        assert!(!unbound.source.contains("uniform sampler2D"));
+        let mut unused = pixel_mov_constant();
+        unused.splice(1..1, [(2 << 24) | 31, 2 << 27, dst(10, 5)]);
+        let unused = translate(&unused, true).unwrap();
+        assert_eq!((unused.sampled_stages, unused.bound_stages), (0, 0));
+        let mut sparse = code;
+        sparse[3] = dst(10, 7);
+        sparse[7] = src(10, 7);
+        let sparse = translate(&sparse, true).unwrap();
+        assert_eq!(sparse.bound_stages, 1 << 7);
+        assert!(sparse.source.contains("layout(binding = 7) uniform sampler2D"));
     }
 
     #[test]

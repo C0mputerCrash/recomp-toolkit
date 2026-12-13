@@ -38,6 +38,7 @@ struct Gen<'a> {
     variant: &'a Variant,
     body: String,
     stages: BTreeSet<u32>,
+    sampled_stages: u16,
     failed: Option<String>,
     seq: u32,
     texm_rows: Vec<(u32, String)>,
@@ -50,6 +51,7 @@ impl<'a> Gen<'a> {
             variant,
             body: String::new(),
             stages: BTreeSet::new(),
+            sampled_stages: 0,
             failed: None,
             seq: 0,
             texm_rows: Vec::new(),
@@ -285,6 +287,11 @@ impl<'a> Gen<'a> {
     }
 
     fn sample(&mut self, stage: u32, coord: &str, projected: bool, bias: bool) -> String {
+        if stage >= 16 {
+            self.fail(format!("sampler stage {stage} is out of range"));
+            return "vec4<f32>(0.0)".into();
+        }
+        self.sampled_stages |= 1u16 << stage;
         if self.p.pixel && self.p.major >= 2 && !self.p.samplers.contains_key(&stage) {
             self.fail(format!(
                 "pixel shader 2.0 samples undeclared sampler s{stage}"
@@ -1039,14 +1046,45 @@ impl<'a> Gen<'a> {
     }
 }
 
-pub fn translate(p: &Program, variant: &Variant) -> Result<String, RenderError> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SamplerUsage {
+    pub sampled: u16,
+    pub bound: u16,
+    pub cube: u16,
+    pub volume: u16,
+    pub depth: u16,
+}
+
+pub(crate) fn translate_with_sampler_usage(
+    p: &Program,
+    variant: &Variant,
+) -> Result<(String, SamplerUsage), RenderError> {
     let mut g = Gen::new(p, variant);
     g.generate()?;
     let source = g.compose();
     if let Some(cause) = g.failed.take() {
         return Err(fail(cause));
     }
-    Ok(source)
+    let mut usage = SamplerUsage {
+        sampled: g.sampled_stages,
+        ..SamplerUsage::default()
+    };
+    for &stage in &g.stages {
+        let bit = 1u16 << stage;
+        usage.bound |= bit;
+        if variant.depth & bit != 0 {
+            usage.depth |= bit;
+        } else if g.stage_kind(stage) == S_CUBE {
+            usage.cube |= bit;
+        } else if g.stage_kind(stage) == S_VOLUME {
+            usage.volume |= bit;
+        }
+    }
+    Ok((source, usage))
+}
+
+pub fn translate(p: &Program, variant: &Variant) -> Result<String, RenderError> {
+    translate_with_sampler_usage(p, variant).map(|(source, _)| source)
 }
 
 pub fn validate(source: &str) -> Result<(), RenderError> {
