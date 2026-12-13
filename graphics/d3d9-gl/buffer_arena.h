@@ -57,8 +57,9 @@ struct BufferArenaResult {
 
 // Owns one fixed-size GL buffer object and uploads into non-overlapping ring
 // slices. The GL context must be current for initialize(), upload(), waits,
-// and shutdown(). Call record_draw() after submitting GL commands that read
-// slices, then retire() when a resource generation is no longer current.
+// and shutdown(). Reserve the draw serial with record_draw() before issuing GL
+// commands that read slices; no upload/retire may intervene before the draw.
+// A conservatively recorded but skipped draw is safe. Retire only afterward.
 class GlBufferArena {
   public:
     GlBufferArena(BufferArenaApi api, size_t capacity, size_t alignment)
@@ -148,6 +149,11 @@ class GlBufferArena {
         return {};
     }
 
+    // True only for an exact live generation in this arena.
+    bool is_current(const BufferSlice &slice) const {
+        return buffer_ && ring_.is_current(slice);
+    }
+
     BufferArenaResult record_draw(const BufferSlice *slices, size_t count, uint64_t &serial) {
         serial = 0;
         if (!buffer_ || (count && !slices))
@@ -155,7 +161,7 @@ class GlBufferArena {
         if (last_submitted_serial_ == std::numeric_limits<uint64_t>::max())
             return {BufferArenaStatus::serial_exhausted, 0};
         for (size_t i = 0; i < count; ++i)
-            if (!ring_.owns(slices[i]))
+            if (!is_current(slices[i]))
                 return {BufferArenaStatus::invalid_slice, 0};
 
         serial = ++last_submitted_serial_;
