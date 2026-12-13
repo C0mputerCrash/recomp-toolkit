@@ -236,3 +236,18 @@ Run the existing switch-gl-probe build target, with a new build root and
 unique NRO name. Preserve graphics-v4-latest.txt. Read back the v5 report
 and confirm the visible blit separately. Synthetic draws do not establish
 game FPS, resource budgets or complete D3D9 compatibility.
+
+### Draw submission state ownership
+
+The shared v13 fixture uses sparse shader-register locations and an unused
+COLOR1 declaration entry, via the shader semantic binder. The submitter's
+attribute-state tracking is now explicitly tied to its VAO. Maintain one
+DrawSubmissionState per live VAO; initialize it only for a freshly created
+VAO (or seed its known enabled locations from that same VAO). Do not clear
+tracking on a live VAO without disabling its attributes. A different VAO,
+out-of-range prior location or duplicate prior location is rejected before
+any GL calls. The additional CPU regression covers indexed/nonindexed points,
+zero shader inputs, unused declaration streams, malformed semantic metadata,
+and stale-attribute cleanup. No new hardware report or fixture version is
+required by this CPU hardening alone; existing v13 is still a pending device
+acceptance run for the previously built version.
