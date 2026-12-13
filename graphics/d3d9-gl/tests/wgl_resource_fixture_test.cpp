@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <GL/gl.h>
 
+#include "../draw_submission.h"
 #include "../dxt_decode.h"
 #include "../mip_chain.h"
 #include "../render_state.h"
@@ -120,11 +121,13 @@ D9GL_PROC(BindBuffer, void, (GLenum, GLuint));
 D9GL_PROC(BufferData, void, (GLenum, GLsizeiptr, const void *, GLenum));
 D9GL_PROC(DeleteBuffers, void, (GLsizei, const GLuint *));
 D9GL_PROC(EnableVertexAttribArray, void, (GLuint));
+D9GL_PROC(DisableVertexAttribArray, void, (GLuint));
 D9GL_PROC(VertexAttribPointer, void, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *));
 D9GL_PROC(VertexAttribDivisor, void, (GLuint, GLuint));
 D9GL_PROC(DrawElementsInstanced, void, (GLenum, GLsizei, GLenum, const void *, GLsizei));
 D9GL_PROC(DrawElementsInstancedBaseVertex, void,
           (GLenum, GLsizei, GLenum, const void *, GLsizei, GLint));
+D9GL_PROC(DrawElementsBaseVertex, void, (GLenum, GLsizei, GLenum, const void *, GLint));
 D9GL_PROC(DrawArrays, void, (GLenum, GLint, GLsizei));
 D9GL_PROC(GenSamplers, void, (GLsizei, GLuint *));
 D9GL_PROC(DeleteSamplers, void, (GLsizei, const GLuint *));
@@ -233,10 +236,12 @@ bool load_functions() {
     D9GL_LOAD(BufferData)
     D9GL_LOAD(DeleteBuffers)
     D9GL_LOAD(EnableVertexAttribArray)
+    D9GL_LOAD(DisableVertexAttribArray)
     D9GL_LOAD(VertexAttribPointer)
     D9GL_LOAD(VertexAttribDivisor)
     D9GL_LOAD(DrawElementsInstanced)
     D9GL_LOAD(DrawElementsInstancedBaseVertex)
+    D9GL_LOAD(DrawElementsBaseVertex)
     D9GL_LOAD(DrawArrays)
     D9GL_LOAD(GenSamplers)
     D9GL_LOAD(DeleteSamplers)

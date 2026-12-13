@@ -16,6 +16,8 @@
 #include <string>
 #include <sys/stat.h>
 
+using DrawArraysProc = void(APIENTRY *)(GLenum, GLint, GLsizei);
+
 static FILE *report;
 #define LOG(...)                                                                                   \
     do {                                                                                           \
@@ -67,8 +69,10 @@ static FILE *report;
     X(PFNGLBINDBUFFERPROC, BindBuffer)                                                             \
     X(PFNGLBUFFERDATAPROC, BufferData)                                                             \
     X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray)                                   \
+    X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, DisableVertexAttribArray)                                 \
     X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)                                           \
     X(PFNGLVERTEXATTRIBDIVISORPROC, VertexAttribDivisor)                                           \
+    X(DrawArraysProc, DrawArrays)                                                                  \
     X(PFNGLDRAWELEMENTSINSTANCEDPROC, DrawElementsInstanced)                                       \
     X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers)                                                   \
     X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)                                                   \
@@ -92,6 +96,7 @@ static FILE *report;
     X(PFNGLSAMPLERPARAMETERFPROC, SamplerParameterf)                                               \
     X(PFNGLSAMPLERPARAMETERFVPROC, SamplerParameterfv)                                             \
     X(PFNGLDRAWELEMENTSINSTANCEDBASEVERTEXPROC, DrawElementsInstancedBaseVertex)                   \
+    X(PFNGLDRAWELEMENTSBASEVERTEXPROC, DrawElementsBaseVertex)                                     \
     X(PFNGLDELETEBUFFERSPROC, DeleteBuffers)                                                       \
     X(PFNGLDELETEVERTEXARRAYSPROC, DeleteVertexArrays)                                             \
     X(PFNGLDELETEPROGRAMPROC, DeleteProgram)                                                       \
@@ -661,7 +666,7 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v11-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v12-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();

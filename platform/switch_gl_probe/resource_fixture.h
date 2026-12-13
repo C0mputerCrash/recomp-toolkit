@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../graphics/d3d9-gl/draw_submission.h"
 #include "../../graphics/d3d9-gl/texture_resource.h"
 #include "../../graphics/d3d9-gl/texture_store.h"
 
@@ -35,6 +36,39 @@ struct SamplerGl {
     decltype(pSamplerParameteri) SamplerParameteri = pSamplerParameteri;
     decltype(pSamplerParameterf) SamplerParameterf = pSamplerParameterf;
     decltype(pSamplerParameterfv) SamplerParameterfv = pSamplerParameterfv;
+};
+
+struct DrawGl {
+    void BindVertexArray(GLuint value) {
+        pBindVertexArray(value);
+    }
+    void BindBuffer(GLenum target, GLuint value) {
+        pBindBuffer(target, value);
+    }
+    void EnableVertexAttribArray(GLuint location) {
+        pEnableVertexAttribArray(location);
+    }
+    void DisableVertexAttribArray(GLuint location) {
+        pDisableVertexAttribArray(location);
+    }
+    void VertexAttribPointer(GLuint location, GLint size, GLenum type, bool normalized,
+                             GLsizei stride, const void *offset) {
+        pVertexAttribPointer(location, size, type, normalized ? GL_TRUE : GL_FALSE, stride, offset);
+    }
+    void VertexAttribDivisor(GLuint location, GLuint divisor) {
+        pVertexAttribDivisor(location, divisor);
+    }
+    void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *offset,
+                                GLint base_vertex) {
+        pDrawElementsBaseVertex(mode, count, type, offset, base_vertex);
+    }
+    void DrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type,
+                                         const void *offset, GLsizei instances, GLint base_vertex) {
+        pDrawElementsInstancedBaseVertex(mode, count, type, offset, instances, base_vertex);
+    }
+    void DrawArrays(GLenum mode, GLint first, GLsizei count) {
+        pDrawArrays(mode, first, count);
+    }
 };
 
 static bool exercise_resource_fixture() {
@@ -153,17 +187,13 @@ void main() {
     pBufferData(GL_ARRAY_BUFFER, sizeof instances, &instances, GL_STATIC_DRAW);
     pBindBuffer(GL_ELEMENT_ARRAY_BUFFER, r.buffers[2]);
     pBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
-    for (size_t i = 0; i < plan.count; ++i) {
-        const Attribute &a = plan.attributes[i];
-        // Fixture's explicit shader semantic binding, not a general D3D
-        // shader declaration translator.
-        GLuint location = a.usage == 0 ? 0 : a.usage == 5 ? 1 : 2;
-        pBindBuffer(GL_ARRAY_BUFFER, r.buffers[a.stream]);
-        pEnableVertexAttribArray(location);
-        pVertexAttribPointer(location, a.format.components, a.format.gl_type, a.format.normalized,
-                             GLsizei(a.stride), reinterpret_cast<const void *>(a.offset));
-        pVertexAttribDivisor(location, a.divisor);
-    }
+    DrawBuffers draw_buffers;
+    draw_buffers.vertex_array = r.vao;
+    draw_buffers.streams[0] = r.buffers[0];
+    draw_buffers.streams[1] = r.buffers[1];
+    draw_buffers.indices = r.buffers[2];
+    DrawSubmissionState submission_state;
+    DrawGl draw_gl;
     RenderState state(false);
     if (!state.set(22, 1))
         return false;
@@ -174,9 +204,15 @@ void main() {
         pUniform1i(mode, m);
         pClearColor(0, 0, 0, 1);
         pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        pDrawElementsInstancedBaseVertex(primitive.mode, GLsizei(primitive.count), range.gl_type,
-                                         reinterpret_cast<const void *>(range.byte_offset),
-                                         GLsizei(plan.instances), base);
+        const auto result =
+            submit_draw(draw_gl, primitive, &range, base, 0, plan, draw_buffers, submission_state,
+                        [](uint8_t usage, uint8_t usage_index) -> int32_t {
+                            if (usage_index != 0)
+                                return -1;
+                            return usage == 0 ? 0 : usage == 5 ? 1 : usage == 10 ? 2 : -1;
+                        });
+        if (result != DrawSubmissionResult::submitted)
+            LOG("FAIL resource fixture draw submission result=%u\n", unsigned(result));
     };
     const auto pixels = [&](const char *name, const uint8_t *a, const uint8_t *b, const uint8_t *c,
                             const uint8_t *d) {
