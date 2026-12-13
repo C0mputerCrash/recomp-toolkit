@@ -24,23 +24,23 @@ inline bool describe_texture(uint32_t format, uint32_t width, uint32_t height, s
     size_t unit = 0, columns = width;
     plan.rows = height;
     switch (format) {
-    case 21: // D3DFMT_A8R8G8B8
-    case 22: // D3DFMT_X8R8G8B8
+    case 21:                           // D3DFMT_A8R8G8B8
+    case 22:                           // D3DFMT_X8R8G8B8
         plan.internal_format = 0x8058; // GL_RGBA8
         plan.external_format = 0x80e1; // GL_BGRA
-        plan.type = 0x1401; // GL_UNSIGNED_BYTE
+        plan.type = 0x1401;            // GL_UNSIGNED_BYTE
         plan.opaque_alpha = format == 22;
         unit = 4;
         break;
-    case 0x31545844: // DXT1
+    case 0x31545844:                   // DXT1
         plan.internal_format = 0x83f1; // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
         unit = 8;
         break;
-    case 0x33545844: // DXT3
+    case 0x33545844:                   // DXT3
         plan.internal_format = 0x83f2; // GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
         unit = 16;
         break;
-    case 0x35545844: // DXT5
+    case 0x35545844:                   // DXT5
         plan.internal_format = 0x83f3; // GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
         unit = 16;
         break;

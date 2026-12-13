@@ -10,55 +10,59 @@
 #include <sys/stat.h>
 
 static FILE *report;
-#define LOG(...) do { std::fprintf(report, __VA_ARGS__); std::fflush(report); } while (0)
+#define LOG(...)                                                                                   \
+    do {                                                                                           \
+        std::fprintf(report, __VA_ARGS__);                                                         \
+        std::fflush(report);                                                                       \
+    } while (0)
 
-#define GL_BASE(X) \
-    X(decltype(&glGetString), GetString) \
-    X(decltype(&glGetIntegerv), GetIntegerv) \
-    X(decltype(&glGetError), GetError) \
-    X(decltype(&glGenTextures), GenTextures) \
-    X(decltype(&glBindTexture), BindTexture) \
-    X(decltype(&glTexImage2D), TexImage2D) \
-    X(decltype(&glTexParameteri), TexParameteri) \
-    X(decltype(&glViewport), Viewport) \
-    X(decltype(&glClearColor), ClearColor) \
-    X(decltype(&glClear), Clear) \
-    X(decltype(&glEnable), Enable) \
-    X(decltype(&glDepthFunc), DepthFunc) \
+#define GL_BASE(X)                                                                                 \
+    X(decltype(&glGetString), GetString)                                                           \
+    X(decltype(&glGetIntegerv), GetIntegerv)                                                       \
+    X(decltype(&glGetError), GetError)                                                             \
+    X(decltype(&glGenTextures), GenTextures)                                                       \
+    X(decltype(&glBindTexture), BindTexture)                                                       \
+    X(decltype(&glTexImage2D), TexImage2D)                                                         \
+    X(decltype(&glTexParameteri), TexParameteri)                                                   \
+    X(decltype(&glViewport), Viewport)                                                             \
+    X(decltype(&glClearColor), ClearColor)                                                         \
+    X(decltype(&glClear), Clear)                                                                   \
+    X(decltype(&glEnable), Enable)                                                                 \
+    X(decltype(&glDepthFunc), DepthFunc)                                                           \
     X(decltype(&glReadPixels), ReadPixels)
-#define GL_MODERN(X) \
-    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D) \
-    X(PFNGLCREATESHADERPROC, CreateShader) \
-    X(PFNGLSHADERSOURCEPROC, ShaderSource) \
-    X(PFNGLCOMPILESHADERPROC, CompileShader) \
-    X(PFNGLGETSHADERIVPROC, GetShaderiv) \
-    X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog) \
-    X(PFNGLCREATEPROGRAMPROC, CreateProgram) \
-    X(PFNGLATTACHSHADERPROC, AttachShader) \
-    X(PFNGLLINKPROGRAMPROC, LinkProgram) \
-    X(PFNGLGETPROGRAMIVPROC, GetProgramiv) \
-    X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog) \
-    X(PFNGLUSEPROGRAMPROC, UseProgram) \
-    X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) \
-    X(PFNGLUNIFORM1IPROC, Uniform1i) \
-    X(PFNGLACTIVETEXTUREPROC, ActiveTexture) \
-    X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays) \
-    X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray) \
-    X(PFNGLGENBUFFERSPROC, GenBuffers) \
-    X(PFNGLBINDBUFFERPROC, BindBuffer) \
-    X(PFNGLBUFFERDATAPROC, BufferData) \
-    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray) \
-    X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer) \
-    X(PFNGLVERTEXATTRIBDIVISORPROC, VertexAttribDivisor) \
-    X(PFNGLDRAWELEMENTSINSTANCEDPROC, DrawElementsInstanced) \
-    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) \
-    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer) \
-    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D) \
-    X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers) \
-    X(PFNGLBINDRENDERBUFFERPROC, BindRenderbuffer) \
-    X(PFNGLRENDERBUFFERSTORAGEPROC, RenderbufferStorage) \
-    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer) \
-    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) \
+#define GL_MODERN(X)                                                                               \
+    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D)                                         \
+    X(PFNGLCREATESHADERPROC, CreateShader)                                                         \
+    X(PFNGLSHADERSOURCEPROC, ShaderSource)                                                         \
+    X(PFNGLCOMPILESHADERPROC, CompileShader)                                                       \
+    X(PFNGLGETSHADERIVPROC, GetShaderiv)                                                           \
+    X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog)                                                 \
+    X(PFNGLCREATEPROGRAMPROC, CreateProgram)                                                       \
+    X(PFNGLATTACHSHADERPROC, AttachShader)                                                         \
+    X(PFNGLLINKPROGRAMPROC, LinkProgram)                                                           \
+    X(PFNGLGETPROGRAMIVPROC, GetProgramiv)                                                         \
+    X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog)                                               \
+    X(PFNGLUSEPROGRAMPROC, UseProgram)                                                             \
+    X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation)                                             \
+    X(PFNGLUNIFORM1IPROC, Uniform1i)                                                               \
+    X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                                                       \
+    X(PFNGLGENVERTEXARRAYSPROC, GenVertexArrays)                                                   \
+    X(PFNGLBINDVERTEXARRAYPROC, BindVertexArray)                                                   \
+    X(PFNGLGENBUFFERSPROC, GenBuffers)                                                             \
+    X(PFNGLBINDBUFFERPROC, BindBuffer)                                                             \
+    X(PFNGLBUFFERDATAPROC, BufferData)                                                             \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray)                                   \
+    X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)                                           \
+    X(PFNGLVERTEXATTRIBDIVISORPROC, VertexAttribDivisor)                                           \
+    X(PFNGLDRAWELEMENTSINSTANCEDPROC, DrawElementsInstanced)                                       \
+    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers)                                                   \
+    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)                                                   \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D)                                         \
+    X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers)                                                 \
+    X(PFNGLBINDRENDERBUFFERPROC, BindRenderbuffer)                                                 \
+    X(PFNGLRENDERBUFFERSTORAGEPROC, RenderbufferStorage)                                           \
+    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer)                                   \
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus)                                     \
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)
 
 #define DECLARE(type, name) static type p##name;
@@ -67,9 +71,12 @@ GL_MODERN(DECLARE)
 #undef DECLARE
 
 static bool load_gl() {
-#define LOAD(type, name) \
-    p##name = reinterpret_cast<type>(SDL_GL_GetProcAddress("gl" #name)); \
-    if (!p##name) { LOG("FAIL missing gl%s\n", #name); return false; }
+#define LOAD(type, name)                                                                           \
+    p##name = reinterpret_cast<type>(SDL_GL_GetProcAddress("gl" #name));                           \
+    if (!p##name) {                                                                                \
+        LOG("FAIL missing gl%s\n", #name);                                                         \
+        return false;                                                                              \
+    }
     GL_BASE(LOAD)
     GL_MODERN(LOAD)
 #undef LOAD
@@ -102,10 +109,9 @@ static bool pixel_is(int x, int y, const uint8_t expected[4]) {
     bool ok = true;
     for (unsigned i = 0; i < 4; ++i)
         ok &= std::abs(int(actual[i]) - int(expected[i])) <= 1;
-    LOG("%s pixel %d,%d rgba=%u,%u,%u,%u expected=%u,%u,%u,%u\n",
-        ok ? "PASS" : "FAIL", x, y, unsigned(actual[0]), unsigned(actual[1]),
-        unsigned(actual[2]), unsigned(actual[3]), unsigned(expected[0]), unsigned(expected[1]),
-        unsigned(expected[2]), unsigned(expected[3]));
+    LOG("%s pixel %d,%d rgba=%u,%u,%u,%u expected=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL", x, y,
+        unsigned(actual[0]), unsigned(actual[1]), unsigned(actual[2]), unsigned(actual[3]),
+        unsigned(expected[0]), unsigned(expected[1]), unsigned(expected[2]), unsigned(expected[3]));
     return ok;
 }
 
@@ -113,25 +119,22 @@ static bool texture_layout_tests() {
     using namespace d3d9_gl;
     TextureUpload plan;
     std::vector<uint8_t> packed;
-    const uint8_t rows[] = {1,2,3,4,5,6,7,8, 99,99,99,99,
-                            9,10,11,12,13,14,15,16};
-    bool ok = prepare_texture(21, 2, 2, 12, rows, sizeof rows, plan, packed) &&
-              plan.row_bytes == 8 && plan.rows == 2 && plan.source_bytes == 20 &&
-              plan.tight_bytes == 16 && !plan.opaque_alpha &&
-              packed == std::vector<uint8_t>({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16});
-    ok &= prepare_texture(22, 2, 2, 8, rows, 16, plan, packed) &&
-          plan.opaque_alpha && packed.empty();
-    ok &= !prepare_texture(21, 2, 2, 12, rows, 19, plan, packed) &&
-          plan.tight_bytes == 0 && packed.empty();
+    const uint8_t rows[] = {1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 99, 99, 9, 10, 11, 12, 13, 14, 15, 16};
+    bool ok =
+        prepare_texture(21, 2, 2, 12, rows, sizeof rows, plan, packed) && plan.row_bytes == 8 &&
+        plan.rows == 2 && plan.source_bytes == 20 && plan.tight_bytes == 16 && !plan.opaque_alpha &&
+        packed == std::vector<uint8_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+    ok &=
+        prepare_texture(22, 2, 2, 8, rows, 16, plan, packed) && plan.opaque_alpha && packed.empty();
+    ok &= !prepare_texture(21, 2, 2, 12, rows, 19, plan, packed) && plan.tight_bytes == 0 &&
+          packed.empty();
     ok &= !describe_texture(21, 2, 2, 7, plan);
     ok &= !describe_texture(21, 0, 2, 8, plan);
     ok &= !describe_texture(0, 2, 2, 8, plan);
     ok &= !describe_texture(21, 2, 3, SIZE_MAX, plan);
-    ok &= describe_texture(0x31545844, 5, 7, 24, plan) &&
-          plan.compressed && plan.row_bytes == 16 && plan.rows == 2 &&
-          plan.tight_bytes == 32 && plan.source_bytes == 40;
-    ok &= describe_texture(0x35545844, 1, 1, 16, plan) &&
-          plan.compressed && plan.tight_bytes == 16;
+    ok &= describe_texture(0x31545844, 5, 7, 24, plan) && plan.compressed && plan.row_bytes == 16 &&
+          plan.rows == 2 && plan.tight_bytes == 32 && plan.source_bytes == 40;
+    ok &= describe_texture(0x35545844, 1, 1, 16, plan) && plan.compressed && plan.tight_bytes == 16;
     ok &= !describe_texture(0x35545844, 0x7fffffffu, 0x7fffffffu, SIZE_MAX, plan);
     LOG("%s D3D9 texture upload layout tests\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -151,8 +154,8 @@ static bool texture_draw(const char *name, uint32_t format, int width, int heigh
         pCompressedTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
                               static_cast<GLsizei>(plan.tight_bytes), data);
     } else {
-        pTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
-                    plan.external_format, plan.type, data);
+        pTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0, plan.external_format,
+                    plan.type, data);
     }
     GLenum error = pGetError();
     if (error != GL_NO_ERROR) {
@@ -163,8 +166,8 @@ static bool texture_draw(const char *name, uint32_t format, int width, int heigh
     pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 1);
     bool ok = pixel_is(16, 16, expected);
     error = pGetError();
-    LOG("%s texture %s gl_error=0x%x\n", ok && error == GL_NO_ERROR ? "PASS" : "FAIL",
-        name, unsigned(error));
+    LOG("%s texture %s gl_error=0x%x\n", ok && error == GL_NO_ERROR ? "PASS" : "FAIL", name,
+        unsigned(error));
     return ok && error == GL_NO_ERROR;
 }
 
@@ -174,24 +177,22 @@ static bool exercise_d3d9_textures(GLuint instance_buffer) {
     const float white[] = {-0.5f, 0, -0.5f, 1, 1, 1, 1};
     pBindBuffer(GL_ARRAY_BUFFER, instance_buffer);
     pBufferData(GL_ARRAY_BUFFER, sizeof white, white, GL_STATIC_DRAW);
-    const uint8_t pitched[] = {1,2,3,4, 5,6,7,8, 99,99,99,99,
-                               9,10,11,12, 17,34,51,68};
-    const uint8_t rgba[] = {51,34,17,68}, opaque[] = {51,34,17,255};
-    bool ok = texture_draw("A8R8G8B8 pitched", 21, 2, 2, 12,
-                           pitched, sizeof pitched, rgba);
-    ok &= texture_draw("X8R8G8B8 pitched", 22, 2, 2, 12,
-                       pitched, sizeof pitched, opaque);
+    const uint8_t pitched[] = {1,  2,  3, 4,  5,  6,  7,  8,  99, 99,
+                               99, 99, 9, 10, 11, 12, 17, 34, 51, 68};
+    const uint8_t rgba[] = {51, 34, 17, 68}, opaque[] = {51, 34, 17, 255};
+    bool ok = texture_draw("A8R8G8B8 pitched", 21, 2, 2, 12, pitched, sizeof pitched, rgba);
+    ok &= texture_draw("X8R8G8B8 pitched", 22, 2, 2, 12, pitched, sizeof pitched, opaque);
 
     const bool s3tc = SDL_GL_ExtensionSupported("GL_EXT_texture_compression_s3tc");
     const bool dxt1 = s3tc || SDL_GL_ExtensionSupported("GL_EXT_texture_compression_dxt1");
     const bool dxt3 = s3tc || SDL_GL_ExtensionSupported("GL_ANGLE_texture_compression_dxt3");
     const bool dxt5 = s3tc || SDL_GL_ExtensionSupported("GL_ANGLE_texture_compression_dxt5");
     LOG("native_s3tc dxt1=%d dxt3=%d dxt5=%d\n", dxt1, dxt3, dxt5);
-    const uint8_t bc1[] = {0x00,0xf8,0,0,0,0,0,0};
-    const uint8_t bc2[] = {0x88,0x88,0x88,0x88,0x88,0x88,0x88,0x88,
-                           0xe0,0x07,0,0,0,0,0,0};
-    const uint8_t bc3[] = {128,0,0,0,0,0,0,0, 0x1f,0x00,0,0,0,0,0,0};
-    const uint8_t red[] = {255,0,0,255}, green[] = {0,255,0,136}, blue[] = {0,0,255,128};
+    const uint8_t bc1[] = {0x00, 0xf8, 0, 0, 0, 0, 0, 0};
+    const uint8_t bc2[] = {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88,
+                           0xe0, 0x07, 0,    0,    0,    0,    0,    0};
+    const uint8_t bc3[] = {128, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0x00, 0, 0, 0, 0, 0, 0};
+    const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 255, 0, 136}, blue[] = {0, 0, 255, 128};
     if (dxt1)
         ok &= texture_draw("DXT1", 0x31545844, 4, 4, 8, bc1, sizeof bc1, red);
     else
@@ -211,8 +212,8 @@ static void memory_info(const char *stage) {
     u64 total = 0, used = 0;
     Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     Result b = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    LOG("memory %s total=%llu used=%llu rc=%08x/%08x\n", stage,
-        (unsigned long long)total, (unsigned long long)used, unsigned(a), unsigned(b));
+    LOG("memory %s total=%llu used=%llu rc=%08x/%08x\n", stage, (unsigned long long)total,
+        (unsigned long long)used, unsigned(a), unsigned(b));
 }
 
 static bool exercise(SDL_Window *window) {
@@ -304,12 +305,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
     pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    const float vertices[] = {-0.35f,-0.6f, 0.35f,-0.6f, 0.35f,0.6f, -0.35f,0.6f};
+    const float vertices[] = {-0.35f, -0.6f, 0.35f, -0.6f, 0.35f, 0.6f, -0.35f, 0.6f};
     const uint16_t indices[] = {0, 1, 2, 0, 2, 3};
     // Left red, right green, then a blue instance behind red. Depth must hide blue.
-    const float instances[][7] = {{-0.5f,0,-0.5f,1,0,0,1},
-                                  { 0.5f,0,-0.5f,0,1,0,1},
-                                  {-0.5f,0, 0.5f,0,0,1,1}};
+    const float instances[][7] = {
+        {-0.5f, 0, -0.5f, 1, 0, 0, 1}, {0.5f, 0, -0.5f, 0, 1, 0, 1}, {-0.5f, 0, 0.5f, 0, 0, 1, 1}};
     GLuint vao = 0, buffers[3]{};
     pGenVertexArrays(1, &vao);
     pBindVertexArray(vao);
@@ -341,7 +341,7 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     pDepthFunc(GL_LESS);
     start = SDL_GetPerformanceCounter();
     pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 3);
-    const uint8_t red[] = {128,0,0,255}, green[] = {0,255,0,255}, black[] = {0,0,0,255};
+    const uint8_t red[] = {128, 0, 0, 255}, green[] = {0, 255, 0, 255}, black[] = {0, 0, 0, 255};
     bool left = pixel_is(16, 16, red), right = pixel_is(48, 16, green),
          background = pixel_is(0, 0, black);
     LOG("draw+readback_ms=%.3f (smoke only)\n", elapsed_ms(start));
@@ -410,9 +410,9 @@ int main() {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-        window = SDL_CreateWindow("Recomp OpenGL probe", SDL_WINDOWPOS_CENTERED,
-                                  SDL_WINDOWPOS_CENTERED, 1280, 720,
-                                  SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
+        window =
+            SDL_CreateWindow("Recomp OpenGL probe", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                             1280, 720, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
         if (window)
             context = SDL_GL_CreateContext(window);
         if (context && SDL_GL_MakeCurrent(window, context) == 0) {

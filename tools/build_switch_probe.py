@@ -92,6 +92,14 @@ def _msys2_bin(cmake):
     return cmake_path.parent
 
 
+def _switch_gl_cmake(sdk, cmake):
+    if os.name == "nt":
+        candidate = sdk / "msys2/usr/bin/cmake.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return cmake
+
+
 def _cmake_path(cmake, path):
     msys_bin = _msys2_bin(cmake)
     if msys_bin is None:
@@ -132,6 +140,7 @@ def build_gl_probe(output, cmake, jobs):
     if not sdk_value:
         raise ValueError("set DEVKITPRO to the devkitPro installation directory")
     sdk = Path(sdk_value).resolve()
+    cmake = _switch_gl_cmake(sdk, cmake)
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
     steps = gl_commands(sdk, work, cmake, jobs)
