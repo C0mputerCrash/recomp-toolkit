@@ -1,5 +1,6 @@
 #include "render_target.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace d3d9_gl {
@@ -37,6 +38,33 @@ constexpr RtBitfield gl_depth_buffer_bit = 0x00000100;
 constexpr RtBitfield gl_stencil_buffer_bit = 0x00000400;
 constexpr RtEnum gl_nearest_blit = 0x2600;
 constexpr RtEnum gl_scissor_test = 0x0c11;
+constexpr RtEnum gl_color = 0x1800;
+constexpr RtEnum gl_read_buffer = 0x0c02;
+constexpr RtEnum gl_scissor_box = 0x0c10;
+constexpr RtEnum gl_color_writemask = 0x0c23;
+constexpr RtEnum gl_depth_writemask = 0x0b72;
+constexpr RtEnum gl_stencil_writemask = 0x0b98;
+constexpr RtEnum gl_stencil_back_writemask = 0x8ca5;
+
+bool clip_clear_rect(const ClearViewport &viewport, uint32_t width, uint32_t height,
+                     const ClearRect *rect, ClearRect &out) {
+    // Widen before addition: guest coordinates may exceed INT32_MAX.
+    int64_t left = viewport.x, top = viewport.y;
+    int64_t right = std::min(int64_t(width), left + viewport.width);
+    int64_t bottom = std::min(int64_t(height), top + viewport.height);
+    if (rect) {
+        left = std::max(left, int64_t(rect->left));
+        top = std::max(top, int64_t(rect->top));
+        right = std::min(right, int64_t(rect->right));
+        bottom = std::min(bottom, int64_t(rect->bottom));
+    }
+    if (right <= left || bottom <= top)
+        return false;
+    out = {int32_t(left), int32_t(top), int32_t(right), int32_t(bottom)};
+    return true;
+}
+
+
 
 bool depth_internal_format(uint32_t format, RtEnum &internal, bool &stencil) {
     stencil = false;
@@ -105,6 +133,14 @@ bool load_render_target_api(RenderTargetProcResolver resolver, void *context, Re
     D3D9_GL_LOAD(stencil_mask_separate, "StencilMaskSeparate")
     D3D9_GL_LOAD(clear, "Clear")
     D3D9_GL_LOAD(blit_framebuffer, "BlitFramebuffer")
+    D3D9_GL_LOAD(get_boolean_v, "GetBooleanv")
+    D3D9_GL_LOAD(get_boolean_i_v, "GetBooleani_v")
+    D3D9_GL_LOAD(get_integer_v, "GetIntegerv")
+    D3D9_GL_LOAD(is_enabled, "IsEnabled")
+    D3D9_GL_LOAD(color_mask_i, "ColorMaski")
+    D3D9_GL_LOAD(clear_buffer_fv, "ClearBufferfv")
+    D3D9_GL_LOAD(read_buffer, "ReadBuffer")
+    D3D9_GL_LOAD(get_error, "GetError")
 #undef D3D9_GL_LOAD
     error.clear();
     return true;
@@ -195,7 +231,7 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
     depth_renderbuffer_ = renderbuffer;
     width_ = width;
     height_ = height;
-    color_format_ = color_format;
+    color_formats_[0] = color_format;
     depth_format_ = depth_format;
     return RenderTargetStatus::ok;
 }
@@ -250,6 +286,7 @@ RenderTargetStatus RenderTarget::attach_color(uint32_t index, RtUInt texture, ui
         api_.draw_buffers(static_cast<RtSize>(count), draw_buffers.data());
     } else {
         color_attachment_count_ = count;
+        color_formats_[index] = texture ? color_format : 0;
     }
     api_.bind_framebuffer(gl_framebuffer, 0);
     return complete ? RenderTargetStatus::ok : RenderTargetStatus::incomplete_framebuffer;
@@ -328,18 +365,167 @@ RenderTargetStatus RenderTarget::clear(uint32_t flags, uint32_t argb, float dept
     return RenderTargetStatus::ok;
 }
 
+RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float depth,
+                                            uint32_t stencil, const ClearViewport &viewport,
+                                            const ClearRect *rects, size_t count) {
+    if (!framebuffer_ || (flags & ~7u) || (count && !rects) ||
+        ((flags & 2) && (!std::isfinite(depth) || depth < 0.f || depth > 1.f)))
+        return RenderTargetStatus::invalid_request;
+    if (((flags & 6) && !depth_format_) || ((flags & 4) && depth_format_ != 75))
+        return RenderTargetStatus::unsupported_depth_format;
+    if (!flags)
+        return RenderTargetStatus::ok;
+    if (!complete_api() || !api_.get_boolean_v || !api_.get_boolean_i_v ||
+        !api_.get_integer_v || !api_.is_enabled || !api_.enable || !api_.disable ||
+        !api_.scissor || !api_.color_mask_i || !api_.clear_buffer_fv || !api_.get_error)
+        return RenderTargetStatus::missing_entrypoint;
+
+    ClearRect region;
+    const size_t regions = count ? count : 1;
+    size_t first = 0;
+    while (first < regions &&
+           !clip_clear_rect(viewport, width_, height_, count ? &rects[first] : nullptr, region))
+        ++first;
+    if (first == regions)
+        return RenderTargetStatus::ok;
+
+    if (api_.get_error())
+        return RenderTargetStatus::driver_error;
+    const RtBoolean scissor_enabled = api_.is_enabled(gl_scissor_test);
+    RtInt old_scissor[4]{};
+    std::array<std::array<RtBoolean, 4>, 8> old_colors{};
+    RtBoolean old_depth = 0;
+    RtInt old_front = 0, old_back = 0;
+    api_.get_integer_v(gl_scissor_box, old_scissor);
+    if (flags & 1)
+        for (uint32_t i = 0; i < color_attachment_count_; ++i)
+            if (color_textures_[i])
+                api_.get_boolean_i_v(gl_color_writemask, i, old_colors[i].data());
+    if (flags & 2)
+        api_.get_boolean_v(gl_depth_writemask, &old_depth);
+    if (flags & 4) {
+        api_.get_integer_v(gl_stencil_writemask, &old_front);
+        api_.get_integer_v(gl_stencil_back_writemask, &old_back);
+    }
+    if (api_.get_error())
+        return RenderTargetStatus::driver_error;
+
+    api_.bind_framebuffer(gl_framebuffer, framebuffer_);
+    if (api_.get_error())
+        return RenderTargetStatus::driver_error;
+
+    api_.enable(gl_scissor_test);
+    RtBitfield mask = 0;
+    if (flags & 1)
+        for (uint32_t i = 0; i < color_attachment_count_; ++i)
+            if (color_textures_[i])
+                api_.color_mask_i(i, 1, 1, 1, 1);
+    if (flags & 2) {
+        api_.depth_mask(1);
+        api_.clear_depth(depth);
+        mask |= gl_depth_buffer_bit;
+    }
+    if (flags & 4) {
+        api_.stencil_mask_separate(gl_front, 0xff);
+        api_.stencil_mask_separate(gl_back, 0xff);
+        api_.clear_stencil(static_cast<RtInt>(stencil & 0xff));
+        mask |= gl_stencil_buffer_bit;
+    }
+
+    bool ok = api_.get_error() == 0;
+    for (size_t i = first; ok && i < regions; ++i) {
+        if (!clip_clear_rect(viewport, width_, height_, count ? &rects[i] : nullptr, region))
+            continue;
+        // Guest origin is top-left; GL framebuffer scissor origin is bottom-left.
+        api_.scissor(region.left, int32_t(height_) - region.bottom, region.right - region.left,
+                     region.bottom - region.top);
+        if (api_.get_error()) {
+            ok = false;
+            break;
+        }
+        if (flags & 1) {
+            for (uint32_t slot = 0; slot < color_attachment_count_ && ok; ++slot) {
+                if (!color_textures_[slot])
+                    continue;
+                const float rgba[] = {
+                    float((argb >> 16) & 0xff) / 255.f,
+                    float((argb >> 8) & 0xff) / 255.f,
+                    float(argb & 0xff) / 255.f,
+                    color_formats_[slot] == 22 ? 1.f : float((argb >> 24) & 0xff) / 255.f,
+                };
+                api_.clear_buffer_fv(gl_color, static_cast<RtInt>(slot), rgba);
+                ok = api_.get_error() == 0;
+            }
+        }
+        if (ok && mask) {
+            api_.clear(mask);
+            ok = api_.get_error() == 0;
+        }
+    }
+
+    // Restore draw-state masks and scissor even on a driver error.
+    if (flags & 1)
+        for (uint32_t i = 0; i < color_attachment_count_; ++i)
+            if (color_textures_[i]) {
+                const auto &m = old_colors[i];
+                api_.color_mask_i(i, m[0], m[1], m[2], m[3]);
+            }
+    if (flags & 2)
+        api_.depth_mask(old_depth);
+    if (flags & 4) {
+        api_.stencil_mask_separate(gl_front, static_cast<RtUInt>(old_front));
+        api_.stencil_mask_separate(gl_back, static_cast<RtUInt>(old_back));
+    }
+    api_.scissor(old_scissor[0], old_scissor[1], old_scissor[2], old_scissor[3]);
+    if (!scissor_enabled)
+        api_.disable(gl_scissor_test);
+    const bool restored = api_.get_error() == 0;
+    return ok && restored ? RenderTargetStatus::ok : RenderTargetStatus::driver_error;
+}
+
 RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height) {
     if (!framebuffer_ || !width || !height || width > 0x7fffffffu || height > 0x7fffffffu)
         return RenderTargetStatus::invalid_request;
-    if (!api_.bind_framebuffer || !api_.blit_framebuffer)
+    if (!api_.bind_framebuffer || !api_.blit_framebuffer || !api_.is_enabled ||
+        !api_.enable || !api_.disable || !api_.get_integer_v || !api_.read_buffer ||
+        !api_.get_error)
         return RenderTargetStatus::missing_entrypoint;
+    if (api_.get_error())
+        return RenderTargetStatus::driver_error;
+
+    const RtBoolean scissor_enabled = api_.is_enabled(gl_scissor_test);
+    if (api_.get_error())
+        return RenderTargetStatus::driver_error;
+    if (scissor_enabled)
+        api_.disable(gl_scissor_test);
     api_.bind_framebuffer(gl_read_framebuffer, framebuffer_);
-    api_.bind_framebuffer(gl_draw_framebuffer, 0);
-    api_.blit_framebuffer(0, 0, static_cast<RtInt>(width_), static_cast<RtInt>(height_), 0, 0,
-                          static_cast<RtInt>(width), static_cast<RtInt>(height),
-                          gl_color_buffer_bit, gl_nearest_blit);
+    bool ok = api_.get_error() == 0;
+    RtInt old_read = 0;
+    bool read_known = false;
+    if (ok) {
+        api_.get_integer_v(gl_read_buffer, &old_read);
+        ok = read_known = api_.get_error() == 0;
+    }
+    if (ok) {
+        // Present always uses RT0, not whichever MRT attachment was last
+        // selected by readback. Restore the FBO's previous read selection.
+        api_.read_buffer(gl_color_attachment0);
+        api_.bind_framebuffer(gl_draw_framebuffer, 0);
+        ok = api_.get_error() == 0;
+    }
+    if (ok) {
+        api_.blit_framebuffer(0, 0, static_cast<RtInt>(width_), static_cast<RtInt>(height_), 0, 0,
+                              static_cast<RtInt>(width), static_cast<RtInt>(height),
+                              gl_color_buffer_bit, gl_nearest_blit);
+        ok = api_.get_error() == 0;
+    }
+    if (read_known)
+        api_.read_buffer(static_cast<RtEnum>(old_read));
     api_.bind_framebuffer(gl_read_framebuffer, 0);
-    return RenderTargetStatus::ok;
+    if (scissor_enabled)
+        api_.enable(gl_scissor_test);
+    const bool restored = api_.get_error() == 0;
+    return ok && restored ? RenderTargetStatus::ok : RenderTargetStatus::driver_error;
 }
 
 void RenderTarget::release() {
@@ -348,7 +534,8 @@ void RenderTarget::release() {
     framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
     color_textures_.fill(0);
     color_attachment_count_ = 0;
-    width_ = height_ = color_format_ = depth_format_ = 0;
+    color_formats_.fill(0);
+    width_ = height_ = depth_format_ = 0;
 }
 
 } // namespace d3d9_gl
