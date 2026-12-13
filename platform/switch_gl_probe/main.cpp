@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include "../../graphics/d3d9-gl/gl_program_cache.h"
+#include "../../graphics/d3d9-gl/buffer_arena.h"
 #include "../../graphics/d3d9-gl/texture_upload.h"
 #include "../../graphics/d3d9-gl/render_state.h"
 #include "../../graphics/d3d9-gl/sampler_state.h"
@@ -10,8 +11,10 @@
 #include "../../graphics/d3d9-gl/tests/dxt_decode_test.h"
 
 #include <cmath>
+#include <array>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <sys/stat.h>
@@ -68,6 +71,11 @@ static FILE *report;
     X(PFNGLGENBUFFERSPROC, GenBuffers)                                                             \
     X(PFNGLBINDBUFFERPROC, BindBuffer)                                                             \
     X(PFNGLBUFFERDATAPROC, BufferData)                                                             \
+    X(PFNGLBUFFERSUBDATAPROC, BufferSubData)                                                       \
+    X(PFNGLGETBUFFERSUBDATAPROC, GetBufferSubData)                                                 \
+    X(PFNGLFENCESYNCPROC, FenceSync)                                                               \
+    X(PFNGLCLIENTWAITSYNCPROC, ClientWaitSync)                                                     \
+    X(PFNGLDELETESYNCPROC, DeleteSync)                                                             \
     X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray)                                   \
     X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, DisableVertexAttribArray)                                 \
     X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer)                                           \
@@ -181,6 +189,130 @@ static bool pixel_is(int x, int y, const uint8_t expected[4]) {
     LOG("%s pixel %d,%d rgba=%u,%u,%u,%u expected=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL", x, y,
         unsigned(actual[0]), unsigned(actual[1]), unsigned(actual[2]), unsigned(actual[3]),
         unsigned(expected[0]), unsigned(expected[1]), unsigned(expected[2]), unsigned(expected[3]));
+    return ok;
+}
+
+static d3d9_gl::GlSync arena_fence_sync(uint32_t condition, uint32_t flags) {
+    return reinterpret_cast<d3d9_gl::GlSync>(pFenceSync(condition, flags));
+}
+
+static uint32_t arena_client_wait_sync(d3d9_gl::GlSync sync, uint32_t flags, uint64_t timeout) {
+    return uint32_t(pClientWaitSync(reinterpret_cast<GLsync>(sync), flags, timeout));
+}
+
+static void arena_delete_sync(d3d9_gl::GlSync sync) {
+    pDeleteSync(reinterpret_cast<GLsync>(sync));
+}
+
+static bool buffer_arena_tests() {
+    const d3d9_gl::BufferArenaApi api{
+        pGenBuffers,      pDeleteBuffers,         pBindBuffer,       pBufferData, pBufferSubData,
+        arena_fence_sync, arena_client_wait_sync, arena_delete_sync, pGetError};
+    d3d9_gl::GlBufferArena arena(api, 32, 8);
+    const auto initialized = arena.initialize();
+    if (initialized.status != d3d9_gl::BufferArenaStatus::ok) {
+        LOG("FAIL buffer arena init status=%u gl_error=0x%x\n", unsigned(initialized.status),
+            unsigned(initialized.gl_error));
+        return false;
+    }
+
+    const char *vertex_source =
+        "#version 430 core\nlayout(location=0) in vec2 position;\nvoid main() { "
+        "gl_Position=vec4(position,0.0,1.0); gl_PointSize=5.0; }\n";
+    const char *fragment_source =
+        "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(0.25,0.5,0.75,1.0); }\n";
+    GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, vertex_source);
+    GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
+    GLuint program = 0, vao = 0;
+    bool ok = vertex_shader && fragment_shader;
+    if (ok) {
+        program = pCreateProgram();
+        if (program) {
+            pAttachShader(program, vertex_shader);
+            pAttachShader(program, fragment_shader);
+            pLinkProgram(program);
+            GLint linked = 0;
+            pGetProgramiv(program, GL_LINK_STATUS, &linked);
+            ok = linked != 0;
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        pGenVertexArrays(1, &vao);
+        ok = vao != 0;
+    }
+
+    const std::array<std::array<float, 4>, 3> vertices = {
+        std::array<float, 4>{-0.5f, -0.5f, 0.0f, 0.0f},
+        std::array<float, 4>{0.5f, -0.5f, 0.0f, 0.0f},
+        std::array<float, 4>{-0.5f, 0.5f, 0.0f, 0.0f},
+    };
+    const int pixels[][2] = {{16, 8}, {48, 8}, {16, 24}};
+    constexpr uint8_t expected[4] = {64, 128, 191, 255};
+    pDisable(GL_DEPTH_TEST);
+    pDisable(GL_BLEND);
+    pDisable(GL_CULL_FACE);
+    pDisable(GL_SCISSOR_TEST);
+    pDisable(GL_STENCIL_TEST);
+    pEnable(GL_PROGRAM_POINT_SIZE);
+    pColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    pClearColor(0, 0, 0, 1);
+    pClear(GL_COLOR_BUFFER_BIT);
+    if (ok) {
+        pUseProgram(program);
+        pBindVertexArray(vao);
+        pBindBuffer(GL_ARRAY_BUFFER, arena.buffer());
+        pEnableVertexAttribArray(0);
+        for (size_t i = 0; i < vertices.size() && ok; ++i) {
+            d3d9_gl::BufferSlice slice;
+            const auto uploaded = arena.upload(
+                reinterpret_cast<const uint8_t *>(vertices[i].data()), sizeof(vertices[i]), slice);
+            if (uploaded.status != d3d9_gl::BufferArenaStatus::ok) {
+                LOG("FAIL buffer arena upload status=%u gl_error=0x%x\n", unsigned(uploaded.status),
+                    unsigned(uploaded.gl_error));
+                ok = false;
+                break;
+            }
+            std::array<float, 4> readback{};
+            pBindBuffer(GL_ARRAY_BUFFER, arena.buffer());
+            pGetBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(slice.offset), sizeof(readback),
+                              readback.data());
+            if (pGetError() != GL_NO_ERROR ||
+                std::memcmp(readback.data(), vertices[i].data(), sizeof(readback)) != 0) {
+                LOG("FAIL buffer arena readback offset=%u\n", unsigned(slice.offset));
+                ok = false;
+                break;
+            }
+            pVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * GLint(sizeof(float)),
+                                 reinterpret_cast<const void *>(slice.offset));
+            pDrawArrays(GL_POINTS, 0, 2);
+            uint64_t serial = 0;
+            const auto submitted = arena.record_draw(&slice, 1, serial);
+            ok = submitted.status == d3d9_gl::BufferArenaStatus::ok && serial == i + 1 &&
+                 pixel_is(pixels[i][0], pixels[i][1], expected);
+            LOG("buffer arena generation=%u offset=%u draw_serial=%llu status=%u\n", unsigned(i),
+                unsigned(slice.offset), static_cast<unsigned long long>(serial),
+                unsigned(submitted.status));
+            if (ok)
+                ok = arena.retire(slice).status == d3d9_gl::BufferArenaStatus::ok;
+        }
+    }
+
+    if (vao) {
+        pBindVertexArray(0);
+        pDeleteVertexArrays(1, &vao);
+    }
+    if (program)
+        pDeleteProgram(program);
+    if (vertex_shader)
+        pDeleteShader(vertex_shader);
+    if (fragment_shader)
+        pDeleteShader(fragment_shader);
+    const auto shutdown = arena.shutdown();
+    ok &= shutdown.status == d3d9_gl::BufferArenaStatus::ok && pGetError() == GL_NO_ERROR;
+    LOG("%s fixed-store GL buffer upload/draw/fence reuse status=%u gl_error=0x%x\n",
+        ok ? "PASS" : "FAIL", unsigned(shutdown.status), unsigned(shutdown.gl_error));
     return ok;
 }
 
@@ -618,6 +750,8 @@ void main() { result=tint*texture(image,vec2(0.75)); }
         return false;
     if (!exercise_resource_fixture())
         return false;
+    if (!buffer_arena_tests())
+        return false;
     if (pGetError() != GL_NO_ERROR) {
         LOG("FAIL resource fixture cleanup GL error\n");
         return false;
@@ -666,11 +800,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v13-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v14-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v11 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v14 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);

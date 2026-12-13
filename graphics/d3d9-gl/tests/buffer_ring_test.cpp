@@ -14,6 +14,10 @@ int main() {
 
     assert(ring.allocate(24, first, wait_for) == BufferRingStatus::ok);
     assert(first.offset == 0 && first.size == 24);
+    assert(ring.owns(first));
+    BufferSlice forged = first;
+    forged.offset = 8;
+    assert(!ring.owns(forged));
     assert(ring.mark_used(first.allocation, 1));
     assert(ring.retire(first.allocation));
 
@@ -50,6 +54,8 @@ int main() {
     assert(ring.cancel_latest(aligned.allocation));
 
     BufferRing invalid(64, 3);
+    assert(!invalid.valid_configuration());
     assert(invalid.allocate(1, wrapped, wait_for) == BufferRingStatus::invalid_request);
+    assert(ring.valid_configuration());
     assert(ring.allocate(65, wrapped, wait_for) == BufferRingStatus::invalid_request);
 }

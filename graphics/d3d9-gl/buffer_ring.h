@@ -33,11 +33,15 @@ class BufferRing {
     BufferRing(const BufferRing &) = delete;
     BufferRing &operator=(const BufferRing &) = delete;
 
+    bool valid_configuration() const {
+        return capacity_ && alignment_ && !(alignment_ & (alignment_ - 1)) &&
+               capacity_ % alignment_ == 0;
+    }
+
     BufferRingStatus allocate(size_t size, BufferSlice &out, uint64_t &wait_for_serial) {
         out = {};
         wait_for_serial = 0;
-        if (!capacity_ || !alignment_ || (alignment_ & (alignment_ - 1)) ||
-            capacity_ % alignment_ || !size || size > capacity_ || next_id_ == 0)
+        if (!valid_configuration() || !size || size > capacity_ || next_id_ == 0)
             return BufferRingStatus::invalid_request;
 
         reclaim();
@@ -104,6 +108,12 @@ class BufferRing {
         if (serial > found->second->last_use_serial)
             found->second->last_use_serial = serial;
         return true;
+    }
+
+    bool owns(const BufferSlice &slice) const {
+        const auto found = by_id_.find(slice.allocation);
+        return found != by_id_.end() && found->second->size == slice.size &&
+               size_t(found->second->start % capacity_) == slice.offset;
     }
 
     bool cancel_latest(uint64_t allocation) {
