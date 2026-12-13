@@ -16,8 +16,9 @@ inline bool dxt_decode_selftest() {
     for (unsigned mode = 0; mode < 2; ++mode) {
         if (!decode_dxt_rgba(bc1, 4, 4, 8, mode ? three : four, 8, out, sizeof out))
             return false;
+        const uint8_t (*expected)[4] = mode ? expected_three : expected_four;
         for (unsigned i = 0; i < 16; ++i)
-            if (memcmp(out + i * 4, (mode ? expected_three : expected_four)[i % 4], 4))
+            if (memcmp(out + i * 4, expected[i % 4], 4))
                 return false;
     }
 
