@@ -74,8 +74,9 @@ timing, tests an RGBA8 render target with D24S8 depth/stencil, sampled RGBA8
 texture, indexed instanced draws with per-instance vertex attributes,
 depth rejection and exact/tolerance-1 pixel values. Blits to the window and
 submits one swap; red/green blocks should be visible for up to eight seconds.
-The v4 report is sdmc:/switch/recomp-probe/graphics-v4-latest.txt (earlier
-versions used graphics-latest.txt, graphics-v2-latest.txt and graphics-v3-latest.txt). Preserve it and
+The v5 report is sdmc:/switch/recomp-probe/graphics-v5-latest.txt (earlier
+versions used graphics-latest.txt, graphics-v2-latest.txt, graphics-v3-latest.txt
+and graphics-v4-latest.txt). Preserve it and
 the build manifest. Report whether the image was actually visible.
 
 This is synthetic, not a game benchmark. No D3D9 compatibility, shared
@@ -203,3 +204,35 @@ write/reject/accept and two-sided selection, and scissor enable/disable.
 Each case checks a known pixel and GL error, then restores the old
 fixture before the final red/green blit. Manifest hashes the new header.
 No renderer-wide wiring, asset draws, shader translation or FPS claim.
+
+### OpenGL probe v5: actual resource and draw integration
+
+The v4 hardware run passed all 13 draw-state pixel checks; the new
+resource fixture retains those checks and uses the merged sampler,
+vertex/index and mip-chain planners to submit real GL operations.
+It creates a separate shader, VAO, buffers, sampler objects and textures
+on the existing RGBA8/D24S8 FBO. Four instances, two records with divisor
+2, nonzero vertex-stream offsets, nonzero start index, signed base vertex
+-4 and normalized D3DCOLOR BGRA must produce four expected colors.
+The same indexed instanced draws then sample the packed, pitched
+4x4/2x2/1x1 BGRA chain at explicit integer LODs. Two sampler objects
+simultaneously bind the same texture on different units; repeat vs
+border at an out-of-range coordinate must yield different pixels.
+A pitched odd 7x5/3x2/1x1 BC1 chain is packed, decoded into caller-owned
+RGBA8, uploaded and sampled. Native BC1 runs separately if advertised.
+Five named cases, four pixels per case when native is available;
+unadvertised native BC1 is an explicit skip, not a pass. Existing
+native/CPU DXT1/3/5 checks are still required as before.
+
+The fixture uses complete mip chains, not per-sampler texture-level
+mutation; it logs mirror-once/anisotropy/LOD bias capabilities but does
+not pixel-test them. No sRGB/texture view allocation, nonzero base-mip
+views, mixed resource formats, shader translation or game renderer yet.
+After fixture cleanup, restore the original program, VAO and image
+before the red/green blit. A GL error during successful fixture cleanup
+fails the run. Manifest hashes the fixture and all three planner headers.
+
+Run the existing switch-gl-probe build target, with a new build root and
+unique NRO name. Preserve graphics-v4-latest.txt. Read back the v5 report
+and confirm the visible blit separately. Synthetic draws do not establish
+game FPS, resource budgets or complete D3D9 compatibility.
