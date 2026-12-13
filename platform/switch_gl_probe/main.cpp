@@ -1,6 +1,7 @@
 #include <switch.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
+#include "../../graphics/d3d9-gl/texture_upload.h"
 
 #include <cmath>
 #include <cstdio>
@@ -26,6 +27,7 @@ static FILE *report;
     X(decltype(&glDepthFunc), DepthFunc) \
     X(decltype(&glReadPixels), ReadPixels)
 #define GL_MODERN(X) \
+    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D) \
     X(PFNGLCREATESHADERPROC, CreateShader) \
     X(PFNGLSHADERSOURCEPROC, ShaderSource) \
     X(PFNGLCOMPILESHADERPROC, CompileShader) \
@@ -107,6 +109,104 @@ static bool pixel_is(int x, int y, const uint8_t expected[4]) {
     return ok;
 }
 
+static bool texture_layout_tests() {
+    using namespace d3d9_gl;
+    TextureUpload plan;
+    std::vector<uint8_t> packed;
+    const uint8_t rows[] = {1,2,3,4,5,6,7,8, 99,99,99,99,
+                            9,10,11,12,13,14,15,16};
+    bool ok = prepare_texture(21, 2, 2, 12, rows, sizeof rows, plan, packed) &&
+              plan.row_bytes == 8 && plan.rows == 2 && plan.source_bytes == 20 &&
+              plan.tight_bytes == 16 && !plan.opaque_alpha &&
+              packed == std::vector<uint8_t>({1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16});
+    ok &= prepare_texture(22, 2, 2, 8, rows, 16, plan, packed) &&
+          plan.opaque_alpha && packed.empty();
+    ok &= !prepare_texture(21, 2, 2, 12, rows, 19, plan, packed) &&
+          plan.tight_bytes == 0 && packed.empty();
+    ok &= !describe_texture(21, 2, 2, 7, plan);
+    ok &= !describe_texture(21, 0, 2, 8, plan);
+    ok &= !describe_texture(0, 2, 2, 8, plan);
+    ok &= !describe_texture(21, 2, 3, SIZE_MAX, plan);
+    ok &= describe_texture(0x31545844, 5, 7, 24, plan) &&
+          plan.compressed && plan.row_bytes == 16 && plan.rows == 2 &&
+          plan.tight_bytes == 32 && plan.source_bytes == 40;
+    ok &= describe_texture(0x35545844, 1, 1, 16, plan) &&
+          plan.compressed && plan.tight_bytes == 16;
+    ok &= !describe_texture(0x35545844, 0x7fffffffu, 0x7fffffffu, SIZE_MAX, plan);
+    LOG("%s D3D9 texture upload layout tests\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool texture_draw(const char *name, uint32_t format, int width, int height, size_t pitch,
+                         const uint8_t *source, size_t bytes, const uint8_t expected[4]) {
+    d3d9_gl::TextureUpload plan;
+    std::vector<uint8_t> packed;
+    if (!d3d9_gl::prepare_texture(format, width, height, pitch, source, bytes, plan, packed)) {
+        LOG("FAIL texture %s layout\n", name);
+        return false;
+    }
+    const void *data = packed.empty() ? source : packed.data();
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, plan.opaque_alpha ? GL_ONE : GL_ALPHA);
+    if (plan.compressed) {
+        pCompressedTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
+                              static_cast<GLsizei>(plan.tight_bytes), data);
+    } else {
+        pTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
+                    plan.external_format, plan.type, data);
+    }
+    GLenum error = pGetError();
+    if (error != GL_NO_ERROR) {
+        LOG("FAIL texture %s upload gl_error=0x%x\n", name, unsigned(error));
+        return false;
+    }
+    pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 1);
+    bool ok = pixel_is(16, 16, expected);
+    error = pGetError();
+    LOG("%s texture %s gl_error=0x%x\n", ok && error == GL_NO_ERROR ? "PASS" : "FAIL",
+        name, unsigned(error));
+    return ok && error == GL_NO_ERROR;
+}
+
+static bool exercise_d3d9_textures(GLuint instance_buffer) {
+    // The existing left-hand quad samples a uniform texture coordinate and
+    // white tint, so the readback verifies the upload's channels directly.
+    const float white[] = {-0.5f, 0, -0.5f, 1, 1, 1, 1};
+    pBindBuffer(GL_ARRAY_BUFFER, instance_buffer);
+    pBufferData(GL_ARRAY_BUFFER, sizeof white, white, GL_STATIC_DRAW);
+    const uint8_t pitched[] = {1,2,3,4, 5,6,7,8, 99,99,99,99,
+                               9,10,11,12, 17,34,51,68};
+    const uint8_t rgba[] = {51,34,17,68}, opaque[] = {51,34,17,255};
+    bool ok = texture_draw("A8R8G8B8 pitched", 21, 2, 2, 12,
+                           pitched, sizeof pitched, rgba);
+    ok &= texture_draw("X8R8G8B8 pitched", 22, 2, 2, 12,
+                       pitched, sizeof pitched, opaque);
+
+    const bool s3tc = SDL_GL_ExtensionSupported("GL_EXT_texture_compression_s3tc");
+    const bool dxt1 = s3tc || SDL_GL_ExtensionSupported("GL_EXT_texture_compression_dxt1");
+    const bool dxt3 = s3tc || SDL_GL_ExtensionSupported("GL_ANGLE_texture_compression_dxt3");
+    const bool dxt5 = s3tc || SDL_GL_ExtensionSupported("GL_ANGLE_texture_compression_dxt5");
+    LOG("native_s3tc dxt1=%d dxt3=%d dxt5=%d\n", dxt1, dxt3, dxt5);
+    const uint8_t bc1[] = {0x00,0xf8,0,0,0,0,0,0};
+    const uint8_t bc2[] = {0x88,0x88,0x88,0x88,0x88,0x88,0x88,0x88,
+                           0xe0,0x07,0,0,0,0,0,0};
+    const uint8_t bc3[] = {128,0,0,0,0,0,0,0, 0x1f,0x00,0,0,0,0,0,0};
+    const uint8_t red[] = {255,0,0,255}, green[] = {0,255,0,136}, blue[] = {0,0,255,128};
+    if (dxt1)
+        ok &= texture_draw("DXT1", 0x31545844, 4, 4, 8, bc1, sizeof bc1, red);
+    else
+        LOG("SKIP native DXT1 unsupported (CPU decode fallback required)\n");
+    if (dxt3)
+        ok &= texture_draw("DXT3", 0x33545844, 4, 4, 16, bc2, sizeof bc2, green);
+    else
+        LOG("SKIP native DXT3 unsupported (CPU decode fallback required)\n");
+    if (dxt5)
+        ok &= texture_draw("DXT5", 0x35545844, 4, 4, 16, bc3, sizeof bc3, blue);
+    else
+        LOG("SKIP native DXT5 unsupported (CPU decode fallback required)\n");
+    return ok;
+}
+
 static void memory_info(const char *stage) {
     u64 total = 0, used = 0;
     Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -159,7 +259,7 @@ void main() {
 in vec4 tint;
 uniform sampler2D image;
 out vec4 result;
-void main() { result=tint*texture(image,vec2(0.5)); }
+void main() { result=tint*texture(image,vec2(0.75)); }
 )GLSL";
     GLuint vs = compile_shader(GL_VERTEX_SHADER, vertex);
     GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fragment);
@@ -249,6 +349,18 @@ void main() { result=tint*texture(image,vec2(0.5)); }
     LOG("gl_error=0x%x\n", unsigned(error));
     if (!left || !right || !background || error != GL_NO_ERROR)
         return false;
+    // Preserve the original instancing/depth smoke result, then run the
+    // D3D9-specific upload path. Restore the original image before blitting.
+    if (!texture_layout_tests() || !exercise_d3d9_textures(buffers[2]))
+        return false;
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    pBindBuffer(GL_ARRAY_BUFFER, buffers[2]);
+    pBufferData(GL_ARRAY_BUFFER, sizeof instances, instances, GL_STATIC_DRAW);
+    pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 3);
+    if (pGetError() != GL_NO_ERROR)
+        return false;
     memory_info("after-draw");
     int w = 0, h = 0;
     SDL_GL_GetDrawableSize(window, &w, &h);
@@ -278,11 +390,11 @@ void main() { result=tint*texture(image,vec2(0.5)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v2-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v1 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v2 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);
