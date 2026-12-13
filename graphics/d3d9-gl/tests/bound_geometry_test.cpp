@@ -202,9 +202,7 @@ struct Device {
         Status status{};
         uint32_t buffer = 0, offset = 0, stride = 0;
     };
-    Declaration decl{{}, {{0, 0, 0, 0, 0, 0},
-                          {1, 0, 0, 0, 5, 0},
-                          {0xff, 0, 17, 0, 0, 0}}};
+    Declaration decl{{}, {{0, 0, 0, 0, 0, 0}, {1, 0, 0, 0, 5, 0}, {0xff, 0, 17, 0, 0, 0}}};
     std::array<Binding, 16> bindings{};
     std::array<uint32_t, 16> frequencies{};
     uint32_t index_id = 2, decl_id = 99;

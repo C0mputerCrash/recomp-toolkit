@@ -81,9 +81,9 @@ bool snapshot(const Resource &resource, uint32_t id, BufferSnapshotKind expected
 // uploads before a later failure may remain cached for a future retry.
 template <class Device, class Lookup, class Input>
 BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
-                                             const BoundDrawRequest &request, const Input *inputs,
-                                             size_t input_count, BufferGenerationCache *cache,
-                                             BoundGeometry &out) {
+                                           const BoundDrawRequest &request, const Input *inputs,
+                                           size_t input_count, BufferGenerationCache *cache,
+                                           BoundGeometry &out) {
     out = {};
     using Status = BoundGeometryStatus;
     BoundGeometry plan;
@@ -150,8 +150,8 @@ BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
             return {Status::invalid_stream};
         const auto *resource = lookup(binding.buffer, BufferSnapshotKind::vertex);
         auto &snapshot = snapshots[e.stream];
-        if (!resource ||
-            !bound_detail::snapshot(*resource, binding.buffer, BufferSnapshotKind::vertex, snapshot))
+        if (!resource || !bound_detail::snapshot(*resource, binding.buffer,
+                                                 BufferSnapshotKind::vertex, snapshot))
             return {Status::invalid_stream};
         streams[e.stream] = {snapshot.size, binding.offset, binding.stride, frequency.value, true};
     }
@@ -177,9 +177,9 @@ BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
                 return {Status::upload_failed, result};
         }
         if (request.indexed) {
-            const auto result = cache->resolve(index.id, BufferSnapshotKind::index,
-                                               index.generation, index.bytes, index.size,
-                                               plan.index_slice);
+            const auto result =
+                cache->resolve(index.id, BufferSnapshotKind::index, index.generation, index.bytes,
+                               index.size, plan.index_slice);
             if (result.status != BufferArenaStatus::ok)
                 return {Status::upload_failed, result};
         }
@@ -193,7 +193,7 @@ BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
 // has already installed program, target, uniforms and draw state.
 template <class Gl>
 ArenaDrawResult submit_bound_geometry(Gl &gl, GlBufferArena &arena, const BoundGeometry &plan,
-                                       uint32_t vao, DrawSubmissionState &state) {
+                                      uint32_t vao, DrawSubmissionState &state) {
     if (!plan.uploaded)
         return {{BufferArenaStatus::invalid_request, 0}};
     return submit_arena_shader_draw(gl, arena, plan.primitive, plan.indexed ? &plan.index : nullptr,

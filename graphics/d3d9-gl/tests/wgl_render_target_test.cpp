@@ -101,12 +101,10 @@ int main() {
         unsigned char color[4]{}, stencil = 0;
         float depth = 0;
         read_pixels(x, y, 1, 1, gl_rgba, gl_unsigned_byte, color);
-        read_pixels(x, y, 1, 1, 0x1902, 0x1406, &depth); // DEPTH_COMPONENT / FLOAT
+        read_pixels(x, y, 1, 1, 0x1902, 0x1406, &depth);             // DEPTH_COMPONENT / FLOAT
         read_pixels(x, y, 1, 1, 0x1901, gl_unsigned_byte, &stencil); // STENCIL_INDEX
-        return color[0] == (changed ? 0x40 : 0x33) &&
-               color[1] == (changed ? 0x20 : 0x66) &&
-               color[2] == (changed ? 0x10 : 0x99) &&
-               color[3] == (changed && !x8 ? 0x80 : 0xff) &&
+        return color[0] == (changed ? 0x40 : 0x33) && color[1] == (changed ? 0x20 : 0x66) &&
+               color[2] == (changed ? 0x10 : 0x99) && color[3] == (changed && !x8 ? 0x80 : 0xff) &&
                std::fabs(depth - (changed ? 0.25f : 0.5f)) < 0.0001f &&
                stencil == (changed ? 0x5a : 3) && get_error() == gl_no_error;
     };

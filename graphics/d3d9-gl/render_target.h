@@ -117,8 +117,8 @@ class RenderTarget {
     // scissor, restoring them afterward. count == 0 clears the viewport.
     // Leaves this FBO bound.
     RenderTargetStatus clear_d3d9(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
-                                   const ClearViewport &viewport, const ClearRect *rects,
-                                   size_t count);
+                                  const ClearViewport &viewport, const ClearRect *rects,
+                                  size_t count);
     RenderTargetStatus blit_to_default(uint32_t width, uint32_t height);
     void release();
 

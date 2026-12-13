@@ -296,8 +296,7 @@ int main() {
     assert(std::fabs(calls.clear_rgba[2] - 16.f / 255.f) < 0.0001f);
     assert(std::fabs(calls.clear_rgba[3] - 128.f / 255.f) < 0.0001f);
     assert(calls.clear_z == 0.25 && calls.clear_s == 0x7f);
-    assert(calls.masks[0][0] && !calls.masks[0][1] && calls.masks[0][2] &&
-           !calls.masks[0][3]);
+    assert(calls.masks[0][0] && !calls.masks[0][1] && calls.masks[0][2] && !calls.masks[0][3]);
     assert(calls.depth_mask && calls.stencil_mask == 0x55aa);
     calls.scissor_enabled = true;
     calls.scissor_values = {9, 8, 7, 6};
@@ -314,14 +313,14 @@ int main() {
     calls.check_full_masks = true;
     const auto verify_restored = [&] {
         assert(calls.scissor_enabled && calls.scissor_values == old_scissor);
-        assert(calls.masks[0][0] && !calls.masks[0][1] && calls.masks[0][2] &&
-               !calls.masks[0][3] && !calls.depth_mask);
+        assert(calls.masks[0][0] && !calls.masks[0][1] && calls.masks[0][2] && !calls.masks[0][3] &&
+               !calls.depth_mask);
         assert(calls.stencil_front == 0x12 && calls.stencil_back == 0x34);
         assert(calls.masks == old_masks);
     };
     const ClearViewport viewport{100, 50, 200, 150};
-    const ClearRect rects[] = {{-10, 0, 120, 80}, {280, 190, 400, 300},
-                               {900, 0, 1000, 10}, {180, 90, 170, 100}};
+    const ClearRect rects[] = {
+        {-10, 0, 120, 80}, {280, 190, 400, 300}, {900, 0, 1000, 10}, {180, 90, 170, 100}};
     assert(target.clear_d3d9(7, 0x80402010, 0.25f, 0x17f, viewport, rects, 4) ==
            RenderTargetStatus::ok);
     assert(calls.clear_regions.size() == 2);
@@ -346,8 +345,7 @@ int main() {
     assert(target.clear_d3d9(7, 0, 1, 0, viewport, nullptr, 1) ==
            RenderTargetStatus::invalid_request);
     calls.fail_clear = true;
-    assert(target.clear_d3d9(7, 0, 1, 0, viewport, rects, 4) ==
-           RenderTargetStatus::driver_error);
+    assert(target.clear_d3d9(7, 0, 1, 0, viewport, rects, 4) == RenderTargetStatus::driver_error);
     assert(calls.clear_regions.size() == count + 1);
     verify_restored();
     calls.fail_clear = false;

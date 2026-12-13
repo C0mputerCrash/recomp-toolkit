@@ -5158,8 +5158,8 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
             LOGW("d3d9: GL bound geometry skipped: vertex shader translation failed");
             return;
         }
-        const auto lookup = [dev](uint32_t id, d3d9_gl::BufferSnapshotKind kind)
-            -> const D3d9HostResource * {
+        const auto lookup = [dev](uint32_t id,
+                                  d3d9_gl::BufferSnapshotKind kind) -> const D3d9HostResource * {
             const ComObj *resource = com_get(id);
             if (!resource || resource->dev_d3d != dev->id ||
                 (kind == d3d9_gl::BufferSnapshotKind::vertex && resource->kind != K_D3D9VB) ||
@@ -5168,9 +5168,9 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
             return resource->d3d9_resource.get();
         };
         d3d9_gl::BoundGeometry plan;
-        const auto result = d3d9_gl::prepare_bound_geometry(
-            device, lookup, request, translated.inputs.data(), translated.inputs.size(), nullptr,
-            plan);
+        const auto result =
+            d3d9_gl::prepare_bound_geometry(device, lookup, request, translated.inputs.data(),
+                                            translated.inputs.size(), nullptr, plan);
         LOGW("d3d9: GL bound geometry %s vs=%u indexed=%u status=%u attributes=%zu count=%u",
              result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected",
              shader.value, unsigned(request.indexed), unsigned(result.status),
@@ -5225,8 +5225,8 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
-    d3d9_validate_gl_geometry(dev, {arg(c, 1), prim_count, true, arg(c, 5),
-                                    (int32_t)arg(c, 2), arg(c, 3), arg(c, 4)});
+    d3d9_validate_gl_geometry(
+        dev, {arg(c, 1), prim_count, true, arg(c, 5), (int32_t)arg(c, 2), arg(c, 3), arg(c, 4)});
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif

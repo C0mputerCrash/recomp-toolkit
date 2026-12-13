@@ -64,8 +64,6 @@ bool clip_clear_rect(const ClearViewport &viewport, uint32_t width, uint32_t hei
     return true;
 }
 
-
-
 bool depth_internal_format(uint32_t format, RtEnum &internal, bool &stencil) {
     stencil = false;
     switch (format) {
@@ -375,9 +373,9 @@ RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float
         return RenderTargetStatus::unsupported_depth_format;
     if (!flags)
         return RenderTargetStatus::ok;
-    if (!complete_api() || !api_.get_boolean_v || !api_.get_boolean_i_v ||
-        !api_.get_integer_v || !api_.is_enabled || !api_.enable || !api_.disable ||
-        !api_.scissor || !api_.color_mask_i || !api_.clear_buffer_fv || !api_.get_error)
+    if (!complete_api() || !api_.get_boolean_v || !api_.get_boolean_i_v || !api_.get_integer_v ||
+        !api_.is_enabled || !api_.enable || !api_.disable || !api_.scissor || !api_.color_mask_i ||
+        !api_.clear_buffer_fv || !api_.get_error)
         return RenderTargetStatus::missing_entrypoint;
 
     ClearRect region;
@@ -486,9 +484,8 @@ RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float
 RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height) {
     if (!framebuffer_ || !width || !height || width > 0x7fffffffu || height > 0x7fffffffu)
         return RenderTargetStatus::invalid_request;
-    if (!api_.bind_framebuffer || !api_.blit_framebuffer || !api_.is_enabled ||
-        !api_.enable || !api_.disable || !api_.get_integer_v || !api_.read_buffer ||
-        !api_.get_error)
+    if (!api_.bind_framebuffer || !api_.blit_framebuffer || !api_.is_enabled || !api_.enable ||
+        !api_.disable || !api_.get_integer_v || !api_.read_buffer || !api_.get_error)
         return RenderTargetStatus::missing_entrypoint;
     if (api_.get_error())
         return RenderTargetStatus::driver_error;
