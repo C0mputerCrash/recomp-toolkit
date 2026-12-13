@@ -76,6 +76,13 @@ if(RECOMP_D3D9_GL_DRIVER_TESTS)
   add_test(NAME wgl_resource_fixture_test COMMAND wgl_resource_fixture_test)
   set_tests_properties(wgl_resource_fixture_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  add_executable(wgl_programmable_session_test wgl_programmable_session_test.cpp)
+  target_link_libraries(wgl_programmable_session_test PRIVATE recomp_d3d9_gl)
+  target_compile_definitions(wgl_programmable_session_test PRIVATE NOMINMAX)
+  target_compile_features(wgl_programmable_session_test PRIVATE cxx_std_17)
+  add_test(NAME wgl_programmable_session_test COMMAND wgl_programmable_session_test)
+  set_tests_properties(wgl_programmable_session_test PROPERTIES SKIP_RETURN_CODE 77)
+
   add_executable(wgl_context_test wgl_context_test.cpp)
   target_link_libraries(wgl_context_test PRIVATE recomp_d3d9_gl)
   set_target_properties(wgl_context_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
