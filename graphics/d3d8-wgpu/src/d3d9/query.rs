@@ -76,6 +76,7 @@ struct QueryRecord {
 
 struct OcclusionPool {
     set: wgpu::QuerySet,
+    resolve_buffer: wgpu::Buffer,
     boolean: bool,
     active: Option<u32>,
 }
@@ -87,12 +88,6 @@ impl OcclusionPool {
         let count = areas.len() as u32;
         let size = u64::from(count) * OCCLUSION_STRIDE;
         let readback = gpu.validate("ResolveOcclusion", || {
-            let resolve = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("d3d9-occlusion-resolve"),
-                size,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
             let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("d3d9-occlusion-readback"),
                 size,
@@ -100,8 +95,8 @@ impl OcclusionPool {
                 mapped_at_creation: false,
             });
             gpu.record(|encoder, _| {
-                encoder.resolve_query_set(&self.set, 0..count, &resolve, 0);
-                encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, size);
+                encoder.resolve_query_set(&self.set, 0..count, &self.resolve_buffer, 0);
+                encoder.copy_buffer_to_buffer(&self.resolve_buffer, 0, &readback, 0, size);
             });
             Ok(readback)
         })?;
@@ -174,15 +169,23 @@ impl D3d9Queries {
         if self.occlusion.is_some() {
             return Ok(());
         }
-        let set = gpu.validate("CreateQuery", || {
-            Ok(gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+        let (set, resolve_buffer) = gpu.validate("CreateQuery", || {
+            let set = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("d3d9-occlusion"),
                 ty: wgpu::QueryType::Occlusion,
                 count: OCCLUSION_SLOTS,
-            }))
+            });
+            let resolve_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("d3d9-occlusion-resolve"),
+                size: u64::from(OCCLUSION_SLOTS) * OCCLUSION_STRIDE,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            Ok((set, resolve_buffer))
         })?;
         self.occlusion = Some(OcclusionPool {
             set,
+            resolve_buffer,
             boolean: cfg!(target_vendor = "apple"),
             active: None,
         });
@@ -552,8 +555,8 @@ mod count_tests {
                 cache: None,
             });
         let query_set = queries.occlusion_set().expect("occlusion pool").clone();
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        {
+        let second = queries.create(&gpu, D3DQUERYTYPE_OCCLUSION).expect("second query");
+        let encode = |index, draw: bool| gpu.record(|encoder, _| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("occlusion-test"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -572,19 +575,36 @@ mod count_tests {
             });
             pass.set_pipeline(&pipeline);
             pass.begin_occlusion_query(index);
-            pass.draw(0..3, 0..1);
+            if draw {
+                pass.draw(0..3, 0..1);
+            }
             pass.end_occlusion_query();
-        }
-        gpu.queue().submit([encoder.finish()]);
+        });
+        encode(index, true);
         queries.issue(&gpu, handle, false).expect("end query");
 
-        let result = (0..20).find_map(|_| {
+        // Reuse the pool before polling the first result.
+        queries.issue(&gpu, second, true).expect("begin second query");
+        let second_index = queries.open_segment(&gpu, 16 * 16).unwrap().unwrap();
+        assert_eq!(second_index, index);
+        encode(second_index, false);
+        queries.issue(&gpu, second, false).expect("end second query");
+
+        let mut results = [None, None];
+        for _ in 0..20 {
             gpu.flush().expect("wait for query readback");
-            match queries.get_data(&gpu, handle, false).expect("query data") {
-                QueryPoll::Pending => None,
-                QueryPoll::Ready(value) => Some(value),
+            for (slot, query) in results.iter_mut().zip([handle, second]) {
+                if let QueryPoll::Ready(value) =
+                    queries.get_data(&gpu, query, false).expect("query data")
+                {
+                    *slot = Some(value);
+                }
             }
-        });
-        assert!(result.is_some_and(|samples| samples > 0));
+            if results.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        assert!(results[0].is_some_and(|samples| samples > 0));
+        assert_eq!(results[1], Some(0));
     }
 }
