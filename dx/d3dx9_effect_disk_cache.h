@@ -63,25 +63,23 @@ class EffectCompileDiskCache {
                key.source.size() <= max_file - header_size - 8 - identity_.size();
     }
 
-  public:
-    EffectCompileDiskCache(std::string dir, std::string identity)
-        : dir_(std::move(dir)), identity_(std::move(identity)) {}
-
-    std::string slot_path(const EffectCompileKey &key, unsigned way = 0) const {
+    unsigned bucket_for(const EffectCompileKey &key) const {
         uint64_t h = hash(identity_.data(), identity_.size());
         h = hash(key.source.data(), key.source.size(), h);
         h = hash(&key.flags, sizeof key.flags, h);
         const uint8_t native = key.native;
         h = hash(&native, sizeof native, h);
+        return unsigned(h % slots);
+    }
+    std::string path_for(unsigned bucket, unsigned way) const {
         char name[32];
         if (way == 0)
-            std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u.bin", unsigned(h % slots));
+            std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u.bin", bucket);
         else
-            std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u-%u.bin", unsigned(h % slots), way);
+            std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u-%u.bin", bucket, way);
         return dir_ + name;
     }
 
-  private:
     std::optional<EffectCompileResult> find_at(const EffectCompileKey &key,
                                                 const std::string &path) const {
         OsStat st{};
@@ -124,11 +122,19 @@ class EffectCompileDiskCache {
     }
 
   public:
+    EffectCompileDiskCache(std::string dir, std::string identity)
+        : dir_(std::move(dir)), identity_(std::move(identity)) {}
+
+    std::string slot_path(const EffectCompileKey &key, unsigned way = 0) const {
+        return path_for(bucket_for(key), way);
+    }
+
     std::optional<EffectCompileResult> find(const EffectCompileKey &key) const {
         if (!eligible(key))
             return std::nullopt;
+        const unsigned bucket = bucket_for(key);
         for (unsigned way = 0; way < ways; ++way)
-            if (auto hit = find_at(key, slot_path(key, way)))
+            if (auto hit = find_at(key, path_for(bucket, way)))
                 return hit;
         return std::nullopt;
     }
@@ -158,9 +164,10 @@ class EffectCompileDiskCache {
         append(file, bytes, size);
         append(file, diagnostics.data(), diagnostics.size());
         append_int(file, hash(file.data(), file.size()), 8);
+        const unsigned bucket = bucket_for(key);
         std::string path, vacant;
         for (unsigned way = 0; way < ways; ++way) {
-            const std::string candidate = slot_path(key, way);
+            const std::string candidate = path_for(bucket, way);
             if (find_at(key, candidate)) {
                 path = candidate;
                 break;
@@ -170,7 +177,7 @@ class EffectCompileDiskCache {
                 vacant = candidate;
         }
         if (path.empty())
-            path = vacant.empty() ? slot_path(key) : vacant;
+            path = vacant.empty() ? path_for(bucket, 0) : vacant;
         std::string temporary = path + ".tmp-XXXXXX";
         const int fd = os_mkstemp(temporary.data());
         if (fd < 0)
