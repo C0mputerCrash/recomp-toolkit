@@ -198,15 +198,15 @@ static void m44_rot_quat(float *m, float qx, float qy, float qz, float qw) {
     float xx = qx * xs, xy = qx * ys, xz = qx * zs;
     float yy = qy * ys, yz = qy * zs, zz = qz * zs;
     m[0] = 1.0f - (yy + zz);
-    m[1] = xy - wz;
-    m[2] = xz + wy;
+    m[1] = xy + wz;
+    m[2] = xz - wy;
     m[3] = 0.0f;
-    m[4] = xy + wz;
+    m[4] = xy - wz;
     m[5] = 1.0f - (xx + zz);
-    m[6] = yz - wx;
+    m[6] = yz + wx;
     m[7] = 0.0f;
-    m[8] = xz - wy;
-    m[9] = yz + wx;
+    m[8] = xz + wy;
+    m[9] = yz - wx;
     m[10] = 1.0f - (xx + yy);
     m[11] = 0.0f;
     m[12] = m[13] = m[14] = 0.0f;
@@ -382,8 +382,9 @@ void X_D3DXMatrixTransformation(X86 *c) {
     if (t)
         read_vec3(t, &tx, &ty, &tz);
 
-    float tnsc[16], srm[16], sm[16], tsc[16], tnrc[16], rm[16], trc[16], tm[16];
+    float tnsc[16], srm_inv[16], srm[16], sm[16], tsc[16], tnrc[16], rm[16], trc[16], tm[16];
     m44_translation(tnsc, -scx, -scy, -scz);
+    m44_rot_quat(srm_inv, -srx, -sry, -srz, srw);
     m44_rot_quat(srm, srx, sry, srz, srw);
     m44_scaling(sm, sx, sy, sz);
     m44_translation(tsc, scx, scy, scz);
@@ -393,23 +394,22 @@ void X_D3DXMatrixTransformation(X86 *c) {
     m44_translation(tm, tx, ty, tz);
 
     float m1[16], m2[16], m3[16];
-    m44_mul(m1, tnsc, srm);
+    m44_mul(m1, tnsc, srm_inv);
     m44_mul(m2, m1, sm);
-    m44_mul(m1, m2, tsc);
-    m44_mul(m2, tnrc, rm);
-    m44_mul(m3, m2, trc);
-    m44_mul(m2, m3, tm);
-    m44_mul(m3, m1, m2);
+    m44_mul(m1, m2, srm);
+    m44_mul(m2, m1, tsc);
+    m44_mul(m1, tnrc, rm);
+    m44_mul(m3, m1, trc);
+    m44_mul(m1, m3, tm);
+    m44_mul(m3, m2, m1);
     write_matrix(out, m3);
     set_eax(c, out);
 }
 
 void X_D3DXMatrixAffineTransformation(X86 *c) {
     uint32_t out = arg(c, 0);
-    uint32_t s = arg(c, 1), rc = arg(c, 2), r = arg(c, 3), t = arg(c, 4);
-    float sx = 1, sy = 1, sz = 1;
-    if (s)
-        read_vec3(s, &sx, &sy, &sz);
+    float s = argf(c, 1);
+    uint32_t rc = arg(c, 2), r = arg(c, 3), t = arg(c, 4);
     float rcx = 0, rcy = 0, rcz = 0;
     if (rc)
         read_vec3(rc, &rcx, &rcy, &rcz);
@@ -421,7 +421,7 @@ void X_D3DXMatrixAffineTransformation(X86 *c) {
         read_vec3(t, &tx, &ty, &tz);
 
     float sm[16], tnrc[16], rm[16], trc[16], tm[16], m1[16], m2[16];
-    m44_scaling(sm, sx, sy, sz);
+    m44_scaling(sm, s, s, s);
     m44_translation(tnrc, -rcx, -rcy, -rcz);
     m44_rot_quat(rm, rx, ry, rz, rw);
     m44_translation(trc, rcx, rcy, rcz);
@@ -478,9 +478,9 @@ void X_D3DXQuaternionRotationMatrix(X86 *c) {
         float s = sqrtf(tr + 1.0f);
         q[3] = s * 0.5f;
         s = 0.5f / s;
-        q[0] = (m[9] - m[6]) * s;
-        q[1] = (m[2] - m[8]) * s;
-        q[2] = (m[4] - m[1]) * s;
+        q[0] = (m[6] - m[9]) * s;
+        q[1] = (m[8] - m[2]) * s;
+        q[2] = (m[1] - m[4]) * s;
     } else {
         int i = m[0] > m[5] ? 0 : 1;
         if (m[10] > m[i * 4 + i])
@@ -490,7 +490,7 @@ void X_D3DXQuaternionRotationMatrix(X86 *c) {
         q[i] = s * 0.5f;
         if (s != 0.0f)
             s = 0.5f / s;
-        q[3] = (m[k * 4 + j] - m[j * 4 + k]) * s;
+        q[3] = (m[j * 4 + k] - m[k * 4 + j]) * s;
         q[j] = (m[j * 4 + i] + m[i * 4 + j]) * s;
         q[k] = (m[i * 4 + k] + m[k * 4 + i]) * s;
     }
@@ -535,6 +535,12 @@ void X_D3DXPlaneFromPoints(X86 *c) {
     float nx = e1y * e2z - e1z * e2y;
     float ny = e1z * e2x - e1x * e2z;
     float nz = e1x * e2y - e1y * e2x;
+    float len = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (len > 0.0f) {
+        nx /= len;
+        ny /= len;
+        nz /= len;
+    }
     wf(out, nx);
     wf(out + 4, ny);
     wf(out + 8, nz);
@@ -556,9 +562,7 @@ void X_D3DXPlaneNormalize(X86 *c) {
     wf(out + 4, b);
     wf(out + 8, pc);
     wf(out + 12, d);
-    uint32_t bits;
-    memcpy(&bits, &len, 4);
-    set_eax(c, bits);
+    set_eax(c, out);
 }
 
 void X_D3DXVec3Project(X86 *c) {

@@ -8864,14 +8864,14 @@ static void test_mss32_sample() {
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_set_sample_file@12"), {h, wav, 0}), 0u);
     call_shim(tramp("mss32.dll", "_AIL_release_sample_handle@4"), {h});
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_sample_status@4"), {h}), 1u);
-    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_sample_status@4"), {65}), 1u);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_sample_status@4"), {129}), 1u);
     int32_t reused = dx_alloc_audio_channel();
     CHECK_EQ(reused, channel);
     dx_free_audio_channel(reused);
     std::set<uint32_t> handles;
-    for (unsigned i = 0; i < 64; ++i) {
+    for (unsigned i = 0; i < 128; ++i) {
         uint32_t slot = call_shim(tramp("mss32.dll", "_AIL_allocate_sample_handle@4"), {1});
-        CHECK(slot >= 1 && slot <= 64);
+        CHECK(slot >= 1 && slot <= 128);
         CHECK(handles.insert(slot).second);
     }
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_allocate_sample_handle@4"), {1}), 0u);
