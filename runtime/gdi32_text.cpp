@@ -95,7 +95,9 @@ void metrics(uint32_t out, int32_t scale, uint32_t weight, bool wide = true) {
 // All wide text entry points share these bitmap glyphs and DC colour/clip rules.
 void glyph(uint32_t hdc, int64_t x, int64_t y, uint32_t ch, bool underline = false) {
     auto *dc = dc_of(hdc);
-    if (ch < 32 || ch > 127)
+    if (ch == 0x00a0)
+        ch = ' ';
+    else if (ch < 32 || ch > 127)
         ch = '?';
     int64_t scale = font_scale(hdc), width = 8 * scale, height = 16 * scale;
     Rect clip = clip_box(hdc);
@@ -439,6 +441,37 @@ void memory_font(X86 *c) {
         wr32(count, std::max<uint32_t>(fonts, 1));
     set_eax(c, handle);
 }
+void file_font_ex_a(X86 *c) {
+    uint32_t path_ptr = arg(c, 0);
+    if (!path_ptr) {
+        set_eax(c, 0);
+        return;
+    }
+    const std::string guest = gm_str(path_ptr, 4096);
+    if (guest.empty()) {
+        set_eax(c, 0);
+        return;
+    }
+    const std::string host = win32_host_path(guest);
+    int fd = os_fd_open(host.c_str(), OS_O_RDONLY);
+    OsStat stat{};
+    std::vector<uint8_t> bytes;
+    if (fd >= 0 && os_fd_stat(fd, &stat) == 0 && stat.size >= 12 && stat.size <= (64u << 20)) {
+        bytes.resize(size_t(stat.size));
+        size_t got = 0;
+        while (got < bytes.size()) {
+            int64_t n = os_fd_read(fd, bytes.data() + got, bytes.size() - got);
+            if (n <= 0)
+                break;
+            got += size_t(n);
+        }
+        if (got != bytes.size())
+            bytes.clear();
+    }
+    if (fd >= 0)
+        os_fd_close(fd);
+    set_eax(c, bytes.empty() ? 0 : truetype_add_memory(bytes.data(), bytes.size()));
+}
 void enumerate(X86 *c) {
     uint32_t cb = arg(c, 2), param = arg(c, 3);
     if (!dc_of(arg(c, 0)) || !cb) {
@@ -628,6 +661,7 @@ void register_text() {
                                        G("GetCharABCWidthsW", 4, char_abc_widths),
                                        G("GetCharWidth32A", 4, char_width32),
                                        G("AddFontMemResourceEx", 4, memory_font),
+                                       G("AddFontResourceExA", 3, file_font_ex_a),
                                        G("EnumFontsW", 4, enumerate),
                                        G("EnumFontFamiliesExW", 5, enumerate),
                                        G("CreateEnhMetaFileW", 4, unsupported),

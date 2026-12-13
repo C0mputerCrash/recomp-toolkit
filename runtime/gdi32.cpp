@@ -794,10 +794,6 @@ void g_SetTextCharacterExtra(X86 *c) {
     set_eax(c, prev);
 }
 
-void g_AddFontResourceExA(X86 *c) {
-    imports_decline(c, "AddFontResourceExA", 0);
-}
-
 void g_GetBitmapDimensionEx(X86 *c) {
     imports_decline(c, "GetBitmapDimensionEx", 0);
 }
@@ -831,7 +827,6 @@ const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "SetBkColor", 2, g_SetBkColor},
     {"GDI32.dll", "SetBkMode", 2, g_SetBkMode},
     {"GDI32.dll", "SetTextCharacterExtra", 2, g_SetTextCharacterExtra},
-    {"GDI32.dll", "AddFontResourceExA", 3, g_AddFontResourceExA},
     {"GDI32.dll", "GetBitmapDimensionEx", 2, g_GetBitmapDimensionEx},
     {"GDI32.dll", "GetGlyphOutlineW", 7, g_GetGlyphOutlineW},
 };
