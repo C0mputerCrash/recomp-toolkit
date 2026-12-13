@@ -39,5 +39,8 @@ struct HeapStats {
     uint64_t total_frees;
 };
 HeapStats heap_stats();
+// Opt-in heap allocation watermarks; call only while holding the guest baton
+// or when no other guest thread can mutate the heap.
+void heap_budget_report(const char *phase);
 // Walks the block list and returns an error string, or "" when consistent.
 std::string heap_check();

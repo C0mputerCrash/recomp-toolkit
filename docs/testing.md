@@ -216,3 +216,27 @@ The in-process cache is still consulted first. `RECOMP_D3DX_TRACE_SOURCE=1`
 reports disk-hit/disk-miss/disk-store. Compare cold and warm starts with the same
 host, compiler, save and input. Record the identity, directory and cold/warm state.
 Cached compiled bytecode is local diagnostic data, never a repository artifact.
+
+### Guest heap watermarks for platform memory budgeting
+
+Set RECOMP_HEAP_BUDGET_TRACE=1 for a separate, instrumented headless run.
+The allocator records exact live requested/rounded guest heap bytes and
+their independent peaks, plus the highest exclusive end of any successful
+allocation (including in-place realloc growth). Moving realloc accounts for
+the brief period when both allocations are live. Failed allocations do not
+advance the counters. Each heap reset starts new watermarks. Log lines with
+[heap-budget] appear when live rounded peak or address extent crosses a
+64 MiB bucket, and at the terminal visual gate and close request when the
+headless caller holds the guest scheduler baton. There is no unsafe
+watchdog traversal or final snapshot if the guest cannot yield. No per-block
+site trace or heap walk is required. The report also includes the largest
+currently available free block (free index) and current quarantined bytes.
+
+Use the same save/input/settings for Menu, SetSail and World; preserve the
+latest watermark line from each phase, the environment and build identity.
+The peaks are for the guest allocator, not host RSS, resident pages,
+committed virtual memory, renderer allocations, PE images, stacks outside
+the heap or GPU memory. Highest guest end minus heap base includes gaps
+and fragmentation; it is not live bytes. This evidence is useful for
+choosing a candidate arena layout, not sufficient to shrink a guest address
+space or infer a safe platform RAM budget. Disable tracing for timings.
