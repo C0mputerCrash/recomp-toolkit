@@ -1,5 +1,6 @@
 #include <switch.h>
 #include "../os.h"
+#include "../os_switch_paths.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -112,6 +113,28 @@ static int visit_stop(const char *name, void *data) {
     return 1;
 }
 
+// The FS result is meaningful on a failed fsdev operation only; successful
+// calls need not clear libnx's last-result slot.
+static bool path_stat_check(const char *phase, const char *path, bool follow,
+                            uint64_t expected_size, bool required) {
+    OsStat st = {0};
+    errno = 0;
+    int rc = follow ? os_stat(path, &st) : os_lstat(path, &st);
+    const int error = errno;
+    const unsigned fs_result = rc ? (unsigned)fsdevGetLastResult() : 0;
+    bool ok = rc == 0 && st.is_regular && !st.is_dir && !st.is_symlink && st.size == expected_size;
+    LOG("path_metadata phase=%s api=%s rc=%d errno=%d fs_result=%08x"
+        " regular=%d dir=%d symlink=%d size=%" PRIu64 " expected=%" PRIu64 "\n",
+        phase, follow ? "stat" : "lstat", rc, error, fs_result, st.is_regular, st.is_dir,
+        st.is_symlink, st.size, expected_size);
+    if (required)
+        check(follow ? "closed file stat" : "closed file lstat", ok);
+    else
+        LOG("capability open_writer_%s=%s\n", follow ? "stat" : "lstat",
+            ok ? "PASS" : "UNAVAILABLE_OR_INCONSISTENT");
+    return ok;
+}
+
 static void test_files(void) {
     char dir[192], file[224];
     snprintf(dir, sizeof dir, "sdmc:/switch/recomp-probe/os-%" PRIx64 "-%" PRIx64,
@@ -168,8 +191,10 @@ static void test_files(void) {
             check("duplicate close", os_fd_close(duplicate) == 0);
         }
         check("truncate", os_fd_truncate(fd, 3) == 0 && os_fd_stat(fd, &st) == 0 && st.size == 3);
-        check("path stat",
-              os_lstat(file, &st) == 0 && st.is_regular && !st.is_symlink && st.size == 3);
+        // libnx 4.12.0 fsdev_stat opens a second read handle for files.
+        // Separate open-writer compatibility from the closed-file contract.
+        path_stat_check("writer-open", file, true, 3, false);
+        path_stat_check("writer-open", file, false, 3, false);
         check("seek before fdopen", os_fd_seek(fd, 0, OS_SEEK_SET) == 0);
         FILE *stream = os_fdopen(fd, "rb");
         check("fdopen", stream != NULL);
@@ -179,6 +204,8 @@ static void test_files(void) {
         } else {
             check("close", os_fd_close(fd) == 0);
         }
+        path_stat_check("writer-closed", file, true, 3, true);
+        path_stat_check("writer-closed", file, false, 3, true);
         Directory d = {0};
         check("directory enumeration",
               os_listdir(dir, visit, &d) == 0 && d.entries == 1 && d.found);
@@ -189,20 +216,145 @@ static void test_files(void) {
     check("fixture directory cleanup", os_rmdir(dir) == 0);
 }
 
+static bool read_marker(const char *path, uint8_t expected) {
+    int fd = os_fd_open(path, OS_O_RDONLY);
+    if (fd < 0)
+        return false;
+    uint8_t value = 0, extra = 0;
+    bool ok = os_fd_read(fd, &value, 1) == 1 && value == expected && os_fd_read(fd, &extra, 1) == 0;
+    return os_fd_close(fd) == 0 && ok;
+}
+
+static bool write_marker(int fd, uint8_t value) {
+    bool ok = os_fd_write(fd, &value, 1) == 1;
+    return os_fd_close(fd) == 0 && ok;
+}
+
+static void test_paths(void) {
+    char dir[] = "sdmc:/switch/recomp-probe/path-XXXXXX";
+    int made = os_mkdtemp(dir);
+    check("exclusive temporary directory", made == 0);
+    if (made)
+        return;
+    char sub[256], source[256], target[256], request[512], resolved[1024], cwd[1024];
+    snprintf(sub, sizeof sub, "%s/MixedCase", dir);
+    snprintf(source, sizeof source, "%s/source-XXXXXX", dir);
+    snprintf(target, sizeof target, "%s/target-XXXXXX", dir);
+    int src = os_mkstemp(source), dst = os_mkstemp(target);
+    check("two exclusive temporary files", src >= 0 && dst >= 0 && strcmp(source, target));
+    bool src_ok = src >= 0 && write_marker(src, 0x37);
+    bool dst_ok = dst >= 0 && write_marker(dst, 0x91);
+    check("temporary file contents", src_ok && dst_ok);
+    const int sub_created = os_mkdir(sub);
+    check("case fixture directory", sub_created == 0);
+
+    snprintf(request, sizeof request, "%s//MixedCase/.././", dir);
+    check("normalize dot and repeated separators",
+          os_realpath(request, resolved, sizeof resolved) == 0 && !strcmp(resolved, dir));
+    snprintf(request, sizeof request, "%s/missing/..", dir);
+    check("missing intermediate rejected", os_realpath(request, resolved, sizeof resolved) != 0);
+    if (src_ok) {
+        snprintf(request, sizeof request, "%s/..", source);
+        check("file intermediate rejected", os_realpath(request, resolved, sizeof resolved) != 0);
+        snprintf(request, sizeof request, "%s/", source);
+        check("file trailing slash rejected", os_realpath(request, resolved, sizeof resolved) != 0);
+    }
+    check("foreign device rejected", os_realpath("romfs:/", resolved, sizeof resolved) != 0);
+    char tiny[2] = {0x37, 0x12};
+    check("short realpath buffer unchanged",
+          os_realpath(dir, tiny, sizeof tiny) != 0 && tiny[0] == 0x37 && tiny[1] == 0x12);
+    check("SD root parent clamps", os_realpath("sdmc:/../..", resolved, sizeof resolved) == 0 &&
+                                       !strcmp(resolved, "sdmc:/"));
+    check("case-insensitive directory lookup", os_directory_contains(dir, "mixedcase") != 0);
+    if (src_ok)
+        check("directory lookup rejects file",
+              !os_directory_contains(dir, strrchr(source, '/') + 1));
+    check("directory lookup rejects path", !os_directory_contains(dir, "../MixedCase"));
+
+    const int got_cwd = os_getcwd(cwd, sizeof cwd);
+    check("capture original cwd", got_cwd == 0);
+    if (!got_cwd) {
+        const int changed = os_chdir(dir);
+        check("chdir SD fixture", changed == 0);
+        if (!changed) {
+            check("relative realpath",
+                  os_realpath("MixedCase/..", resolved, sizeof resolved) == 0 &&
+                      !strcmp(resolved, dir));
+            check("restore original cwd", os_chdir(cwd) == 0);
+        }
+    }
+
+    if (src_ok) {
+        check("explicit path initialization", os_switch_configure_paths(source, dir) == 0);
+        check("executable path",
+              os_exe_path(resolved, sizeof resolved) == 0 && !strcmp(resolved, source));
+        check("temporary directory", !strcmp(os_temp_dir(), dir));
+        snprintf(request, sizeof request, "%s/data/Fixture-1", dir);
+        check("user data path", os_user_data_dir("Fixture-1", resolved, sizeof resolved) == 0 &&
+                                    !strcmp(resolved, request));
+        check("invalid app component",
+              os_user_data_dir(".. ", resolved, sizeof resolved) != 0 &&
+                  os_user_data_dir("../bad", resolved, sizeof resolved) != 0);
+        check("invalid root rejected without changing configuration",
+              os_switch_configure_paths(source, "sdmc:/") != 0 && !strcmp(os_temp_dir(), dir));
+        check("invalid executable rejected without changing configuration",
+              os_switch_configure_paths(dir, dir) != 0 &&
+                  os_exe_path(resolved, sizeof resolved) == 0 && !strcmp(resolved, source));
+    }
+
+    bool source_removed = false;
+    if (src_ok && dst_ok) {
+        errno = 0;
+        const int renamed = os_rename(source, target);
+        const int rename_error = errno;
+        LOG("rename_replace rc=%d errno=%d\n", renamed, rename_error);
+        check("native replacement rename", renamed == 0);
+        if (!renamed) {
+            OsStat st;
+            check("replacement contents and source removed",
+                  read_marker(target, 0x37) && os_lstat(source, &st) != 0 && errno == ENOENT);
+            source_removed = true;
+        } else {
+            check("refused replacement preserved both files",
+                  read_marker(source, 0x37) && read_marker(target, 0x91));
+        }
+    }
+    if (src >= 0 && !source_removed)
+        check("source cleanup", os_unlink(source) == 0);
+    if (dst >= 0)
+        check("target cleanup", os_unlink(target) == 0);
+    if (!sub_created)
+        check("case fixture cleanup", os_rmdir(sub) == 0);
+    check("temporary directory cleanup", os_rmdir(dir) == 0);
+}
+
+static void test_environment(void) {
+    const char *name = "RECOMP_SWITCH_PROBE_TEST_ENV";
+    check("environment write", os_setenv(name, "with spaces") == 0);
+    const char *value = os_getenv(name);
+    check("environment read", value && !strcmp(value, "with spaces"));
+    check("environment empty value",
+          os_setenv(name, "") == 0 && os_getenv(name) && !*os_getenv(name));
+    check("environment unset", os_unsetenv(name) == 0 && !os_getenv(name));
+    check("ASCII case comparison", os_strcasecmp("FiXtUrE", "fixture") == 0);
+}
+
 int main(void) {
     consoleInit(NULL);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
     os_mkdir("sdmc:/switch/recomp-probe");
-    report = fopen("sdmc:/switch/recomp-probe/os-contract-latest.txt", "w");
-    LOG("recomp Switch OS contract probe v1 applet_type=%d pointer_bits=%zu hos_version=%08x\n",
+    report = fopen("sdmc:/switch/recomp-probe/os-contract-v2-latest.txt", "w");
+    LOG("recomp Switch OS contract probe v2 applet_type=%d pointer_bits=%zu hos_version=%08x\n",
         (int)appletGetAppletType(), sizeof(void *) * 8, (unsigned)hosversionGet());
     check("report opened", report != NULL);
     if (report) {
         test_threads();
         test_time();
         test_files();
+        test_paths();
+        test_environment();
     }
     LOG("result=%s failures=%u\n", failures ? "FAIL" : "PASS", failures);
     if (report) {
