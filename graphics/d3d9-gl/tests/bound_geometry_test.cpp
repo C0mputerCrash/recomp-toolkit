@@ -1,4 +1,4 @@
-#include "../bound_geometry.h"
+#include "../geometry_device.h"
 
 #ifdef NDEBUG
 #undef NDEBUG // Tests must run even in Release builds.
@@ -229,6 +229,122 @@ struct Device {
     }
 };
 
+struct OwnerGl {
+    static inline FakeDraw draw{};
+    static inline unsigned created = 0, deleted = 0;
+    static inline bool fail_vao = false, fail_draw = false;
+    static void TEST_GL_CALL gen(int32_t n, uint32_t *id) {
+        assert(n == 1);
+        *id = fail_vao ? 0 : 7;
+        if (*id)
+            ++created;
+    }
+    static void TEST_GL_CALL del(int32_t n, const uint32_t *id) {
+        assert(n == 1 && *id == 7);
+        ++deleted;
+    }
+    static void TEST_GL_CALL bind(uint32_t vao) { draw.BindVertexArray(vao); }
+    static void TEST_GL_CALL enable(uint32_t loc) { draw.EnableVertexAttribArray(loc); }
+    static void TEST_GL_CALL disable(uint32_t loc) { draw.DisableVertexAttribArray(loc); }
+    static void TEST_GL_CALL pointer(uint32_t loc, int32_t n, uint32_t type, uint8_t norm,
+                                      int32_t stride, const void *offset) {
+        draw.VertexAttribPointer(loc, n, type, norm != 0, stride, offset);
+    }
+    static void TEST_GL_CALL divisor(uint32_t loc, uint32_t value) {
+        draw.VertexAttribDivisor(loc, value);
+    }
+    static void TEST_GL_CALL arrays(uint32_t mode, int32_t first, int32_t count) {
+        draw.DrawArrays(mode, first, count);
+        if (fail_draw)
+            FakeGl::active->error = invalid_value;
+    }
+    static void TEST_GL_CALL indexed(uint32_t mode, int32_t count, uint32_t type,
+                                      const void *offset, int32_t base) {
+        draw.DrawElementsBaseVertex(mode, count, type, offset, base);
+        if (fail_draw)
+            FakeGl::active->error = invalid_value;
+    }
+    static void TEST_GL_CALL instanced(uint32_t, int32_t, uint32_t, const void *, int32_t,
+                                        int32_t) { assert(false); }
+    static void TEST_GL_CALL buffer(uint32_t target, uint32_t id) {
+        if (target == 0x8893) {
+            assert(id == FakeGl::active->bound_buffer);
+            return;
+        }
+        FakeGl::bind_buffer(target, id);
+    }
+    static d3d9_gl::GeometryApi api(FakeGl &storage) {
+        auto buffer_api = storage.api();
+        buffer_api.bind_buffer = buffer;
+        return {buffer_api, gen, del, bind, enable, disable, pointer, divisor,
+                arrays, indexed, instanced};
+    }
+};
+
+void exercise_geometry_owner() {
+    using namespace d3d9_gl;
+    using GS = GeometryDeviceStatus;
+    using AS = BufferArenaStatus;
+    FakeGl storage;
+    FakeGl::active = &storage;
+    bool current = false;
+    GeometryDevice owner(OwnerGl::api(storage),
+                         [](void *p) { return *static_cast<bool *>(p); }, &current);
+    Device device;
+    Resource vb, ib, unused;
+    ib.result.descriptor = {Resource::Kind::Index, 8, 101, 0};
+    ib.bytes = {99, 0, 1, 0, 2, 0, 3, 0};
+    const auto lookup = [&](uint32_t id, BufferSnapshotKind kind) -> const Resource * {
+        if (kind == BufferSnapshotKind::vertex)
+            return id == 1 ? &vb : id == 3 ? &unused : nullptr;
+        return id == 2 ? &ib : nullptr;
+    };
+    const ShaderVertexInput input{0, 0, 3};
+    BoundDrawRequest req{4, 1, true, 1, -1, 1, 3};
+    auto draw = [&] { return owner.draw(device, lookup, req, &input, 1); };
+    assert(owner.initialize(64, 8, 3).status == GS::wrong_context);
+    assert(draw().status == GS::wrong_context);
+    assert(storage.buffer_data_calls == 0);
+    current = true;
+    assert(draw().status == GS::not_ready);
+    OwnerGl::fail_vao = true;
+    assert(owner.initialize(64, 8, 3).status == GS::vao_failed);
+    assert(!owner.ready() && storage.deleted_buffers == 1);
+    OwnerGl::fail_vao = false;
+    assert(owner.initialize(64, 8, 3).status == GS::ok);
+    assert(owner.initialize(64, 8, 3).status == GS::already_initialized);
+    OwnerGl::draw.object = storage.bound_buffer;
+    assert(draw().status == GS::ok && OwnerGl::draw.draws == 1);
+    assert(owner.cached_resources() == 2 && storage.buffer_sub_data_calls == 2);
+    assert(draw().status == GS::ok && storage.buffer_sub_data_calls == 2);
+    current = false;
+    assert(owner.shutdown().status == GS::wrong_context && owner.ready());
+    assert(owner.release_resource(1).status == AS::invalid_request);
+    current = true;
+    assert(owner.release_resource(99).status == AS::ok);
+    assert(owner.release_resource(1).status == AS::ok);
+    assert(owner.cached_resources() == 1);
+    vb.bytes[4] = 9; // new COM lifetime reuses ID and generation zero
+    assert(draw().status == GS::ok && owner.cached_resources() == 2);
+    assert(storage.storage[OwnerGl::draw.attribute_offset] == 9);
+    assert(storage.buffer_sub_data_calls == 3);
+    assert(owner.evict_resource(2).status == AS::ok && owner.cached_resources() == 2);
+    assert(draw().status == GS::ok && storage.buffer_sub_data_calls == 4);
+    OwnerGl::fail_draw = true;
+    assert(draw().status == GS::driver_error && !owner.ready());
+    OwnerGl::fail_draw = false;
+    const auto draws = OwnerGl::draw.draws;
+    assert(draw().status == GS::faulted && OwnerGl::draw.draws == draws);
+    assert(owner.shutdown().status == GS::ok && owner.cached_resources() == 0);
+    assert(storage.deleted_buffers == 2 && OwnerGl::deleted == 1);
+    assert(owner.initialize(64, 8, 3).status == GS::ok);
+    OwnerGl::draw.object = storage.bound_buffer;
+    req = {4, 1, false, 0, 0, 0, 0};
+    assert(draw().status == GS::ok && owner.cached_resources() == 1);
+    assert(owner.shutdown().status == GS::ok && OwnerGl::deleted == 2);
+    assert(owner.shutdown().status == GS::ok && storage.deleted_buffers == 3);
+}
+
 } // namespace
 
 #undef TEST_GL_CALL
@@ -338,4 +454,5 @@ int main() {
            DrawSubmissionResult::empty);
     assert(gl.calls == calls);
     assert(arena.shutdown().status == ArenaStatus::ok);
+    exercise_geometry_owner();
 }
