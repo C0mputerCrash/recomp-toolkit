@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <atomic>
 #include <cmath>
+#include <exception>
 
 #define MAKE_D3DHRESULT(code) (0x88760000u | (uint32_t)(code))
 static const uint32_t D3D_OK9 = 0u;
@@ -121,15 +122,23 @@ static bool d3d9_gl_program_validation_enabled() {
 static void d3d9_validate_gl_program(ComObj *dev) {
     if (!d3d9_gl_program_validation_enabled() || !dev || !dev->d3d9_device)
         return;
-    const std::string error = dev->d3d9_device->validate_gl_program();
-    if (!error.empty()) {
-        LOGW("d3d9: current D3D9 shader pair failed OpenGL compile/link: %s", error.c_str());
-        return;
+    try {
+        const auto result = dev->d3d9_device->validate_gl_program();
+        using d3d9_gl::PairObservation;
+        if (result.observation == PairObservation::limit_reached) {
+            LOGW("d3d9: GL shader pair diagnostic coverage capped at 1024 distinct pairs");
+        } else if (result.observation == PairObservation::first) {
+            if (result.error.empty())
+                LOGW("d3d9: GL default shader pair linked vs=%u ps=%u", result.vertex,
+                     result.pixel);
+            else
+                LOGW("d3d9: GL default shader pair failed vs=%u ps=%u: %s", result.vertex,
+                     result.pixel, result.error.c_str());
+        }
+    } catch (const std::exception &exception) {
+        log_once("d3d9.gl-pair.exception", "d3d9: GL shader pair diagnostic exception: %s",
+                 exception.what());
     }
-    static std::atomic<uint32_t> validations = 0;
-    const uint32_t count = validations.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count <= 16 || (count % 256) == 0)
-        LOGW("d3d9: current D3D9 shader pair passed OpenGL compile/link (count=%u)", count);
 }
 #endif
 
@@ -5125,6 +5134,9 @@ void Dev_DrawPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
+#if defined(_WIN32)
+    d3d9_validate_gl_program(dev);
+#endif
     recomp::d3d::Status status = dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
     if (status.code == recomp::d3d::StatusCode::Ok)
         d3d9_refresh_bindings(dev);
@@ -5148,6 +5160,9 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
+#if defined(_WIN32)
+    d3d9_validate_gl_program(dev);
+#endif
     recomp::d3d::Status status = dev->d3d9_device->draw_indexed_primitive(
         arg(c, 1), (int32_t)arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), prim_count);
     com_ret(c, bridge_result(c, status));
@@ -5177,6 +5192,9 @@ void Dev_DrawPrimitiveUP(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+#if defined(_WIN32)
+    d3d9_validate_gl_program(dev);
+#endif
     recomp::d3d::Status status = dev->d3d9_device->draw_primitive_up(
         arg(c, 1), prim_count, rust::Slice<const uint8_t>(gm_ptr(arg(c, 3)), bytes), arg(c, 4));
     d3d9_refresh_bindings(dev);
@@ -5209,6 +5227,9 @@ void Dev_DrawIndexedPrimitiveUP(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+#if defined(_WIN32)
+    d3d9_validate_gl_program(dev);
+#endif
     recomp::d3d::Status status = dev->d3d9_device->draw_indexed_primitive_up(
         arg(c, 1), arg(c, 2), arg(c, 3), prim_count,
         rust::Slice<const uint8_t>(gm_ptr(arg(c, 5)), ibytes), arg(c, 6),
@@ -6631,9 +6652,6 @@ void Dev_SetVertexShader(X86 *c) {
     recomp::d3d::Status status = dev->d3d9_device->set_shader(false, s ? s->d3d9_state_handle : 0);
     if (d3d_bridge_ok(status)) {
         d3d9_bind_slot(dev, 33, s ? s->id : 0);
-#if defined(_WIN32)
-        d3d9_validate_gl_program(dev);
-#endif
     }
     com_ret(c, bridge_result(c, status));
 }
@@ -6689,9 +6707,6 @@ void Dev_SetPixelShader(X86 *c) {
     recomp::d3d::Status status = dev->d3d9_device->set_shader(true, s ? s->d3d9_state_handle : 0);
     if (d3d_bridge_ok(status)) {
         d3d9_bind_slot(dev, 34, s ? s->id : 0);
-#if defined(_WIN32)
-        d3d9_validate_gl_program(dev);
-#endif
     }
     com_ret(c, bridge_result(c, status));
 }
