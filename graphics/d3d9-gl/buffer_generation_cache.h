@@ -117,6 +117,10 @@ class BufferGenerationCache {
         return {};
     }
 
+    bool contains(uint32_t id) const {
+        return entries_.find(id) != entries_.end();
+    }
+
     size_t size() const {
         return entries_.size();
     }
