@@ -20,11 +20,10 @@ def load_fixture_runner():
     return runner
 
 
-def validate_original(runner, exe, entry, helper):
+def validate_original(runner, exe, entry, helper, out=0x01001000):
     d = runner.diff
     emu = d.Emu(d.Image(exe))
     u = emu.u
-    out = 0x01001000
     esp = d.ESP_INIT
     u.mem_map(out, 4096, d.UC_PROT_READ | d.UC_PROT_WRITE)
     data = bytearray([0xa5] * 80)
@@ -64,7 +63,15 @@ def validate_original(runner, exe, entry, helper):
     return checks
 
 
-def compile_commands(sdk, devkit, work, gen, generated, opt):
+def abi_layout(value):
+    if value == "256":
+        return 0x10000000, 0x01000000, 0x0e000000
+    if value == "2048":
+        return 0x80000000, 0x11000000, 0x80000000
+    raise ValueError("RECOMP_SWITCH_ABI_ARENA_MIB must be 256 or 2048")
+
+
+def compile_commands(sdk, devkit, work, gen, generated, opt, layout=(0x10000000, 0x01000000, 0x0e000000)):
     nx = sdk / "libnx"
     cc = tool(devkit / "bin", "aarch64-none-elf-gcc")
     cxx = tool(devkit / "bin", "aarch64-none-elf-g++")
@@ -77,7 +84,10 @@ def compile_commands(sdk, devkit, work, gen, generated, opt):
         "tools/recomp/tests/harness.c", "tools/recomp/diff/host.c",
         "tools/recomp/diff/host.cpp", "runtime/dispatch.cpp",
         "runtime/guest_strings.cpp", "platform/switch_abi_probe/main.c")]
+    size, heap_base, heap_end = layout
     common = [*ARCH, "-D__SWITCH__", "-DHARNESS_HAS_ESCAPE=1", "-ffp-contract=off",
+              f"-DGUEST_SIZE=0x{size:08x}u", f"-DGUEST_HEAP_BASE=0x{heap_base:08x}u",
+              f"-DGUEST_HEAP_END=0x{heap_end:08x}u", "-DRECOMP_ARENA_ADDRESS=0",
               "-ffunction-sections", "-fdata-sections", f"-O{opt}",
               "-I", str(gen), "-I", str(work), "-I", str(ROOT), "-I", str(ROOT / "runtime"),
               "-I", str(nx / "include")]
@@ -110,6 +120,8 @@ def build_abi_probe(output, opt):
     devkit = Path(os.environ.get("DEVKITA64", str(sdk / "devkitA64"))).resolve()
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="build-", dir=output))
+    arena_layout = abi_layout(os.environ.get("RECOMP_SWITCH_ABI_ARENA_MIB", "256"))
+    size, heap_base, heap_end = arena_layout
     runner = load_fixture_runner()
     cases = runner.fixture([ROOT / "platform/switch_abi_probe/fixture.s"], work)
     if len(cases) != 1 or cases[0]["entries"] != [0x00401000] or len(cases[0]["spans"]) != 2:
@@ -120,10 +132,21 @@ def build_abi_probe(output, opt):
     layout.write_text(f"#define FIXTURE_ENTRY 0x{entry:08x}u\n#define FIXTURE_HELPER 0x{helper:08x}u\n")
     exe = work / "fixture.exe"
     runner.pe_image(cases, exe)
-    oracle = validate_original(runner, exe, entry, helper)
+    locations = [heap_base + 0x1000]
+    if size == 0x80000000:
+        locations.append(size - 4096)
+    oracle = {f"{out:08x}": validate_original(runner, exe, entry, helper, out)
+              for out in locations}
     (work / "original-oracle.json").write_text(json.dumps(oracle, indent=2) + "\n")
     runner.write_map(cases, exe, work / "map")
     game = runner.game_dir(work, exe, work / "map", runner.DEFAULT_TRANSLATE)
+    config = game / "game.toml"
+    original = config.read_text()
+    if original.count("[game]\n") != 1:
+        raise ValueError("unexpected synthetic game configuration")
+    config.write_text(original.replace("[game]\n", "[game]\n"
+                                      f"guest_size = {size}\nheap_base = {heap_base}\n"
+                                      f"heap_end = {heap_end}\nhost_arena_base = 0\n", 1))
     cfg = runner.game_config.load(game, output)
     cfg["translate_engine"] = "rust"
     source = work / "translate-input.json"
@@ -140,7 +163,7 @@ def build_abi_probe(output, opt):
     if len(generated) < 3 or not all(path.is_file() for path in generated):
         raise ValueError("incomplete generated fixture")
     generated.append(runner.build_py.host_entry_stubs(gen, work / "host_entries.c"))
-    steps, nro = compile_commands(sdk, devkit, work, gen, generated, opt)
+    steps, nro = compile_commands(sdk, devkit, work, gen, generated, opt, arena_layout)
     compiler = subprocess.check_output([steps[0][0], "--version"], text=True).splitlines()[0]
     for command in steps:
         subprocess.run(command, cwd=work, check=True)
@@ -150,6 +173,7 @@ def build_abi_probe(output, opt):
             raise ValueError("output does not have an NRO header")
     manifest = {
         "compiler": compiler, "guest_opt_level": opt, "commands": steps,
+        "guest_size": size, "guest_heap_base": heap_base, "guest_heap_end": heap_end,
         "translator_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "fixture_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
         "fixture_layout_sha256": hashlib.sha256(layout.read_bytes()).hexdigest(),
