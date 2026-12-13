@@ -80,8 +80,10 @@ class EffectCompileDiskCache {
         return dir_ + name;
     }
 
-    std::optional<EffectCompileResult> find_at(const EffectCompileKey &key,
-                                                const std::string &path) const {
+    std::optional<EffectCompileResult> find_at(const EffectCompileKey &key, const std::string &path,
+                                               bool *valid = nullptr) const {
+        if (valid)
+            *valid = false;
         OsStat st{};
         if (os_lstat(path.c_str(), &st) || !st.is_regular || st.is_symlink ||
             st.size < header_size + 8 || st.size > max_file)
@@ -105,9 +107,12 @@ class EffectCompileDiskCache {
         const uint64_t flags = read_int(p, 4), backend = read_int(p + 4, 4);
         const uint64_t identity = read_int(p + 8, 4), source = read_int(p + 12, 4);
         const uint64_t bytes = read_int(p + 16, 4), diagnostics = read_int(p + 20, 4);
+        if (!bytes || identity + source + bytes + diagnostics != file.size() - header_size - 8)
+            return std::nullopt;
+        if (valid)
+            *valid = true;
         if (flags != key.flags || backend != uint64_t(key.native) || identity != identity_.size() ||
-            source != key.source.size() || !bytes ||
-            identity + source + bytes + diagnostics != file.size() - header_size - 8)
+            source != key.source.size())
             return std::nullopt;
         p = file.data() + header_size;
         if (std::string_view(reinterpret_cast<const char *>(p), size_t(identity)) != identity_)
@@ -168,12 +173,12 @@ class EffectCompileDiskCache {
         std::string path, vacant;
         for (unsigned way = 0; way < ways; ++way) {
             const std::string candidate = path_for(bucket, way);
-            if (find_at(key, candidate)) {
+            bool valid = false;
+            if (find_at(key, candidate, &valid)) {
                 path = candidate;
                 break;
             }
-            OsStat st{};
-            if (vacant.empty() && os_lstat(candidate.c_str(), &st))
+            if (vacant.empty() && !valid)
                 vacant = candidate;
         }
         if (path.empty())
