@@ -8,6 +8,7 @@
 #include "d3d9_constants.inc"
 #include "d3d_bridge_helpers.h"
 #include "../graphics/d3d9-gl/bound_geometry.h"
+#include "../graphics/d3d9-gl/live_raster.h"
 #include "guest_memory.h"
 #include "d3dx9shader_shim.h"
 #include "d3dx9effect_shim.h"
@@ -5141,6 +5142,15 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
 
     try {
         const auto &device = *dev->d3d9_device;
+        d3d9_gl::DrawState raster;
+        // Diagnostic only: orientation has no bearing on whether the
+        // live state can be represented. Never change WGPU draw behavior.
+        const auto raster_result = d3d9_gl::capture_draw_state(device, request.type, true, raster);
+        if (raster_result.status != d3d9_gl::RasterStatus::ok)
+            LOGW("d3d9: GL raster state rejected status=%u state=%u value=%u",
+                 unsigned(raster_result.status), raster_result.state, raster_result.value);
+        else
+            LOGW("d3d9: GL raster state planned");
         const auto shader = device.shader(false);
         if (shader.status.code != recomp::d3d::StatusCode::Ok || !shader.value) {
             LOGW("d3d9: GL bound geometry skipped: no programmable vertex shader");
