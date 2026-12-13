@@ -49,8 +49,7 @@ void *os_vm_reserve(size_t bytes) {
     return NULL;
 }
 
-static void fixture(bool ordinary) {
-    const uint32_t out = GUEST_HEAP_BASE + 0x1000;
+static void fixture(bool ordinary, uint32_t out) {
     const uint32_t esp = GUEST_STACK_TOP - 0x1000;
     const uint32_t a[] = {0x3fc00000, 0x40000000, 0xc0800000, 0x00000000};
     const uint32_t b[] = {0x40200000, 0x40800000, 0x3f800000, 0xbf800000};
@@ -71,7 +70,7 @@ static void fixture(bool ordinary) {
     cpu.eflags = 2;
     cpu.fpu_cw = 0x037f;
     diff_set_hooks_ever(ordinary);
-    LOG("fixture mode=%s\n", ordinary ? "ordinary" : "specialized");
+    LOG("fixture mode=%s out=%08x\n", ordinary ? "ordinary" : "specialized", out);
     const char *escape = diff_run(FIXTURE_ENTRY, &cpu, GUEST_TEB_BASE);
     if (escape) {
         LOG("FAIL guest escape=%s addr=%08x\n", escape, cpu.escape_addr);
@@ -93,15 +92,87 @@ static void fixture(bool ordinary) {
     check("return sentinel unchanged", rd32(esp) == 0x0deac000u);
 }
 
+static void exercise_flat_arena(void) {
+    enum { PAGE = 4096 };
+    const size_t arena_bytes = GUEST_SIZE;
+    const size_t guard_bytes = GUEST_SIZE > 0x10000000u ? 512ull * 1024 * 1024 : 0;
+    uint8_t *guard = NULL;
+    if (guard_bytes) {
+        LOG("allocating independent headroom witness bytes=%zu\n", guard_bytes);
+        guard = malloc(guard_bytes);
+        check("512MiB simultaneous allocator headroom witness", guard != NULL);
+        if (!guard)
+            return;
+        volatile uint8_t *sample = guard;
+        sample[0] = 0x37;
+        sample[guard_bytes - 1] = 0x91;
+    }
+    LOG("allocating flat zeroed arena bytes=%zu alignment=%d\n", arena_bytes, PAGE);
+    uint8_t *raw = calloc(1, arena_bytes + PAGE - 1);
+    check("flat fixture arena allocation", raw != NULL);
+    if (!raw) {
+        free(guard);
+        return;
+    }
+    g_mem = (uint8_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
+    check("page-aligned arena", ((uintptr_t)g_mem & (PAGE - 1)) == 0);
+    if (guard_bytes) {
+        LOG("checking first and last word of every arena page\n");
+        bool zero = true, readback = true;
+        for (size_t off = 0; off < arena_bytes; off += PAGE) {
+            volatile uint32_t *first = (volatile uint32_t *)(g_mem + off);
+            volatile uint32_t *last = (volatile uint32_t *)(g_mem + off + PAGE - 4);
+            uint32_t marker = UINT32_C(0xa5010000) ^ (uint32_t)(off / PAGE);
+            zero &= *first == 0 && *last == 0;
+            *first = marker;
+            *last = ~marker;
+        }
+        for (size_t off = 0; off < arena_bytes; off += PAGE) {
+            volatile uint32_t *first = (volatile uint32_t *)(g_mem + off);
+            volatile uint32_t *last = (volatile uint32_t *)(g_mem + off + PAGE - 4);
+            uint32_t marker = UINT32_C(0xa5010000) ^ (uint32_t)(off / PAGE);
+            readback &= *first == marker && *last == ~marker;
+            *first = 0;
+            *last = 0;
+        }
+        check("all pages sampled zero after calloc", zero);
+        check("all pages sampled independent writable", readback);
+        LOG("pages_sampled=%zu\n", arena_bytes / PAGE);
+    }
+    uint32_t n = harness_header_selftest();
+    LOG("header checks=%u failures=%u\n", harness_header_check_count(), n);
+    for (uint32_t i = 0; i < n; ++i)
+        LOG("header failure index=%u\n", harness_header_failure(i));
+    check("existing x86 helper selftests", n == 0);
+    fixture(false, GUEST_HEAP_BASE + 0x1000u);
+    fixture(true, GUEST_HEAP_BASE + 0x1000u);
+    if (guard_bytes) {
+        fixture(false, GUEST_SIZE - PAGE);
+        fixture(true, GUEST_SIZE - PAGE);
+        volatile uint8_t *sample = guard;
+        check("independent headroom witness survived arena use",
+              sample[0] == 0x37 && sample[guard_bytes - 1] == 0x91);
+    }
+    free(raw);
+    g_mem = NULL;
+    free(guard);
+    LOG("arena and headroom witness released\n");
+}
+
 int main(void) {
     consoleInit(NULL);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
     mkdir("sdmc:/switch/recomp-probe", 0700);
-    report = fopen("sdmc:/switch/recomp-probe/abi-latest.txt", "w");
-    LOG("recomp AOT ABI probe v1 applet_type=%d pointer_bits=%zu\n", (int)appletGetAppletType(),
-        sizeof(void *) * 8);
+    report = fopen(GUEST_SIZE == 0x80000000u ?
+                       "sdmc:/switch/recomp-probe/abi-flat2g-latest.txt" :
+                       "sdmc:/switch/recomp-probe/abi-latest.txt", "w");
+    LOG("recomp AOT ABI probe v2 applet_type=%d pointer_bits=%zu guest_bytes=%" PRIu64
+        " heap_base=%08x heap_end=%08x hos_version=%08x loader_override=%d override_bytes=%" PRIu64 "\n",
+        (int)appletGetAppletType(), sizeof(void *) * 8, (uint64_t)GUEST_SIZE,
+        (unsigned)GUEST_HEAP_BASE, (unsigned)GUEST_HEAP_END, (unsigned)hosversionGet(),
+        envHasHeapOverride(), envHasHeapOverride() ? (uint64_t)envGetHeapOverrideSize() : UINT64_C(0));
     check("report opened", report != NULL);
     bool skipped = false;
     if (appletGetAppletType() != AppletType_Application &&
@@ -110,21 +181,9 @@ int main(void) {
         skipped = true;
     } else {
         _Static_assert(sizeof(void *) == 8, "ARM64 host required");
-        _Static_assert(GUEST_SIZE == 0x10000000u, "fixture uses the default 256 MiB arena");
-        // This is a bounded test allocation, not the full game arena.
-        g_mem = calloc(1, GUEST_SIZE);
-        check("256MiB fixture arena", g_mem != NULL);
-        if (g_mem) {
-            uint32_t n = harness_header_selftest();
-            LOG("header checks=%u failures=%u\n", harness_header_check_count(), n);
-            for (uint32_t i = 0; i < n; ++i)
-                LOG("header failure index=%u\n", harness_header_failure(i));
-            check("existing x86 helper selftests", n == 0);
-            fixture(false);
-            fixture(true);
-            free(g_mem);
-            g_mem = NULL;
-        }
+        _Static_assert(GUEST_SIZE == 0x10000000u || GUEST_SIZE == 0x80000000u,
+                       "only validated fixture layouts are supported");
+        exercise_flat_arena();
     }
     LOG("result=%s failures=%u\n", skipped ? "SKIP" : failures ? "FAIL" : "PASS", failures);
     if (report) {
