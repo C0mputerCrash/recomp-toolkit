@@ -20,10 +20,19 @@ inline bool primitive_plan(uint32_t type, uint32_t primitives, PrimitivePlan &ou
     uint64_t n = primitives;
     if (primitives) {
         switch (type) {
-        case 2: n *= 2; break;
-        case 3: n += 1; break;
-        case 4: n *= 3; break;
-        case 5: case 6: n += 2; break;
+        case 2:
+            n *= 2;
+            break;
+        case 3:
+            n += 1;
+            break;
+        case 4:
+            n *= 3;
+            break;
+        case 5:
+        case 6:
+            n += 2;
+            break;
         }
     }
     if (n > INT32_MAX)
@@ -47,12 +56,11 @@ struct AttributeFormat {
 // VertexAttribIPointer. D3DCOLOR is packed BGRA with normalization.
 inline bool attribute_format(uint8_t type, AttributeFormat &out) {
     constexpr AttributeFormat formats[] = {
-        {4,0x1406,1,false}, {8,0x1406,2,false}, {12,0x1406,3,false},
-        {16,0x1406,4,false}, {4,0x1401,0x80e1,true}, {4,0x1401,4,false},
-        {4,0x1402,2,false}, {8,0x1402,4,false}, {4,0x1401,4,true},
-        {4,0x1402,2,true}, {8,0x1402,4,true}, {4,0x1403,2,true},
-        {8,0x1403,4,true}
-    };
+        {4, 0x1406, 1, false},  {8, 0x1406, 2, false},     {12, 0x1406, 3, false},
+        {16, 0x1406, 4, false}, {4, 0x1401, 0x80e1, true}, {4, 0x1401, 4, false},
+        {4, 0x1402, 2, false},  {8, 0x1402, 4, false},     {4, 0x1401, 4, true},
+        {4, 0x1402, 2, true},   {8, 0x1402, 4, true},      {4, 0x1403, 2, true},
+        {8, 0x1403, 4, true}};
     if (type < sizeof formats / sizeof *formats) {
         out = formats[type];
         return true;
@@ -74,9 +82,9 @@ struct IndexRange {
 
 // Validate actual little-endian indices against the D3D declared range
 // before applying signed BaseVertexIndex. No unaligned native loads.
-inline bool indexed_range(const uint8_t *data, size_t bytes, uint32_t format,
-                          uint32_t start, uint32_t count, int32_t base,
-                          uint32_t min_vertex, uint32_t num_vertices, IndexRange &out) {
+inline bool indexed_range(const uint8_t *data, size_t bytes, uint32_t format, uint32_t start,
+                          uint32_t count, int32_t base, uint32_t min_vertex, uint32_t num_vertices,
+                          IndexRange &out) {
     const size_t unit = format == 101 ? 2 : format == 102 ? 4 : 0;
     if (!unit || !data || !count || !num_vertices || start > bytes / unit)
         return false;
@@ -98,8 +106,10 @@ inline bool indexed_range(const uint8_t *data, size_t bytes, uint32_t format,
         if (effective < 0 || effective > UINT32_MAX)
             return false;
         uint32_t v = uint32_t(effective);
-        if (v < lo) lo = v;
-        if (v > hi) hi = v;
+        if (v < lo)
+            lo = v;
+        if (v > hi)
+            hi = v;
     }
     out = {lo, hi, offset, unit == 2 ? 0x1403u : 0x1405u};
     return true;
@@ -129,15 +139,15 @@ struct VertexPlan {
 // Buffer sizes describe current uploaded storage, not guest pointers.
 // Plan only nonempty draws; first/last are effective vertex indices.
 inline bool vertex_plan(const VertexElement *elements, size_t count,
-                        const std::array<Stream, 16> &streams, bool indexed,
-                        uint32_t first, uint32_t last, VertexPlan &out) {
+                        const std::array<Stream, 16> &streams, bool indexed, uint32_t first,
+                        uint32_t last, VertexPlan &out) {
     constexpr uint32_t indexed_data = 0x40000000, instance_data = 0x80000000;
     constexpr uint32_t mask = 0x3fffffff;
     if (!elements || count < 2 || count > 17 || first > last)
         return false;
     const auto &end = elements[count - 1];
-    if (end.stream != 0xff || end.offset || end.type != 17 || end.method ||
-        end.usage || end.usage_index)
+    if (end.stream != 0xff || end.offset || end.type != 17 || end.method || end.usage ||
+        end.usage_index)
         return false;
     VertexPlan p;
     const uint32_t f0 = streams[0].frequency;
@@ -169,8 +179,8 @@ inline bool vertex_plan(const VertexElement *elements, size_t count,
         }
         // Zero stride is rejected: GL's zero stride means tightly packed,
         // not D3D's repeated record. Do not silently change its semantics.
-        if (!s.stride || uint32_t(e.offset) + a.format.size > s.stride ||
-            s.offset > s.bytes || e.offset > s.bytes - s.offset)
+        if (!s.stride || uint32_t(e.offset) + a.format.size > s.stride || s.offset > s.bytes ||
+            e.offset > s.bytes - s.offset)
             return false;
         a.offset = s.offset + e.offset;
         const size_t remaining = s.bytes - a.offset;

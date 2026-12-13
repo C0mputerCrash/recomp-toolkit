@@ -21,7 +21,7 @@ int main() {
     assert(primitive_plan(4, INT32_MAX / 3, primitive));
     assert(!primitive_plan(4, INT32_MAX / 3 + 1, primitive));
 
-    const uint32_t sizes[] = {4,8,12,16,4,4,4,8,4,4,8,4,8,0,0,4,8};
+    const uint32_t sizes[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 0, 0, 4, 8};
     for (unsigned t = 0; t < 18; ++t) {
         AttributeFormat f;
         assert(attribute_format(t, f) == (t < 17 && sizes[t] != 0));
@@ -29,29 +29,30 @@ int main() {
             assert(f.size == sizes[t]);
     }
     AttributeFormat color;
-    assert(attribute_format(4, color) && color.components == 0x80e1 &&
-           color.gl_type == 0x1401 && color.normalized);
+    assert(attribute_format(4, color) && color.components == 0x80e1 && color.gl_type == 0x1401 &&
+           color.normalized);
 
-    const uint8_t indices[] = {99,0, 4,0, 6,0, 5,0};
+    const uint8_t indices[] = {99, 0, 4, 0, 6, 0, 5, 0};
     IndexRange range;
     assert(indexed_range(indices, sizeof indices, 101, 1, 3, -4, 4, 3, range));
-    assert(range.first == 0 && range.last == 2 && range.byte_offset == 2 && range.gl_type == 0x1403);
+    assert(range.first == 0 && range.last == 2 && range.byte_offset == 2 &&
+           range.gl_type == 0x1403);
     assert(!indexed_range(indices, sizeof indices - 1, 101, 1, 3, -4, 4, 3, range));
     assert(!indexed_range(indices, sizeof indices, 101, 1, 3, -5, 4, 3, range));
     assert(!indexed_range(indices, sizeof indices, 101, 1, 3, -4, 4, 2, range));
     assert(!indexed_range(indices, sizeof indices, 101, UINT32_MAX, 3, 0, 4, 3, range));
     assert(range.first == 0 && range.last == 2 && range.byte_offset == 2);
-    const uint8_t wide[] = {0xff,0xff,0xff,0xff, 0,0,0,0};
+    const uint8_t wide[] = {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0};
     assert(indexed_range(wide, sizeof wide, 102, 0, 1, -1, UINT32_MAX, 1, range));
     assert(range.first == UINT32_MAX - 1 && range.gl_type == 0x1405);
     assert(!indexed_range(wide, sizeof wide, 102, 0, 1, 1, UINT32_MAX, 1, range));
     assert(!indexed_range(wide, sizeof wide, 102, 0, 1, 0, UINT32_MAX, 2, range));
 
-    const VertexElement elements[] = {{0,0,2,0,0,0}, {0,12,4,0,10,0},
-                                      {1,0,3,0,5,0}, {0xff,0,17,0,0,0}};
+    const VertexElement elements[] = {
+        {0, 0, 2, 0, 0, 0}, {0, 12, 4, 0, 10, 0}, {1, 0, 3, 0, 5, 0}, {0xff, 0, 17, 0, 0, 0}};
     std::array<Stream, 16> streams{};
-    streams[0] = {56,8,16,0x40000005,true};
-    streams[1] = {52,4,16,0x80000002,true};
+    streams[0] = {56, 8, 16, 0x40000005, true};
+    streams[1] = {52, 4, 16, 0x80000002, true};
     VertexPlan plan;
     assert(vertex_plan(elements, 4, streams, true, 0, 2, plan));
     assert(plan.count == 3 && plan.instances == 5);
