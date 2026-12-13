@@ -12,6 +12,10 @@ target_include_directories(program_cache_test PRIVATE ..)
 set_target_properties(program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME program_cache_test COMMAND program_cache_test)
 
+add_executable(shader_pair_tracker_test shader_pair_tracker_test.cpp)
+target_compile_features(shader_pair_tracker_test PRIVATE cxx_std_17)
+add_test(NAME shader_pair_tracker_test COMMAND shader_pair_tracker_test)
+
 add_executable(sampler_state_test sampler/sampler_state_test.cpp)
 target_include_directories(sampler_state_test PRIVATE ..)
 set_target_properties(sampler_state_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
