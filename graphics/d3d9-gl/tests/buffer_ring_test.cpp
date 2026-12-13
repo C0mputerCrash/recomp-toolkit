@@ -42,6 +42,19 @@ int main() {
     ring.complete(1);
     assert(ring.live_allocations() == 0);
 
+    // Reuse a retired newest range even while an older, larger allocation is
+    // still current. Without tail rollback the wrap would spuriously overlap it.
+    BufferSlice large, tail, reused_tail;
+    assert(ring.allocate(48, large, wait_for) == BufferRingStatus::ok);
+    assert(ring.allocate(16, tail, wait_for) == BufferRingStatus::ok);
+    assert(tail.offset == 48);
+    assert(ring.retire(tail.allocation));
+    assert(ring.allocate(16, reused_tail, wait_for) == BufferRingStatus::ok);
+    assert(reused_tail.offset == 48);
+    assert(ring.retire(large.allocation));
+    assert(ring.retire(reused_tail.allocation));
+    assert(ring.live_allocations() == 0);
+
     BufferSlice full;
     assert(ring.allocate(64, full, wait_for) == BufferRingStatus::ok);
     assert(full.offset == 0 && full.size == 64);

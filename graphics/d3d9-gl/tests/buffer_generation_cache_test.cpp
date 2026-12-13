@@ -72,8 +72,8 @@ struct FakeGl {
     static void TEST_GL_CALL buffer_sub_data(uint32_t target, ptrdiff_t offset, ptrdiff_t size,
                                              const void *data) {
         ++active->buffer_sub_data_calls;
-        if (active->fail_upload || target != array_buffer || !active->bound_buffer || offset < 0 || size <= 0 || !data ||
-            size_t(offset) > active->storage.size() ||
+        if (active->fail_upload || target != array_buffer || !active->bound_buffer || offset < 0 ||
+            size <= 0 || !data || size_t(offset) > active->storage.size() ||
             size_t(size) > active->storage.size() - size_t(offset)) {
             active->error = invalid_value;
             return;
@@ -127,7 +127,9 @@ struct Resource {
         uint64_t generation;
     };
     struct Result {
-        struct { Code code; } status;
+        struct {
+            Code code;
+        } status;
         Descriptor descriptor;
     };
     Result result{{Code::Ok}, {Kind::Vertex, 16, 0}};
@@ -150,10 +152,12 @@ int main() {
     FakeGl::active = &gl;
     GlBufferArena arena(gl.api(), 32, 8);
     assert(arena.initialize().status == Status::ok);
-    BufferGenerationCache cache(arena, 2);
-    Resource vb, ib;
+    BufferGenerationCache cache(arena, 3);
+    Resource vb, ib, small;
     ib.result.descriptor.kind = Resource::Kind::Index;
     ib.bytes.assign(16, 2);
+    small.result.descriptor.size = 1;
+    small.bytes.assign(1, 5);
     BufferSlice v1, v2, idx, out;
 
     assert(cache.resolve_resource(0, Kind::vertex, vb, out).status == Status::invalid_request);
@@ -175,7 +179,7 @@ int main() {
     assert(out.allocation == v1.allocation && gl.buffer_sub_data_calls == 1);
     assert(cache.resolve_resource(2, Kind::index, ib, idx).status == Status::ok);
     assert(idx.offset == 16 && cache.size() == 2);
-    assert(cache.resolve_resource(3, Kind::vertex, vb, out).status == Status::retained_capacity);
+    assert(cache.resolve_resource(3, Kind::vertex, small, out).status == Status::retained_capacity);
     assert(!out.allocation && gl.buffer_sub_data_calls == 2);
 
     uint64_t serial = 0;
@@ -192,23 +196,32 @@ int main() {
     assert(cache.resolve_resource(1, Kind::vertex, vb, out).status == Status::invalid_request);
     vb.result.descriptor.generation = 2;
     vb.bytes.assign(16, 4);
-    // IB still retains the oldest physical range: no automatic eviction or
-    // stale-generation fallback, and no new upload on pressure.
-    assert(cache.resolve_resource(1, Kind::vertex, vb, out).status == Status::retained_capacity);
-    assert(!out.allocation && gl.buffer_sub_data_calls == 3);
+    // Replacing a same-sized generation reuses its retired tail range safely.
+    assert(cache.resolve_resource(1, Kind::vertex, vb, out).status == Status::ok);
+    assert(out.allocation != v2.allocation && gl.buffer_sub_data_calls == 4);
+    assert(gl.storage[out.offset] == 4);
     vb.result.descriptor.generation = 1;
     assert(cache.resolve_resource(1, Kind::vertex, vb, out).status == Status::invalid_request);
     vb.result.descriptor.generation = 2;
+    // A third live resource really does exceed the arena capacity; it retains
+    // metadata but receives no stale or partial slice until the caller evicts.
+    assert(cache.resolve_resource(3, Kind::vertex, small, out).status == Status::retained_capacity);
+    assert(!out.allocation && gl.buffer_sub_data_calls == 4);
     assert(cache.evict(2).status == Status::ok);
     gl.fail_upload = true;
-    assert(cache.resolve_resource(1, Kind::vertex, vb, out).status == Status::upload_failed);
+    small.result.descriptor.generation = 1;
+    assert(cache.resolve_resource(3, Kind::vertex, small, out).status == Status::upload_failed);
     assert(!out.allocation);
     gl.fail_upload = false;
-    assert(cache.resolve_resource(1, Kind::vertex, vb, out).status == Status::ok);
-    assert(gl.storage[out.offset] == 4 && out.allocation != v2.allocation);
+    assert(cache.resolve_resource(3, Kind::vertex, small, out).status == Status::ok);
+    assert(gl.storage[out.offset] == 5);
+    small.result.descriptor.generation = 0;
+    assert(cache.resolve_resource(3, Kind::vertex, small, out).status == Status::invalid_request);
+    small.result.descriptor.generation = 1;
 
     // Re-resolving an evicted generation uploads again; kind and size are
     // immutable until release, even if the entry has no GPU allocation.
+    assert(cache.evict(3).status == Status::ok);
     assert(cache.resolve_resource(2, Kind::index, ib, idx).status == Status::ok);
     assert(cache.evict(2).status == Status::ok);
     ib.result.descriptor.kind = Resource::Kind::Vertex;

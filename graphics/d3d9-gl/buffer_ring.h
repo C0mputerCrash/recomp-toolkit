@@ -184,6 +184,17 @@ class BufferRing {
                 break;
             erase_front();
         }
+        // Retiring a newest allocation can leave reclaimable space behind an
+        // older live range. Roll the head back over such a suffix so the next
+        // allocation can reuse it without waiting for unrelated older slices.
+        while (!ranges_.empty()) {
+            const Range &newest = ranges_.back();
+            if (newest.current || newest.last_use_serial > completed_serial_)
+                break;
+            head_ = newest.start;
+            by_id_.erase(newest.id);
+            ranges_.pop_back();
+        }
         if (ranges_.empty())
             head_ = 0;
     }
