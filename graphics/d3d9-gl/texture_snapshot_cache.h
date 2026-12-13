@@ -122,7 +122,7 @@ class TextureSnapshotCache {
             return {Status::ok, it->second.object, 0, 0, true};
         MipChain chain;
         if (!plan_mip_chain(desc.format, desc.width, desc.height, sources.data(), desc.levels,
-                            source_bytes, budget_, chain))
+                            source_bytes, std::numeric_limits<size_t>::max(), chain))
             return {Status::invalid_layout};
         candidate.bytes = native_dxt_ ? chain.packed_bytes : chain.rgba8_bytes;
         // Count both old and candidate until the replacement succeeds.
