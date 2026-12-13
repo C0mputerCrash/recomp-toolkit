@@ -378,6 +378,7 @@ pub mod ffi {
         size: u32,
         usage: u32,
         pool: u32,
+        format: u32,
         generation: u64,
     }
 

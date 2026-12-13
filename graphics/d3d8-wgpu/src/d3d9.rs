@@ -701,6 +701,7 @@ pub fn d3d9_buffer_descriptor(resource: &D3d9Resource) -> D3d9BufferDescriptorRe
                 size: buffer.size,
                 usage: buffer.usage,
                 pool: buffer.pool,
+                format: buffer.format,
                 generation: buffer.generation,
             },
         },
@@ -714,6 +715,7 @@ pub fn d3d9_buffer_descriptor(resource: &D3d9Resource) -> D3d9BufferDescriptorRe
                 size: 0,
                 usage: 0,
                 pool: 0,
+                format: 0,
                 generation: 0,
             },
         },
@@ -750,6 +752,7 @@ mod buffer_bridge_tests {
         assert_eq!(first.descriptor.size, 8);
         assert_eq!(first.descriptor.usage, 0x8);
         assert_eq!(first.descriptor.pool, resource::D3DPOOL_SYSTEMMEM);
+        assert_eq!(first.descriptor.format, format::D3DFMT_INDEX16);
         assert_eq!(first.descriptor.generation, 0);
         assert_eq!(d3d9_buffer_bytes(&buffer), &[0; 8]);
 
@@ -768,6 +771,23 @@ mod buffer_bridge_tests {
         let second = d3d9_buffer_descriptor(&buffer);
         assert_eq!(second.descriptor.generation, 1);
         assert_eq!(d3d9_buffer_bytes(&buffer), updated);
+    }
+
+    #[test]
+    fn buffer_snapshot_preserves_index32_format() {
+        let buffer = D3d9Resource::new_cpu_buffer(&resource::BufferRequest {
+            kind: resource::BufferKind::Index,
+            size: 8,
+            usage: 0,
+            pool: resource::D3DPOOL_SYSTEMMEM,
+            fvf: 0,
+            format: format::D3DFMT_INDEX32,
+            shared_handle: false,
+        })
+        .unwrap();
+        let result = d3d9_buffer_descriptor(&buffer);
+        assert_eq!(result.status.code, StatusCode::Ok);
+        assert_eq!(result.descriptor.format, format::D3DFMT_INDEX32);
     }
 
     #[test]
