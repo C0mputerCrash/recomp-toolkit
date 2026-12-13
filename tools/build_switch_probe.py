@@ -189,6 +189,10 @@ def build_gl_probe(output, cmake, jobs):
             name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
             for name in ("sampler_state.h", "vertex_draw_plan.h", "mip_chain.h")
         },
+        "program_cache_sha256": {
+            name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
+            for name in ("gl_program_cache.h", "gl_program_cache.cpp")
+        },
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
         "nro_bytes": nro.stat().st_size,
     }

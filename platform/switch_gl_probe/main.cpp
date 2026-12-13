@@ -1,6 +1,7 @@
 #include <switch.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
+#include "../../graphics/d3d9-gl/gl_program_cache.h"
 #include "../../graphics/d3d9-gl/texture_upload.h"
 #include "../../graphics/d3d9-gl/render_state.h"
 #include "../../graphics/d3d9-gl/sampler_state.h"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <initializer_list>
+#include <string>
 #include <sys/stat.h>
 
 static FILE *report;
@@ -132,6 +134,37 @@ static GLuint compile_shader(GLenum type, const char *source) {
     pGetShaderInfoLog(shader, sizeof message, nullptr, message);
     LOG("shader type=%x ok=%d ms=%.3f log=%s\n", unsigned(type), ok, elapsed_ms(start), message);
     return ok ? shader : 0;
+}
+
+static void *resolve_program_proc(void *, const char *name) {
+    return SDL_GL_GetProcAddress(name);
+}
+
+static bool program_cache_tests() {
+    d3d9_gl::ProgramApi api{};
+    std::string error;
+    if (!d3d9_gl::load_program_api(resolve_program_proc, nullptr, api, error)) {
+        LOG("FAIL GL program API load: %s\n", error.c_str());
+        return false;
+    }
+    constexpr char vertex[] =
+        "#version 430 core\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}\n";
+    constexpr char fragment[] =
+        "#version 430 core\nout vec4 color; void main(){color=vec4(1.0,0.0,0.0,1.0);}\n";
+    d3d9_gl::ProgramCache cache(api, 2);
+    const uint64_t start = SDL_GetPerformanceCounter();
+    const auto first = cache.get_or_create(vertex, fragment);
+    const auto hit = cache.get_or_create(vertex, fragment);
+    const double compile_link_ms = elapsed_ms(start);
+    if (!first || first.cache_hit || !hit || !hit.cache_hit || first.program != hit.program) {
+        const char *message = first ? hit.error.c_str() : first.error.c_str();
+        LOG("FAIL GL program cache: first=%u/%d second=%u/%d error=%s\n", unsigned(first.program),
+            int(first.cache_hit), unsigned(hit.program), int(hit.cache_hit), message);
+        return false;
+    }
+    LOG("PASS GL program API loader; cache_hit=%d; cache_size=%u; compile_link_and_hit_ms=%.3f\n",
+        int(hit.cache_hit), unsigned(cache.size()), compile_link_ms);
+    return true;
 }
 
 static bool pixel_is(int x, int y, const uint8_t expected[4]) {
@@ -449,6 +482,14 @@ static bool exercise(SDL_Window *window) {
         LOG("FAIL OpenGL 3.3 core required\n");
         return false;
     }
+    if (major < 4 || (major == 4 && minor < 3)) {
+        LOG("FAIL OpenGL 4.3 core required for the D3D9 GLSL backend\n");
+        return false;
+    }
+    if (!program_cache_tests() || pGetError() != GL_NO_ERROR) {
+        LOG("FAIL GL program cache fixture left a GL error\n");
+        return false;
+    }
     for (GLenum cap : {GL_MAX_TEXTURE_SIZE, GL_MAX_VERTEX_ATTRIBS, GL_MAX_UNIFORM_BLOCK_SIZE,
                        GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_DRAW_BUFFERS, GL_MAX_SAMPLES}) {
         GLint value = 0;
@@ -620,11 +661,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v10-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v11-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v8 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v11 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);
@@ -644,7 +685,7 @@ int main() {
     SDL_GLContext context = nullptr;
     bool ok = false;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) == 0) {
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
