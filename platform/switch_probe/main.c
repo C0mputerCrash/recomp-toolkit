@@ -70,8 +70,9 @@ static bool memory_info(const char *stage, uint64_t *total, uint64_t *used) {
     Result b = svcGetInfo(&u, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     const bool valid = R_SUCCEEDED(a) && R_SUCCEEDED(b) && u <= t;
     line("memory %s total=%" PRIu64 " used=%" PRIu64 " unallocated=%" PRIu64
-         " valid=%d rc=%08x/%08x\n", stage, (uint64_t)t, (uint64_t)u,
-         valid ? (uint64_t)(t - u) : UINT64_C(0), valid, (unsigned)a, (unsigned)b);
+         " valid=%d rc=%08x/%08x\n",
+         stage, (uint64_t)t, (uint64_t)u, valid ? (uint64_t)(t - u) : UINT64_C(0), valid,
+         (unsigned)a, (unsigned)b);
     *total = t;
     *used = u;
     return R_SUCCEEDED(a) && R_SUCCEEDED(b) && u <= t;
@@ -160,8 +161,8 @@ static void arena_probe(bool can_map) {
     const bool map_hint = envIsSyscallHinted(0x2c);
     const bool unmap_hint = envIsSyscallHinted(0x2d);
     line("mapping_gate application=%d memory_valid=%d headroom=%d required=%" PRIu64
-         " map_hint=%d unmap_hint=%d\n", can_map, valid, headroom, required,
-         map_hint, unmap_hint);
+         " map_hint=%d unmap_hint=%d\n",
+         can_map, valid, headroom, required, map_hint, unmap_hint);
     if (!can_map || !headroom || !map_hint || !unmap_hint) {
         skip("physical mapping (see mapping_gate; no syscall attempted)");
     } else {
@@ -221,8 +222,8 @@ static void heap_probe(bool full_application) {
     MemoryInfo region = {0};
     uint32_t page_info = 0;
     Result query = svcQueryMemory(&region, &page_info, (uint64_t)(uintptr_t)bytes);
-    line("malloc_region query_rc=%08x region_bytes=%" PRIu64 "\n",
-         (unsigned)query, R_SUCCEEDED(query) ? (uint64_t)region.size : UINT64_C(0));
+    line("malloc_region query_rc=%08x region_bytes=%" PRIu64 "\n", (unsigned)query,
+         R_SUCCEEDED(query) ? (uint64_t)region.size : UINT64_C(0));
     for (size_t off = 0; off < MAP_BYTES; off += 4096)
         bytes[off] = (uint8_t)(off / 4096);
     bool ok = true;
@@ -274,8 +275,8 @@ int main(void) {
     line("recomp Switch probe v3\n");
     check("report opened", report != NULL);
     const AppletType mode = appletGetAppletType();
-    line("applet_type=%d pointer_bits=%zu hos_version=%08x\n", (int)mode,
-         sizeof(void *) * 8, (unsigned)hosversionGet());
+    line("applet_type=%d pointer_bits=%zu hos_version=%08x\n", (int)mode, sizeof(void *) * 8,
+         (unsigned)hosversionGet());
     const bool override = envHasHeapOverride();
     line("heap requested_mib=%d loader_override=%d override_bytes=%" PRIu64 "\n",
          RECOMP_PROBE_HEAP_MIB, override,

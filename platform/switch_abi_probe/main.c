@@ -96,8 +96,8 @@ static void memory_sample(const char *stage) {
     u64 total = 0, used = 0;
     Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     Result b = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    LOG("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n", stage,
-        (uint64_t)total, (uint64_t)used, (unsigned)a, (unsigned)b);
+    LOG("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n", stage, (uint64_t)total,
+        (uint64_t)used, (unsigned)a, (unsigned)b);
 }
 
 static void exercise_flat_arena(void) {
@@ -179,14 +179,16 @@ int main(void) {
     PadState pad;
     padInitializeDefault(&pad);
     mkdir("sdmc:/switch/recomp-probe", 0700);
-    report = fopen(GUEST_SIZE == 0x80000000u ?
-                       "sdmc:/switch/recomp-probe/abi-flat2g-latest.txt" :
-                       "sdmc:/switch/recomp-probe/abi-latest.txt", "w");
+    report = fopen(GUEST_SIZE == 0x80000000u ? "sdmc:/switch/recomp-probe/abi-flat2g-latest.txt"
+                                             : "sdmc:/switch/recomp-probe/abi-latest.txt",
+                   "w");
     LOG("recomp AOT ABI probe v2 applet_type=%d pointer_bits=%zu guest_bytes=%" PRIu64
-        " heap_base=%08x heap_end=%08x hos_version=%08x loader_override=%d override_bytes=%" PRIu64 "\n",
+        " heap_base=%08x heap_end=%08x hos_version=%08x loader_override=%d override_bytes=%" PRIu64
+        "\n",
         (int)appletGetAppletType(), sizeof(void *) * 8, (uint64_t)GUEST_SIZE,
         (unsigned)GUEST_HEAP_BASE, (unsigned)GUEST_HEAP_END, (unsigned)hosversionGet(),
-        envHasHeapOverride(), envHasHeapOverride() ? (uint64_t)envGetHeapOverrideSize() : UINT64_C(0));
+        envHasHeapOverride(),
+        envHasHeapOverride() ? (uint64_t)envGetHeapOverrideSize() : UINT64_C(0));
     check("report opened", report != NULL);
     bool skipped = false;
     if (appletGetAppletType() != AppletType_Application &&
