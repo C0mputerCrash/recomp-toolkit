@@ -4,6 +4,7 @@
 #include "fixture_layout.h"
 #include "platform/os.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +101,109 @@ static void memory_sample(const char *stage) {
         (uint64_t)used, (unsigned)a, (unsigned)b);
 }
 
+// Diagnostic only: a successful allocation is not a successful guest ABI run.
+static const size_t DIAG_PAGE = 4096;
+static const size_t DIAG_MIB = 1024 * 1024;
+
+static bool diagnostic_words(uint8_t *p, size_t bytes, uint32_t seed, bool write) {
+    bool ok = true;
+    for (size_t off = 0; off < bytes; off += DIAG_PAGE) {
+        volatile uint32_t *first = (volatile uint32_t *)(p + off);
+        volatile uint32_t *last = (volatile uint32_t *)(p + off + DIAG_PAGE - 4);
+        const uint32_t marker = seed ^ (uint32_t)(off / DIAG_PAGE);
+        if (write) {
+            *first = marker;
+            *last = ~marker;
+        } else {
+            ok &= *first == marker && *last == ~marker;
+        }
+    }
+    return ok;
+}
+
+static bool diagnostic_selftest(void) {
+    uint32_t fixture[2 * 4096 / 4 + 2] = {0};
+    uint8_t *p = (uint8_t *)(fixture + 1);
+    fixture[0] = 0x12345678;
+    fixture[sizeof fixture / sizeof fixture[0] - 1] = 0x87654321;
+    diagnostic_words(p, 2 * DIAG_PAGE, 0x12300000, true);
+    bool ok = diagnostic_words(p, 2 * DIAG_PAGE, 0x12300000, false);
+    fixture[2 * DIAG_PAGE / 4] ^= 1;
+    return ok && !diagnostic_words(p, 2 * DIAG_PAGE, 0x12300000, false) &&
+           fixture[0] == 0x12345678 &&
+           fixture[sizeof fixture / sizeof fixture[0] - 1] == 0x87654321;
+}
+
+static void diagnostic_single(const char *label, size_t bytes, bool zeroed) {
+    LOG("diag attempt=%s request_bytes=%zu allocator=%s\n", label, bytes,
+        zeroed ? "calloc" : "malloc");
+    errno = 0;
+    uint8_t *p = zeroed ? calloc(1, bytes) : malloc(bytes);
+    const int error = errno;
+    if (!p) {
+        LOG("diag result=%s allocated=0 errno=%d\n", label, error);
+        return;
+    }
+    const size_t sampled = bytes & ~(DIAG_PAGE - 1);
+    diagnostic_words(p, sampled, 0xa6100000, true);
+    const bool ok = diagnostic_words(p, sampled, 0xa6100000, false);
+    LOG("diag result=%s allocated=1 page_readback=%d pages=%zu errno=%d\n", label,
+        ok, sampled / DIAG_PAGE, error);
+    check("diagnostic page readback", ok);
+    free(p);
+}
+
+static void diagnostic_split(void) {
+    const size_t bytes = 1024 * DIAG_MIB;
+    LOG("diag attempt=guard-split request_bytes=%zu blocks=2 allocator=malloc\n", bytes);
+    errno = 0;
+    uint8_t *a = malloc(bytes);
+    const int error_a = errno;
+    errno = 0;
+    uint8_t *b = a ? malloc(bytes) : NULL;
+    const int error_b = errno;
+    if (a && b) {
+        diagnostic_words(a, bytes, 0xa7100000, true);
+        diagnostic_words(b, bytes, 0xb7100000, true);
+        const bool ok = diagnostic_words(a, bytes, 0xa7100000, false) &&
+                        diagnostic_words(b, bytes, 0xb7100000, false);
+        LOG("diag result=guard-split allocated=2 page_readback=%d pages=%zu\n", ok,
+            2 * bytes / DIAG_PAGE);
+        check("diagnostic split blocks independent", ok);
+    } else {
+        LOG("diag result=guard-split allocated=%d errno=%d/%d\n", a != NULL, error_a, error_b);
+    }
+    free(b);
+    free(a);
+}
+
+static void diagnose_flat_failure(uint8_t *guard, size_t guard_bytes) {
+    const size_t two_gib = 2048 * DIAG_MIB;
+    LOG("diagnostic begin (original allocation failure retained)\n");
+    const bool selftest = diagnostic_selftest();
+    check("diagnostic marker selftest", selftest);
+    if (!selftest) {
+        free(guard);
+        return;
+    }
+    if (guard) {
+        diagnostic_single("guard-1536m", 1536 * DIAG_MIB, false);
+        diagnostic_single("guard-below-2g", two_gib - 65536, false);
+        diagnostic_single("guard-exact-2g", two_gib, false);
+        diagnostic_single("guard-padded-2g", two_gib + DIAG_PAGE - 1, false);
+        diagnostic_split();
+        volatile uint8_t *sample = guard;
+        check("diagnostic headroom witness survived",
+              sample[0] == 0x37 && sample[guard_bytes - 1] == 0x91);
+    }
+    free(guard);
+    memory_sample("diagnostic-witness-released");
+    diagnostic_single("alone-padded-2g-malloc", two_gib + DIAG_PAGE - 1, false);
+    diagnostic_single("alone-padded-2g-calloc", two_gib + DIAG_PAGE - 1, true);
+    memory_sample("diagnostic-released");
+    LOG("diagnostic end; no reduced or split arena used for guest code\n");
+}
+
 static void exercise_flat_arena(void) {
     enum { PAGE = 4096 };
     const size_t arena_bytes = GUEST_SIZE;
@@ -118,10 +222,17 @@ static void exercise_flat_arena(void) {
         memory_sample("headroom-witness");
     }
     LOG("allocating flat zeroed arena bytes=%zu alignment=%d\n", arena_bytes, PAGE);
+    errno = 0;
     uint8_t *raw = calloc(1, arena_bytes + PAGE - 1);
+    const int allocation_error = errno;
     check("flat fixture arena allocation", raw != NULL);
     if (!raw) {
-        free(guard);
+        LOG("flat allocation errno=%d request_bytes=%zu\n", allocation_error,
+            arena_bytes + PAGE - 1);
+        if (guard_bytes)
+            diagnose_flat_failure(guard, guard_bytes);
+        else
+            free(guard);
         return;
     }
     g_mem = (uint8_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
@@ -179,10 +290,10 @@ int main(void) {
     PadState pad;
     padInitializeDefault(&pad);
     mkdir("sdmc:/switch/recomp-probe", 0700);
-    report = fopen(GUEST_SIZE == 0x80000000u ? "sdmc:/switch/recomp-probe/abi-flat2g-latest.txt"
+    report = fopen(GUEST_SIZE == 0x80000000u ? "sdmc:/switch/recomp-probe/abi-flat2g-v3-latest.txt"
                                              : "sdmc:/switch/recomp-probe/abi-latest.txt",
                    "w");
-    LOG("recomp AOT ABI probe v2 applet_type=%d pointer_bits=%zu guest_bytes=%" PRIu64
+    LOG("recomp AOT ABI probe v3 applet_type=%d pointer_bits=%zu guest_bytes=%" PRIu64
         " heap_base=%08x heap_end=%08x hos_version=%08x loader_override=%d override_bytes=%" PRIu64
         "\n",
         (int)appletGetAppletType(), sizeof(void *) * 8, (uint64_t)GUEST_SIZE,
