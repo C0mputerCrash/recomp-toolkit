@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include "../../graphics/d3d9-gl/texture_upload.h"
+#include "../../graphics/d3d9-gl/tests/dxt_decode_test.h"
 
 #include <cmath>
 #include <cstdio>
@@ -141,21 +142,41 @@ static bool texture_layout_tests() {
 }
 
 static bool texture_draw(const char *name, uint32_t format, int width, int height, size_t pitch,
-                         const uint8_t *source, size_t bytes, const uint8_t expected[4]) {
+                         const uint8_t *source, size_t bytes, const uint8_t expected[4],
+                         bool cpu_decode = false) {
     d3d9_gl::TextureUpload plan;
     std::vector<uint8_t> packed;
-    if (!d3d9_gl::prepare_texture(format, width, height, pitch, source, bytes, plan, packed)) {
-        LOG("FAIL texture %s layout\n", name);
-        return false;
-    }
-    const void *data = packed.empty() ? source : packed.data();
-    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, plan.opaque_alpha ? GL_ONE : GL_ALPHA);
-    if (plan.compressed) {
-        pCompressedTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
-                              static_cast<GLsizei>(plan.tight_bytes), data);
+    if (cpu_decode) {
+        d3d9_gl::DxtDecode decode;
+        if (!d3d9_gl::describe_dxt_decode(format, width, height, pitch, decode) ||
+            bytes < decode.source_bytes) {
+            LOG("FAIL texture %s decode layout\n", name);
+            return false;
+        }
+        // Synthetic fixture only; the renderer will need its own upload budget.
+        packed.resize(decode.rgba_bytes);
+        if (!d3d9_gl::decode_dxt_rgba(format, width, height, pitch, source, bytes, packed.data(),
+                                      packed.size())) {
+            LOG("FAIL texture %s decode\n", name);
+            return false;
+        }
+        pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+        pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                    packed.data());
     } else {
-        pTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0, plan.external_format,
-                    plan.type, data);
+        if (!d3d9_gl::prepare_texture(format, width, height, pitch, source, bytes, plan, packed)) {
+            LOG("FAIL texture %s layout\n", name);
+            return false;
+        }
+        const void *data = packed.empty() ? source : packed.data();
+        pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, plan.opaque_alpha ? GL_ONE : GL_ALPHA);
+        if (plan.compressed) {
+            pCompressedTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
+                                  static_cast<GLsizei>(plan.tight_bytes), data);
+        } else {
+            pTexImage2D(GL_TEXTURE_2D, 0, plan.internal_format, width, height, 0,
+                        plan.external_format, plan.type, data);
+        }
     }
     GLenum error = pGetError();
     if (error != GL_NO_ERROR) {
@@ -193,18 +214,25 @@ static bool exercise_d3d9_textures(GLuint instance_buffer) {
                            0xe0, 0x07, 0,    0,    0,    0,    0,    0};
     const uint8_t bc3[] = {128, 0, 0, 0, 0, 0, 0, 0, 0x1f, 0x00, 0, 0, 0, 0, 0, 0};
     const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 255, 0, 136}, blue[] = {0, 0, 255, 128};
+    ok &= texture_draw("DXT1 CPU", 0x31545844, 4, 4, 8, bc1, sizeof bc1, red, true);
+    ok &= texture_draw("DXT3 CPU", 0x33545844, 4, 4, 16, bc2, sizeof bc2, green, true);
+    ok &= texture_draw("DXT5 CPU", 0x35545844, 4, 4, 16, bc3, sizeof bc3, blue, true);
+    const uint8_t transparent[] = {0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const uint8_t clear[] = {0, 0, 0, 0};
+    ok &= texture_draw("DXT1 CPU transparent", 0x31545844, 4, 4, 8, transparent, sizeof transparent,
+                       clear, true);
     if (dxt1)
         ok &= texture_draw("DXT1", 0x31545844, 4, 4, 8, bc1, sizeof bc1, red);
     else
-        LOG("SKIP native DXT1 unsupported (CPU decode fallback required)\n");
+        LOG("SKIP native DXT1 unsupported (CPU path tested separately)\n");
     if (dxt3)
         ok &= texture_draw("DXT3", 0x33545844, 4, 4, 16, bc2, sizeof bc2, green);
     else
-        LOG("SKIP native DXT3 unsupported (CPU decode fallback required)\n");
+        LOG("SKIP native DXT3 unsupported (CPU path tested separately)\n");
     if (dxt5)
         ok &= texture_draw("DXT5", 0x35545844, 4, 4, 16, bc3, sizeof bc3, blue);
     else
-        LOG("SKIP native DXT5 unsupported (CPU decode fallback required)\n");
+        LOG("SKIP native DXT5 unsupported (CPU path tested separately)\n");
     return ok;
 }
 
@@ -351,7 +379,7 @@ void main() { result=tint*texture(image,vec2(0.75)); }
         return false;
     // Preserve the original instancing/depth smoke result, then run the
     // D3D9-specific upload path. Restore the original image before blitting.
-    if (!texture_layout_tests() || !exercise_d3d9_textures(buffers[2]))
+    if (!exercise_d3d9_textures(buffers[2]))
         return false;
     pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
@@ -390,15 +418,23 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v2-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v3-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v2 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v3 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);
         return 2;
+    }
+    const bool decode_ok = d3d9_gl::dxt_decode_selftest();
+    LOG("%s CPU DXT decoder selftest\n", decode_ok ? "PASS" : "FAIL");
+    const bool layout_ok = texture_layout_tests();
+    if (!decode_ok || !layout_ok) {
+        LOG("result=FAIL (CPU tests before SDL)\n");
+        std::fclose(report);
+        return 1;
     }
     memory_info("before-sdl");
     SDL_SetMainReady();
