@@ -2,6 +2,7 @@
 
 #include "d3d_bridge.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
+#include "../graphics/d3d9-gl/programmable_session.h"
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
@@ -208,6 +209,58 @@ struct D3d9HostDevice {
                               rust::Slice<const recomp::d3d::D3d9Rect> rects) {
         return recomp::d3d::d3d9_clear(*value, flags, color, z, stencil, rects);
     }
+    // Explicit GL execution seam. A selected backend supplies the active
+    // session, owner-checked resource lookup and complete raster/sampler
+    // callback. WGPU methods below remain the default until selection and
+    // all required resource/target routes have been connected.
+    template <class Lookup, class PrepareState>
+    d3d9_gl::SessionResult draw_gl_session(
+        d3d9_gl::ProgrammableSession &session, Lookup lookup,
+        const d3d9_gl::BoundDrawRequest &request, recomp::d3d::D3d9GlslVariant vertex_variant,
+        recomp::d3d::D3d9GlslVariant pixel_variant, PrepareState prepare_state) const {
+        using Status = d3d9_gl::SessionStatus;
+        if (!session.ready())
+            return {Status::not_ready};
+        if (!request.primitive_count)
+            return {};
+        const auto vs = shader(false);
+        const auto ps = shader(true);
+        if (vs.status.code != recomp::d3d::StatusCode::Ok ||
+            ps.status.code != recomp::d3d::StatusCode::Ok || !vs.value || !ps.value)
+            return {Status::shader_failed};
+        const auto vc = shader_function(false, vs.value);
+        const auto pc = shader_function(true, ps.value);
+        if (vc.status.code != recomp::d3d::StatusCode::Ok ||
+            pc.status.code != recomp::d3d::StatusCode::Ok)
+            return {Status::shader_failed};
+        vertex_variant.dynamic_int = vertex_variant.dynamic_bool = true;
+        pixel_variant.dynamic_int = pixel_variant.dynamic_bool = true;
+        // The GL vertex planner currently normalizes integer attributes.
+        if (vertex_variant.raw_inputs)
+            return {Status::invalid_request};
+        const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
+            false, rust::Slice<const uint32_t>(vc.values.data(), vc.values.size()), vertex_variant);
+        const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
+            true, rust::Slice<const uint32_t>(pc.values.data(), pc.values.size()), pixel_variant);
+        if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
+            pixel.status.code != recomp::d3d::StatusCode::Ok) {
+            d3d9_gl::SessionResult r;
+            r.status = Status::shader_failed;
+            const auto &s = vertex.status.code != recomp::d3d::StatusCode::Ok
+                                ? vertex.status : pixel.status;
+            r.message.assign(s.message.data(), s.message.size());
+            return r;
+        }
+        const d3d9_gl::SessionShaders<recomp::d3d::D3d9GlslInput> sources{
+            std::string_view(vertex.source.data(), vertex.source.size()),
+            std::string_view(pixel.source.data(), pixel.source.size()),
+            vertex.inputs.data(), vertex.inputs.size(), vertex.uses_viewport_size, pixel.uses_vpos};
+        return session.draw(*this, lookup, request, sources,
+                            [&](d3d9_gl::RenderTarget &target, uint32_t program) {
+            return prepare_state(target, program, vertex, pixel);
+        });
+    }
+
     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
                                        uint32_t primitive_count) {
         return recomp::d3d::d3d9_draw_primitive(*value, primitive, start_vertex, primitive_count);
