@@ -1343,20 +1343,21 @@ void stream_close_driver(uint32_t driver) {
 uint32_t g_file_open_cb = 0, g_file_close_cb = 0, g_file_seek_cb = 0, g_file_read_cb = 0;
 
 bool read_stream_via_callbacks(X86 *c, uint32_t guest_name, std::vector<uint8_t> &bytes) {
-    if (!g_file_open_cb || !g_file_close_cb || !g_file_seek_cb || !g_file_read_cb)
+    const uint32_t open = g_file_open_cb, close = g_file_close_cb, seek = g_file_seek_cb,
+                   read = g_file_read_cb;
+    if (!open || !close || !seek || !read)
         return false;
     uint32_t handle_slot = heap_alloc(4, true);
     if (!handle_slot)
         return false;
-    uint32_t ok = guest_call(c, g_file_open_cb, guest_name, handle_slot);
+    uint32_t ok = guest_call(c, open, guest_name, handle_slot);
     uint32_t fhandle = rd32(handle_slot);
     heap_free(handle_slot);
     if (!ok)
         return false;
-    int32_t size = (int32_t)guest_call(c, g_file_seek_cb, fhandle, 0, 2);
-    guest_call(c, g_file_seek_cb, fhandle, 0, 0);
+    const int32_t size = (int32_t)guest_call(c, seek, fhandle, 0, 2);
     bool success = false;
-    if (size > 0 && size <= (64 << 20)) {
+    if (size > 0 && size <= (64 << 20) && guest_call(c, seek, fhandle, 0, 0) == 0) {
         bytes.resize((size_t)size);
         const uint32_t chunk_cap = (uint32_t)std::min<int32_t>(size, 256 * 1024);
         uint32_t buf = heap_alloc(chunk_cap, false);
@@ -1364,20 +1365,19 @@ bool read_stream_via_callbacks(X86 *c, uint32_t guest_name, std::vector<uint8_t>
             size_t got = 0;
             while (got < bytes.size()) {
                 uint32_t want = (uint32_t)std::min<size_t>(chunk_cap, bytes.size() - got);
-                uint32_t n = guest_call(c, g_file_read_cb, fhandle, buf, want);
+                uint32_t n = guest_call(c, read, fhandle, buf, want);
                 if (!n || n > want)
                     break;
                 memcpy(bytes.data() + got, g_mem + buf, n);
                 got += n;
             }
             heap_free(buf);
-            if (got == bytes.size())
-                success = true;
-            else
-                bytes.clear();
+            success = got == bytes.size();
         }
     }
-    guest_call(c, g_file_close_cb, fhandle);
+    guest_call(c, close, fhandle);
+    if (!success)
+        bytes.clear();
     return success;
 }
 
