@@ -211,6 +211,14 @@ pub(super) fn recipe(
     key: &PipelineKey,
     recipe: &PipelineRecipe,
 ) -> (u64, [Option<(u64, usize)>; 2], Option<u64>) {
+    let (sources, layout) = recipe_metadata(draw, key);
+    (recipe.key().fingerprint(), sources, layout)
+}
+
+pub(super) fn recipe_metadata(
+    draw: &D3d9DrawState,
+    key: &PipelineKey,
+) -> ([Option<(u64, usize)>; 2], Option<u64>) {
     let sources = key.modules.each_ref().map(|module| {
         draw.shaders
             .iter()
@@ -222,6 +230,5 @@ pub(super) fn recipe(
         .iter()
         .find(|(_, cached)| *cached == &key.layout)
         .map(|(layout, _)| fingerprint(layout));
-    let recipe = recipe.key().fingerprint();
-    (recipe, sources, layout)
+    (sources, layout)
 }
