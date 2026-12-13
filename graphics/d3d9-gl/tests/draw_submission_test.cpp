@@ -83,6 +83,7 @@ void test_indexed_draw() {
     d3d9_gl::DrawSubmissionState state;
     state.enabled_count = 1;
     state.enabled_locations[0] = 7;
+    state.vertex_array = buffers.vertex_array;
     const d3d9_gl::PrimitivePlan primitive{4, 3};
     const d3d9_gl::IndexRange indices{1, 3, 2, 0x1403};
     auto plan = vertex_plan();

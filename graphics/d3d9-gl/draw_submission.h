@@ -40,7 +40,8 @@ DrawSubmissionResult submit_draw(Gl &gl, const PrimitivePlan &primitive, const I
         primitive.count > uint32_t(INT32_MAX) || !vertices.instances ||
         vertices.instances > uint32_t(INT32_MAX) || vertices.count > vertices.attributes.size() ||
         state.enabled_count > state.enabled_locations.size() ||
-        (state.vertex_array && state.vertex_array != buffers.vertex_array))
+        (state.vertex_array != buffers.vertex_array &&
+         (state.vertex_array != 0 || state.enabled_count != 0)))
         return DrawSubmissionResult::invalid_plan;
     uint32_t prior_locations = 0;
     for (size_t i = 0; i < state.enabled_count; ++i) {
