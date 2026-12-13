@@ -143,3 +143,47 @@ References:
 - https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/newlib.c
 - https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/kernel/thread.c
 - https://github.com/switchbrew/libnx/blob/v4.12.0/nx/include/switch/result.h
+
+## v4: explicit recoverable publication on SD
+
+Hardware v3 recorded native replacement rename rc=-1 errno=EEXIST,
+with both original files preserved. The v4 report (os-contract-v4-latest.txt)
+records that precise refusal as an unsupported capability, not a successful
+native replacement. Unexpected native errors and failed preservation still
+fail the test.
+
+For an exclusively owned, dedicated directory, recoverable_publication.h
+and os_switch_publication.h provide three fixed regular-file slots:
+current, incoming, previous. Never use these names in arbitrary guest
+directories. Before publishing, the owner must flush, close and validate
+incoming; stop all concurrent readers/writers and recover from a previous
+attempt. First publication moves incoming to current. Replacement moves
+current to absent previous, then incoming to absent current. The old file
+is never deleted by these functions. An interrupted state with previous
+and incoming but no current rolls back by renaming previous to current.
+After publication, previous remains until independent validation and
+explicit archive/cleanup by the owner. Ambiguous states fail closed.
+On any failed operation inspect again before proceeding.
+
+This protocol provides recovery for the modeled completed-rename
+boundaries, not atomic replacement, concurrent-reader semantics or a
+power-loss durability guarantee. The native filesystem may fail in ways
+not modeled here; no guess about recovery is made for conflicting slots.
+It does NOT implement arbitrary MoveFileEx REPLACE_EXISTING or silently
+change os_rename. Guest save paths and caller-specific lifetime/locking
+and startup recovery must be designed before game integration.
+
+The v4 probe uses a newly created private fixture directory. It flushes
+and closes each one-byte input, tests first publication, interrupts after
+moving current to previous, reopens and recovers twice, publishes the
+replacement, checks both old/new bytes and rejects a second publication
+before archive. On failure it preserves the fixture for inspection.
+Only verified synthetic files are removed. A new report preserves v3.
+
+Portable fault-injection regression (before/after move failures, all eight
+slot combinations, repeatable recovery):
+    cc -std=c11 -Wall -Wextra -Werror platform/tests/recoverable_publication_test.c -o publication-test
+    ./publication-test
+
+Next: run OS v4 on real SD, retain partial log and any preserved fixture.
+Do not test deliberate power cuts on user save data.
