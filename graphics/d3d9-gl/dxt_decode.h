@@ -9,8 +9,8 @@ struct DxtDecode {
     size_t source_bytes = 0, rgba_bytes = 0;
 };
 
-inline bool describe_dxt_decode(uint32_t format, uint32_t width, uint32_t height,
-                                size_t pitch, DxtDecode &out) {
+inline bool describe_dxt_decode(uint32_t format, uint32_t width, uint32_t height, size_t pitch,
+                                DxtDecode &out) {
     out = {};
     TextureUpload upload;
     if (!describe_texture(format, width, height, pitch, upload) || !upload.compressed ||
@@ -68,12 +68,11 @@ inline void alpha_table(const uint8_t *block, uint8_t (&alpha)[8]) {
 
 // Decode one mip into tightly packed RGBA8, in source row order. Source and
 // destination must not overlap. Caller owns the allocation/budget decision.
-inline bool decode_dxt_rgba(uint32_t format, uint32_t width, uint32_t height,
-                            size_t pitch, const void *source, size_t source_size,
-                            void *rgba, size_t rgba_size) {
+inline bool decode_dxt_rgba(uint32_t format, uint32_t width, uint32_t height, size_t pitch,
+                            const void *source, size_t source_size, void *rgba, size_t rgba_size) {
     DxtDecode plan;
-    if (!describe_dxt_decode(format, width, height, pitch, plan) ||
-        !source || !rgba || source_size < plan.source_bytes || rgba_size < plan.rgba_bytes)
+    if (!describe_dxt_decode(format, width, height, pitch, plan) || !source || !rgba ||
+        source_size < plan.source_bytes || rgba_size < plan.rgba_bytes)
         return false;
     const bool bc1 = format == 0x31545844, bc2 = format == 0x33545844;
     const size_t block_bytes = bc1 ? 8 : 16;

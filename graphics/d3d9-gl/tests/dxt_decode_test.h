@@ -8,10 +8,10 @@ inline bool dxt_decode_selftest() {
     constexpr uint32_t bc1 = 0x31545844, bc2 = 0x33545844, bc3 = 0x35545844;
     const uint8_t four[] = {0x00, 0xf8, 0x1f, 0, 0xe4, 0xe4, 0xe4, 0xe4};
     const uint8_t three[] = {0x1f, 0, 0, 0xf8, 0xe4, 0xe4, 0xe4, 0xe4};
-    const uint8_t expected_four[][4] = {{255, 0, 0, 255}, {0, 0, 255, 255},
-                                       {170, 0, 85, 255}, {85, 0, 170, 255}};
-    const uint8_t expected_three[][4] = {{0, 0, 255, 255}, {255, 0, 0, 255},
-                                        {127, 0, 127, 255}, {0, 0, 0, 0}};
+    const uint8_t expected_four[][4] = {
+        {255, 0, 0, 255}, {0, 0, 255, 255}, {170, 0, 85, 255}, {85, 0, 170, 255}};
+    const uint8_t expected_three[][4] = {
+        {0, 0, 255, 255}, {255, 0, 0, 255}, {127, 0, 127, 255}, {0, 0, 0, 0}};
     uint8_t out[64]{};
     for (unsigned mode = 0; mode < 2; ++mode) {
         if (!decode_dxt_rgba(bc1, 4, 4, 8, mode ? three : four, 8, out, sizeof out))
@@ -48,8 +48,7 @@ inline bool dxt_decode_selftest() {
             return false;
         for (unsigned i = 0; i < 16; ++i) {
             const uint8_t rgb[][3] = {{0, 0, 255}, {255, 0, 0}, {85, 0, 170}, {170, 0, 85}};
-            if (memcmp(out + i * 4, rgb[i % 4], 3) ||
-                out[i * 4 + 3] != expected_alpha[mode][i % 8])
+            if (memcmp(out + i * 4, rgb[i % 4], 3) || out[i * 4 + 3] != expected_alpha[mode][i % 8])
                 return false;
         }
     }
@@ -67,13 +66,12 @@ inline bool dxt_decode_selftest() {
     uint8_t clipped[5 * 7 * 4 + 2];
     memset(clipped, 0xa5, sizeof clipped);
     DxtDecode plan;
-    if (!describe_dxt_decode(bc1, 5, 7, 24, plan) ||
-        plan.source_bytes != sizeof pitched || plan.rgba_bytes != sizeof clipped - 2 ||
-        !decode_dxt_rgba(bc1, 5, 7, 24, pitched, sizeof pitched,
-                         clipped + 1, sizeof clipped - 2))
+    if (!describe_dxt_decode(bc1, 5, 7, 24, plan) || plan.source_bytes != sizeof pitched ||
+        plan.rgba_bytes != sizeof clipped - 2 ||
+        !decode_dxt_rgba(bc1, 5, 7, 24, pitched, sizeof pitched, clipped + 1, sizeof clipped - 2))
         return false;
-    const uint8_t solid[][4] = {{255, 0, 0, 255}, {0, 255, 0, 255},
-                               {0, 0, 255, 255}, {255, 255, 255, 255}};
+    const uint8_t solid[][4] = {
+        {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
     for (unsigned y = 0; y < 7; ++y)
         for (unsigned x = 0; x < 5; ++x)
             if (memcmp(clipped + 1 + (y * 5 + x) * 4, solid[y / 4 * 2 + x / 4], 4))
@@ -81,14 +79,11 @@ inline bool dxt_decode_selftest() {
     if (clipped[0] != 0xa5 || clipped[sizeof clipped - 1] != 0xa5)
         return false;
     memset(clipped, 0xa5, sizeof clipped);
-    if (decode_dxt_rgba(bc1, 5, 7, 24, pitched, sizeof pitched - 1,
-                        clipped + 1, sizeof clipped - 2) ||
-        decode_dxt_rgba(bc1, 5, 7, 24, pitched, sizeof pitched,
-                        clipped + 1, sizeof clipped - 3) ||
-        decode_dxt_rgba(bc1, 5, 7, 15, pitched, sizeof pitched,
-                        clipped + 1, sizeof clipped - 2) ||
-        describe_dxt_decode(21, 4, 4, 16, plan) ||
-        describe_dxt_decode(bc1, 0, 4, 8, plan) ||
+    if (decode_dxt_rgba(bc1, 5, 7, 24, pitched, sizeof pitched - 1, clipped + 1,
+                        sizeof clipped - 2) ||
+        decode_dxt_rgba(bc1, 5, 7, 24, pitched, sizeof pitched, clipped + 1, sizeof clipped - 3) ||
+        decode_dxt_rgba(bc1, 5, 7, 15, pitched, sizeof pitched, clipped + 1, sizeof clipped - 2) ||
+        describe_dxt_decode(21, 4, 4, 16, plan) || describe_dxt_decode(bc1, 0, 4, 8, plan) ||
         describe_dxt_decode(bc3, 0x7fffffffu, 0x7fffffffu, SIZE_MAX, plan))
         return false;
     for (uint8_t v : clipped)

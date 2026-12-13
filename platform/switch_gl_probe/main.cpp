@@ -155,8 +155,8 @@ static bool texture_draw(const char *name, uint32_t format, int width, int heigh
         }
         // Synthetic fixture only; the renderer will need its own upload budget.
         packed.resize(decode.rgba_bytes);
-        if (!d3d9_gl::decode_dxt_rgba(format, width, height, pitch, source, bytes,
-                                     packed.data(), packed.size())) {
+        if (!d3d9_gl::decode_dxt_rgba(format, width, height, pitch, source, bytes, packed.data(),
+                                      packed.size())) {
             LOG("FAIL texture %s decode\n", name);
             return false;
         }
@@ -219,8 +219,8 @@ static bool exercise_d3d9_textures(GLuint instance_buffer) {
     ok &= texture_draw("DXT5 CPU", 0x35545844, 4, 4, 16, bc3, sizeof bc3, blue, true);
     const uint8_t transparent[] = {0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
     const uint8_t clear[] = {0, 0, 0, 0};
-    ok &= texture_draw("DXT1 CPU transparent", 0x31545844, 4, 4, 8, transparent,
-                       sizeof transparent, clear, true);
+    ok &= texture_draw("DXT1 CPU transparent", 0x31545844, 4, 4, 8, transparent, sizeof transparent,
+                       clear, true);
     if (dxt1)
         ok &= texture_draw("DXT1", 0x31545844, 4, 4, 8, bc1, sizeof bc1, red);
     else
