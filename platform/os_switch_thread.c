@@ -1,19 +1,85 @@
 #include <stdbool.h>
 #include "os.h"
+#include "os_switch_thread.h"
 #include <switch.h>
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 struct OsThread {
     pthread_t handle;
+    atomic_uint kernel_handle;
+    void *(*fn)(void *);
+    void *arg;
+    struct OsThread *next;
 };
 
+// libnx 4.12.0's newlib.c does not implement __syscall_thread_detach.
+// Keep the pthread joinable and transfer ownership to this queue instead.
+// The actual thread signal (after TLS cleanup), not a user completion flag,
+// is the condition for joining and freeing its stack.
+static Mutex detached_mutex;
+static OsThread *detached_head;
+
+static void *thread_entry(void *arg) {
+    OsThread *t = arg;
+    atomic_store_explicit(&t->kernel_handle, threadGetCurHandle(), memory_order_release);
+    return t->fn(t->arg);
+}
+
+int os_switch_reap_detached(size_t *pending) {
+    if (!pending) {
+        errno = EINVAL;
+        return -1;
+    }
+    int error = 0;
+    *pending = 0;
+    mutexLock(&detached_mutex);
+    OsThread **link = &detached_head;
+    while (*link) {
+        OsThread *t = *link;
+        Handle handle = atomic_load_explicit(&t->kernel_handle, memory_order_acquire);
+        if (handle != INVALID_HANDLE) {
+            s32 index = -1;
+            Result rc = svcWaitSynchronization(&index, &handle, 1, 0);
+            if (R_SUCCEEDED(rc)) {
+                int joined = pthread_join(t->handle, NULL);
+                if (!joined) {
+                    *link = t->next;
+                    free(t);
+                    continue;
+                }
+                if (!error)
+                    error = joined;
+            } else if (R_VALUE(rc) != KERNELRESULT(TimedOut)) {
+                if (!error)
+                    error = EIO;
+            }
+        }
+        ++*pending;
+        link = &t->next;
+    }
+    mutexUnlock(&detached_mutex);
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
 OsThread *os_thread_create(void *(*fn)(void *), void *arg, size_t stack_bytes) {
+    size_t pending;
+    if (os_switch_reap_detached(&pending))
+        return NULL;
     OsThread *t = malloc(sizeof *t);
     if (!t)
         return NULL;
+    atomic_init(&t->kernel_handle, INVALID_HANDLE);
+    t->fn = fn;
+    t->arg = arg;
+    t->next = NULL;
     pthread_attr_t attr;
     int rc = pthread_attr_init(&attr);
     if (rc) {
@@ -24,7 +90,7 @@ OsThread *os_thread_create(void *(*fn)(void *), void *arg, size_t stack_bytes) {
     // Generated guest C runs on these stacks. Keep the tested 1 MiB default.
     rc = pthread_attr_setstacksize(&attr, stack_bytes ? stack_bytes : 1024 * 1024);
     if (!rc)
-        rc = pthread_create(&t->handle, &attr, fn, arg);
+        rc = pthread_create(&t->handle, &attr, thread_entry, t);
     pthread_attr_destroy(&attr);
     if (rc) {
         free(t);
@@ -40,8 +106,14 @@ void os_thread_join(OsThread *t) {
 }
 
 void os_thread_detach(OsThread *t) {
-    pthread_detach(t->handle);
-    free(t);
+    mutexLock(&detached_mutex);
+    t->next = detached_head;
+    detached_head = t;
+    mutexUnlock(&detached_mutex);
+    size_t pending;
+    // Opportunistic nonblocking cleanup; a running thread remains queued.
+    // The host's explicit reap call reports failures and outstanding work.
+    (void)os_switch_reap_detached(&pending);
 }
 
 void os_thread_exit(void) {

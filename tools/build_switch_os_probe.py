@@ -56,7 +56,8 @@ def build_os_probe(output):
         "compiler": compiler, "commands": steps,
         "source_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
                           for name in (*SOURCES, "platform/os.h", "platform/os_switch_paths.h",
-                                       "platform/switch_temp_create.h")},
+                                       "platform/switch_temp_create.h",
+                                       "platform/os_switch_thread.h")},
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
         "nro_bytes": nro.stat().st_size,
     }

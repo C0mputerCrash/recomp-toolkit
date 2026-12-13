@@ -12,8 +12,9 @@ switch-os-probe/build-* directory contains the NRO, ELF, linker map and
 build.json (compiler, commands, source hashes and NRO hash).
 
 Run recomp-switch-os-probe.nro in application mode. It writes
-sdmc:/switch/recomp-probe/os-contract-v2-latest.txt. The v1 report
-os-contract-latest.txt is not overwritten. Return the new report and manifest. Press PLUS to exit. No game files or memory mapping are used.
+sdmc:/switch/recomp-probe/os-contract-v3-latest.txt. Earlier reports
+os-contract-latest.txt and os-contract-v2-latest.txt are not overwritten.
+Return the new report and manifest. Press PLUS to exit. No game files or memory mapping are used.
 
 Checks:
 - pthread creation with the Switch default 1 MiB host stack and explicit
@@ -102,3 +103,43 @@ operation. A successful directory creation allows the previously skipped
 path, configuration, file and rename tests to execute. The device report
 must confirm them separately. This fix does not claim to resolve the
 subsequent hbloader exit abort.
+
+## v3: detached worker lifetime and exit trace
+
+The v2 device log reported test completion, but PLUS was followed by an
+Atmosphere User Break in hbl (kernel result 0xd401, InvalidMemoryState).
+The crash report contained only one thread and the hbl module, not a
+symbolized NRO stack. It does not prove which earlier operation caused
+the loader abort. In particular, a worker's completion flag is not
+evidence that its stack mapping has been released.
+
+libnx v4.12.0 runtime/newlib.c has no implemented native
+__syscall_thread_detach hook. Avoid depending on the installed newlib's
+pthread_detach behavior or discarding its result. os_thread_detach now
+transfers the joinable worker to a mutex-protected queue. The worker
+publishes its borrowed kernel handle before entering the callback; a
+zero-timeout kernel wait must signal termination before pthread_join
+reclaims the worker. Errors retain the queued entry and are reported by
+os_switch_reap_detached. The handle is never closed by the queue itself.
+
+The host must reap periodically, stop producing workers at shutdown,
+and require zero pending detached workers before destroying services.
+The probe deliberately holds four workers in each of eight rounds,
+verifies they remain queued, releases them, then checks kernel exit,
+join, and published results (normal return and explicit os_thread_exit).
+It performs a bounded final drain after PLUS. A timeout is a recorded
+failure, not proof of safe shutdown.
+
+The report distinguishes tests_result from the exit-stage markers:
+request, before-console-exit, after-console-exit, and
+before-report-close-and-main-return. These delimit code we control;
+even a complete report cannot prove successful return to hbmenu.
+If another crash occurs, preserve the partial/new report, exact NRO,
+ELF/map and build manifest, Atmosphere crash report and thread dump;
+record whether hbmenu was visible. Do not infer the original cause from
+the absence of another crash in a single run.
+
+References:
+- https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/newlib.c
+- https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/kernel/thread.c
+- https://github.com/switchbrew/libnx/blob/v4.12.0/nx/include/switch/result.h
