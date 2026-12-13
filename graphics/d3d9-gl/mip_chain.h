@@ -79,14 +79,12 @@ inline bool plan_mip_chain(uint32_t format, uint32_t width, uint32_t height,
 // chain before writing any byte; the result plan is unchanged on failure.
 // The output is native-format rows/blocks, NOT a BC-to-RGBA decode.
 inline bool pack_mip_chain(uint32_t format, uint32_t width, uint32_t height,
-                           const MipSource *sources, size_t count,
-                           const uint8_t *source, size_t source_bytes,
-                           uint8_t *destination, size_t destination_bytes,
+                           const MipSource *sources, size_t count, const uint8_t *source,
+                           size_t source_bytes, uint8_t *destination, size_t destination_bytes,
                            MipChain &out) {
     MipChain p;
     if (!source || !destination ||
-        !plan_mip_chain(format, width, height, sources, count, source_bytes,
-                        destination_bytes, p))
+        !plan_mip_chain(format, width, height, sources, count, source_bytes, destination_bytes, p))
         return false;
     for (size_t i = 0; i < p.count; ++i) {
         const auto &m = p.levels[i];

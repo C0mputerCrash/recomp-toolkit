@@ -45,30 +45,30 @@ int main() {
                     assert(pack_mip_chain(format, w, h, sources, levels, source.data(),
                                           source.size(), out.data() + 1, expected.size(), p));
                     assert(p.count == levels && p.packed_bytes == expected.size() &&
-                           p.rgba8_bytes == rgba && p.levels[levels-1].width == 1 &&
-                           p.levels[levels-1].height == 1);
+                           p.rgba8_bytes == rgba && p.levels[levels - 1].width == 1 &&
+                           p.levels[levels - 1].height == 1);
                     assert(!memcmp(out.data() + 1, expected.data(), expected.size()));
                     assert(out.front() == 0x92 && out.back() == 0x92);
                     std::fill(out.begin(), out.end(), 0x92);
                     assert(!pack_mip_chain(format, w, h, sources, levels, source.data(),
                                            source.size() - 1, out.data() + 1, expected.size(), p));
                     assert(!pack_mip_chain(format, w, h, sources, levels, source.data(),
-                                           source.size(), out.data() + 1, expected.size()-1, p));
+                                           source.size(), out.data() + 1, expected.size() - 1, p));
                     for (uint8_t v : out)
                         assert(v == 0x92);
                     assert(p.count == levels && p.packed_bytes == expected.size());
                     if (levels > 1) {
                         MipChain partial;
-                        assert(plan_mip_chain(format, w, h, sources, levels - 1,
-                                              source.size(), expected.size(), partial));
-                        assert(partial.packed_bytes == p.levels[levels-1].packed_offset);
+                        assert(plan_mip_chain(format, w, h, sources, levels - 1, source.size(),
+                                              expected.size(), partial));
+                        assert(partial.packed_bytes == p.levels[levels - 1].packed_offset);
                         sources[1].offset = sources[0].offset;
-                        assert(!plan_mip_chain(format, w, h, sources, levels,
-                                               source.size(), expected.size(), p));
+                        assert(!plan_mip_chain(format, w, h, sources, levels, source.size(),
+                                               expected.size(), p));
                     }
                     ++cases;
                 }
-    MipSource one{0,4};
+    MipSource one{0, 4};
     MipChain p;
     assert(!plan_mip_chain(21, 0, 1, &one, 1, 4, 4, p));
     assert(!plan_mip_chain(21, 1, 1, &one, 2, 4, 4, p));
