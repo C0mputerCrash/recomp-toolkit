@@ -42,6 +42,12 @@ int os_stat(const char *path, OsStat *out) {
 }
 
 int os_lstat(const char *path, OsStat *out) {
+    // libnx fsdev has no symbolic links and aliases lstat_r to stat_r.
+    // Use the working stat entry point for explicit SD paths, rather than
+    // depending on newlib's separate lstat dispatch. Do not follow links
+    // on other devices that might implement them.
+    if (path && !strncmp(path, "sdmc:/", 6))
+        return os_stat(path, out);
     struct stat st;
     if (lstat(path, &st))
         return -1;
