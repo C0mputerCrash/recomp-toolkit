@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../graphics/d3d9-gl/draw_submission.h"
+#include "../../graphics/d3d9-gl/shader_vertex_plan.h"
 #include "../../graphics/d3d9-gl/texture_resource.h"
 #include "../../graphics/d3d9-gl/texture_store.h"
 
@@ -88,7 +88,7 @@ static bool exercise_resource_fixture() {
     }
     const char *vertex = R"GLSL(#version 330 core
 layout(location=0) in vec2 position;
-layout(location=1) in vec2 offset;
+layout(location=7) in vec2 offset;
 layout(location=2) in vec4 color;
 flat out int instance_id;
 flat out vec4 tint;
@@ -158,7 +158,8 @@ void main() {
     const InstanceData instances = {0,
                                     {{-0.5f, 0, {16, 32, 64, 128}}, {0.5f, 0, {192, 64, 16, 255}}}};
     const VertexElement elements[] = {
-        {0, 0, 1, 0, 0, 0}, {1, 0, 1, 0, 5, 0}, {1, 8, 4, 0, 10, 0}, {0xff, 0, 17, 0, 0, 0}};
+        {0, 0, 1, 0, 0, 0}, {1, 0, 1, 0, 5, 0}, {1, 8, 4, 0, 10, 0},
+        {1, 8, 4, 0, 10, 1}, {0xff, 0, 17, 0, 0, 0}};
     std::array<Stream, 16> streams{};
     streams[0] = {sizeof positions, 8, 8, 0x40000004, true};
     streams[1] = {sizeof instances, 4, 12, 0x80000002, true};
@@ -169,8 +170,8 @@ void main() {
     if (!primitive_plan(4, 2, primitive) ||
         !indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices, 101, 1,
                        primitive.count, base, 4, 4, range) ||
-        !vertex_plan(elements, 4, streams, true, range.first, range.last, plan) ||
-        plan.count != 3 || plan.instances != 4) {
+        !vertex_plan(elements, 5, streams, true, range.first, range.last, plan) ||
+        plan.count != 4 || plan.instances != 4) {
         LOG("FAIL resource fixture draw plan\n");
         return false;
     }
@@ -192,6 +193,16 @@ void main() {
     draw_buffers.streams[0] = r.buffers[0];
     draw_buffers.streams[1] = r.buffers[1];
     draw_buffers.indices = r.buffers[2];
+    // Shader metadata in register order need not match declaration order.
+    // COLOR1 is present in the declaration but unused by this shader.
+    const ShaderVertexInput inputs[] = {{10, 0, 2}, {0, 0, 0}, {5, 0, 7}};
+    ShaderVertexPlan shader_plan;
+    if (bind_shader_inputs(plan, inputs, 3, shader_plan) != ShaderVertexResult::ok ||
+        shader_plan.vertices.count != 3) {
+        LOG("FAIL resource fixture shader semantic binding\n");
+        return false;
+    }
+    LOG("PASS resource fixture sparse shader locations and unused declaration element\n");
     DrawSubmissionState submission_state;
     DrawGl draw_gl;
     RenderState state(false);
@@ -205,12 +216,8 @@ void main() {
         pClearColor(0, 0, 0, 1);
         pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         const auto result =
-            submit_draw(draw_gl, primitive, &range, base, 0, plan, draw_buffers, submission_state,
-                        [](uint8_t usage, uint8_t usage_index) -> int32_t {
-                            if (usage_index != 0)
-                                return -1;
-                            return usage == 0 ? 0 : usage == 5 ? 1 : usage == 10 ? 2 : -1;
-                        });
+            submit_shader_draw(draw_gl, primitive, &range, base, 0, shader_plan, draw_buffers,
+                               submission_state);
         if (result != DrawSubmissionResult::submitted)
             LOG("FAIL resource fixture draw submission result=%u\n", unsigned(result));
     };
