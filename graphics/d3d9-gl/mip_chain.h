@@ -54,9 +54,9 @@ inline bool plan_mip_chain(uint32_t format, uint32_t width, uint32_t height,
             m.upload.tight_bytes > budget - p.packed_bytes)
             return false;
         // Report the alternative RGBA8 payload, including tiny BC mips.
-        if (width > max / 4 || height > max / (size_t(width) * 4))
-            return false;
-        size_t rgba = size_t(width) * 4 * height;
+        // describe_texture has already bounded both dimensions to INT32_MAX,
+        // so their RGBA8 product is representable in uint64_t.
+        const uint64_t rgba = uint64_t(width) * height * 4;
         if (rgba > max - p.rgba8_bytes)
             return false;
         m.width = width;
@@ -65,7 +65,7 @@ inline bool plan_mip_chain(uint32_t format, uint32_t width, uint32_t height,
         m.source_pitch = s.pitch;
         m.packed_offset = p.packed_bytes;
         p.packed_bytes += m.upload.tight_bytes;
-        p.rgba8_bytes += rgba;
+        p.rgba8_bytes += size_t(rgba);
         previous_end = s.offset + m.upload.source_bytes;
         width = width > 1 ? width / 2 : 1;
         height = height > 1 ? height / 2 : 1;
