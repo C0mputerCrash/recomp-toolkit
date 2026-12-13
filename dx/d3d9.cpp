@@ -151,9 +151,11 @@ static void d3d9_validate_gl_program(ComObj *dev) {
                     d3d9_gl::LiveSamplerPlan plan;
                     const auto sampled = d3d9_gl::capture_live_samplers(
                         device, lookup, shader, {false, false, 1.f, 2.f}, plan);
-                    LOGW("d3d9: GL sampler eligibility status=%u stage=%u state=%u value=%u sampled=0x%x bound=0x%x unbound=0x%x",
+                    LOGW("d3d9: GL sampler eligibility status=%u stage=%u state=%u value=%u "
+                         "sampled=0x%x bound=0x%x unbound=0x%x",
                          unsigned(sampled.status), sampled.stage, sampled.state, sampled.value,
-                         unsigned(shader.sampled_stages), unsigned(plan.bound), unsigned(plan.unbound));
+                         unsigned(shader.sampled_stages), unsigned(plan.bound),
+                         unsigned(plan.unbound));
                 }
             }
         }

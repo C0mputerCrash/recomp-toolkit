@@ -177,13 +177,11 @@ int main() {
     api.get_boolean_i_v(0x0c23, 0, color_mask);
     api.get_boolean_i_v(0x0c23, 1, second_mask);
     api.get_boolean_v(0x0b72, &depth_mask);
-    if (vp[0] != 2 || vp[1] != 1 || vp[2] != 10 || vp[3] != 6 ||
-        box[0] != 3 || box[1] != 3 || box[2] != 5 || box[3] != 3 ||
-        !api.is_enabled(0x0c11) || !api.is_enabled(0x0b71) ||
-        !api.is_enabled(0x0b90) || depth_mask ||
-        !color_mask[0] || color_mask[1] || !color_mask[2] || color_mask[3] ||
-        second_mask[0] || !second_mask[1] || second_mask[2] || !second_mask[3] ||
-        get_error() != gl_no_error)
+    if (vp[0] != 2 || vp[1] != 1 || vp[2] != 10 || vp[3] != 6 || box[0] != 3 || box[1] != 3 ||
+        box[2] != 5 || box[3] != 3 || !api.is_enabled(0x0c11) || !api.is_enabled(0x0b71) ||
+        !api.is_enabled(0x0b90) || depth_mask || !color_mask[0] || color_mask[1] ||
+        !color_mask[2] || color_mask[3] || second_mask[0] || !second_mask[1] || second_mask[2] ||
+        !second_mask[3] || get_error() != gl_no_error)
         return 13;
     raster.target_height = 9;
     if (d3d9_gl::apply_raster(raster_api, target, raster).status !=
@@ -196,8 +194,8 @@ int main() {
         return 15;
     api.get_boolean_i_v(0x0c23, 1, second_mask);
     api.get_boolean_v(0x0b72, &depth_mask);
-    if (!second_mask[0] || !second_mask[1] || !second_mask[2] || !second_mask[3] ||
-        !depth_mask || get_error() != gl_no_error)
+    if (!second_mask[0] || !second_mask[1] || !second_mask[2] || !second_mask[3] || !depth_mask ||
+        get_error() != gl_no_error)
         return 16;
     target.release();
     api.delete_textures(1, &second_color);

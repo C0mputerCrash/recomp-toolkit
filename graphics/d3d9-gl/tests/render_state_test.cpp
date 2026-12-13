@@ -250,12 +250,26 @@ static void apply() {
 
 namespace {
 enum class Code { Ok, Failed };
-struct Status { Code code = Code::Ok; };
+struct Status {
+    Code code = Code::Ok;
+};
 struct LiveDevice {
-    struct Value { Status status{}; uint32_t value = 0; };
-    struct Viewport { uint32_t x, y, width, height; float min_z, max_z; };
-    struct VP { Status status{}; Viewport viewport; };
-    struct Scissor { Status status{}; int32_t left, top, right, bottom; };
+    struct Value {
+        Status status{};
+        uint32_t value = 0;
+    };
+    struct Viewport {
+        uint32_t x, y, width, height;
+        float min_z, max_z;
+    };
+    struct VP {
+        Status status{};
+        Viewport viewport;
+    };
+    struct Scissor {
+        Status status{};
+        int32_t left, top, right, bottom;
+    };
     std::array<uint32_t, 210> state{};
     uint32_t failed = UINT32_MAX;
     VP vp{{}, {4, 3, 10, 5, 0.1f, 0.9f}};
@@ -274,8 +288,12 @@ struct LiveDevice {
     Value render_state(uint32_t id) const {
         return {{id == failed ? Code::Failed : Code::Ok}, state.at(id)};
     }
-    VP viewport() const { return vp; }
-    Scissor scissor() const { return rect; }
+    VP viewport() const {
+        return vp;
+    }
+    Scissor scissor() const {
+        return rect;
+    }
 };
 
 void live_capture() {

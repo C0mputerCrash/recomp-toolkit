@@ -11,8 +11,14 @@
 namespace d3d9_gl {
 
 enum class RasterStatus {
-    ok, getter_failed, unsupported_state, invalid_viewport, invalid_scissor,
-    incompatible_target, missing_entrypoint, driver_error,
+    ok,
+    getter_failed,
+    unsupported_state,
+    invalid_viewport,
+    invalid_scissor,
+    incompatible_target,
+    missing_entrypoint,
+    driver_error,
 };
 
 struct RasterResult {
@@ -35,9 +41,8 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
                                 bool guest_cw_is_gl_cw, DrawState &out) {
     RenderState state(false);
     constexpr uint32_t supported[] = {
-        7, 14, 19, 20, 22, 23, 27, 52, 53, 54, 55, 56, 57, 58, 59,
-        168, 171, 174, 185, 186, 187, 188, 189, 190, 191, 192, 193,
-        206, 207, 208, 209,
+        7,   14,  19,  20,  22,  23,  27,  52,  53,  54,  55,  56,  57,  58,  59,  168,
+        171, 174, 185, 186, 187, 188, 189, 190, 191, 192, 193, 206, 207, 208, 209,
     };
     for (uint32_t id : supported) {
         const auto v = device.render_state(id);
@@ -56,20 +61,22 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
     // a misleading approximation. In particular the current GLSL translator
     // does not yet append the WGPU alpha-test/fog/sRGB output wrapper.
     constexpr uint32_t one_float = 0x3f800000;
-    struct Required { uint32_t id, value; };
+    struct Required {
+        uint32_t id, value;
+    };
     constexpr Required required[] = {
-        {8, 3}, {9, 2}, {15, 0}, {16, 1}, {26, 0}, {28, 0}, {48, 0},
-        {136, 1}, {152, 0}, {162, 0xffffffffu}, {163, 0}, {167, 0},
-        {170, 0}, {175, 0}, {176, 0}, {178, one_float}, {179, one_float},
-        {180, 0}, {181, 0}, {183, 0}, {184, 0}, {194, 0}, {195, 0},
+        {8, 3},           {9, 2},           {15, 0},  {16, 1},  {26, 0},
+        {28, 0},          {48, 0},          {136, 1}, {152, 0}, {162, 0xffffffffu},
+        {163, 0},         {167, 0},         {170, 0}, {175, 0}, {176, 0},
+        {178, one_float}, {179, one_float}, {180, 0}, {181, 0}, {183, 0},
+        {184, 0},         {194, 0},         {195, 0},
     };
     for (const auto &r : required) {
         const auto v = device.render_state(r.id);
         if (!raster_detail::ok(v))
             return {RasterStatus::getter_failed, r.id};
         // Both IEEE zero representations denote no depth bias.
-        if (v.value != r.value &&
-            !((r.id == 175 || r.id == 195) && v.value == 0x80000000u))
+        if (v.value != r.value && !((r.id == 175 || r.id == 195) && v.value == 0x80000000u))
             return {RasterStatus::unsupported_state, r.id, v.value};
     }
     for (uint32_t id = 128; id <= 205; ++id) {
@@ -108,9 +115,8 @@ struct RasterPlan {
 // before conversion to GL. The device's signed rectangle is never cast to
 // unsigned until after clipping.
 template <class Device>
-RasterResult capture_raster(const Device &device, uint32_t primitive_type,
-                            bool guest_cw_is_gl_cw, uint32_t target_width,
-                            uint32_t target_height, RasterPlan &out) {
+RasterResult capture_raster(const Device &device, uint32_t primitive_type, bool guest_cw_is_gl_cw,
+                            uint32_t target_width, uint32_t target_height, RasterPlan &out) {
     RasterPlan p;
     auto r = capture_draw_state(device, primitive_type, guest_cw_is_gl_cw, p.draw);
     if (r.status != RasterStatus::ok)
@@ -119,11 +125,10 @@ RasterResult capture_raster(const Device &device, uint32_t primitive_type,
     if (!raster_detail::ok(viewport))
         return {RasterStatus::getter_failed};
     const auto &v = viewport.viewport;
-    if (!target_width || !target_height || target_width > INT32_MAX ||
-        target_height > INT32_MAX || !v.width || !v.height ||
-        uint64_t(v.x) + v.width > target_width || uint64_t(v.y) + v.height > target_height ||
-        !std::isfinite(v.min_z) || !std::isfinite(v.max_z) ||
-        v.min_z < 0.f || v.max_z > 1.f || v.min_z > v.max_z)
+    if (!target_width || !target_height || target_width > INT32_MAX || target_height > INT32_MAX ||
+        !v.width || !v.height || uint64_t(v.x) + v.width > target_width ||
+        uint64_t(v.y) + v.height > target_height || !std::isfinite(v.min_z) ||
+        !std::isfinite(v.max_z) || v.min_z < 0.f || v.max_z > 1.f || v.min_z > v.max_z)
         return {RasterStatus::invalid_viewport};
     p.target_width = target_width;
     p.target_height = target_height;
@@ -180,22 +185,25 @@ struct RasterApi {
     bool complete() const {
         return Enable && Disable && DepthMask && DepthFunc && BlendFuncSeparate &&
                BlendEquationSeparate && BlendColor && FrontFace && CullFace &&
-               StencilFuncSeparate && StencilOpSeparate && StencilMaskSeparate &&
-               ColorMaski && PolygonMode && PointSize && LineWidth && GetError;
+               StencilFuncSeparate && StencilOpSeparate && StencilMaskSeparate && ColorMaski &&
+               PolygonMode && PointSize && LineWidth && GetError;
     }
 };
 #undef D9_RASTER_CALL
 
-inline bool load_raster_api(void *(*resolve)(void *, const char *), void *context,
-                            RasterApi &out, std::string &error) {
+inline bool load_raster_api(void *(*resolve)(void *, const char *), void *context, RasterApi &out,
+                            std::string &error) {
     RasterApi api;
     if (!resolve) {
         error = "null GL raster resolver";
         return false;
     }
-#define D9_LOAD(name) \
-    api.name = reinterpret_cast<decltype(api.name)>(resolve(context, "gl" #name)); \
-    if (!api.name) { error = "missing gl" #name; return false; }
+#define D9_LOAD(name)                                                                              \
+    api.name = reinterpret_cast<decltype(api.name)>(resolve(context, "gl" #name));                 \
+    if (!api.name) {                                                                               \
+        error = "missing gl" #name;                                                                \
+        return false;                                                                              \
+    }
     D9_LOAD(Enable)
     D9_LOAD(Disable)
     D9_LOAD(DepthMask)
@@ -233,17 +241,18 @@ inline RasterResult apply_raster(RasterApi &gl, RenderTarget &target, const Rast
     if (auto e = gl.GetError())
         return {RasterStatus::driver_error, 0, 0, e};
     if (target.bind() != RenderTargetStatus::ok ||
-        target.set_viewport(p.x, p.y, p.width, p.height, p.min_z, p.max_z) != RenderTargetStatus::ok ||
-        target.set_scissor(p.left, p.top, p.right, p.bottom, p.draw.scissor) != RenderTargetStatus::ok)
+        target.set_viewport(p.x, p.y, p.width, p.height, p.min_z, p.max_z) !=
+            RenderTargetStatus::ok ||
+        target.set_scissor(p.left, p.top, p.right, p.bottom, p.draw.scissor) !=
+            RenderTargetStatus::ok)
         return {RasterStatus::incompatible_target};
     // Reset fixed raster features not represented by the supported D3D9
     // state, so an earlier fixture/draw cannot leak them into this draw.
     gl.PolygonMode(0x0408, 0x1b02); // FRONT_AND_BACK, FILL
     gl.PointSize(1.f);
     gl.LineWidth(1.f);
-    for (uint32_t cap : {0x8642u, 0x8f9du, 0x8d69u, 0x8db9u, 0x8037u,
-                         0x2a01u, 0x2a02u, 0x8c89u, 0x809eu, 0x809fu, 0x80a0u, 0x8e51u,
-                         0x0b20u, 0x0b41u})
+    for (uint32_t cap : {0x8642u, 0x8f9du, 0x8d69u, 0x8db9u, 0x8037u, 0x2a01u, 0x2a02u, 0x8c89u,
+                         0x809eu, 0x809fu, 0x80a0u, 0x8e51u, 0x0b20u, 0x0b41u})
         gl.Disable(cap); // program point size, restart, sRGB, offsets, discard, sample overrides
     apply_draw_state(gl, p.draw);
     if (auto e = gl.GetError())
