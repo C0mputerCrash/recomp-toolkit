@@ -385,6 +385,14 @@ bool prepare_streams(BinkPlayer &p) {
     return true;
 }
 
+static bool skip_bink_enabled() {
+    static const bool skip = [] {
+        const char *v = recomp_env("SKIP_BINK");
+        return v && strcmp(v, "1") == 0;
+    }();
+    return skip;
+}
+
 void BinkOpen(X86 *c) {
     set_eax(c, 0);
     g_error[0] = 0;
@@ -421,6 +429,11 @@ void BinkOpen(X86 *c) {
     }
     if (!prepare_streams(*p))
         return;
+    if (skip_bink_enabled() && p->count > 2) {
+        p->count = 2;
+        p->sound_on = false;
+        log_once("bink.skip", "bink: RECOMP_SKIP_BINK=1 clamping videos to 2 frames");
+    }
     uint32_t rec = heap_alloc(BINK_RECORD_BYTES, true, 16);
     if (!rec) {
         video_error("cannot allocate video record");
