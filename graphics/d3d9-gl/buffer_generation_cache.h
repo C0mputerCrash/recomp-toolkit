@@ -82,7 +82,7 @@ class BufferGenerationCache {
         if ((expected != BufferSnapshotKind::vertex || desc.kind != Kind::Vertex) &&
             (expected != BufferSnapshotKind::index || desc.kind != Kind::Index))
             return {BufferArenaStatus::invalid_request, 0};
-        const auto bytes = resource.buffer_bytes();
+        const auto &bytes = resource.buffer_bytes();
         if (bytes.size() != desc.size)
             return {BufferArenaStatus::invalid_request, 0};
         return resolve(id, expected, desc.generation, bytes.data(), bytes.size(), out);
