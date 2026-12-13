@@ -555,40 +555,48 @@ mod count_tests {
                 cache: None,
             });
         let query_set = queries.occlusion_set().expect("occlusion pool").clone();
-        let second = queries.create(&gpu, D3DQUERYTYPE_OCCLUSION).expect("second query");
-        let encode = |index, draw: bool| gpu.record(|encoder, _| {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("occlusion-test"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: Some(&query_set),
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.begin_occlusion_query(index);
-            if draw {
-                pass.draw(0..3, 0..1);
-            }
-            pass.end_occlusion_query();
-        });
+        let second = queries
+            .create(&gpu, D3DQUERYTYPE_OCCLUSION)
+            .expect("second query");
+        let encode = |index, draw: bool| {
+            gpu.record(|encoder, _| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("occlusion-test"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: Some(&query_set),
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.begin_occlusion_query(index);
+                if draw {
+                    pass.draw(0..3, 0..1);
+                }
+                pass.end_occlusion_query();
+            })
+        };
         encode(index, true);
         queries.issue(&gpu, handle, false).expect("end query");
 
         // Reuse the pool before polling the first result.
-        queries.issue(&gpu, second, true).expect("begin second query");
+        queries
+            .issue(&gpu, second, true)
+            .expect("begin second query");
         let second_index = queries.open_segment(&gpu, 16 * 16).unwrap().unwrap();
         assert_eq!(second_index, index);
         encode(second_index, false);
-        queries.issue(&gpu, second, false).expect("end second query");
+        queries
+            .issue(&gpu, second, false)
+            .expect("end second query");
 
         let mut results = [None, None];
         for _ in 0..20 {
