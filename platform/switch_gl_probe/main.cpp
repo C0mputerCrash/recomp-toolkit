@@ -379,9 +379,7 @@ void main() { result=tint*texture(image,vec2(0.75)); }
         return false;
     // Preserve the original instancing/depth smoke result, then run the
     // D3D9-specific upload path. Restore the original image before blitting.
-    const bool decode_ok = d3d9_gl::dxt_decode_selftest();
-    LOG("%s CPU DXT decoder selftest\n", decode_ok ? "PASS" : "FAIL");
-    if (!decode_ok || !texture_layout_tests() || !exercise_d3d9_textures(buffers[2]))
+    if (!exercise_d3d9_textures(buffers[2]))
         return false;
     pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
@@ -429,6 +427,14 @@ int main() {
         LOG("SKIP application mode required\n");
         std::fclose(report);
         return 2;
+    }
+    const bool decode_ok = d3d9_gl::dxt_decode_selftest();
+    LOG("%s CPU DXT decoder selftest\n", decode_ok ? "PASS" : "FAIL");
+    const bool layout_ok = texture_layout_tests();
+    if (!decode_ok || !layout_ok) {
+        LOG("result=FAIL (CPU tests before SDL)\n");
+        std::fclose(report);
+        return 1;
     }
     memory_info("before-sdl");
     SDL_SetMainReady();
