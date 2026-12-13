@@ -116,6 +116,10 @@ class BufferRing {
                size_t(found->second->start % capacity_) == slice.offset;
     }
 
+    bool is_current(const BufferSlice &slice) const {
+        return owns(slice) && by_id_.find(slice.allocation)->second->current;
+    }
+
     bool cancel_latest(uint64_t allocation) {
         auto found = by_id_.find(allocation);
         if (found == by_id_.end() || found->second != std::prev(ranges_.end()) ||
