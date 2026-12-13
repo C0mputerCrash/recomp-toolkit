@@ -21,6 +21,19 @@
 #define HEADROOM_BYTES (64 * MIB)
 #define REPORT_DIR "sdmc:/switch/recomp-probe"
 
+#ifndef RECOMP_PROBE_HEAP_MIB
+#define RECOMP_PROBE_HEAP_MIB 0
+#endif
+#if RECOMP_PROBE_HEAP_MIB != 0 && RECOMP_PROBE_HEAP_MIB != 128
+#error "Only the default or bounded 128 MiB diagnostic heap is supported"
+#endif
+#if RECOMP_PROBE_HEAP_MIB
+size_t __nx_heap_size = RECOMP_PROBE_HEAP_MIB * MIB;
+#define REPORT_FILE REPORT_DIR "/heap128-latest.txt"
+#else
+#define REPORT_FILE REPORT_DIR "/latest.txt"
+#endif
+
 _Static_assert(sizeof(void *) == 8, "Switch probe requires a 64-bit target");
 _Static_assert(sizeof(uint32_t) == 4, "guest addresses must be 32-bit");
 
@@ -55,8 +68,10 @@ static bool memory_info(const char *stage, uint64_t *total, uint64_t *used) {
     u64 t = 0, u = 0;
     Result a = svcGetInfo(&t, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     Result b = svcGetInfo(&u, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    line("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n", stage, (uint64_t)t,
-         (uint64_t)u, (unsigned)a, (unsigned)b);
+    const bool valid = R_SUCCEEDED(a) && R_SUCCEEDED(b) && u <= t;
+    line("memory %s total=%" PRIu64 " used=%" PRIu64 " unallocated=%" PRIu64
+         " valid=%d rc=%08x/%08x\n", stage, (uint64_t)t, (uint64_t)u,
+         valid ? (uint64_t)(t - u) : UINT64_C(0), valid, (unsigned)a, (unsigned)b);
     *total = t;
     *used = u;
     return R_SUCCEEDED(a) && R_SUCCEEDED(b) && u <= t;
@@ -139,10 +154,16 @@ static void arena_probe(bool can_map) {
           switch_arena_map(&arena, ARENA_BYTES - SWITCH_ARENA_PAGE, 2 * SWITCH_ARENA_PAGE, NULL) ==
               SWITCH_ARENA_INVALID);
     uint64_t total, used;
-    if (!memory_info("reserved", &total, &used) || !can_map ||
-        total - used < MAP_BYTES + 3 * SWITCH_ARENA_PAGE + HEADROOM_BYTES ||
-        !envIsSyscallHinted(0x2c) || !envIsSyscallHinted(0x2d)) {
-        skip("physical mapping (memory/mode/syscall gate)");
+    const bool valid = memory_info("reserved", &total, &used);
+    const uint64_t required = MAP_BYTES + 3 * SWITCH_ARENA_PAGE + HEADROOM_BYTES;
+    const bool headroom = valid && total - used >= required;
+    const bool map_hint = envIsSyscallHinted(0x2c);
+    const bool unmap_hint = envIsSyscallHinted(0x2d);
+    line("mapping_gate application=%d memory_valid=%d headroom=%d required=%" PRIu64
+         " map_hint=%d unmap_hint=%d\n", can_map, valid, headroom, required,
+         map_hint, unmap_hint);
+    if (!can_map || !headroom || !map_hint || !unmap_hint) {
+        skip("physical mapping (see mapping_gate; no syscall attempted)");
     } else {
         exercise_ranges(&arena);
     }
@@ -197,6 +218,11 @@ static void heap_probe(bool full_application) {
     check("32MiB malloc", bytes != NULL);
     if (!bytes)
         return;
+    MemoryInfo region = {0};
+    uint32_t page_info = 0;
+    Result query = svcQueryMemory(&region, &page_info, (uint64_t)(uintptr_t)bytes);
+    line("malloc_region query_rc=%08x region_bytes=%" PRIu64 "\n",
+         (unsigned)query, R_SUCCEEDED(query) ? (uint64_t)region.size : UINT64_C(0));
     for (size_t off = 0; off < MAP_BYTES; off += 4096)
         bytes[off] = (uint8_t)(off / 4096);
     bool ok = true;
@@ -243,12 +269,19 @@ int main(void) {
     padInitializeDefault(&pad);
 
     if (mkdir(REPORT_DIR, 0700) == 0 || errno == EEXIST)
-        report = fopen(REPORT_DIR "/latest.txt", "w");
+        report = fopen(REPORT_FILE, "w");
 
-    line("recomp Switch probe v2\n");
+    line("recomp Switch probe v3\n");
     check("report opened", report != NULL);
     const AppletType mode = appletGetAppletType();
-    line("applet_type=%d pointer_bits=%zu\n", (int)mode, sizeof(void *) * 8);
+    line("applet_type=%d pointer_bits=%zu hos_version=%08x\n", (int)mode,
+         sizeof(void *) * 8, (unsigned)hosversionGet());
+    const bool override = envHasHeapOverride();
+    line("heap requested_mib=%d loader_override=%d override_bytes=%" PRIu64 "\n",
+         RECOMP_PROBE_HEAP_MIB, override,
+         override ? (uint64_t)envGetHeapOverrideSize() : UINT64_C(0));
+    if (override && RECOMP_PROBE_HEAP_MIB)
+        line("NOTE loader heap override takes precedence over requested heap size\n");
     uint64_t total, used;
     check("process memory query", memory_info("start", &total, &used));
     thread_probe();
