@@ -666,7 +666,7 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v12-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v13-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
