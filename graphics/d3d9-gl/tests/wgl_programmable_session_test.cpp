@@ -177,7 +177,25 @@ int main() {
     device.vertex_id = 1;
     ok &= check(bool(session.release_buffer(1)), "resource release");
     ok &= check(bool(draw(nonindexed)), "ID reuse after release");
-    ok &= check(bool(session.present_blit(16, 16)), "RT0 present blit");
+    // WglContext owns a 1x1 hidden default framebuffer.
+    ok &= check(bool(session.present_blit(1, 1)), "RT0 present blit");
+    std::array<uint8_t, 4> presented{};
+    read_pixels(0, 0, 1, 1, 0x1908, 0x1401, presented.data());
+    ok &= check(presented[0] == 0 && presented[1] == 255 && presented[2] == 0 &&
+                    !api.get_error(), "default framebuffer green readback");
+    // A real GL error during state application faults the session without
+    // entering geometry submission. Subsequent draws must not continue.
+    const auto bad_state = [&](RenderTarget &, uint32_t) {
+        api.geometry.BindVertexArray(0xffffffffu);
+        return true;
+    };
+    r = session.draw(device, lookup, nonindexed, shaders, bad_state);
+    ok &= check(r.status == SessionStatus::driver_error && r.gl_error &&
+                    !r.may_have_submitted && !session.ready(), "GL state error faults session");
+    r = session.draw(device, lookup, nonindexed, shaders, prepare);
+    ok &= check(r.status == SessionStatus::faulted && !r.may_have_submitted,
+                "faulted session refuses draw");
+    ok &= check(bool(session.reset(config)), "reset after driver error");
     allow = false;
     ok &= check(session.shutdown().status == SessionStatus::wrong_context && session.ready(),
                 "wrong-context shutdown preserves owner");
