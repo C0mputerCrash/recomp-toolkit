@@ -41,6 +41,10 @@ target_include_directories(buffer_arena_test PRIVATE ..)
 set_target_properties(buffer_arena_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME buffer_arena_test COMMAND buffer_arena_test)
 
+add_executable(buffer_arena_wait_test buffer_arena_wait_test.cpp)
+target_compile_features(buffer_arena_wait_test PRIVATE cxx_std_17)
+add_test(NAME buffer_arena_wait_test COMMAND buffer_arena_wait_test)
+
 add_executable(shader_vertex_plan_test shader_vertex_plan_test.cpp)
 target_include_directories(shader_vertex_plan_test PRIVATE ..)
 set_target_properties(shader_vertex_plan_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
