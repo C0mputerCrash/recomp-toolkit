@@ -41,8 +41,7 @@ int main() {
     assert(s.plan(caps, texture, p) == SamplerResult::ok);
     assert(p.first_level == 0 && p.level_count == 1 && !p.srgb && p.min == 0x2600);
     constexpr uint32_t wraps[] = {0x2901, 0x8370, 0x812f, 0x812d, 0x8743};
-    constexpr uint32_t filters[3][2] = {{0x2600, 0x2601}, {0x2700, 0x2701},
-                                       {0x2702, 0x2703}};
+    constexpr uint32_t filters[3][2] = {{0x2600, 0x2601}, {0x2700, 0x2701}, {0x2702, 0x2703}};
     unsigned cases = 0;
     for (uint32_t u = 1; u <= 5; ++u)
         for (uint32_t v = 1; v <= 5; ++v)
@@ -83,8 +82,8 @@ int main() {
     assert(p.first_level == 3 && p.level_count == 5 && p.srgb);
     assert(p.lod_bias == -1.25f && p.anisotropy == 16.f);
     assert(!s.set(8, 0x7f800000) && !s.set(8, 0x7fc00000));
-    assert(!s.set(1, 0) && !s.set(2, 6) && !s.set(5, 3) && !s.set(6, 0) &&
-           !s.set(7, 3) && !s.set(10, 0) && !s.set(11, 2) && !s.set(12, 0));
+    assert(!s.set(1, 0) && !s.set(2, 6) && !s.set(5, 3) && !s.set(6, 0) && !s.set(7, 3) &&
+           !s.set(10, 0) && !s.set(11, 2) && !s.set(12, 0));
     assert(s.plan(caps, texture, p) == SamplerResult::ok && p.lod_bias == -1.25f);
     assert(s.set(8, bits(4.5f)));
     assert(s.plan(caps, texture, p) == SamplerResult::unsupported_lod_bias);
@@ -97,7 +96,7 @@ int main() {
     assert(gl.integer[0x2802] == 0x812d && gl.integer[0x2803] == 0x2901 &&
            gl.integer[0x8072] == 0x2901);
     assert(gl.integer[0x2800] == 0x2600 && gl.integer[0x2801] == 0x2703);
-    assert((gl.border == std::array<float, 4>{64/255.f, 32/255.f, 16/255.f, 128/255.f}));
+    assert((gl.border == std::array<float, 4>{64 / 255.f, 32 / 255.f, 16 / 255.f, 128 / 255.f}));
     assert(gl.scalar[0x8501] == -1.25f && gl.scalar[0x84fe] == 16.f);
     assert(gl.scalar[0x813a] == -1000.f && gl.scalar[0x813b] == 1000.f);
     assert(gl.integer[0x884c] == 0 && gl.integer.size() == 6);
@@ -111,7 +110,7 @@ int main() {
     apply_sampler_state(gl, 71, p);
     assert(gl.scalar[0x84fe] == 1.f && gl.scalar[0x8501] == 0.f);
     assert(gl.integer[0x2802] == 0x2901 && gl.integer[0x2801] == 0x2600);
-    assert((gl.border == std::array<float, 4>{0,0,0,0}));
+    assert((gl.border == std::array<float, 4>{0, 0, 0, 0}));
     RecordingGl no_ext_gl;
     assert(defaults.plan(no_ext, texture, p) == SamplerResult::ok);
     apply_sampler_state(no_ext_gl, 71, p);

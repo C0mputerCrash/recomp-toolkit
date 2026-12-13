@@ -24,7 +24,7 @@ struct SamplerTexture {
 
 struct SamplerPlan {
     std::array<uint32_t, 3> wrap = {0x2901, 0x2901, 0x2901}; // REPEAT
-    uint32_t mag = 0x2600, min = 0x2600; // NEAREST
+    uint32_t mag = 0x2600, min = 0x2600;                     // NEAREST
     std::array<float, 4> border = {0, 0, 0, 0};
     float lod_bias = 0.f, anisotropy = 1.f;
     bool set_anisotropy = false;
@@ -49,17 +49,21 @@ class SamplerState {
     uint32_t first_level_ = 0, max_anisotropy_ = 1;
     bool srgb_ = false;
 
-public:
+  public:
     // D3DSAMPLERSTATETYPE values. Keep unsupported modes explicit instead
     // of approximating their behavior. A rejected update leaves state intact.
     bool set(uint32_t state, uint32_t value) {
         switch (state) {
-        case 1: case 2: case 3:
+        case 1:
+        case 2:
+        case 3:
             if (value < 1 || value > 5)
                 return false;
             address_[state - 1] = value;
             return true;
-        case 4: border_ = value; return true;
+        case 4:
+            border_ = value;
+            return true;
         case 5:
             // Anisotropic magnification is not modeled by this GL subset.
             if (value < 1 || value > 2)
@@ -85,7 +89,9 @@ public:
             lod_bias_ = bias == 0.f ? 0.f : bias;
             return true;
         }
-        case 9: first_level_ = value; return true;
+        case 9:
+            first_level_ = value;
+            return true;
         case 10:
             if (!value)
                 return false;
@@ -96,7 +102,8 @@ public:
                 return false;
             srgb_ = value != 0;
             return true;
-        default: return false;
+        default:
+            return false;
         }
     }
 
@@ -113,13 +120,11 @@ public:
                 return SamplerResult::unsupported_mirror_once;
             p.wrap[i] = wraps[address_[i] - 1];
         }
-        p.border = {float((border_ >> 16) & 255) / 255.f,
-                    float((border_ >> 8) & 255) / 255.f,
+        p.border = {float((border_ >> 16) & 255) / 255.f, float((border_ >> 8) & 255) / 255.f,
                     float(border_ & 255) / 255.f, float(border_ >> 24) / 255.f};
         p.mag = mag_ == 1 ? 0x2600 : 0x2601;
         const bool linear = min_ != 1;
-        constexpr uint32_t filters[3][2] = {{0x2600, 0x2601}, {0x2700, 0x2701},
-                                           {0x2702, 0x2703}};
+        constexpr uint32_t filters[3][2] = {{0x2600, 0x2601}, {0x2700, 0x2701}, {0x2702, 0x2703}};
         p.min = filters[mip_][linear ? 1 : 0];
         p.set_anisotropy = caps.anisotropy;
         if (min_ == 3) {
@@ -161,8 +166,8 @@ inline void apply_sampler_state(Gl &gl, uint32_t sampler, const SamplerPlan &p) 
     gl.SamplerParameterfv(sampler, 0x1004, p.border.data());
     gl.SamplerParameterf(sampler, 0x8501, p.lod_bias);
     gl.SamplerParameterf(sampler, 0x813a, -1000.f); // MIN_LOD
-    gl.SamplerParameterf(sampler, 0x813b, 1000.f); // MAX_LOD
-    gl.SamplerParameteri(sampler, 0x884c, 0); // COMPARE_MODE = NONE
+    gl.SamplerParameterf(sampler, 0x813b, 1000.f);  // MAX_LOD
+    gl.SamplerParameteri(sampler, 0x884c, 0);       // COMPARE_MODE = NONE
     if (p.set_anisotropy)
         gl.SamplerParameterf(sampler, 0x84fe, p.anisotropy);
 }
