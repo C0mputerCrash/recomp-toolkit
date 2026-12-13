@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <string>
 
 namespace d3d9_gl {
@@ -241,7 +242,8 @@ inline RasterResult apply_raster(RasterApi &gl, RenderTarget &target, const Rast
     gl.PointSize(1.f);
     gl.LineWidth(1.f);
     for (uint32_t cap : {0x8642u, 0x8f9du, 0x8d69u, 0x8db9u, 0x8037u,
-                         0x2a01u, 0x2a02u, 0x8c89u, 0x809eu, 0x80a0u, 0x8e51u})
+                         0x2a01u, 0x2a02u, 0x8c89u, 0x809eu, 0x809fu, 0x80a0u, 0x8e51u,
+                         0x0b20u, 0x0b41u})
         gl.Disable(cap); // program point size, restart, sRGB, offsets, discard, sample overrides
     apply_draw_state(gl, p.draw);
     if (auto e = gl.GetError())
