@@ -113,6 +113,29 @@ static int visit_stop(const char *name, void *data) {
     return 1;
 }
 
+// The FS result is meaningful on a failed fsdev operation only; successful
+// calls need not clear libnx's last-result slot.
+static bool path_stat_check(const char *phase, const char *path, bool follow,
+                            uint64_t expected_size, bool required) {
+    OsStat st = {0};
+    errno = 0;
+    int rc = follow ? os_stat(path, &st) : os_lstat(path, &st);
+    const int error = errno;
+    const unsigned fs_result = rc ? (unsigned)fsdevGetLastResult() : 0;
+    bool ok = rc == 0 && st.is_regular && !st.is_dir && !st.is_symlink &&
+              st.size == expected_size;
+    LOG("path_metadata phase=%s api=%s rc=%d errno=%d fs_result=%08x"
+        " regular=%d dir=%d symlink=%d size=%" PRIu64 " expected=%" PRIu64 "\n",
+        phase, follow ? "stat" : "lstat", rc, error, fs_result, st.is_regular,
+        st.is_dir, st.is_symlink, st.size, expected_size);
+    if (required)
+        check(follow ? "closed file stat" : "closed file lstat", ok);
+    else
+        LOG("capability open_writer_%s=%s\n", follow ? "stat" : "lstat",
+            ok ? "PASS" : "UNAVAILABLE_OR_INCONSISTENT");
+    return ok;
+}
+
 static void test_files(void) {
     char dir[192], file[224];
     snprintf(dir, sizeof dir, "sdmc:/switch/recomp-probe/os-%" PRIx64 "-%" PRIx64,
@@ -169,8 +192,10 @@ static void test_files(void) {
             check("duplicate close", os_fd_close(duplicate) == 0);
         }
         check("truncate", os_fd_truncate(fd, 3) == 0 && os_fd_stat(fd, &st) == 0 && st.size == 3);
-        check("path stat",
-              os_lstat(file, &st) == 0 && st.is_regular && !st.is_symlink && st.size == 3);
+        // libnx 4.12.0 fsdev_stat opens a second read handle for files.
+        // Separate open-writer compatibility from the closed-file contract.
+        path_stat_check("writer-open", file, true, 3, false);
+        path_stat_check("writer-open", file, false, 3, false);
         check("seek before fdopen", os_fd_seek(fd, 0, OS_SEEK_SET) == 0);
         FILE *stream = os_fdopen(fd, "rb");
         check("fdopen", stream != NULL);
@@ -180,6 +205,8 @@ static void test_files(void) {
         } else {
             check("close", os_fd_close(fd) == 0);
         }
+        path_stat_check("writer-closed", file, true, 3, true);
+        path_stat_check("writer-closed", file, false, 3, true);
         Directory d = {0};
         check("directory enumeration",
               os_listdir(dir, visit, &d) == 0 && d.entries == 1 && d.found);
