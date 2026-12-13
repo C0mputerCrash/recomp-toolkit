@@ -699,6 +699,8 @@ pub fn d3d9_buffer_descriptor(resource: &D3d9Resource) -> D3d9BufferDescriptorRe
                     resource::BufferKind::Index => D3d9BufferKind::Index,
                 },
                 size: buffer.size,
+                usage: buffer.usage,
+                pool: buffer.pool,
                 generation: buffer.generation,
             },
         },
@@ -710,6 +712,8 @@ pub fn d3d9_buffer_descriptor(resource: &D3d9Resource) -> D3d9BufferDescriptorRe
             descriptor: D3d9BufferDescriptor {
                 kind: D3d9BufferKind::Vertex,
                 size: 0,
+                usage: 0,
+                pool: 0,
                 generation: 0,
             },
         },
@@ -728,11 +732,11 @@ mod buffer_bridge_tests {
     use super::*;
 
     #[test]
-    fn buffer_snapshot_reports_kind_size_generation_and_bytes() {
+    fn buffer_snapshot_reports_kind_size_usage_pool_generation_and_bytes() {
         let mut buffer = D3d9Resource::new_cpu_buffer(&resource::BufferRequest {
             kind: resource::BufferKind::Index,
             size: 8,
-            usage: 0,
+            usage: 0x8,
             pool: resource::D3DPOOL_SYSTEMMEM,
             fvf: 0,
             format: format::D3DFMT_INDEX16,
@@ -744,6 +748,8 @@ mod buffer_bridge_tests {
         assert_eq!(first.status.code, StatusCode::Ok);
         assert_eq!(first.descriptor.kind, D3d9BufferKind::Index);
         assert_eq!(first.descriptor.size, 8);
+        assert_eq!(first.descriptor.usage, 0x8);
+        assert_eq!(first.descriptor.pool, resource::D3DPOOL_SYSTEMMEM);
         assert_eq!(first.descriptor.generation, 0);
         assert_eq!(d3d9_buffer_bytes(&buffer), &[0; 8]);
 

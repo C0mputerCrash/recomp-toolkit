@@ -376,6 +376,8 @@ pub mod ffi {
     struct D3d9BufferDescriptor {
         kind: D3d9BufferKind,
         size: u32,
+        usage: u32,
+        pool: u32,
         generation: u64,
     }
 
