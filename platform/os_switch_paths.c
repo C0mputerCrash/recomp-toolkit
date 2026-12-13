@@ -107,7 +107,8 @@ static int find_directory(const char *entry, void *data) {
     if (strcasecmp(entry, query->name))
         return 0;
     char path[PATH_CAP];
-    int n = snprintf(path, sizeof path, "%s/%s", query->dir, entry);
+    int n = snprintf(path, sizeof path, "%s%s%s", query->dir,
+                     !strcmp(query->dir, sd_root) ? "" : "/", entry);
     OsStat st;
     if (n >= 0 && (size_t)n < sizeof path && !os_stat(path, &st) && st.is_dir) {
         query->found = true;
@@ -123,11 +124,8 @@ int os_directory_contains(const char *path, const char *name) {
     char resolved[PATH_CAP];
     if (os_realpath(path, resolved, sizeof resolved))
         return 0;
-    // Avoid a double separator when the directory is the SD root.
-    if (!strcmp(resolved, sd_root))
-        resolved[SD_ROOT_LEN - 1] = '\0';
     struct DirectoryQuery query = {resolved, name, false};
-    return os_listdir(path, find_directory, &query) == 0 && query.found;
+    return os_listdir(resolved, find_directory, &query) == 0 && query.found;
 }
 
 int os_switch_configure_paths(const char *executable, const char *root) {
@@ -161,8 +159,12 @@ const char *os_temp_dir(void) {
 int os_user_data_dir(const char *app, char *buf, size_t cap) {
     if (!*writable_root)
         return error(ENXIO);
-    if (!app || !*app || !strcmp(app, ".") || !strcmp(app, "..") || strpbrk(app, "/\\:"))
+    if (!app || !*app || *app == '.' || app[strlen(app) - 1] == '.')
         return error(EINVAL);
+    for (const char *p = app; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.'))
+            return error(EINVAL);
     char path[PATH_CAP];
     int n = snprintf(path, sizeof path, "%s/data/%s", writable_root, app);
     if (n < 0 || (size_t)n >= sizeof path)
