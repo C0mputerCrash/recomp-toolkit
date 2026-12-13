@@ -234,8 +234,8 @@ static void test_paths(void) {
     char dir[] = "sdmc:/switch/recomp-probe/path-XXXXXX";
     errno = 0;
     int made = os_mkdtemp(dir);
-    LOG("temporary_directory rc=%d errno=%d fs_result=%08x\n",
-        made, errno, made ? (unsigned)fsdevGetLastResult() : 0);
+    LOG("temporary_directory rc=%d errno=%d fs_result=%08x\n", made, errno,
+        made ? (unsigned)fsdevGetLastResult() : 0);
     check("exclusive temporary directory", made == 0);
     if (made)
         return;

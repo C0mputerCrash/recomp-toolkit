@@ -11,7 +11,7 @@ static char previous[64];
 static int create(const char *candidate) {
     assert(strlen(candidate) < sizeof previous);
     assert(strcmp(previous, candidate) != 0);
-    strcpy(previous, candidate);
+    memcpy(previous, candidate, strlen(candidate) + 1);
     ++attempts;
     if (attempts <= collisions) {
         errno = EEXIST;
@@ -37,7 +37,7 @@ int main(void) {
     assert(switch_temp_create(path, 2176782335u, create) == 17);
     assert(attempts == 3 && !strcmp(path, "sdmc:/test/item-000001"));
 
-    strcpy(path, "sdmc:/test/item-XXXXXX");
+    memcpy(path, "sdmc:/test/item-XXXXXX", sizeof "sdmc:/test/item-XXXXXX");
     reset(128, 0);
     assert(switch_temp_create(path, 123, create) == -1 && errno == EEXIST);
     assert(attempts == 128 && !strcmp(path, "sdmc:/test/item-XXXXXX"));
@@ -51,7 +51,7 @@ int main(void) {
     assert(attempts == 1 && !strcmp(path, "sdmc:/test/item-XXXXXX"));
 
     reset(0, 0);
-    strcpy(path, "sdmc:/test/item-XXXXX");
+    memcpy(path, "sdmc:/test/item-XXXXX", sizeof "sdmc:/test/item-XXXXX");
     assert(switch_temp_create(path, 0, create) == -1 && errno == EINVAL);
     assert(attempts == 0 && !strcmp(path, "sdmc:/test/item-XXXXX"));
     assert(switch_temp_create(NULL, 0, create) == -1 && errno == EINVAL);
