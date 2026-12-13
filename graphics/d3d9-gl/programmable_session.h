@@ -254,6 +254,78 @@ class ProgrammableSession {
         return r;
     }
 
+    template <class Device, class Input, class PrepareState>
+    SessionResult draw_inline(const Device &device, const InlineDrawRequest &request,
+                              const uint8_t *vertices, size_t vertex_bytes, const uint8_t *indices,
+                              size_t index_bytes, const SessionShaders<Input> &shaders,
+                              PrepareState prepare_state) {
+        using S = SessionStatus;
+        auto r = check();
+        if (!r)
+            return r;
+        if (!request.primitive_count)
+            return {};
+        if (shaders.vertex.empty() || shaders.pixel.empty() ||
+            (!shaders.inputs && shaders.input_count))
+            return session_result(S::invalid_request);
+        UniformSnapshot snapshot;
+        if (!capture_uniforms(device, active_target()->height(), snapshot))
+            return session_result(S::uniforms_failed);
+        BoundGeometry validation;
+        r.geometry.preparation =
+            prepare_inline_geometry(device, request, vertices, vertex_bytes, indices, index_bytes,
+                                    shaders.inputs, shaders.input_count, validation);
+        if (r.geometry.preparation.status != BoundGeometryStatus::ok) {
+            r.status = S::geometry_failed;
+            return r;
+        }
+        if (auto e = api_.get_error())
+            return driver_error(e);
+        const auto linked = programs_->get_or_create(shaders.vertex, shaders.pixel);
+        if (auto e = api_.get_error())
+            return driver_error(e);
+        if (!linked) {
+            r.status = S::shader_failed;
+            r.message = linked.error;
+            return r;
+        }
+        r.program_cache_hit = linked.cache_hit;
+        r.target = active_target()->bind();
+        if (r.target != RenderTargetStatus::ok) {
+            r.status = S::target_failed;
+            return r;
+        }
+        const bool prepared = prepare_state(*active_target(), linked.program);
+        if (!is_current()) {
+            faulted_ = true;
+            return session_result(S::wrong_context);
+        }
+        if (auto e = api_.get_error())
+            return driver_error(e);
+        if (!prepared) {
+            r.status = S::state_failed;
+            return r;
+        }
+        api_.use_program(linked.program);
+        if (auto e = api_.get_error())
+            return driver_error(e);
+        r.uniforms = uniforms_->bind(linked.program, snapshot, shaders.uses_viewport_size,
+                                     shaders.uses_vpos);
+        if (r.uniforms.status != UniformStatus::ok) {
+            r.status = S::uniforms_failed;
+            faulted_ = r.uniforms.gl_error != 0;
+            return r;
+        }
+        r.may_have_submitted = true;
+        r.geometry = geometry_->draw_inline(device, request, vertices, vertex_bytes, indices,
+                                            index_bytes, shaders.inputs, shaders.input_count);
+        if (r.geometry.status != GeometryDeviceStatus::ok) {
+            r.status = S::geometry_failed;
+            faulted_ = r.geometry.gl_error != 0 || !geometry_->ready();
+        }
+        return r;
+    }
+
     SessionResult clear(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
                         const ClearViewport &viewport, const ClearRect *rects, size_t count) {
         auto r = check();

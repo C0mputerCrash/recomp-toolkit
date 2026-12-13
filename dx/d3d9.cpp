@@ -5372,8 +5372,28 @@ void Dev_DrawPrimitiveUP(X86 *c) {
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
-    recomp::d3d::Status status = dev->d3d9_device->draw_primitive_up(
-        arg(c, 1), prim_count, rust::Slice<const uint8_t>(gm_ptr(arg(c, 3)), bytes), arg(c, 4));
+    const rust::Slice<const uint8_t> vertex_bytes(gm_ptr(arg(c, 3)), bytes);
+    recomp::d3d::Status status;
+    if (dev->d3d9_device->gl_renderer_enabled()) {
+        const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
+            const ComObj *resource = com_get(id);
+            if (!resource || resource->dev_d3d != dev->id)
+                return nullptr;
+            return resource->d3d9_resource.get();
+        };
+        const d3d9_gl::InlineDrawRequest request{arg(c, 1), prim_count, 0, 0, 0, arg(c, 4), false};
+        status = dev->d3d9_device->draw_gl_inline(lookup, request, vertex_bytes,
+                                                  rust::Slice<const uint8_t>(nullptr, 0));
+        if (dev->d3d9_device->in_scene()) {
+            const auto cleared = dev->d3d9_device->set_stream_source(0, 0, 0, 0);
+            if (status.code == recomp::d3d::StatusCode::Ok &&
+                cleared.code != recomp::d3d::StatusCode::Ok)
+                status = cleared;
+        }
+    } else {
+        status =
+            dev->d3d9_device->draw_primitive_up(arg(c, 1), prim_count, vertex_bytes, arg(c, 4));
+    }
     d3d9_refresh_bindings(dev);
     com_ret(c, bridge_result(c, status));
 }
@@ -5407,10 +5427,34 @@ void Dev_DrawIndexedPrimitiveUP(X86 *c) {
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
-    recomp::d3d::Status status = dev->d3d9_device->draw_indexed_primitive_up(
-        arg(c, 1), arg(c, 2), arg(c, 3), prim_count,
-        rust::Slice<const uint8_t>(gm_ptr(arg(c, 5)), ibytes), arg(c, 6),
-        rust::Slice<const uint8_t>(gm_ptr(arg(c, 7)), vbytes), arg(c, 8));
+    const rust::Slice<const uint8_t> index_bytes(gm_ptr(arg(c, 5)), ibytes);
+    const rust::Slice<const uint8_t> vertex_bytes(gm_ptr(arg(c, 7)), vbytes);
+    recomp::d3d::Status status;
+    if (dev->d3d9_device->gl_renderer_enabled()) {
+        const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
+            const ComObj *resource = com_get(id);
+            if (!resource || resource->dev_d3d != dev->id)
+                return nullptr;
+            return resource->d3d9_resource.get();
+        };
+        const d3d9_gl::InlineDrawRequest request{arg(c, 1), arg(c, 4), arg(c, 2), arg(c, 3),
+                                                 arg(c, 6), arg(c, 8), true};
+        status = dev->d3d9_device->draw_gl_inline(lookup, request, vertex_bytes, index_bytes);
+        if (dev->d3d9_device->in_scene()) {
+            const auto stream_cleared = dev->d3d9_device->set_stream_source(0, 0, 0, 0);
+            const auto index_cleared = dev->d3d9_device->set_indices(0);
+            if (status.code == recomp::d3d::StatusCode::Ok) {
+                if (stream_cleared.code != recomp::d3d::StatusCode::Ok)
+                    status = stream_cleared;
+                else if (index_cleared.code != recomp::d3d::StatusCode::Ok)
+                    status = index_cleared;
+            }
+        }
+    } else {
+        status = dev->d3d9_device->draw_indexed_primitive_up(arg(c, 1), arg(c, 2), arg(c, 3),
+                                                             prim_count, index_bytes, arg(c, 6),
+                                                             vertex_bytes, arg(c, 8));
+    }
     d3d9_refresh_bindings(dev);
     com_ret(c, bridge_result(c, status));
 }

@@ -5866,6 +5866,10 @@ pub fn d3d9_end_scene(device: &mut D3d9Device) -> Status {
     scene_status(end_scene(device))
 }
 
+pub fn d3d9_in_scene(device: &D3d9Device) -> bool {
+    device.in_scene
+}
+
 fn scene_status(result: Result<(), RenderError>) -> Status {
     match result {
         Err(error) if matches!(error.operation, "BeginScene" | "EndScene") => {

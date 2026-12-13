@@ -114,6 +114,7 @@ FakeGl *FakeGl::active = nullptr;
 
 struct FakeDraw {
     uint32_t object = 0;
+    int32_t expected_base_vertex = -1;
     unsigned calls = 0, draws = 0;
     size_t attribute_offset = 0, index_offset = 0;
     void BindVertexArray(uint32_t vao) {
@@ -143,7 +144,7 @@ struct FakeDraw {
     }
     void DrawElementsBaseVertex(uint32_t mode, int count, uint32_t type, const void *offset,
                                 int base) {
-        assert(mode == 4 && count == 3 && type == 0x1403 && base == -1);
+        assert(mode == 4 && count == 3 && type == 0x1403 && base == expected_base_vertex);
         index_offset = reinterpret_cast<uintptr_t>(offset);
         ++calls;
         ++draws;
@@ -243,11 +244,17 @@ struct OwnerGl {
         assert(n == 1 && *id == 7);
         ++deleted;
     }
-    static void TEST_GL_CALL bind(uint32_t vao) { draw.BindVertexArray(vao); }
-    static void TEST_GL_CALL enable(uint32_t loc) { draw.EnableVertexAttribArray(loc); }
-    static void TEST_GL_CALL disable(uint32_t loc) { draw.DisableVertexAttribArray(loc); }
+    static void TEST_GL_CALL bind(uint32_t vao) {
+        draw.BindVertexArray(vao);
+    }
+    static void TEST_GL_CALL enable(uint32_t loc) {
+        draw.EnableVertexAttribArray(loc);
+    }
+    static void TEST_GL_CALL disable(uint32_t loc) {
+        draw.DisableVertexAttribArray(loc);
+    }
     static void TEST_GL_CALL pointer(uint32_t loc, int32_t n, uint32_t type, uint8_t norm,
-                                      int32_t stride, const void *offset) {
+                                     int32_t stride, const void *offset) {
         draw.VertexAttribPointer(loc, n, type, norm != 0, stride, offset);
     }
     static void TEST_GL_CALL divisor(uint32_t loc, uint32_t value) {
@@ -259,13 +266,15 @@ struct OwnerGl {
             FakeGl::active->error = invalid_value;
     }
     static void TEST_GL_CALL indexed(uint32_t mode, int32_t count, uint32_t type,
-                                      const void *offset, int32_t base) {
+                                     const void *offset, int32_t base) {
         draw.DrawElementsBaseVertex(mode, count, type, offset, base);
         if (fail_draw)
             FakeGl::active->error = invalid_value;
     }
     static void TEST_GL_CALL instanced(uint32_t, int32_t, uint32_t, const void *, int32_t,
-                                        int32_t) { assert(false); }
+                                       int32_t) {
+        assert(false);
+    }
     static void TEST_GL_CALL buffer(uint32_t target, uint32_t id) {
         if (target == 0x8893) {
             assert(id == FakeGl::active->bound_buffer);
@@ -276,10 +285,42 @@ struct OwnerGl {
     static d3d9_gl::GeometryApi api(FakeGl &storage) {
         auto buffer_api = storage.api();
         buffer_api.bind_buffer = buffer;
-        return {buffer_api, gen, del, bind, enable, disable, pointer, divisor,
-                arrays, indexed, instanced};
+        return {buffer_api, gen,     del,    bind,    enable,   disable,
+                pointer,    divisor, arrays, indexed, instanced};
     }
 };
+
+void exercise_inline_geometry_plan() {
+    using namespace d3d9_gl;
+    Device device;
+    device.decl.elements = {{0, 0, 0, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}};
+    const uint8_t vertices[12]{};
+    const uint8_t indices[6] = {1, 0, 2, 0, 2, 0};
+    const ShaderVertexInput input{0, 0, 3};
+    BoundGeometry plan;
+
+    InlineDrawRequest request{4, 1, 0, 0, 0, 4, false};
+    auto result = prepare_inline_geometry(device, request, vertices, sizeof(vertices), nullptr, 0,
+                                          &input, 1, plan);
+    assert(result.status == BoundGeometryStatus::ok);
+    assert(!plan.indexed && plan.primitive.mode == 4 && plan.primitive.count == 3);
+    assert(plan.shader.vertices.count == 1 && plan.shader.vertices.attributes[0].stride == 4);
+    assert(!plan.uploaded && !plan.streams[0].allocation);
+
+    request = {4, 1, 1, 2, 101, 4, true};
+    result = prepare_inline_geometry(device, request, vertices, sizeof(vertices), indices,
+                                     sizeof(indices), &input, 1, plan);
+    assert(result.status == BoundGeometryStatus::ok);
+    assert(plan.indexed && plan.index.first == 1 && plan.index.last == 2);
+    const uint8_t out_of_range[6] = {0, 0, 2, 0, 2, 0};
+    assert(prepare_inline_geometry(device, request, vertices, sizeof(vertices), out_of_range,
+                                   sizeof(out_of_range), &input, 1, plan)
+               .status == BoundGeometryStatus::invalid_index);
+    device.decl.elements = {{1, 0, 0, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}};
+    assert(prepare_inline_geometry(device, request, vertices, sizeof(vertices), indices,
+                                   sizeof(indices), &input, 1, plan)
+               .status == BoundGeometryStatus::invalid_stream);
+}
 
 void exercise_geometry_owner() {
     using namespace d3d9_gl;
@@ -288,8 +329,8 @@ void exercise_geometry_owner() {
     FakeGl storage;
     FakeGl::active = &storage;
     bool current = false;
-    GeometryDevice owner(OwnerGl::api(storage),
-                         [](void *p) { return *static_cast<bool *>(p); }, &current);
+    GeometryDevice owner(
+        OwnerGl::api(storage), [](void *p) { return *static_cast<bool *>(p); }, &current);
     Device device;
     Resource vb, ib, unused;
     ib.result.descriptor = {Resource::Kind::Index, 8, 101, 0};
@@ -341,6 +382,18 @@ void exercise_geometry_owner() {
     OwnerGl::draw.object = storage.bound_buffer;
     req = {4, 1, false, 0, 0, 0, 0};
     assert(draw().status == GS::ok && owner.cached_resources() == 1);
+    device.decl.elements = {{0, 0, 0, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}};
+    const uint8_t inline_vertices[12] = {};
+    const uint8_t inline_indices[6] = {0, 0, 1, 0, 2, 0};
+    OwnerGl::draw.expected_base_vertex = 0;
+    InlineDrawRequest up{4, 1, 0, 0, 0, 4, false};
+    auto inline_draw = owner.draw_inline(device, up, inline_vertices, sizeof(inline_vertices),
+                                         nullptr, 0, &input, 1);
+    assert(inline_draw.status == GS::ok && inline_draw.draw.serial == 2);
+    up = {4, 1, 0, 3, 101, 4, true};
+    inline_draw = owner.draw_inline(device, up, inline_vertices, sizeof(inline_vertices),
+                                    inline_indices, sizeof(inline_indices), &input, 1);
+    assert(inline_draw.status == GS::ok && inline_draw.draw.serial == 3);
     assert(owner.shutdown().status == GS::ok && OwnerGl::deleted == 2);
     assert(owner.shutdown().status == GS::ok && storage.deleted_buffers == 3);
 }
@@ -454,5 +507,6 @@ int main() {
            DrawSubmissionResult::empty);
     assert(gl.calls == calls);
     assert(arena.shutdown().status == ArenaStatus::ok);
+    exercise_inline_geometry_plan();
     exercise_geometry_owner();
 }

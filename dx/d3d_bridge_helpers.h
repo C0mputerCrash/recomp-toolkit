@@ -545,6 +545,9 @@ struct D3d9HostDevice {
     recomp::d3d::Status end_scene() {
         return recomp::d3d::d3d9_end_scene(*value);
     }
+    bool in_scene() const {
+        return recomp::d3d::d3d9_in_scene(*value);
+    }
     recomp::d3d::Status flush() {
         return recomp::d3d::d3d9_flush(*value);
     }
@@ -626,6 +629,59 @@ struct D3d9HostDevice {
                                 return prepare_state(target, program, vertex, pixel);
                             });
     }
+    template <class PrepareState>
+    d3d9_gl::SessionResult draw_gl_session_inline(d3d9_gl::ProgrammableSession &session,
+                                                  const d3d9_gl::InlineDrawRequest &request,
+                                                  rust::Slice<const uint8_t> vertices,
+                                                  rust::Slice<const uint8_t> indices,
+                                                  recomp::d3d::D3d9GlslVariant vertex_variant,
+                                                  recomp::d3d::D3d9GlslVariant pixel_variant,
+                                                  PrepareState prepare_state) const {
+        using Status = d3d9_gl::SessionStatus;
+        if (!session.ready())
+            return {Status::not_ready};
+        if (!request.primitive_count)
+            return {};
+        const auto vs = shader(false);
+        const auto ps = shader(true);
+        if (vs.status.code != recomp::d3d::StatusCode::Ok ||
+            ps.status.code != recomp::d3d::StatusCode::Ok || !vs.value || !ps.value)
+            return {Status::shader_failed};
+        const auto vc = shader_function(false, vs.value);
+        const auto pc = shader_function(true, ps.value);
+        if (vc.status.code != recomp::d3d::StatusCode::Ok ||
+            pc.status.code != recomp::d3d::StatusCode::Ok)
+            return {Status::shader_failed};
+        vertex_variant.dynamic_int = vertex_variant.dynamic_bool = true;
+        pixel_variant.dynamic_int = pixel_variant.dynamic_bool = true;
+        if (vertex_variant.raw_inputs)
+            return {Status::invalid_request};
+        const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
+            false, rust::Slice<const uint32_t>(vc.values.data(), vc.values.size()), vertex_variant);
+        const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
+            true, rust::Slice<const uint32_t>(pc.values.data(), pc.values.size()), pixel_variant);
+        if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
+            pixel.status.code != recomp::d3d::StatusCode::Ok) {
+            d3d9_gl::SessionResult result;
+            result.status = Status::shader_failed;
+            const auto &translation =
+                vertex.status.code != recomp::d3d::StatusCode::Ok ? vertex.status : pixel.status;
+            result.message.assign(translation.message.data(), translation.message.size());
+            return result;
+        }
+        const d3d9_gl::SessionShaders<recomp::d3d::D3d9GlslInput> sources{
+            std::string_view(vertex.source.data(), vertex.source.size()),
+            std::string_view(pixel.source.data(), pixel.source.size()),
+            vertex.inputs.data(),
+            vertex.inputs.size(),
+            vertex.uses_viewport_size,
+            pixel.uses_vpos};
+        return session.draw_inline(*this, request, vertices.data(), vertices.size(), indices.data(),
+                                   indices.size(), sources,
+                                   [&](d3d9_gl::RenderTarget &target, uint32_t program) {
+                                       return prepare_state(target, program, vertex, pixel);
+                                   });
+    }
     void queue_gl_texture_release_unlocked(uint32_t id) {
 #if defined(_WIN32)
         if (!gl_renderer || !gl_texture_cache || gl_texture_flush_pending)
@@ -667,8 +723,9 @@ struct D3d9HostDevice {
         return {d3d9_gl::TextureSnapshotStatus::missing_entrypoint};
 #endif
     }
-    template <class Lookup>
-    recomp::d3d::Status draw_gl_bound(Lookup lookup, const d3d9_gl::BoundDrawRequest &request) {
+    template <class Lookup, class Submit>
+    recomp::d3d::Status draw_gl_operation(Lookup lookup, const d3d9_gl::BoundDrawRequest &request,
+                                          Submit submit) {
 #if defined(_WIN32)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         using Code = recomp::d3d::StatusCode;
@@ -676,6 +733,8 @@ struct D3d9HostDevice {
             !gl_sampler_bindings)
             return gl_failure(Code::Unsupported,
                               "D3D9 GL Draw requested without a complete GL device");
+        if (!in_scene())
+            return gl_failure(Code::InvalidArgument, "D3D9 Draw requires BeginScene");
         if (!request.primitive_count)
             return gl_failure(Code::Ok, {});
         const auto active_target = render_target();
@@ -806,8 +865,8 @@ struct D3d9HostDevice {
             const auto geometry_lookup = [&](uint32_t id, d3d9_gl::BufferSnapshotKind) {
                 return lookup(id);
             };
-            const auto result = draw_gl_session(*gl_session, geometry_lookup, request,
-                                                vertex_variant, pixel_variant, prepare_state);
+            const auto result =
+                submit(geometry_lookup, request, vertex_variant, pixel_variant, prepare_state);
             if (result)
                 return finish(Code::Ok, {});
             std::string message =
@@ -832,9 +891,35 @@ struct D3d9HostDevice {
 #else
         (void)lookup;
         (void)request;
+        (void)submit;
         return gl_failure(recomp::d3d::StatusCode::Unsupported,
                           "D3D9 GL Draw is unavailable on this platform");
 #endif
+    }
+    template <class Lookup>
+    recomp::d3d::Status draw_gl_bound(Lookup lookup, const d3d9_gl::BoundDrawRequest &request) {
+        return draw_gl_operation(
+            lookup, request,
+            [&](const auto &geometry_lookup, const auto &draw_request, const auto &vertex_variant,
+                const auto &pixel_variant, const auto &prepare_state) {
+                return draw_gl_session(*gl_session, geometry_lookup, draw_request, vertex_variant,
+                                       pixel_variant, prepare_state);
+            });
+    }
+    template <class Lookup>
+    recomp::d3d::Status draw_gl_inline(Lookup lookup, const d3d9_gl::InlineDrawRequest &request,
+                                       rust::Slice<const uint8_t> vertices,
+                                       rust::Slice<const uint8_t> indices) {
+        const d3d9_gl::BoundDrawRequest state_request{
+            request.type,       request.primitive_count, request.indexed, 0, 0,
+            request.min_vertex, request.num_vertices};
+        return draw_gl_operation(lookup, state_request,
+                                 [&](const auto &, const auto &, const auto &vertex_variant,
+                                     const auto &pixel_variant, const auto &prepare_state) {
+                                     return draw_gl_session_inline(*gl_session, request, vertices,
+                                                                   indices, vertex_variant,
+                                                                   pixel_variant, prepare_state);
+                                 });
     }
     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
                                        uint32_t primitive_count) {

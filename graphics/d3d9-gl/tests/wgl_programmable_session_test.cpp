@@ -238,6 +238,20 @@ int main() {
     ok &= check(bool(clear()), "third clear");
     r = draw(nonindexed);
     ok &= check(r && !r.program_cache_hit && pixel({0, 255, 0, 255}), "program switch");
+    const InlineDrawRequest up_nonindexed{4, 1, 0, 0, 0, 16, false};
+    ok &= check(bool(clear()), "clear before UP draw");
+    r = session.draw_inline(device, up_nonindexed, v, sizeof(vertices), nullptr, 0, shaders,
+                            prepare);
+    ok &= check(r && r.may_have_submitted && pixel({0, 255, 0, 255}),
+                "inline nonindexed vertices render on WGL");
+    const std::array<uint16_t, 3> up_indices{0, 1, 2};
+    const auto *up_index_bytes = reinterpret_cast<const uint8_t *>(up_indices.data());
+    const InlineDrawRequest up_indexed{4, 1, 0, 3, 101, 16, true};
+    ok &= check(bool(clear()), "clear before indexed UP draw");
+    r = session.draw_inline(device, up_indexed, v, sizeof(vertices), up_index_bytes,
+                            sizeof(up_indices), shaders, prepare);
+    ok &= check(r && r.may_have_submitted && pixel({0, 255, 0, 255}),
+                "inline indexed vertices render on WGL");
     ok &= check(bool(clear()), "clear before rejected state");
     reject = true;
     r = session.draw(device, lookup, nonindexed, shaders, prepare);

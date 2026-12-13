@@ -14,6 +14,12 @@ struct BoundDrawRequest {
     uint32_t min_vertex = 0, num_vertices = 0;
 };
 
+struct InlineDrawRequest {
+    uint32_t type = 0, primitive_count = 0, min_vertex = 0, num_vertices = 0;
+    uint32_t index_format = 0, stride = 0;
+    bool indexed = false;
+};
+
 enum class BoundGeometryStatus {
     ok,
     invalid_primitive,
@@ -185,6 +191,71 @@ BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
         }
         plan.uploaded = true;
     }
+    out = plan;
+    return {};
+}
+
+// D3D9 UP calls replace stream zero with caller-owned bytes for one draw.
+// This initial implementation requires all declaration elements on stream
+// zero and frequency one; it validates the same declaration/shader plans as
+// bound draws without pretending the guest pointer is a persistent resource.
+template <class Device, class Input>
+BoundGeometryResult prepare_inline_geometry(const Device &device, const InlineDrawRequest &request,
+                                            const uint8_t *vertices, size_t vertex_bytes,
+                                            const uint8_t *indices, size_t index_bytes,
+                                            const Input *inputs, size_t input_count,
+                                            BoundGeometry &out) {
+    out = {};
+    using Status = BoundGeometryStatus;
+    BoundGeometry plan;
+    if (!primitive_plan(request.type, request.primitive_count, plan.primitive))
+        return {Status::invalid_primitive};
+    if (!plan.primitive.count) {
+        out = plan;
+        return {};
+    }
+    if (!vertices || !vertex_bytes || !request.stride ||
+        (request.indexed && (!indices || !index_bytes)) ||
+        (!request.indexed && (indices || index_bytes)))
+        return {Status::invalid_stream};
+
+    uint32_t first = 0, last = plan.primitive.count - 1;
+    if (request.indexed) {
+        if (!indexed_range(indices, index_bytes, request.index_format, 0, plan.primitive.count, 0,
+                           request.min_vertex, request.num_vertices, plan.index))
+            return {Status::invalid_index};
+        first = plan.index.first;
+        last = plan.index.last;
+    }
+
+    const auto declaration = device.vertex_declaration();
+    if (!bound_detail::ok(declaration) || !declaration.value)
+        return {Status::missing_declaration};
+    const auto elements = device.declaration_elements(declaration.value);
+    if (!bound_detail::ok(elements) || elements.elements.size() < 2 ||
+        elements.elements.size() > 17)
+        return {Status::invalid_declaration};
+
+    std::array<VertexElement, 17> decl{};
+    for (size_t i = 0; i < elements.elements.size(); ++i) {
+        const auto &element = elements.elements[i];
+        decl[i] = {element.stream, element.offset, element.element_type,
+                   element.method, element.usage,  element.usage_index};
+        if (i + 1 < elements.elements.size() && element.stream != 0)
+            return {Status::invalid_stream};
+    }
+    std::array<Stream, 16> streams{};
+    streams[0] = {vertex_bytes, 0, request.stride, 1, true};
+    VertexPlan vertices_plan;
+    if (!vertex_plan(decl.data(), elements.elements.size(), streams, request.indexed, first, last,
+                     vertices_plan))
+        return {Status::invalid_declaration};
+    if (bind_shader_inputs(vertices_plan, inputs, input_count, plan.shader) !=
+        ShaderVertexResult::ok)
+        return {Status::invalid_shader_inputs};
+
+    plan.indexed = request.indexed;
+    plan.first_vertex = 0;
     out = plan;
     return {};
 }

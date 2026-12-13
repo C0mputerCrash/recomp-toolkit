@@ -1382,6 +1382,7 @@ pub mod ffi {
         ) -> Status;
         fn d3d9_begin_scene(device: &mut D3d9Device) -> Status;
         fn d3d9_end_scene(device: &mut D3d9Device) -> Status;
+        fn d3d9_in_scene(device: &D3d9Device) -> bool;
         fn d3d9_flush(device: &mut D3d9Device) -> Status;
         fn d3d9_set_render_target(
             device: &mut D3d9Device,
@@ -2040,7 +2041,7 @@ use crate::d3d9::{
 use crate::d3d9::{
     d3d9_begin_scene, d3d9_clear, d3d9_color_fill, d3d9_create_query, d3d9_destroy_query,
     d3d9_draw_indexed_primitive, d3d9_draw_indexed_primitive_up, d3d9_draw_primitive,
-    d3d9_draw_primitive_up, d3d9_end_scene, d3d9_flush, d3d9_get_depth_stencil,
+    d3d9_draw_primitive_up, d3d9_end_scene, d3d9_flush, d3d9_get_depth_stencil, d3d9_in_scene,
     d3d9_get_render_target, d3d9_get_render_target_data, d3d9_query_data_size, d3d9_query_get_data,
     d3d9_query_issue, d3d9_query_type, d3d9_register_implicit_targets, d3d9_register_resource_view,
     d3d9_set_depth_stencil, d3d9_set_render_target, d3d9_stretch_rect, d3d9_update_surface,

@@ -20,16 +20,19 @@ struct GeometryApi {
     void(D9_GEOMETRY_CALL *BindVertexArray)(uint32_t) = nullptr;
     void(D9_GEOMETRY_CALL *EnableVertexAttribArray)(uint32_t) = nullptr;
     void(D9_GEOMETRY_CALL *DisableVertexAttribArray)(uint32_t) = nullptr;
-    void(D9_GEOMETRY_CALL *VertexAttribPointer)(uint32_t, int32_t, uint32_t, uint8_t,
-                                               int32_t, const void *) = nullptr;
+    void(D9_GEOMETRY_CALL *VertexAttribPointer)(uint32_t, int32_t, uint32_t, uint8_t, int32_t,
+                                                const void *) = nullptr;
     void(D9_GEOMETRY_CALL *VertexAttribDivisor)(uint32_t, uint32_t) = nullptr;
     void(D9_GEOMETRY_CALL *DrawArrays)(uint32_t, int32_t, int32_t) = nullptr;
     void(D9_GEOMETRY_CALL *DrawElementsBaseVertex)(uint32_t, int32_t, uint32_t, const void *,
-                                                  int32_t) = nullptr;
+                                                   int32_t) = nullptr;
     void(D9_GEOMETRY_CALL *DrawElementsInstancedBaseVertex)(uint32_t, int32_t, uint32_t,
-                                                           const void *, int32_t, int32_t) = nullptr;
+                                                            const void *, int32_t,
+                                                            int32_t) = nullptr;
 
-    void BindBuffer(uint32_t target, uint32_t id) { buffer.bind_buffer(target, id); }
+    void BindBuffer(uint32_t target, uint32_t id) {
+        buffer.bind_buffer(target, id);
+    }
 
     bool complete() const {
         return buffer.gen_buffers && buffer.delete_buffers && buffer.bind_buffer &&
@@ -50,9 +53,12 @@ inline bool load_geometry_api(void *(*resolve)(void *, const char *), void *cont
         error = "null GL geometry resolver";
         return false;
     }
-#define D9_LOAD(field, symbol) \
-    api.field = reinterpret_cast<decltype(api.field)>(resolve(context, "gl" symbol)); \
-    if (!api.field) { error = "missing gl" symbol; return false; }
+#define D9_LOAD(field, symbol)                                                                     \
+    api.field = reinterpret_cast<decltype(api.field)>(resolve(context, "gl" symbol));              \
+    if (!api.field) {                                                                              \
+        error = "missing gl" symbol;                                                               \
+        return false;                                                                              \
+    }
     D9_LOAD(buffer.gen_buffers, "GenBuffers")
     D9_LOAD(buffer.delete_buffers, "DeleteBuffers")
     D9_LOAD(buffer.bind_buffer, "BindBuffer")
@@ -79,9 +85,18 @@ inline bool load_geometry_api(void *(*resolve)(void *, const char *), void *cont
 }
 
 enum class GeometryDeviceStatus {
-    ok, wrong_context, not_ready, already_initialized, missing_entrypoint,
-    allocation_failed, arena_failed, vao_failed, prepare_failed, submission_failed,
-    driver_error, faulted,
+    ok,
+    wrong_context,
+    not_ready,
+    already_initialized,
+    missing_entrypoint,
+    allocation_failed,
+    arena_failed,
+    vao_failed,
+    prepare_failed,
+    submission_failed,
+    driver_error,
+    faulted,
 };
 
 struct GeometryDeviceResult {
@@ -154,8 +169,8 @@ class GeometryDevice {
         }
         GeometryDeviceResult result;
         BoundGeometry plan;
-        result.preparation = prepare_bound_geometry(device, lookup, request, inputs, count,
-                                                    cache_.get(), plan);
+        result.preparation =
+            prepare_bound_geometry(device, lookup, request, inputs, count, cache_.get(), plan);
         if (result.preparation.status != BoundGeometryStatus::ok) {
             result.status = Status::prepare_failed;
             result.gl_error = result.preparation.arena.gl_error;
@@ -165,6 +180,79 @@ class GeometryDevice {
             return result;
         }
         result.draw = submit_bound_geometry(api_, *arena_, plan, vao_, draw_state_);
+        result.gl_error = api_.buffer.get_error();
+        if (result.gl_error) {
+            faulted_ = true;
+            result.status = Status::driver_error;
+        } else if (result.draw.arena.status != BufferArenaStatus::ok ||
+                   (result.draw.submission != DrawSubmissionResult::submitted &&
+                    result.draw.submission != DrawSubmissionResult::empty)) {
+            result.status = Status::submission_failed;
+        }
+        return result;
+    }
+
+    template <class Device, class Input>
+    GeometryDeviceResult draw_inline(const Device &device, const InlineDrawRequest &request,
+                                     const uint8_t *vertices, size_t vertex_bytes,
+                                     const uint8_t *indices, size_t index_bytes,
+                                     const Input *inputs, size_t count) {
+        using Status = GeometryDeviceStatus;
+        if (!is_current())
+            return {Status::wrong_context};
+        if (!arena_ || !cache_ || !vao_)
+            return {Status::not_ready};
+        if (faulted_)
+            return {Status::faulted};
+        if (auto e = api_.buffer.get_error()) {
+            faulted_ = true;
+            return {Status::driver_error, {}, {}, e};
+        }
+
+        GeometryDeviceResult result;
+        BoundGeometry plan;
+        result.preparation = prepare_inline_geometry(device, request, vertices, vertex_bytes,
+                                                     indices, index_bytes, inputs, count, plan);
+        if (result.preparation.status != BoundGeometryStatus::ok) {
+            result.status = Status::prepare_failed;
+            return result;
+        }
+        if (!plan.primitive.count)
+            return result;
+
+        const bool uses_stream_zero = plan.shader.vertices.count != 0;
+        if (uses_stream_zero) {
+            result.draw.arena = arena_->upload(vertices, vertex_bytes, plan.streams[0]);
+            if (result.draw.arena.status != BufferArenaStatus::ok) {
+                result.status = Status::prepare_failed;
+                result.preparation = {BoundGeometryStatus::upload_failed, result.draw.arena};
+                return result;
+            }
+        }
+        if (request.indexed) {
+            result.draw.arena = arena_->upload(indices, index_bytes, plan.index_slice);
+            if (result.draw.arena.status != BufferArenaStatus::ok) {
+                result.status = Status::prepare_failed;
+                result.preparation = {BoundGeometryStatus::upload_failed, result.draw.arena};
+                if (uses_stream_zero)
+                    arena_->retire(plan.streams[0]);
+                return result;
+            }
+        }
+        plan.uploaded = true;
+        result.draw = submit_bound_geometry(api_, *arena_, plan, vao_, draw_state_);
+        if (request.indexed) {
+            const auto retired = arena_->retire(plan.index_slice);
+            if (result.draw.arena.status == BufferArenaStatus::ok &&
+                retired.status != BufferArenaStatus::ok)
+                result.draw.arena = retired;
+        }
+        if (uses_stream_zero) {
+            const auto retired = arena_->retire(plan.streams[0]);
+            if (result.draw.arena.status == BufferArenaStatus::ok &&
+                retired.status != BufferArenaStatus::ok)
+                result.draw.arena = retired;
+        }
         result.gl_error = api_.buffer.get_error();
         if (result.gl_error) {
             faulted_ = true;
@@ -234,11 +322,17 @@ class GeometryDevice {
         faulted_ = false;
     }
 
-    bool ready() const { return arena_ && cache_ && vao_ && !faulted_; }
-    size_t cached_resources() const { return cache_ ? cache_->size() : 0; }
+    bool ready() const {
+        return arena_ && cache_ && vao_ && !faulted_;
+    }
+    size_t cached_resources() const {
+        return cache_ ? cache_->size() : 0;
+    }
 
   private:
-    bool is_current() const { return current_ && current_(context_); }
+    bool is_current() const {
+        return current_ && current_(context_);
+    }
     GeometryApi api_;
     Current current_;
     void *context_;
