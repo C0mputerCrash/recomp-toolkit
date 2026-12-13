@@ -1,0 +1,704 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <GL/gl.h>
+
+#include "../dxt_decode.h"
+#include "../mip_chain.h"
+#include "../render_state.h"
+#include "../sampler_state.h"
+#include "../texture_upload.h"
+#include "../vertex_draw_plan.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstddef>
+
+using GLchar = char;
+using GLsizeiptr = std::ptrdiff_t;
+
+#ifndef GL_VERTEX_SHADER
+#define GL_VERTEX_SHADER 0x8b31
+#define GL_FRAGMENT_SHADER 0x8b30
+#define GL_COMPILE_STATUS 0x8b81
+#define GL_LINK_STATUS 0x8b82
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_ELEMENT_ARRAY_BUFFER 0x8893
+#define GL_STATIC_DRAW 0x88e4
+#define GL_TEXTURE0 0x84c0
+#define GL_TEXTURE1 0x84c1
+#define GL_TEXTURE_WRAP_R 0x8072
+#define GL_TEXTURE_BASE_LEVEL 0x813c
+#define GL_TEXTURE_MAX_LEVEL 0x813d
+#define GL_TEXTURE_MIN_LOD 0x813a
+#define GL_TEXTURE_MAX_LOD 0x813b
+#define GL_TEXTURE_LOD_BIAS 0x8501
+#define GL_TEXTURE_COMPARE_MODE 0x884c
+#define GL_TEXTURE_MAX_ANISOTROPY 0x84fe
+#define GL_MAX_TEXTURE_LOD_BIAS 0x84fd
+#define GL_MAX_TEXTURE_IMAGE_UNITS 0x8872
+#define GL_NUM_EXTENSIONS 0x821d
+#define GL_MAJOR_VERSION 0x821b
+#define GL_MINOR_VERSION 0x821c
+#define GL_BGRA 0x80e1
+#define GL_RGBA8 0x8058
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83f1
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83f2
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83f3
+#define GL_TEXTURE_SWIZZLE_A 0x8e45
+#define GL_CLAMP_TO_BORDER 0x812d
+#define GL_PRIMITIVE_RESTART 0x8f9d
+#define GL_FRAMEBUFFER 0x8d40
+#define GL_RENDERBUFFER 0x8d41
+#define GL_COLOR_ATTACHMENT0 0x8ce0
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821a
+#define GL_DEPTH24_STENCIL8 0x88f0
+#define GL_FRAMEBUFFER_COMPLETE 0x8cd5
+#define GL_TEXTURE_SWIZZLE_A 0x8e45
+#define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83f1
+#define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83f2
+#define GL_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83f3
+#define GL_S3TC_DXT1_EXT 0x83f0
+#define GL_ONE 1
+#define GL_ALPHA 0x1906
+#endif
+
+#define D9GL_PROC(name, result, arguments)                                                         \
+    using name##Proc = result(APIENTRY *) arguments;                                               \
+    static name##Proc p##name = nullptr
+
+D9GL_PROC(GetString, const GLubyte *, (GLenum));
+D9GL_PROC(GetStringi, const GLubyte *, (GLenum, GLuint));
+D9GL_PROC(GetIntegerv, void, (GLenum, GLint *));
+D9GL_PROC(GetFloatv, void, (GLenum, GLfloat *));
+D9GL_PROC(GetError, GLenum, (void));
+D9GL_PROC(GenTextures, void, (GLsizei, GLuint *));
+D9GL_PROC(BindTexture, void, (GLenum, GLuint));
+D9GL_PROC(TexImage2D, void,
+          (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *));
+D9GL_PROC(CompressedTexImage2D, void,
+          (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *));
+D9GL_PROC(TexParameteri, void, (GLenum, GLenum, GLint));
+D9GL_PROC(GetTexParameteriv, void, (GLenum, GLenum, GLint *));
+D9GL_PROC(GetTexImage, void, (GLenum, GLint, GLenum, GLenum, void *));
+D9GL_PROC(DeleteTextures, void, (GLsizei, const GLuint *));
+D9GL_PROC(Viewport, void, (GLint, GLint, GLsizei, GLsizei));
+D9GL_PROC(ClearColor, void, (GLfloat, GLfloat, GLfloat, GLfloat));
+D9GL_PROC(Clear, void, (GLbitfield));
+D9GL_PROC(ReadPixels, void, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *));
+D9GL_PROC(Enable, void, (GLenum));
+D9GL_PROC(Disable, void, (GLenum));
+D9GL_PROC(DepthFunc, void, (GLenum));
+D9GL_PROC(DepthMask, void, (GLboolean));
+D9GL_PROC(FrontFace, void, (GLenum));
+D9GL_PROC(CullFace, void, (GLenum));
+D9GL_PROC(Scissor, void, (GLint, GLint, GLsizei, GLsizei));
+D9GL_PROC(ClearStencil, void, (GLint));
+D9GL_PROC(CreateShader, GLuint, (GLenum));
+D9GL_PROC(ShaderSource, void, (GLuint, GLsizei, const GLchar *const *, const GLint *));
+D9GL_PROC(CompileShader, void, (GLuint));
+D9GL_PROC(GetShaderiv, void, (GLuint, GLenum, GLint *));
+D9GL_PROC(GetShaderInfoLog, void, (GLuint, GLsizei, GLsizei *, GLchar *));
+D9GL_PROC(DeleteShader, void, (GLuint));
+D9GL_PROC(CreateProgram, GLuint, (void));
+D9GL_PROC(AttachShader, void, (GLuint, GLuint));
+D9GL_PROC(LinkProgram, void, (GLuint));
+D9GL_PROC(GetProgramiv, void, (GLuint, GLenum, GLint *));
+D9GL_PROC(GetProgramInfoLog, void, (GLuint, GLsizei, GLsizei *, GLchar *));
+D9GL_PROC(DeleteProgram, void, (GLuint));
+D9GL_PROC(UseProgram, void, (GLuint));
+D9GL_PROC(GetUniformLocation, GLint, (GLuint, const GLchar *));
+D9GL_PROC(Uniform1i, void, (GLint, GLint));
+D9GL_PROC(ActiveTexture, void, (GLenum));
+D9GL_PROC(GenVertexArrays, void, (GLsizei, GLuint *));
+D9GL_PROC(BindVertexArray, void, (GLuint));
+D9GL_PROC(DeleteVertexArrays, void, (GLsizei, const GLuint *));
+D9GL_PROC(GenBuffers, void, (GLsizei, GLuint *));
+D9GL_PROC(BindBuffer, void, (GLenum, GLuint));
+D9GL_PROC(BufferData, void, (GLenum, GLsizeiptr, const void *, GLenum));
+D9GL_PROC(DeleteBuffers, void, (GLsizei, const GLuint *));
+D9GL_PROC(EnableVertexAttribArray, void, (GLuint));
+D9GL_PROC(VertexAttribPointer, void, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *));
+D9GL_PROC(VertexAttribDivisor, void, (GLuint, GLuint));
+D9GL_PROC(DrawElementsInstanced, void, (GLenum, GLsizei, GLenum, const void *, GLsizei));
+D9GL_PROC(DrawElementsInstancedBaseVertex, void,
+          (GLenum, GLsizei, GLenum, const void *, GLsizei, GLint));
+D9GL_PROC(DrawArrays, void, (GLenum, GLint, GLsizei));
+D9GL_PROC(GenSamplers, void, (GLsizei, GLuint *));
+D9GL_PROC(DeleteSamplers, void, (GLsizei, const GLuint *));
+D9GL_PROC(BindSampler, void, (GLuint, GLuint));
+D9GL_PROC(SamplerParameteri, void, (GLuint, GLenum, GLint));
+D9GL_PROC(SamplerParameterf, void, (GLuint, GLenum, GLfloat));
+D9GL_PROC(SamplerParameterfv, void, (GLuint, GLenum, const GLfloat *));
+D9GL_PROC(BlendFuncSeparate, void, (GLenum, GLenum, GLenum, GLenum));
+D9GL_PROC(BlendEquationSeparate, void, (GLenum, GLenum));
+D9GL_PROC(BlendColor, void, (GLfloat, GLfloat, GLfloat, GLfloat));
+D9GL_PROC(StencilFuncSeparate, void, (GLenum, GLenum, GLint, GLuint));
+D9GL_PROC(StencilOpSeparate, void, (GLenum, GLenum, GLenum, GLenum));
+D9GL_PROC(StencilMaskSeparate, void, (GLenum, GLuint));
+D9GL_PROC(ColorMaski, void, (GLuint, GLboolean, GLboolean, GLboolean, GLboolean));
+D9GL_PROC(GenFramebuffers, void, (GLsizei, GLuint *));
+D9GL_PROC(BindFramebuffer, void, (GLenum, GLuint));
+D9GL_PROC(FramebufferTexture2D, void, (GLenum, GLenum, GLenum, GLuint, GLint));
+D9GL_PROC(CheckFramebufferStatus, GLenum, (GLenum));
+D9GL_PROC(DeleteFramebuffers, void, (GLsizei, const GLuint *));
+D9GL_PROC(GenRenderbuffers, void, (GLsizei, GLuint *));
+D9GL_PROC(BindRenderbuffer, void, (GLenum, GLuint));
+D9GL_PROC(RenderbufferStorage, void, (GLenum, GLenum, GLsizei, GLsizei));
+D9GL_PROC(FramebufferRenderbuffer, void, (GLenum, GLenum, GLenum, GLuint));
+D9GL_PROC(DeleteRenderbuffers, void, (GLsizei, const GLuint *));
+
+#undef D9GL_PROC
+
+#define LOG(...) std::fprintf(stderr, __VA_ARGS__)
+
+namespace {
+
+using CreateContextAttribs = HGLRC(WINAPI *)(HDC, HGLRC, const int *);
+
+PROC load_gl(const char *name) {
+    PROC proc = wglGetProcAddress(name);
+    if (!proc || proc == reinterpret_cast<PROC>(1) || proc == reinterpret_cast<PROC>(2) ||
+        proc == reinterpret_cast<PROC>(3) || proc == reinterpret_cast<PROC>(-1)) {
+        const HMODULE module = GetModuleHandleA("opengl32.dll");
+        proc = module ? GetProcAddress(module, name) : nullptr;
+    }
+    return proc;
+}
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    return DefWindowProcA(window, message, wparam, lparam);
+}
+
+template <typename T> bool load(T &function, const char *name) {
+    function = reinterpret_cast<T>(load_gl(name));
+    return function != nullptr;
+}
+
+#define D9GL_LOAD(name)                                                                            \
+    if (!load(p##name, "gl" #name)) {                                                              \
+        std::fprintf(stderr, "missing OpenGL entry point gl%s\n", #name);                          \
+        return false;                                                                              \
+    }
+
+bool load_functions() {
+    D9GL_LOAD(GetString)
+    D9GL_LOAD(GetStringi)
+    D9GL_LOAD(GetIntegerv)
+    D9GL_LOAD(GetFloatv)
+    D9GL_LOAD(GetError)
+    D9GL_LOAD(GenTextures)
+    D9GL_LOAD(BindTexture)
+    D9GL_LOAD(TexImage2D)
+    D9GL_LOAD(CompressedTexImage2D)
+    D9GL_LOAD(TexParameteri)
+    D9GL_LOAD(GetTexParameteriv)
+    D9GL_LOAD(GetTexImage)
+    D9GL_LOAD(DeleteTextures)
+    D9GL_LOAD(Viewport)
+    D9GL_LOAD(ClearColor)
+    D9GL_LOAD(Clear)
+    D9GL_LOAD(ReadPixels)
+    D9GL_LOAD(Enable)
+    D9GL_LOAD(Disable)
+    D9GL_LOAD(DepthFunc)
+    D9GL_LOAD(DepthMask)
+    D9GL_LOAD(FrontFace)
+    D9GL_LOAD(CullFace)
+    D9GL_LOAD(Scissor)
+    D9GL_LOAD(ClearStencil)
+    D9GL_LOAD(CreateShader)
+    D9GL_LOAD(ShaderSource)
+    D9GL_LOAD(CompileShader)
+    D9GL_LOAD(GetShaderiv)
+    D9GL_LOAD(GetShaderInfoLog)
+    D9GL_LOAD(DeleteShader)
+    D9GL_LOAD(CreateProgram)
+    D9GL_LOAD(AttachShader)
+    D9GL_LOAD(LinkProgram)
+    D9GL_LOAD(GetProgramiv)
+    D9GL_LOAD(GetProgramInfoLog)
+    D9GL_LOAD(DeleteProgram)
+    D9GL_LOAD(UseProgram)
+    D9GL_LOAD(GetUniformLocation)
+    D9GL_LOAD(Uniform1i)
+    D9GL_LOAD(ActiveTexture)
+    D9GL_LOAD(GenVertexArrays)
+    D9GL_LOAD(BindVertexArray)
+    D9GL_LOAD(DeleteVertexArrays)
+    D9GL_LOAD(GenBuffers)
+    D9GL_LOAD(BindBuffer)
+    D9GL_LOAD(BufferData)
+    D9GL_LOAD(DeleteBuffers)
+    D9GL_LOAD(EnableVertexAttribArray)
+    D9GL_LOAD(VertexAttribPointer)
+    D9GL_LOAD(VertexAttribDivisor)
+    D9GL_LOAD(DrawElementsInstanced)
+    D9GL_LOAD(DrawElementsInstancedBaseVertex)
+    D9GL_LOAD(DrawArrays)
+    D9GL_LOAD(GenSamplers)
+    D9GL_LOAD(DeleteSamplers)
+    D9GL_LOAD(BindSampler)
+    D9GL_LOAD(SamplerParameteri)
+    D9GL_LOAD(SamplerParameterf)
+    D9GL_LOAD(SamplerParameterfv)
+    D9GL_LOAD(BlendFuncSeparate)
+    D9GL_LOAD(BlendEquationSeparate)
+    D9GL_LOAD(BlendColor)
+    D9GL_LOAD(StencilFuncSeparate)
+    D9GL_LOAD(StencilOpSeparate)
+    D9GL_LOAD(StencilMaskSeparate)
+    D9GL_LOAD(ColorMaski)
+    D9GL_LOAD(GenFramebuffers)
+    D9GL_LOAD(BindFramebuffer)
+    D9GL_LOAD(FramebufferTexture2D)
+    D9GL_LOAD(CheckFramebufferStatus)
+    D9GL_LOAD(DeleteFramebuffers)
+    D9GL_LOAD(GenRenderbuffers)
+    D9GL_LOAD(BindRenderbuffer)
+    D9GL_LOAD(RenderbufferStorage)
+    D9GL_LOAD(FramebufferRenderbuffer)
+    D9GL_LOAD(DeleteRenderbuffers)
+    return true;
+}
+
+#undef D9GL_LOAD
+
+struct StateGl {
+    void Enable(GLenum value) {
+        pEnable(value);
+    }
+    void Disable(GLenum value) {
+        pDisable(value);
+    }
+    void DepthMask(bool value) {
+        pDepthMask(value ? GL_TRUE : GL_FALSE);
+    }
+    void DepthFunc(GLenum value) {
+        pDepthFunc(value);
+    }
+    void BlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) {
+        pBlendFuncSeparate(a, b, c, d);
+    }
+    void BlendEquationSeparate(GLenum a, GLenum b) {
+        pBlendEquationSeparate(a, b);
+    }
+    void BlendColor(float a, float b, float c, float d) {
+        pBlendColor(a, b, c, d);
+    }
+    void FrontFace(GLenum value) {
+        pFrontFace(value);
+    }
+    void CullFace(GLenum value) {
+        pCullFace(value);
+    }
+    void StencilFuncSeparate(GLenum a, GLenum b, GLint c, GLuint d) {
+        pStencilFuncSeparate(a, b, c, d);
+    }
+    void StencilOpSeparate(GLenum a, GLenum b, GLenum c, GLenum d) {
+        pStencilOpSeparate(a, b, c, d);
+    }
+    void StencilMaskSeparate(GLenum a, GLuint b) {
+        pStencilMaskSeparate(a, b);
+    }
+    void Scissor(GLint a, GLint b, GLsizei c, GLsizei d) {
+        pScissor(a, b, c, d);
+    }
+    void ColorMaski(GLuint a, bool b, bool c, bool d, bool e) {
+        pColorMaski(a, b ? GL_TRUE : GL_FALSE, c ? GL_TRUE : GL_FALSE, d ? GL_TRUE : GL_FALSE,
+                    e ? GL_TRUE : GL_FALSE);
+    }
+};
+
+bool pixel_is(int x, int y, const uint8_t expected[4]) {
+    uint8_t actual[4]{};
+    pReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual);
+    bool ok = true;
+    for (unsigned i = 0; i < 4; ++i)
+        ok &= std::abs(int(actual[i]) - int(expected[i])) <= 1;
+    LOG("%s pixel %d,%d rgba=%u,%u,%u,%u expected=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL", x, y,
+        unsigned(actual[0]), unsigned(actual[1]), unsigned(actual[2]), unsigned(actual[3]),
+        unsigned(expected[0]), unsigned(expected[1]), unsigned(expected[2]), unsigned(expected[3]));
+    return ok;
+}
+
+GLuint compile_shader(GLenum type, const char *source) {
+    const GLuint shader = pCreateShader(type);
+    if (!shader)
+        return 0;
+    pShaderSource(shader, 1, &source, nullptr);
+    pCompileShader(shader);
+    GLint compiled = 0;
+    pGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (!compiled) {
+        char message[2048]{};
+        pGetShaderInfoLog(shader, sizeof(message), nullptr, message);
+        LOG("FAIL GL shader 0x%x: %s\n", unsigned(type), message);
+        pDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+bool SDL_GL_ExtensionSupported(const char *extension) {
+    GLint count = 0;
+    pGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; ++i) {
+        const auto *name = reinterpret_cast<const char *>(pGetStringi(GL_EXTENSIONS, GLuint(i)));
+        if (name && std::strcmp(name, extension) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool level_pixels(const char *name, GLint level, uint32_t width, uint32_t height,
+                  const std::array<uint8_t, 4> &expected) {
+    std::vector<uint8_t> pixels(size_t(width) * height * 4);
+    pGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    for (size_t i = 0; i < pixels.size(); i += 4) {
+        for (size_t channel = 0; channel < 4; ++channel) {
+            if (pixels[i + channel] != expected[channel]) {
+                std::fprintf(stderr, "FAIL %s mip=%d pixel=%zu channel=%zu got=%u expected=%u\n",
+                             name, level, i / 4, channel, unsigned(pixels[i + channel]),
+                             unsigned(expected[channel]));
+                return false;
+            }
+        }
+    }
+    return pGetError() == GL_NO_ERROR;
+}
+
+void make_solid_dxt(uint32_t format, uint16_t color, uint8_t alpha, uint8_t *block) {
+    const size_t color_offset = format == 0x31545844 ? 0 : 8;
+    if (format == 0x33545844) {
+        const uint8_t nibble = uint8_t(alpha / 17);
+        std::memset(block, uint8_t(nibble | (nibble << 4)), 8);
+    } else if (format == 0x35545844) {
+        block[0] = alpha;
+        block[1] = 0;
+        std::memset(block + 2, 0, 6);
+    }
+    block[color_offset] = uint8_t(color);
+    block[color_offset + 1] = uint8_t(color >> 8);
+    block[color_offset + 2] = 0;
+    block[color_offset + 3] = 0;
+    std::memset(block + color_offset + 4, 0, 4);
+}
+
+bool exercise_texture_formats() {
+    using namespace d3d9_gl;
+    constexpr char vertex_source[] = R"GLSL(#version 430 core
+void main() {
+    vec2 positions[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    gl_Position = vec4(positions[gl_VertexID], 0.0, 1.0);
+}
+)GLSL";
+    constexpr char fragment_source[] = R"GLSL(#version 430 core
+uniform sampler2D source_texture;
+uniform int mip_level;
+out vec4 color;
+void main() {
+    color = texelFetch(source_texture, ivec2(0), mip_level);
+}
+)GLSL";
+    const GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, vertex_source);
+    const GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
+    if (!vertex_shader || !fragment_shader)
+        return false;
+    const GLuint program = pCreateProgram();
+    if (!program)
+        return false;
+    pAttachShader(program, vertex_shader);
+    pAttachShader(program, fragment_shader);
+    pLinkProgram(program);
+    GLint linked = 0;
+    pGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char message[2048]{};
+        pGetProgramInfoLog(program, sizeof(message), nullptr, message);
+        std::fprintf(stderr, "FAIL texture readback shader link: %s\n", message);
+        return false;
+    }
+    pUseProgram(program);
+    const GLint sampler_location = pGetUniformLocation(program, "source_texture");
+    const GLint mip_location = pGetUniformLocation(program, "mip_level");
+    if (sampler_location < 0 || mip_location < 0)
+        return false;
+    pUniform1i(sampler_location, 0);
+    GLuint vao = 0;
+    pGenVertexArrays(1, &vao);
+    if (!vao)
+        return false;
+    pBindVertexArray(vao);
+    const auto sample_mip = [&](GLint level, const std::array<uint8_t, 4> &expected) {
+        pDisable(GL_DEPTH_TEST);
+        pDisable(GL_BLEND);
+        pDisable(GL_CULL_FACE);
+        pDisable(GL_SCISSOR_TEST);
+        pDisable(GL_STENCIL_TEST);
+        pColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        pUniform1i(mip_location, level);
+        pDrawArrays(GL_TRIANGLES, 0, 3);
+        std::array<uint8_t, 4> actual{};
+        pReadPixels(32, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual.data());
+        if (actual != expected) {
+            std::fprintf(stderr,
+                         "FAIL texture sample mip=%d got=%u,%u,%u,%u expected=%u,%u,%u,%u\n", level,
+                         unsigned(actual[0]), unsigned(actual[1]), unsigned(actual[2]),
+                         unsigned(actual[3]), unsigned(expected[0]), unsigned(expected[1]),
+                         unsigned(expected[2]), unsigned(expected[3]));
+            return false;
+        }
+        return pGetError() == GL_NO_ERROR;
+    };
+    GLuint texture = 0;
+    pGenTextures(1, &texture);
+    if (!texture)
+        return false;
+    pBindTexture(GL_TEXTURE_2D, texture);
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2);
+
+    constexpr uint32_t dimensions[] = {4, 2, 1};
+    for (uint32_t format : {21u, 22u}) {
+        std::array<uint8_t, 84> source{};
+        MipSource sources[3]{};
+        std::array<std::array<uint8_t, 4>, 3> expected{};
+        size_t offset = 0;
+        for (size_t level = 0; level < 3; ++level) {
+            const uint32_t dim = dimensions[level];
+            const uint8_t b = uint8_t(16 + level), g = uint8_t(32 + level), r = uint8_t(64 + level),
+                          a = uint8_t(128 + level);
+            sources[level] = {offset, size_t(dim) * 4};
+            expected[level] = {r, g, b, format == 22 ? uint8_t(0) : a};
+            for (size_t i = 0; i < size_t(dim) * dim; ++i) {
+                source[offset + i * 4] = b;
+                source[offset + i * 4 + 1] = g;
+                source[offset + i * 4 + 2] = r;
+                source[offset + i * 4 + 3] = format == 22 ? 0 : a;
+            }
+            offset += size_t(dim) * dim * 4;
+        }
+        std::array<uint8_t, 84> packed{};
+        MipChain chain;
+        if (!pack_mip_chain(format, 4, 4, sources, 3, source.data(), offset, packed.data(),
+                            packed.size(), chain))
+            return false;
+        for (size_t level = 0; level < chain.count; ++level) {
+            const auto &mip = chain.levels[level];
+            pTexImage2D(GL_TEXTURE_2D, GLint(level), GLint(mip.upload.internal_format),
+                        GLsizei(mip.width), GLsizei(mip.height), 0, mip.upload.external_format,
+                        mip.upload.type, packed.data() + mip.packed_offset);
+        }
+        pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, format == 22 ? GL_ONE : GL_ALPHA);
+        GLint swizzle = 0;
+        pGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, &swizzle);
+        if (swizzle != (format == 22 ? GL_ONE : GL_ALPHA))
+            return false;
+        for (size_t level = 0; level < chain.count; ++level) {
+            if (!level_pixels(format == 22 ? "X8R8G8B8" : "A8R8G8B8", GLint(level),
+                              dimensions[level], dimensions[level], expected[level]))
+                return false;
+            auto sampled = expected[level];
+            if (format == 22)
+                sampled[3] = 255;
+            if (!sample_mip(GLint(level), sampled))
+                return false;
+        }
+        std::printf("PASS %s three-level GL mip upload\n", format == 22 ? "X8R8G8B8" : "A8R8G8B8");
+    }
+
+    constexpr uint32_t formats[] = {0x31545844, 0x33545844, 0x35545844};
+    constexpr uint16_t colors[] = {0xf800, 0x07e0, 0x001f};
+    for (uint32_t format : formats) {
+        const size_t block_bytes = format == 0x31545844 ? 8 : 16;
+        std::array<uint8_t, 48> source{};
+        MipSource sources[3]{};
+        for (size_t level = 0; level < 3; ++level) {
+            sources[level] = {level * block_bytes, block_bytes};
+            make_solid_dxt(format, colors[level],
+                           format == 0x31545844   ? 255
+                           : format == 0x33545844 ? 136
+                                                  : 128,
+                           source.data() + level * block_bytes);
+        }
+        std::array<uint8_t, 48> packed{};
+        MipChain chain;
+        if (!pack_mip_chain(format, 4, 4, sources, 3, source.data(), 3 * block_bytes, packed.data(),
+                            packed.size(), chain))
+            return false;
+        pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+        std::array<std::array<uint8_t, 4>, 3> expected_mips{};
+        for (size_t level = 0; level < chain.count; ++level) {
+            const auto &mip = chain.levels[level];
+            DxtDecode decode;
+            std::vector<uint8_t> rgba(size_t(mip.width) * mip.height * 4);
+            if (!describe_dxt_decode(format, mip.width, mip.height, mip.upload.row_bytes, decode) ||
+                decode.rgba_bytes != rgba.size() ||
+                !decode_dxt_rgba(format, mip.width, mip.height, mip.upload.row_bytes,
+                                 packed.data() + mip.packed_offset, mip.upload.tight_bytes,
+                                 rgba.data(), rgba.size()))
+                return false;
+            pTexImage2D(GL_TEXTURE_2D, GLint(level), GL_RGBA8, GLsizei(mip.width),
+                        GLsizei(mip.height), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            const uint8_t red = colors[level] >> 11;
+            const uint8_t green = (colors[level] >> 5) & 63;
+            const uint8_t blue = colors[level] & 31;
+            const std::array<uint8_t, 4> expected = {uint8_t((red << 3) | (red >> 2)),
+                                                     uint8_t((green << 2) | (green >> 4)),
+                                                     uint8_t((blue << 3) | (blue >> 2)),
+                                                     uint8_t(format == 0x31545844   ? 255
+                                                             : format == 0x33545844 ? 136
+                                                                                    : 128)};
+            expected_mips[level] = expected;
+            if (!level_pixels("DXT CPU fallback", GLint(level), mip.width, mip.height, expected))
+                return false;
+        }
+        for (size_t level = 0; level < chain.count; ++level)
+            if (!sample_mip(GLint(level), expected_mips[level]))
+                return false;
+        std::printf("PASS DXT%u CPU fallback three-level GL mip upload\n", format == 0x31545844 ? 1
+                                                                           : format == 0x33545844
+                                                                               ? 3
+                                                                               : 5);
+        const bool s3tc = SDL_GL_ExtensionSupported("GL_EXT_texture_compression_s3tc");
+        const bool native_supported =
+            s3tc ||
+            SDL_GL_ExtensionSupported(format == 0x31545844   ? "GL_EXT_texture_compression_dxt1"
+                                      : format == 0x33545844 ? "GL_ANGLE_texture_compression_dxt3"
+                                                             : "GL_ANGLE_texture_compression_dxt5");
+        if (native_supported) {
+            for (size_t level = 0; level < chain.count; ++level) {
+                const auto &mip = chain.levels[level];
+                pCompressedTexImage2D(GL_TEXTURE_2D, GLint(level), mip.upload.internal_format,
+                                      GLsizei(mip.width), GLsizei(mip.height), 0,
+                                      GLsizei(mip.upload.tight_bytes),
+                                      packed.data() + mip.packed_offset);
+            }
+            if (pGetError() != GL_NO_ERROR)
+                return false;
+            for (size_t level = 0; level < chain.count; ++level) {
+                const auto &mip = chain.levels[level];
+                if (!level_pixels("native DXT mip", GLint(level), mip.width, mip.height,
+                                  expected_mips[level]) ||
+                    !sample_mip(GLint(level), expected_mips[level]))
+                    return false;
+            }
+            std::printf("PASS DXT%u native compressed three-level GL mip upload\n",
+                        format == 0x31545844   ? 1
+                        : format == 0x33545844 ? 3
+                                               : 5);
+        } else {
+            std::printf("SKIP DXT%u native compressed upload unsupported; CPU fallback tested\n",
+                        format == 0x31545844   ? 1
+                        : format == 0x33545844 ? 3
+                                               : 5);
+        }
+    }
+    pBindVertexArray(0);
+    pUseProgram(0);
+    pDeleteVertexArrays(1, &vao);
+    pDeleteProgram(program);
+    pDeleteShader(vertex_shader);
+    pDeleteShader(fragment_shader);
+    pDeleteTextures(1, &texture);
+    return true;
+}
+
+#include "../../../platform/switch_gl_probe/resource_fixture.h"
+
+} // namespace
+
+int main() {
+    const HINSTANCE instance = GetModuleHandleA(nullptr);
+    WNDCLASSA window_class{};
+    window_class.style = CS_OWNDC;
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.lpszClassName = "D3D9GlResourceFixtureTest";
+    if (!RegisterClassA(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return 1;
+    HWND window = CreateWindowA(window_class.lpszClassName, "", WS_OVERLAPPEDWINDOW, 0, 0, 64, 32,
+                                nullptr, nullptr, instance, nullptr);
+    if (!window)
+        return 2;
+    HDC dc = GetDC(window);
+    PIXELFORMATDESCRIPTOR descriptor{};
+    descriptor.nSize = sizeof(descriptor);
+    descriptor.nVersion = 1;
+    descriptor.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    descriptor.iPixelType = PFD_TYPE_RGBA;
+    descriptor.cColorBits = 32;
+    descriptor.cDepthBits = 24;
+    descriptor.cStencilBits = 8;
+    descriptor.iLayerType = PFD_MAIN_PLANE;
+    const int format = ChoosePixelFormat(dc, &descriptor);
+    if (!format || !SetPixelFormat(dc, format, &descriptor))
+        return 3;
+    HGLRC bootstrap = wglCreateContext(dc);
+    if (!bootstrap || !wglMakeCurrent(dc, bootstrap))
+        return 4;
+    const auto create_context =
+        reinterpret_cast<CreateContextAttribs>(load_gl("wglCreateContextAttribsARB"));
+    if (!create_context)
+        return 77;
+    constexpr int context_attributes[] = {0x2091, 4, 0x2092, 3, 0x9126, 0x00000001, 0};
+    HGLRC context = create_context(dc, nullptr, context_attributes);
+    if (!context || !wglMakeCurrent(dc, context))
+        return 77;
+    wglDeleteContext(bootstrap);
+
+    int result = 0;
+    if (!load_functions()) {
+        result = 5;
+    } else {
+        const auto *vendor = reinterpret_cast<const char *>(pGetString(GL_VENDOR));
+        const auto *renderer = reinterpret_cast<const char *>(pGetString(GL_RENDERER));
+        const auto *version = reinterpret_cast<const char *>(pGetString(GL_VERSION));
+        std::printf("OpenGL vendor=%s renderer=%s version=%s\n", vendor ? vendor : "?",
+                    renderer ? renderer : "?", version ? version : "?");
+        GLint major = 0, minor = 0;
+        pGetIntegerv(GL_MAJOR_VERSION, &major);
+        pGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (major < 4 || (major == 4 && minor < 3)) {
+            std::fprintf(stderr, "OpenGL 4.3 Core required, got %d.%d\n", major, minor);
+            result = 77;
+        } else {
+            GLuint framebuffer = 0, color = 0, depth = 0;
+            pGenFramebuffers(1, &framebuffer);
+            pBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+            pGenTextures(1, &color);
+            pBindTexture(GL_TEXTURE_2D, color);
+            pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            pFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+            pGenRenderbuffers(1, &depth);
+            pBindRenderbuffer(GL_RENDERBUFFER, depth);
+            pRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 64, 32);
+            pFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                                     depth);
+            const GLenum framebuffer_status = pCheckFramebufferStatus(GL_FRAMEBUFFER);
+            if (framebuffer_status != GL_FRAMEBUFFER_COMPLETE) {
+                std::fprintf(stderr, "incomplete OpenGL test framebuffer: 0x%x\n",
+                             unsigned(framebuffer_status));
+                result = 6;
+            }
+            pViewport(0, 0, 64, 32);
+            if (!result && (!exercise_resource_fixture() || !exercise_texture_formats() ||
+                            pGetError() != GL_NO_ERROR))
+                result = 7;
+            pBindFramebuffer(GL_FRAMEBUFFER, 0);
+            pDeleteRenderbuffers(1, &depth);
+            pDeleteTextures(1, &color);
+            pDeleteFramebuffers(1, &framebuffer);
+        }
+    }
+
+    wglMakeCurrent(nullptr, nullptr);
+    wglDeleteContext(context);
+    ReleaseDC(window, dc);
+    DestroyWindow(window);
+    UnregisterClassA(window_class.lpszClassName, instance);
+    return result;
+}
+
+#undef LOG
