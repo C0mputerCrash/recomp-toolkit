@@ -1,6 +1,11 @@
 #include "../render_target.h"
 
+#ifdef NDEBUG
+#undef NDEBUG // Tests must run even in Release builds.
+#endif
 #include <cassert>
+#include <array>
+#include <vector>
 #include <cmath>
 
 namespace {
@@ -23,16 +28,25 @@ struct Calls {
     float clear_rgba[4]{};
     double clear_z = -1;
     RtInt clear_s = -1;
-    RtBoolean color_masks[4]{};
+    std::array<std::array<RtBoolean, 4>, 8> masks{};
     RtBoolean depth_mask = 0;
-    RtUInt stencil_mask = 0;
+    RtUInt stencil_mask = 0, stencil_front = 0, stencil_back = 0;
+    RtEnum read_buffer_value = 0x8ce0;
+    std::vector<std::array<RtInt, 4>> clear_regions;
+    struct ColorClear {
+        RtInt slot;
+        float alpha;
+    };
+    std::vector<ColorClear> color_clears;
+    bool check_full_masks = false, fail_clear = false;
+    RtEnum error = 0;
     RtInt blit_source_width = 0;
     RtInt blit_destination_width = 0;
     RtSize draw_buffer_count = 0;
     RtEnum draw_buffer_values[8]{};
     RtInt viewport_values[4]{};
     double depth_range_values[2]{};
-    RtInt scissor_values[4]{};
+    std::array<RtInt, 4> scissor_values{};
     bool scissor_enabled = false;
     int created = 0;
     int deleted = 0;
@@ -120,24 +134,83 @@ void TEST_APIENTRY clear_stencil(RtInt stencil) {
     calls.clear_s = stencil;
 }
 void TEST_APIENTRY color_mask(RtBoolean r, RtBoolean g, RtBoolean b, RtBoolean a) {
-    calls.color_masks[0] = r;
-    calls.color_masks[1] = g;
-    calls.color_masks[2] = b;
-    calls.color_masks[3] = a;
+    for (auto &mask : calls.masks)
+        mask = {r, g, b, a};
 }
 void TEST_APIENTRY depth_mask(RtBoolean enabled) {
     calls.depth_mask = enabled;
 }
-void TEST_APIENTRY stencil_mask_separate(RtEnum, RtUInt mask) {
+void TEST_APIENTRY stencil_mask_separate(RtEnum face, RtUInt mask) {
     calls.stencil_mask = mask;
+    if (face == 0x0404)
+        calls.stencil_front = mask;
+    else {
+        assert(face == 0x0405);
+        calls.stencil_back = mask;
+    }
 }
 void TEST_APIENTRY clear(RtBitfield mask) {
     calls.clear_mask = mask;
+    if (calls.check_full_masks) {
+        assert(calls.scissor_enabled && calls.depth_mask);
+        assert(calls.stencil_front == 0xff && calls.stencil_back == 0xff);
+        calls.clear_regions.push_back(calls.scissor_values);
+    }
+    if (calls.fail_clear)
+        calls.error = 0x0502;
 }
 void TEST_APIENTRY blit_framebuffer(RtInt, RtInt, RtInt x1, RtInt, RtInt, RtInt, RtInt x2, RtInt,
                                     RtBitfield, RtEnum) {
+    assert(!calls.scissor_enabled && calls.read_buffer_value == 0x8ce0);
     calls.blit_source_width = x1;
     calls.blit_destination_width = x2;
+}
+
+void TEST_APIENTRY get_boolean_v(RtEnum name, RtBoolean *out) {
+    assert(name == 0x0b72);
+    *out = calls.depth_mask;
+}
+void TEST_APIENTRY get_boolean_i_v(RtEnum name, RtUInt index, RtBoolean *out) {
+    assert(name == 0x0c23 && index < calls.masks.size());
+    for (size_t i = 0; i < 4; ++i)
+        out[i] = calls.masks[index][i];
+}
+void TEST_APIENTRY get_integer_v(RtEnum name, RtInt *out) {
+    if (name == 0x0c10) {
+        for (size_t i = 0; i < 4; ++i)
+            out[i] = calls.scissor_values[i];
+    } else if (name == 0x0b98)
+        *out = static_cast<RtInt>(calls.stencil_front);
+    else if (name == 0x8ca5)
+        *out = static_cast<RtInt>(calls.stencil_back);
+    else {
+        assert(name == 0x0c02);
+        *out = static_cast<RtInt>(calls.read_buffer_value);
+    }
+}
+RtBoolean TEST_APIENTRY is_enabled(RtEnum name) {
+    assert(name == 0x0c11);
+    return calls.scissor_enabled;
+}
+void TEST_APIENTRY color_mask_i(RtUInt index, RtBoolean r, RtBoolean g, RtBoolean b, RtBoolean a) {
+    assert(index < calls.masks.size());
+    calls.masks[index] = {r, g, b, a};
+}
+void TEST_APIENTRY clear_buffer_fv(RtEnum buffer, RtInt slot, const float *rgba) {
+    assert(buffer == 0x1800 && slot >= 0 && size_t(slot) < calls.masks.size());
+    assert(calls.scissor_enabled);
+    assert((calls.masks[slot] == std::array<RtBoolean, 4>{1, 1, 1, 1}));
+    calls.color_clears.push_back({slot, rgba[3]});
+    for (size_t i = 0; i < 4; ++i)
+        calls.clear_rgba[i] = rgba[i];
+}
+void TEST_APIENTRY read_buffer(RtEnum value) {
+    calls.read_buffer_value = value;
+}
+RtEnum TEST_APIENTRY get_error() {
+    const RtEnum error = calls.error;
+    calls.error = 0;
+    return error;
 }
 
 RenderTargetApi api() {
@@ -171,6 +244,14 @@ RenderTargetApi api() {
     result.stencil_mask_separate = stencil_mask_separate;
     result.clear = clear;
     result.blit_framebuffer = blit_framebuffer;
+    result.get_boolean_v = get_boolean_v;
+    result.get_boolean_i_v = get_boolean_i_v;
+    result.get_integer_v = get_integer_v;
+    result.is_enabled = is_enabled;
+    result.color_mask_i = color_mask_i;
+    result.clear_buffer_fv = clear_buffer_fv;
+    result.read_buffer = read_buffer;
+    result.get_error = get_error;
     return result;
 }
 
@@ -187,7 +268,8 @@ int main() {
     assert(target.set_viewport(10, 20, 100, 200, 0.1f, 0.9f) == RenderTargetStatus::ok);
     assert(calls.viewport_values[0] == 10 && calls.viewport_values[1] == 500 &&
            calls.viewport_values[2] == 100 && calls.viewport_values[3] == 200);
-    assert(calls.depth_range_values[0] == 0.1 && calls.depth_range_values[1] == 0.9);
+    assert(std::fabs(calls.depth_range_values[0] - 0.1) < 0.000001 &&
+           std::fabs(calls.depth_range_values[1] - 0.9) < 0.000001);
     assert(target.set_scissor(5, 6, 20, 26, true) == RenderTargetStatus::ok);
     assert(calls.scissor_enabled && calls.scissor_values[0] == 5 &&
            calls.scissor_values[1] == 694 && calls.scissor_values[2] == 15 &&
@@ -214,10 +296,70 @@ int main() {
     assert(std::fabs(calls.clear_rgba[2] - 16.f / 255.f) < 0.0001f);
     assert(std::fabs(calls.clear_rgba[3] - 128.f / 255.f) < 0.0001f);
     assert(calls.clear_z == 0.25 && calls.clear_s == 0x7f);
-    assert(calls.color_masks[0] && !calls.color_masks[1] && calls.color_masks[2] &&
-           !calls.color_masks[3]);
+    assert(calls.masks[0][0] && !calls.masks[0][1] && calls.masks[0][2] &&
+           !calls.masks[0][3]);
     assert(calls.depth_mask && calls.stencil_mask == 0x55aa);
+    calls.scissor_enabled = true;
+    calls.scissor_values = {9, 8, 7, 6};
+    const auto old_scissor = calls.scissor_values;
+    calls.depth_mask = 0;
+    calls.stencil_front = 0x12;
+    calls.stencil_back = 0x34;
+    assert(target.attach_color(2, 900, 1280, 720, 22) == RenderTargetStatus::ok);
+    assert(target.color_format(0) == 21 && target.color_format(2) == 22 &&
+           target.color_format(1) == 0);
+    calls.masks[1] = {0, 0, 0, 0}; // inactive hole, must not be modified
+    calls.masks[2] = {0, 1, 0, 1};
+    const auto old_masks = calls.masks;
+    calls.check_full_masks = true;
+    const auto verify_restored = [&] {
+        assert(calls.scissor_enabled && calls.scissor_values == old_scissor);
+        assert(calls.masks[0][0] && !calls.masks[0][1] && calls.masks[0][2] &&
+               !calls.masks[0][3] && !calls.depth_mask);
+        assert(calls.stencil_front == 0x12 && calls.stencil_back == 0x34);
+        assert(calls.masks == old_masks);
+    };
+    const ClearViewport viewport{100, 50, 200, 150};
+    const ClearRect rects[] = {{-10, 0, 120, 80}, {280, 190, 400, 300},
+                               {900, 0, 1000, 10}, {180, 90, 170, 100}};
+    assert(target.clear_d3d9(7, 0x80402010, 0.25f, 0x17f, viewport, rects, 4) ==
+           RenderTargetStatus::ok);
+    assert(calls.clear_regions.size() == 2);
+    assert((calls.clear_regions[0] == std::array<RtInt, 4>{100, 640, 20, 30}));
+    assert((calls.clear_regions[1] == std::array<RtInt, 4>{280, 520, 20, 10}));
+    assert(calls.clear_s == 0x7f);
+    assert(calls.color_clears.size() == 4);
+    for (size_t i = 0; i < 4; i += 2) {
+        assert(calls.color_clears[i].slot == 0 &&
+               std::fabs(calls.color_clears[i].alpha - 128.f / 255.f) < 0.0001f);
+        assert(calls.color_clears[i + 1].slot == 2 && calls.color_clears[i + 1].alpha == 1.f);
+    }
+    verify_restored();
+
+    assert(target.clear_d3d9(7, 0, 1, 0, viewport, nullptr, 0) == RenderTargetStatus::ok);
+    assert((calls.clear_regions.back() == std::array<RtInt, 4>{100, 520, 200, 150}));
+    verify_restored();
+    const auto count = calls.clear_regions.size();
+    assert(target.clear_d3d9(7, 0, 1, 0, {UINT32_MAX, 0, UINT32_MAX, 5}, nullptr, 0) ==
+           RenderTargetStatus::ok);
+    assert(calls.clear_regions.size() == count);
+    assert(target.clear_d3d9(7, 0, 1, 0, viewport, nullptr, 1) ==
+           RenderTargetStatus::invalid_request);
+    calls.fail_clear = true;
+    assert(target.clear_d3d9(7, 0, 1, 0, viewport, rects, 4) ==
+           RenderTargetStatus::driver_error);
+    assert(calls.clear_regions.size() == count + 1);
+    verify_restored();
+    calls.fail_clear = false;
+    calls.scissor_enabled = false;
+    assert(target.clear_d3d9(7, 0, 1, 0, viewport, nullptr, 0) == RenderTargetStatus::ok);
+    assert(!calls.scissor_enabled && calls.scissor_values == old_scissor);
+    calls.check_full_masks = false;
+    calls.scissor_enabled = true;
+    calls.read_buffer_value = 0x8ce2;
     assert(target.blit_to_default(1920, 1080) == RenderTargetStatus::ok);
+    assert(calls.read_buffer_value == 0x8ce2);
+    assert(calls.scissor_enabled && calls.scissor_values == old_scissor);
     assert(calls.blit_source_width == 1280 && calls.blit_destination_width == 1920);
 
     calls.framebuffer_status = 0x8cd6;
@@ -226,6 +368,12 @@ int main() {
     calls.framebuffer_status = 0x8cd5;
     assert(target.create(64, 64, 21, 73) == RenderTargetStatus::unsupported_depth_format);
     assert(target.create(64, 64, 23, 0) == RenderTargetStatus::unsupported_color_format);
+    assert(target.create(32, 16, 22, 0) == RenderTargetStatus::ok);
+    assert(target.clear_d3d9(1, 0x00112233, 0, 0, {0, 0, 32, 16}, nullptr, 0) ==
+           RenderTargetStatus::ok);
+    assert(calls.clear_rgba[3] == 1.f);
+    assert(target.clear_d3d9(2, 0, 1, 0, {0, 0, 32, 16}, nullptr, 0) ==
+           RenderTargetStatus::unsupported_depth_format);
     target.release();
     assert(target.framebuffer() == 0 && target.width() == 0);
 }
