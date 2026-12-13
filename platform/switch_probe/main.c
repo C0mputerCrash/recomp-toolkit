@@ -17,6 +17,9 @@
 
 #define MIB (UINT64_C(1024) * 1024)
 #define ARENA_BYTES (2048 * MIB)
+#define HEAP_SPARSE_ARENA_BYTES (1536 * MIB)
+#define FLAT_FALLBACK_BYTES (1280 * MIB)
+#define WITNESS_BYTES (512 * MIB)
 #define MAP_BYTES (32 * MIB)
 #define HEADROOM_BYTES (64 * MIB)
 #define REPORT_DIR "sdmc:/switch/recomp-probe"
@@ -139,6 +142,126 @@ static void exercise_ranges(SwitchArena *arena) {
         remap_zero &= bytes[off] == 0;
     check("remapped high pages zero-filled", remap_zero);
     check("other mapped ranges survive remap", bytes[middle] == 0x36 && bytes[0] == 0xa5);
+}
+
+static void region_info(void) {
+    u64 alias_sz = 0, heap_sz = 0, aslr_sz = 0, stack_sz = 0;
+    Result r_alias = svcGetInfo(&alias_sz, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+    Result r_heap = svcGetInfo(&heap_sz, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+    Result r_aslr = svcGetInfo(&aslr_sz, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0);
+    Result r_stack = svcGetInfo(&stack_sz, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+    line("regions stack=%" PRIu64 "(%08x) alias=%" PRIu64 "(%08x) heap=%" PRIu64
+         "(%08x) aslr=%" PRIu64 "(%08x)\n",
+         (uint64_t)stack_sz, (unsigned)r_stack, (uint64_t)alias_sz, (unsigned)r_alias,
+         (uint64_t)heap_sz, (unsigned)r_heap, (uint64_t)aslr_sz, (unsigned)r_aslr);
+}
+
+static void heap_backed_arena_probe(bool full_application) {
+    if (!full_application) {
+        skip("heap-backed sparse arena (applet mode)");
+        return;
+    }
+    SwitchArena arena = {0};
+    int status = switch_arena_reserve_heap_backed(&arena, HEAP_SPARSE_ARENA_BYTES);
+    line("heap_sparse reserve bytes=%" PRIu64 " status=%d base=%p\n",
+         (uint64_t)HEAP_SPARSE_ARENA_BYTES, status, arena.base);
+    check("1.5GiB stack-region virtual reservation", status == SWITCH_ARENA_OK);
+    if (status == SWITCH_ARENA_OK) {
+        const size_t page = SWITCH_ARENA_PAGE;
+        const size_t img_off = (size_t)0x00400000u;
+        const size_t img_sz = (size_t)(16 * MIB);
+        const size_t heap_off = (size_t)0x11000000u;
+        const size_t heap_sz = (size_t)(64 * MIB);
+        const size_t top_off = (size_t)HEAP_SPARSE_ARENA_BYTES - 2 * page;
+        const size_t top_sz = 2 * page;
+        uint32_t rc = 0;
+        int m1 = switch_arena_map(&arena, img_off, img_sz, &rc);
+        line("heap_sparse map1 offset=%zx bytes=%zu status=%d rc=%08x\n", img_off, img_sz, m1, rc);
+        int m2 = m1 == SWITCH_ARENA_OK ? switch_arena_map(&arena, heap_off, heap_sz, &rc)
+                                       : SWITCH_ARENA_UNAVAILABLE;
+        line("heap_sparse map2 offset=%zx bytes=%zu status=%d rc=%08x\n", heap_off, heap_sz, m2,
+             rc);
+        int m3 = m2 == SWITCH_ARENA_OK ? switch_arena_map(&arena, top_off, top_sz, &rc)
+                                       : SWITCH_ARENA_UNAVAILABLE;
+        line("heap_sparse map3 offset=%zx bytes=%zu status=%d rc=%08x\n", top_off, top_sz, m3, rc);
+        check("svcMapMemory disjoint chunks mapped",
+              m1 == SWITCH_ARENA_OK && m2 == SWITCH_ARENA_OK && m3 == SWITCH_ARENA_OK);
+        if (m1 == SWITCH_ARENA_OK && m2 == SWITCH_ARENA_OK && m3 == SWITCH_ARENA_OK) {
+            check("heap_sparse accounting", arena.mapped_bytes == img_sz + heap_sz + top_sz);
+            check("heap_sparse overlap rejected",
+                  switch_arena_map(&arena, heap_off + page, page, NULL) == SWITCH_ARENA_OVERLAP);
+            volatile uint8_t *mem = arena.base;
+            bool zero = true, rw = true;
+            for (size_t o = 0; o < img_sz; o += page) {
+                zero &= mem[img_off + o] == 0;
+                mem[img_off + o] = (uint8_t)((o / page) ^ 0x5a);
+            }
+            for (size_t o = 0; o < heap_sz; o += 16 * page) {
+                zero &= mem[heap_off + o] == 0;
+                mem[heap_off + o] = (uint8_t)((o / page) ^ 0xa5);
+            }
+            zero &= mem[top_off] == 0 && mem[top_off + top_sz - 1] == 0;
+            const uint32_t marker = UINT32_C(0x76543210);
+            uint32_t actual = 0;
+            uint8_t *cross = (uint8_t *)arena.base + top_off + page - 2;
+            memcpy(cross, &marker, sizeof marker);
+            memcpy(&actual, cross, sizeof actual);
+            mem[top_off + top_sz - 1] = 0xc3;
+            for (size_t o = 0; o < img_sz; o += page)
+                rw &= mem[img_off + o] == (uint8_t)((o / page) ^ 0x5a);
+            for (size_t o = 0; o < heap_sz; o += 16 * page)
+                rw &= mem[heap_off + o] == (uint8_t)((o / page) ^ 0xa5);
+            check("heap_sparse pages zero, writable, cross-page intact",
+                  zero && rw && actual == marker && mem[top_off + top_sz - 1] == 0xc3);
+
+            // Verify ordinary heap allocations still succeed while ranges are borrowed.
+            volatile uint8_t *coexist = malloc(MAP_BYTES);
+            bool coexist_ok = coexist != NULL;
+            if (coexist) {
+                coexist[0] = 0x11;
+                coexist[MAP_BYTES - 1] = 0x22;
+                coexist_ok = coexist[0] == 0x11 && coexist[MAP_BYTES - 1] == 0x22;
+                free((void *)coexist);
+            }
+            check("heap malloc/free coexists with svcMapMemory", coexist_ok);
+
+            int u3 = switch_arena_unmap(&arena, top_off, top_sz, &rc);
+            int r3 = u3 == SWITCH_ARENA_OK ? switch_arena_map(&arena, top_off, top_sz, &rc)
+                                           : SWITCH_ARENA_UNAVAILABLE;
+            bool remap_ok = u3 == SWITCH_ARENA_OK && r3 == SWITCH_ARENA_OK;
+            if (remap_ok) {
+                for (size_t o = 0; o < top_sz; ++o)
+                    remap_ok &= mem[top_off + o] == 0;
+                remap_ok &= mem[img_off] == 0x5a && mem[heap_off] == 0xa5;
+            }
+            check("heap_sparse unmap/remap zeroed and isolated", remap_ok);
+        }
+        status = switch_arena_release(&arena, &rc);
+        line("heap_sparse release status=%d rc=%08x remaining=%zu\n", status, rc,
+             arena.mapped_bytes);
+        check("heap_sparse release",
+              status == SWITCH_ARENA_OK && !arena.reservation && !arena.mapped_bytes);
+    }
+
+    // Verify 0-syscall flat fallback: 512 MiB host witness + 1280 MiB contiguous malloc.
+    volatile uint8_t *witness = malloc(WITNESS_BYTES);
+    volatile uint8_t *flat = witness ? malloc(FLAT_FALLBACK_BYTES) : NULL;
+    line("flat_fallback witness=%d flat1280=%d errno=%d\n", witness != NULL, flat != NULL, errno);
+    bool flat_ok = witness != NULL && flat != NULL;
+    if (flat_ok) {
+        witness[0] = 0x3c;
+        witness[WITNESS_BYTES - 1] = 0xc3;
+        for (size_t o = 0; o < FLAT_FALLBACK_BYTES; o += MIB)
+            flat[o] = (uint8_t)(o / MIB);
+        flat[FLAT_FALLBACK_BYTES - 1] = 0x7e;
+        for (size_t o = 0; o < FLAT_FALLBACK_BYTES; o += MIB)
+            flat_ok &= flat[o] == (uint8_t)(o / MIB);
+        flat_ok &= flat[FLAT_FALLBACK_BYTES - 1] == 0x7e && witness[0] == 0x3c &&
+                   witness[WITNESS_BYTES - 1] == 0xc3;
+    }
+    free((void *)flat);
+    free((void *)witness);
+    check("1.25GiB flat malloc + 512MiB witness fallback", flat_ok);
 }
 
 static void arena_probe(bool can_map) {
@@ -272,11 +395,12 @@ int main(void) {
     if (mkdir(REPORT_DIR, 0700) == 0 || errno == EEXIST)
         report = fopen(REPORT_FILE, "w");
 
-    line("recomp Switch probe v3\n");
+    line("recomp Switch probe v4\n");
     check("report opened", report != NULL);
     const AppletType mode = appletGetAppletType();
     line("applet_type=%d pointer_bits=%zu hos_version=%08x\n", (int)mode, sizeof(void *) * 8,
          (unsigned)hosversionGet());
+    region_info();
     const bool override = envHasHeapOverride();
     line("heap requested_mib=%d loader_override=%d override_bytes=%" PRIu64 "\n",
          RECOMP_PROBE_HEAP_MIB, override,
@@ -291,6 +415,7 @@ int main(void) {
     const bool full_application =
         mode == AppletType_Application || mode == AppletType_SystemApplication;
     heap_probe(full_application);
+    heap_backed_arena_probe(full_application);
     arena_probe(full_application);
     line("result failures=%u skips=%u\n", failures, skips);
     if (report) {

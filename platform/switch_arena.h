@@ -19,6 +19,8 @@ enum {
 
 typedef struct SwitchArenaRange {
     size_t offset, bytes;
+    void *backing_raw;
+    void *backing_src;
 } SwitchArenaRange;
 
 typedef struct SwitchArena {
@@ -26,6 +28,7 @@ typedef struct SwitchArena {
     void *reservation;
     size_t bytes;
     size_t mapped_bytes;
+    int heap_backed;
     SwitchArenaRange ranges[SWITCH_ARENA_MAX_RANGES];
 } SwitchArena;
 
@@ -33,6 +36,10 @@ typedef struct SwitchArena {
  * Only explicitly mapped ranges are accessible. This is not os_vm_reserve's
  * fully readable/writable arena contract. No implicit fault-driven mapping. */
 int switch_arena_reserve(SwitchArena *arena, size_t bytes);
+/* Reserves virtual space in Horizon's Stack region and maps ranges on demand
+ * from the process heap via svcMapMemory (0x04) / svcUnmapMemory (0x05),
+ * requiring zero unallocated kernel headroom under loader heap overrides. */
+int switch_arena_reserve_heap_backed(SwitchArena *arena, size_t bytes);
 int switch_arena_map(SwitchArena *arena, size_t offset, size_t bytes, uint32_t *result);
 /* Unmap requires exactly one previously mapped range. */
 int switch_arena_unmap(SwitchArena *arena, size_t offset, size_t bytes, uint32_t *result);
