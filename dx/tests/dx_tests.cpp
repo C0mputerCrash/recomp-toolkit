@@ -14695,8 +14695,8 @@ static void test_effect_compile_disk_cache() {
     CHECK(writer.store(portable, blob, sizeof blob, nullptr));
     CHECK(!find_native_fxo_replay(reader, portable.source, portable.flags));
     CHECK(reader.find(portable).has_value());
-    if (writer.slot_path(portable) != writer.slot_path(key))
-        CHECK(os_unlink(writer.slot_path(portable).c_str()) == 0);
+    const unsigned portable_way = writer.slot_path(portable) == writer.slot_path(key) ? 1 : 0;
+    CHECK(os_unlink(writer.slot_path(portable, portable_way).c_str()) == 0);
     CHECK(writer.store(key, blob, sizeof blob, nullptr));
     const std::string path = writer.slot_path(key);
     // Find a genuine slot collision, so this tests full-key rejection rather
@@ -14709,12 +14709,41 @@ static void test_effect_compile_disk_cache() {
     }
     const EffectCompileKey collision{other, key.flags, key.native};
     CHECK(writer.slot_path(collision) == path);
-    if (writer.slot_path(collision) == path) {
-        CHECK(!reader.find(collision));
-        CHECK(writer.store(collision, blob, sizeof blob, nullptr));
+    std::vector<std::string> collisions;
+    for (unsigned n = 0; n < 4096 && collisions.size() < 4; ++n) {
+        std::string source = "collision " + std::to_string(n);
+        if (writer.slot_path({source, key.flags, key.native}) == path)
+            collisions.push_back(std::move(source));
+    }
+    CHECK_EQ(collisions.size(), 4u);
+    if (collisions.size() == 4) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const EffectCompileKey k{collisions[i], key.flags, key.native};
+            CHECK(!reader.find(k));
+            const uint8_t value = uint8_t(i + 10);
+            CHECK(writer.store(k, &value, 1, nullptr));
+        }
+        CHECK(reader.find(key).has_value());
+        for (unsigned i = 0; i < 3; ++i) {
+            auto entry = find_native_fxo_replay(reader, collisions[i], key.flags);
+            CHECK(entry && entry->bytes == std::vector<uint8_t>({uint8_t(i + 10)}));
+        }
+        const EffectCompileKey overflow{collisions[3], key.flags, key.native};
+        CHECK(writer.store(overflow, blob, sizeof blob, nullptr));
         CHECK(!reader.find(key));
-        CHECK(reader.find(collision).has_value());
+        CHECK(reader.find(overflow).has_value());
+        for (unsigned i = 0; i < 3; ++i)
+            CHECK(reader.find({collisions[i], key.flags, key.native}).has_value());
         CHECK(writer.store(key, blob, sizeof blob, "warning"));
+        CHECK(!reader.find(overflow));
+        // Updating an existing non-primary entry must not evict the primary.
+        const EffectCompileKey update{collisions[1], key.flags, key.native};
+        CHECK(writer.store(update, blob, sizeof blob, "updated"));
+        auto updated = reader.find(update);
+        CHECK(updated && updated->diagnostics == "updated");
+        CHECK(reader.find(key).has_value());
+        for (unsigned way = 1; way < 4; ++way)
+            CHECK(os_unlink(writer.slot_path(key, way).c_str()) == 0);
     }
     int fd = os_fd_open(path.c_str(), OS_O_RDWR);
     CHECK(fd >= 0);
