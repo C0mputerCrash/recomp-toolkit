@@ -7,6 +7,7 @@
 #include "frame_dump.h"
 #include "d3d9_constants.inc"
 #include "d3d_bridge_helpers.h"
+#include "../graphics/d3d9-gl/live_sampler_bindings.h"
 #include "../graphics/d3d9-gl/bound_geometry.h"
 #include "guest_memory.h"
 #include "d3dx9shader_shim.h"
@@ -125,6 +126,36 @@ static void d3d9_validate_gl_program(ComObj *dev) {
         return;
     try {
         const auto result = dev->d3d9_device->validate_gl_program();
+        // CPU-only live sampler eligibility on the first 64 programmable
+        // draw attempts. Conservative caps: no optional extensions assumed.
+        // This does not bind or upload any GL texture or change WGPU results.
+        static std::atomic<uint32_t> sampler_attempts{0};
+        if (result.pixel && sampler_attempts.load(std::memory_order_relaxed) < 64 &&
+            sampler_attempts.fetch_add(1, std::memory_order_relaxed) < 64) {
+            const auto &device = *dev->d3d9_device;
+            const auto code = device.shader_function(true, result.pixel);
+            if (code.status.code == recomp::d3d::StatusCode::Ok) {
+                const auto shader = recomp::d3d::d3d9_translate_glsl_source(
+                    true, rust::Slice<const uint32_t>(code.values.data(), code.values.size()),
+                    recomp::d3d::D3d9GlslVariant{});
+                if (shader.status.code == recomp::d3d::StatusCode::Ok) {
+                    const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
+                        const auto *r = com_get(id);
+                        if (!r || r->dev_d3d != dev->id ||
+                            (r->kind != K_D3D9TEXTURE && r->kind != K_D3D9CUBETEXTURE &&
+                             r->kind != K_D3D9VOLUMETEXTURE))
+                            return nullptr;
+                        return r->d3d9_resource.get();
+                    };
+                    d3d9_gl::LiveSamplerPlan plan;
+                    const auto sampled = d3d9_gl::capture_live_samplers(
+                        device, lookup, shader, {false, false, 1.f, 2.f}, plan);
+                    LOGW("d3d9: GL sampler eligibility status=%u stage=%u state=%u value=%u sampled=0x%x bound=0x%x unbound=0x%x",
+                         unsigned(sampled.status), sampled.stage, sampled.state, sampled.value,
+                         unsigned(shader.sampled_stages), unsigned(plan.bound), unsigned(plan.unbound));
+                }
+            }
+        }
         using d3d9_gl::PairObservation;
         if (result.observation == PairObservation::limit_reached) {
             LOGW("d3d9: GL shader pair diagnostic coverage capped at 1024 distinct pairs");
