@@ -4,6 +4,8 @@
 
 #include "../gl_program_cache.h"
 #include "../gl_shader_diagnostics.h"
+#include "../render_target.h"
+#include "../uniform_buffers.h"
 
 #include <cstdio>
 #include <fstream>
@@ -37,6 +39,84 @@ std::string read_source(const char *path) {
     if (!input)
         return {};
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+// Execute the actual translated D3D9 SM2/SM3 fixture, rather than only
+// compiling it. The VSP scale, pixel constant bank and viewport uniform
+// must all be installed correctly for a covered pixel to appear.
+bool exercise_uniforms(uint32_t sm2, uint32_t sm3, std::string &error) {
+    using namespace d3d9_gl;
+    UniformApi api{};
+    RenderTargetApi rt_api{};
+    if (!load_uniform_api(resolve_program_proc, nullptr, api, error) ||
+        !load_render_target_api(resolve_program_proc, nullptr, rt_api, error))
+        return false;
+    using GenVao = void(WINAPI *)(int32_t, uint32_t *);
+    using BindVao = void(WINAPI *)(uint32_t);
+    using DeleteVao = void(WINAPI *)(int32_t, const uint32_t *);
+    using EnableAttrib = void(WINAPI *)(uint32_t);
+    using AttribPointer = void(WINAPI *)(uint32_t, int32_t, uint32_t, uint8_t, int32_t,
+                                        const void *);
+    using UseProgram = void(WINAPI *)(uint32_t);
+    const auto gen_vao = reinterpret_cast<GenVao>(load_gl("glGenVertexArrays"));
+    const auto bind_vao = reinterpret_cast<BindVao>(load_gl("glBindVertexArray"));
+    const auto delete_vao = reinterpret_cast<DeleteVao>(load_gl("glDeleteVertexArrays"));
+    const auto enable_attrib = reinterpret_cast<EnableAttrib>(load_gl("glEnableVertexAttribArray"));
+    const auto attrib = reinterpret_cast<AttribPointer>(load_gl("glVertexAttribPointer"));
+    const auto use = reinterpret_cast<UseProgram>(load_gl("glUseProgram"));
+    if (!gen_vao || !bind_vao || !delete_vao || !enable_attrib || !attrib || !use) {
+        error = "missing geometry entry point";
+        return false;
+    }
+    RenderTarget target(rt_api);
+    UniformBuffers uniforms(api);
+    if (target.create(16, 16, 21, 0) != RenderTargetStatus::ok ||
+        target.bind() != RenderTargetStatus::ok ||
+        target.set_viewport(0, 0, 16, 16, 0, 1) != RenderTargetStatus::ok ||
+        uniforms.initialize().status != UniformStatus::ok) {
+        error = "target or uniform initialization failed";
+        return false;
+    }
+    uint32_t vao = 0, vb = 0;
+    gen_vao(1, &vao);
+    api.gen_buffers(1, &vb);
+    bind_vao(vao);
+    api.bind_buffer(0x8892, vb);
+    const float vertices[] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    api.buffer_data(0x8892, sizeof(vertices), vertices, 0x88e4);
+    enable_attrib(0);
+    attrib(0, 4, GL_FLOAT, 0, 16, nullptr);
+    UniformSnapshot snapshot;
+    snapshot.viewport_width = snapshot.viewport_height = snapshot.target_height = 16;
+    for (size_t i = 4; i < snapshot.vs_params.size(); ++i)
+        snapshot.vs_params[i] = 1.f;
+    const auto draw = [&](uint32_t program, bool green) {
+        if (target.clear_d3d9(1, 0xff000000, 1, 0, {0, 0, 16, 16}, nullptr, 0) !=
+            RenderTargetStatus::ok)
+            return false;
+        snapshot.ps_float[0] = green ? 0.f : 1.f;
+        snapshot.ps_float[1] = green ? 1.f : 0.f;
+        snapshot.ps_float[2] = 0.f;
+        snapshot.ps_float[3] = 1.f;
+        if (uniforms.bind(program, snapshot, true, false).status != UniformStatus::ok)
+            return false;
+        use(program);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        unsigned char pixel[4]{};
+        glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        return glGetError() == GL_NO_ERROR && pixel[0] == (green ? 0 : 255) &&
+               pixel[1] == (green ? 255 : 0) && pixel[2] == 0 && pixel[3] == 255;
+    };
+    bool ok = vao && vb && glGetError() == GL_NO_ERROR &&
+              draw(sm2, false) && draw(sm3, true) && draw(sm2, true);
+    use(0);
+    if (vao) delete_vao(1, &vao);
+    if (vb) api.delete_buffers(1, &vb);
+    const auto stopped = uniforms.shutdown();
+    ok = ok && stopped.status == UniformStatus::ok && glGetError() == GL_NO_ERROR;
+    if (!ok)
+        error = "translated shader uniform draw/readback mismatch";
+    return ok;
 }
 
 } // namespace
@@ -117,6 +197,10 @@ int main() {
                 std::fprintf(stderr, "D3D9 SM2/SM3-translated GLSL failed to compile: %s\n",
                              error.c_str());
                 result = 6;
+            } else if (!exercise_uniforms(translated_sm2.program, translated_sm3.program,
+                                          load_error)) {
+                std::fprintf(stderr, "OpenGL uniform fixture: %s\n", load_error.c_str());
+                result = 10;
             }
         }
         cache.clear();
