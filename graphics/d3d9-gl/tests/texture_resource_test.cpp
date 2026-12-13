@@ -1,6 +1,11 @@
 #include "../texture_resource.h"
 #include "../texture_store.h"
+#include "../texture_snapshot_cache.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -20,6 +25,8 @@ struct Upload {
 struct FakeGl {
     uint32_t bound_texture = 0;
     uint32_t next_texture = 100;
+    uint32_t error = 0;
+    int fail_level = -1;
     std::vector<Upload> uploads;
     std::vector<std::array<uint32_t, 3>> parameters;
     std::vector<uint32_t> deleted;
@@ -49,6 +56,8 @@ void tex_image_2d(uint32_t, int32_t level, int32_t format, int32_t width, int32_
     const auto *bytes = static_cast<const uint8_t *>(pixels);
     upload.bytes.assign(bytes, bytes + size);
     fake.uploads.push_back(std::move(upload));
+    if (level == fake.fail_level)
+        fake.error = 0x0502;
 }
 
 void compressed_tex_image_2d(uint32_t, int32_t level, uint32_t format, int32_t width,
@@ -239,12 +248,111 @@ bool texture_store_lifecycle() {
                  "clear releases all GL objects");
 }
 
+enum class SnapshotCode { Ok, Failed };
+struct SnapshotStatus { SnapshotCode code = SnapshotCode::Ok; };
+struct SnapshotResource {
+    struct Descriptor { uint32_t format, resource_type, usage, pool, width, height, depth, levels; };
+    struct DescResult { SnapshotStatus status{}; Descriptor descriptor; };
+    struct LevelDesc { uint32_t format, width, height, depth, levels; };
+    struct LevelResult { SnapshotStatus status{}; LevelDesc descriptor; };
+    struct Snapshot { SnapshotStatus status{}; uint32_t pitch, size; uint64_t generation; };
+    Descriptor desc{21, 3, 0, 1, 4, 2, 1, 2};
+    std::array<std::vector<uint8_t>, 2> data = {
+        std::vector<uint8_t>(32, 0x22), std::vector<uint8_t>(8, 0x77)};
+    std::array<uint64_t, 2> generations{};
+    int stale = -1;
+    DescResult texture_descriptor() const { return {{}, desc}; }
+    LevelResult texture_level_descriptor(uint32_t face, uint32_t level) const {
+        assert(face == 0 && level < 2);
+        return {{}, {desc.format, desc.width >> level, desc.height >> level, 1, desc.levels}};
+    }
+    Snapshot cpu_texture_snapshot_level(uint32_t level) const {
+        assert(level < 2);
+        return {{int(level) == stale ? SnapshotCode::Failed : SnapshotCode::Ok},
+                16u >> level, uint32_t(data[level].size()), generations[level]};
+    }
+    const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
+        assert(face == 0);
+        return data.at(level);
+    }
+};
+uint32_t snapshot_error() {
+    const auto e = fake.error;
+    fake.error = 0;
+    return e;
+}
+
+void snapshot_cache() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = false;
+    TextureSnapshotCache cache(snapshot_api, [](void *p) { return *static_cast<bool *>(p); },
+                               &current, false, 2, 80);
+    SnapshotResource resource;
+    assert(cache.resolve(1, resource).status == S::wrong_context && fake.uploads.empty());
+    current = true;
+    resource.stale = 1;
+    auto r = cache.resolve(1, resource);
+    assert(r.status == S::stale_or_locked && r.level == 1 && fake.uploads.empty());
+    resource.stale = -1;
+    r = cache.resolve(1, resource);
+    assert(r.status == S::ok && r.object == 101 && !r.cache_hit);
+    assert(cache.size() == 1 && cache.logical_bytes() == 40 && fake.uploads.size() == 2);
+    assert(fake.uploads[0].bytes == resource.data[0] && fake.uploads[1].bytes == resource.data[1]);
+    r = cache.resolve(1, resource);
+    assert(r.cache_hit && r.object == 101 && fake.uploads.size() == 2);
+
+    // Check every mip on cache hits; never return stale CPU/GPU data.
+    resource.stale = 1;
+    r = cache.resolve(1, resource);
+    assert(r.status == S::stale_or_locked && !r.object && fake.uploads.size() == 2);
+    resource.stale = -1;
+    resource.data[1][0] = 0xab;
+    resource.generations[1]++;
+    fake.fail_level = 1;
+    r = cache.resolve(1, resource);
+    assert(r.status == S::driver_error && !r.object && r.gl_error == 0x0502);
+    assert(fake.deleted.size() == 1 && fake.deleted[0] == 102 && cache.logical_bytes() == 40);
+    fake.fail_level = -1;
+    r = cache.resolve(1, resource);
+    assert(r.status == S::ok && !r.cache_hit && r.object == 103);
+    assert(fake.deleted.size() == 2 && fake.deleted[1] == 101 &&
+           fake.uploads.back().bytes[0] == 0xab && cache.logical_bytes() == 40);
+    resource.generations[1] = 0;
+    assert(cache.resolve(1, resource).status == S::invalid_resource);
+    resource.generations[1] = 1;
+    resource.desc.usage = 1;
+    assert(cache.resolve(1, resource).status == S::unsupported_resource);
+    resource.desc.usage = 0;
+    resource.data[1].pop_back();
+    assert(cache.resolve(1, resource).status == S::invalid_layout);
+    resource.data[1].push_back(0x77);
+    assert(cache.resolve(2, resource).status == S::ok && cache.logical_bytes() == 80);
+    assert(cache.resolve(3, resource).status == S::retained_capacity);
+    ++resource.generations[0];
+    assert(cache.resolve(1, resource).status == S::retained_capacity); // replacement peak
+    assert(cache.release(2).status == S::ok);
+    assert(cache.resolve(1, resource).status == S::ok && cache.logical_bytes() == 40);
+    current = false;
+    assert(cache.shutdown().status == S::wrong_context && cache.size() == 1);
+    current = true;
+    assert(cache.release(99).status == S::ok);
+    assert(cache.release(1).status == S::ok);
+    resource.generations = {}; // ID reuse after COM release
+    assert(cache.resolve(1, resource).status == S::ok);
+    assert(cache.shutdown().status == S::ok && cache.logical_bytes() == 0 && !cache.size());
+    assert(cache.shutdown().status == S::ok);
+}
+
 } // namespace
 
 int main() {
     if (!padded_bgra_mips() || !x8_alpha_is_forced_opaque() || !dxt5_upload_paths() ||
         !invalid_requests_do_not_mutate_gl() || !texture_store_lifecycle())
         return 1;
+    snapshot_cache();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;
 }

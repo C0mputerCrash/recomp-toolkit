@@ -172,6 +172,15 @@ impl LevelState {
         }
     }
 
+    fn accept_readback(&mut self, bytes: Vec<u8>) {
+        if self.bytes != bytes {
+            self.bytes = bytes;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.gpu_generation = self.generation;
+        self.gpu_newer.store(false, Ordering::Release);
+    }
+
     fn mark_managed_initial(&mut self) {
         self.dirty = true;
         self.dirty_lo = 0;
@@ -2012,10 +2021,8 @@ pub fn readback_level_explicit(
     gpu.read_texture(
         texture, format, level, width, height, depth, layer, is_3d, &mut raw,
     )?;
-    t.subresources[index].bytes = format::readback_bytes(format, width, height, depth, &raw)?;
-    t.subresources[index]
-        .gpu_newer
-        .store(false, Ordering::Release);
+    let bytes = format::readback_bytes(format, width, height, depth, &raw)?;
+    t.subresources[index].accept_readback(bytes);
     Ok(())
 }
 
@@ -2037,6 +2044,45 @@ pub fn readback_level(
         return Ok(());
     }
     readback_level_explicit(gpu, resource, face, level)
+}
+
+// A renderer may borrow the CPU shadow only while it is authoritative and
+// unlocked. This deliberately excludes GPU-produced and autogen textures:
+// their visible CPU level table is not a complete sampling representation.
+pub fn cpu_texture_snapshot_level(
+    resource: &D3d9Resource,
+    level: u32,
+) -> Result<(u32, u32, u64), RenderError> {
+    let Some(ResourceState::Texture(t)) = resource.state.as_ref() else {
+        return Err(invalid("GLTextureSnapshot", "resource is not a texture"));
+    };
+    if t.kind != TextureKind::Texture2D
+        || t.autogen
+        || t.gpu_levels != t.levels
+        || t.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_AUTOGENMIPMAP) != 0
+    {
+        return Err(unsupported("GLTextureSnapshot", "texture requires GPU-side storage or views"));
+    }
+    let l = resource.level(0, level)?;
+    if l.lock_count.load(Ordering::Acquire) != 0 {
+        return Err(invalid("GLTextureSnapshot", "texture level is locked"));
+    }
+    if l.gpu_newer.load(Ordering::Acquire) {
+        return Err(unsupported("GLTextureSnapshot", "CPU texture bytes are stale"));
+    }
+    // A managed NO_DIRTY_UPDATE write can change the CPU shadow without
+    // publishing it to the current GPU image. Do not silently sample it.
+    if t.pool == D3DPOOL_MANAGED && !l.dirty && l.generation != l.gpu_generation {
+        return Err(unsupported("GLTextureSnapshot", "managed texture has deferred writes"));
+    }
+    let pitch = format::row_pitch(t.format, l.width)
+        .ok_or_else(|| invalid("GLTextureSnapshot", "invalid row pitch"))?;
+    let size = format::level_size(t.format, l.width, l.height)
+        .ok_or_else(|| invalid("GLTextureSnapshot", "invalid level size"))?;
+    if l.depth != 1 || size as usize != l.bytes.len() {
+        return Err(invalid("GLTextureSnapshot", "invalid CPU level layout"));
+    }
+    Ok((pitch, size, l.generation))
 }
 
 pub fn level_generation(
@@ -3235,5 +3281,74 @@ mod unchanged_buffer_snapshot_tests {
         assert!(result.closed);
         assert!(Arc::ptr_eq(&second, &snapshot(&resource)));
         assert_eq!(dirty(&resource), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod cpu_texture_snapshot_tests {
+    use super::*;
+
+    fn texture() -> D3d9Resource {
+        let mut r = D3d9Resource::default();
+        r.state = Some(ResourceState::Texture(TextureState {
+            kind: TextureKind::Texture2D,
+            format: format::D3DFMT_A8R8G8B8,
+            width: 4, height: 2, depth: 1, levels: 2, gpu_levels: 2,
+            usage: 0, pool: D3DPOOL_SYSTEMMEM, lockable: true, autogen: false,
+            autogen_filter: AUTOGEN_FILTER_LINEAR,
+            subresources: vec![
+                LevelState::new(vec![0; 32], 4, 2, 1),
+                LevelState::new(vec![0; 8], 2, 1, 1),
+            ],
+            gpu: None,
+        }));
+        r
+    }
+
+    #[test]
+    fn cpu_texture_snapshot_readback_change_advances_generation() {
+        let mut r = texture();
+        let l = r.level_mut(0, 0).unwrap();
+        l.gpu_newer.store(true, Ordering::Release);
+        l.accept_readback(vec![3; 32]);
+        assert_eq!(l.generation, 1);
+        assert_eq!(l.gpu_generation, 1);
+        assert!(!l.gpu_newer.load(Ordering::Acquire));
+        l.accept_readback(vec![3; 32]);
+        assert_eq!(l.generation, 1);
+        assert_eq!(cpu_texture_snapshot_level(&r, 0).unwrap(), (16, 32, 1));
+    }
+
+    #[test]
+    fn cpu_texture_snapshot_checks_layout_generation_and_freshness() {
+        let mut r = texture();
+        assert_eq!(cpu_texture_snapshot_level(&r, 0).unwrap(), (16, 32, 0));
+        assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 0));
+        assert!(cpu_texture_snapshot_level(&r, 2).is_err());
+        r.write_subresource(0, 1, &[7; 8]).unwrap();
+        assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 1));
+        assert_eq!(level_bytes(&r, 0, 1).unwrap(), &[7; 8]);
+        r.level(0, 1).unwrap().lock_count.store(1, Ordering::Release);
+        assert!(cpu_texture_snapshot_level(&r, 1).is_err());
+        r.level(0, 1).unwrap().lock_count.store(0, Ordering::Release);
+        r.level(0, 1).unwrap().gpu_newer.store(true, Ordering::Release);
+        assert!(cpu_texture_snapshot_level(&r, 1).is_err());
+        assert!(cpu_texture_snapshot_level(&r, 0).is_ok());
+        r.level(0, 1).unwrap().gpu_newer.store(false, Ordering::Release);
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        t.usage = D3DUSAGE_RENDERTARGET;
+        assert!(cpu_texture_snapshot_level(&r, 0).is_err());
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        t.usage = 0;
+        t.autogen = true;
+        assert!(cpu_texture_snapshot_level(&r, 0).is_err());
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        t.autogen = false;
+        t.pool = D3DPOOL_MANAGED;
+        t.subresources[1].dirty = false;
+        assert!(cpu_texture_snapshot_level(&r, 1).is_err());
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        t.subresources[1].dirty = true;
+        assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 1));
     }
 }
