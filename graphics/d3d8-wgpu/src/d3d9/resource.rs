@@ -172,6 +172,15 @@ impl LevelState {
         }
     }
 
+    fn accept_readback(&mut self, bytes: Vec<u8>) {
+        if self.bytes != bytes {
+            self.bytes = bytes;
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.gpu_generation = self.generation;
+        self.gpu_newer.store(false, Ordering::Release);
+    }
+
     fn mark_managed_initial(&mut self) {
         self.dirty = true;
         self.dirty_lo = 0;
@@ -2013,13 +2022,7 @@ pub fn readback_level_explicit(
         texture, format, level, width, height, depth, layer, is_3d, &mut raw,
     )?;
     let bytes = format::readback_bytes(format, width, height, depth, &raw)?;
-    let l = &mut t.subresources[index];
-    if l.bytes != bytes {
-        l.bytes = bytes;
-        l.generation = l.generation.wrapping_add(1);
-    }
-    l.gpu_generation = l.generation;
-    l.gpu_newer.store(false, Ordering::Release);
+    t.subresources[index].accept_readback(bytes);
     Ok(())
 }
 
@@ -3300,6 +3303,20 @@ mod cpu_texture_snapshot_tests {
             gpu: None,
         }));
         r
+    }
+
+    #[test]
+    fn cpu_texture_snapshot_readback_change_advances_generation() {
+        let mut r = texture();
+        let l = r.level_mut(0, 0).unwrap();
+        l.gpu_newer.store(true, Ordering::Release);
+        l.accept_readback(vec![3; 32]);
+        assert_eq!(l.generation, 1);
+        assert_eq!(l.gpu_generation, 1);
+        assert!(!l.gpu_newer.load(Ordering::Acquire));
+        l.accept_readback(vec![3; 32]);
+        assert_eq!(l.generation, 1);
+        assert_eq!(cpu_texture_snapshot_level(&r, 0).unwrap(), (16, 32, 1));
     }
 
     #[test]
