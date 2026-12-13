@@ -614,6 +614,10 @@ struct D3d9HostResource {
         return recomp::d3d::d3d9_level_lock_commit(*value, request);
     }
 
+    recomp::d3d::D3d9CpuTextureLevelResult cpu_texture_snapshot_level(uint32_t level) const {
+        return recomp::d3d::d3d9_cpu_texture_snapshot_level(*value, level);
+    }
+
     rust::Slice<const uint8_t> level_bytes(uint32_t face, uint32_t level) const {
         return recomp::d3d::d3d9_level_bytes(*value, face, level);
     }
