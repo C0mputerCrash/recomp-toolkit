@@ -89,3 +89,7 @@ add_test(NAME texture_resource_test COMMAND texture_resource_test)
 add_executable(shader_vertex_edge_test shader_vertex_edge_test.cpp)
 target_compile_features(shader_vertex_edge_test PRIVATE cxx_std_17)
 add_test(NAME shader_vertex_edge_test COMMAND shader_vertex_edge_test)
+
+add_executable(buffer_generation_cache_test buffer_generation_cache_test.cpp)
+target_compile_features(buffer_generation_cache_test PRIVATE cxx_std_17)
+add_test(NAME buffer_generation_cache_test COMMAND buffer_generation_cache_test)
