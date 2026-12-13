@@ -56,10 +56,39 @@ not allocator free space. This samples every page, not every byte; the witness i
 GPU allocation or a proof of adequate memory for the game. A failure is an
 important result. No system heap resizing, clock change or syscall override.
 
-The large variant writes abi-flat2g-latest.txt, separate from the ordinary
+The v3 large variant writes abi-flat2g-v3-latest.txt, preserving the earlier
+abi-flat2g-latest.txt report, and separate from the ordinary
 abi-latest.txt. Return it, original-oracle.json, translate-report.json and
 build.json. This tests an alternative to sparse mapping, not a decision to
 replace the runtime memory contract or a complete game build. A successful
 large allocation alone cannot establish renderer, asset, audio or host-code
 memory budgets. Test in isolation; do not combine this large-memory
 experiment with other heavy homebrew processes.
+
+## v3 allocation-failure diagnosis
+
+If the padded 2 GiB calloc request fails after the 512 MiB witness was
+allocated, v3 records its exact request size and errno and runs a bounded
+diagnostic matrix. The original FAIL is retained, no guest fixture runs in a
+smaller or split arena, and no heap or mapping policy is changed.
+
+With the witness held, sequentially try malloc of 1536 MiB, 2 GiB minus
+64 KiB, exactly 2 GiB, and 2 GiB plus 4095 bytes (the original calloc request).
+Then try two simultaneous 1 GiB malloc blocks; their distinct markers are
+written in both blocks before readback. After releasing the witness, try the
+original padded size with malloc and calloc separately. Each allocation is
+freed before the next case, and the maximum requested payload in use at one
+time is the same as the original 2 GiB arena plus padding and witness. The
+diagnostic samples the first and last word of each complete 4 KiB interval
+(relative to the allocation, not necessarily a physical page boundary). A
+two-interval selftest checks marker corruption detection and canaries.
+The original witness still only samples its endpoints.
+
+Allocation refusals are diagnostic observations, not additional ABI failures.
+A successful allocation with bad readback is a test failure. A successful
+split or smaller allocation does not establish a contiguous 2 GiB guest
+arena. Compare request sizes, allocation order and allocator choice; these
+sequential results do not isolate heap fragmentation from an internal
+allocator size limit. If a case aborts the process, preserve the last
+flushed attempt line and do not infer later results. No physical mapping
+syscalls, direct sbrk growth or loader changes are attempted.
