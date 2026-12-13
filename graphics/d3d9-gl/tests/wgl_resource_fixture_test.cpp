@@ -8,7 +8,7 @@
 #include "../render_state.h"
 #include "../sampler_state.h"
 #include "../shader_vertex_plan.h"
-#include "../buffer_arena.h"
+#include "../arena_draw.h"
 #include "../texture_resource.h"
 #include "../texture_store.h"
 #include "../texture_upload.h"
@@ -387,128 +387,6 @@ bool level_pixels(const char *name, GLint level, uint32_t width, uint32_t height
     return pGetError() == GL_NO_ERROR;
 }
 
-bool exercise_buffer_arena() {
-    using namespace d3d9_gl;
-    const BufferArenaApi api{pGenBuffers, pDeleteBuffers,  pBindBuffer, pBufferData, pBufferSubData,
-                             pFenceSync,  pClientWaitSync, pDeleteSync, pGetError};
-    GlBufferArena arena(api, 32, 8);
-    const auto initialized = arena.initialize();
-    if (initialized.status != BufferArenaStatus::ok) {
-        std::fprintf(stderr, "FAIL GL buffer arena initialization status=%u error=0x%x\n",
-                     unsigned(initialized.status), unsigned(initialized.gl_error));
-        return false;
-    }
-
-    GLuint vertex_shader = compile_shader(
-        GL_VERTEX_SHADER, "#version 430 core\nlayout(location=0) in vec2 position;\nvoid main() { "
-                          "gl_Position=vec4(position,0.0,1.0); gl_PointSize=5.0; }\n");
-    GLuint fragment_shader = compile_shader(
-        GL_FRAGMENT_SHADER,
-        "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(0.25,0.5,0.75,1.0); }\n");
-    GLuint program = 0;
-    GLuint vao = 0;
-    bool ok = vertex_shader && fragment_shader;
-    if (ok) {
-        program = pCreateProgram();
-        if (program) {
-            pAttachShader(program, vertex_shader);
-            pAttachShader(program, fragment_shader);
-            pLinkProgram(program);
-            GLint linked = 0;
-            pGetProgramiv(program, GL_LINK_STATUS, &linked);
-            ok = linked != 0;
-        } else {
-            ok = false;
-        }
-    }
-    if (ok) {
-        pGenVertexArrays(1, &vao);
-        ok = vao != 0;
-    }
-
-    const std::array<std::array<float, 4>, 3> vertices = {
-        std::array<float, 4>{-0.5f, -0.5f, 0.0f, 0.0f},
-        std::array<float, 4>{0.5f, -0.5f, 0.0f, 0.0f},
-        std::array<float, 4>{-0.5f, 0.5f, 0.0f, 0.0f},
-    };
-    const std::array<std::array<int, 2>, 3> pixels = {
-        std::array<int, 2>{16, 8},
-        std::array<int, 2>{48, 8},
-        std::array<int, 2>{16, 24},
-    };
-    constexpr std::array<uint8_t, 4> expected = {64, 128, 191, 255};
-    pDisable(GL_DEPTH_TEST);
-    pDisable(GL_BLEND);
-    pDisable(GL_CULL_FACE);
-    pDisable(GL_SCISSOR_TEST);
-    pDisable(GL_STENCIL_TEST);
-    pEnable(0x8642);
-    pColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    pClearColor(0, 0, 0, 1);
-    pClear(GL_COLOR_BUFFER_BIT);
-    if (ok) {
-        pUseProgram(program);
-        pBindVertexArray(vao);
-        pBindBuffer(GL_ARRAY_BUFFER, arena.buffer());
-        pEnableVertexAttribArray(0);
-        for (size_t i = 0; i < vertices.size() && ok; ++i) {
-            BufferSlice slice;
-            const auto uploaded = arena.upload(
-                reinterpret_cast<const uint8_t *>(vertices[i].data()), sizeof(vertices[i]), slice);
-            if (uploaded.status != BufferArenaStatus::ok) {
-                std::fprintf(stderr, "FAIL GL buffer upload status=%u error=0x%x\n",
-                             unsigned(uploaded.status), unsigned(uploaded.gl_error));
-                ok = false;
-                break;
-            }
-            std::array<float, 4> readback{};
-            pBindBuffer(GL_ARRAY_BUFFER, arena.buffer());
-            pGetBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(slice.offset), sizeof(readback),
-                              readback.data());
-            if (pGetError() != GL_NO_ERROR ||
-                std::memcmp(readback.data(), vertices[i].data(), sizeof(readback)) != 0) {
-                std::fprintf(stderr, "FAIL GL buffer upload readback at byte offset=%zu\n",
-                             slice.offset);
-                ok = false;
-                break;
-            }
-            pVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * GLint(sizeof(float)),
-                                 reinterpret_cast<const void *>(slice.offset));
-            pDrawArrays(GL_POINTS, 0, 2);
-            uint64_t serial = 0;
-            const auto submitted = arena.record_draw(&slice, 1, serial);
-            ok = submitted.status == BufferArenaStatus::ok && serial == i + 1 &&
-                 pixel_is(pixels[i][0], pixels[i][1], expected.data());
-            if (!ok) {
-                std::fprintf(stderr, "FAIL GL buffer draw/sync submission status=%u\n",
-                             unsigned(submitted.status));
-                break;
-            }
-            const auto retired = arena.retire(slice);
-            ok = retired.status == BufferArenaStatus::ok;
-        }
-    }
-
-    if (vao) {
-        pBindVertexArray(0);
-        pDeleteVertexArrays(1, &vao);
-    }
-    if (program)
-        pDeleteProgram(program);
-    if (vertex_shader)
-        pDeleteShader(vertex_shader);
-    if (fragment_shader)
-        pDeleteShader(fragment_shader);
-    const auto shutdown = arena.shutdown();
-    ok &= shutdown.status == BufferArenaStatus::ok && pGetError() == GL_NO_ERROR;
-    if (ok)
-        std::printf("PASS fixed-store GL buffer upload, draw, and fence reuse\n");
-    else
-        std::fprintf(stderr, "FAIL GL buffer arena shutdown status=%u error=0x%x\n",
-                     unsigned(shutdown.status), unsigned(shutdown.gl_error));
-    return ok;
-}
-
 void make_solid_dxt(uint32_t format, uint16_t color, uint8_t alpha, uint8_t *block) {
     const size_t color_offset = format == 0x31545844 ? 0 : 8;
     if (format == 0x33545844) {
@@ -747,6 +625,150 @@ void main() {
 }
 
 #include "../../../platform/switch_gl_probe/resource_fixture.h"
+
+bool exercise_buffer_arena() {
+    using namespace d3d9_gl;
+    const BufferArenaApi api{pGenBuffers, pDeleteBuffers,  pBindBuffer, pBufferData, pBufferSubData,
+                             pFenceSync,  pClientWaitSync, pDeleteSync, pGetError};
+    GlBufferArena arena(api, 32, 8);
+    const auto initialized = arena.initialize();
+    if (initialized.status != BufferArenaStatus::ok) {
+        std::fprintf(stderr, "FAIL GL buffer arena initialization status=%u error=0x%x\n",
+                     unsigned(initialized.status), unsigned(initialized.gl_error));
+        return false;
+    }
+
+    GLuint vertex_shader = compile_shader(
+        GL_VERTEX_SHADER, "#version 430 core\nlayout(location=0) in vec2 position;\nvoid main() { "
+                          "gl_Position=vec4(position,0.0,1.0); gl_PointSize=5.0; }\n");
+    GLuint fragment_shader = compile_shader(
+        GL_FRAGMENT_SHADER,
+        "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(0.25,0.5,0.75,1.0); }\n");
+    GLuint program = 0;
+    GLuint vao = 0;
+    bool ok = vertex_shader && fragment_shader;
+    if (ok) {
+        program = pCreateProgram();
+        if (program) {
+            pAttachShader(program, vertex_shader);
+            pAttachShader(program, fragment_shader);
+            pLinkProgram(program);
+            GLint linked = 0;
+            pGetProgramiv(program, GL_LINK_STATUS, &linked);
+            ok = linked != 0;
+        } else {
+            ok = false;
+        }
+    }
+    if (ok) {
+        pGenVertexArrays(1, &vao);
+        ok = vao != 0;
+    }
+
+    const std::array<std::array<float, 4>, 3> vertices = {
+        std::array<float, 4>{-0.5f, -0.5f, 0.0f, 0.0f},
+        std::array<float, 4>{0.5f, -0.5f, 0.0f, 0.0f},
+        std::array<float, 4>{-0.5f, 0.5f, 0.0f, 0.0f},
+    };
+    const std::array<std::array<int, 2>, 3> pixels = {
+        std::array<int, 2>{16, 8},
+        std::array<int, 2>{48, 8},
+        std::array<int, 2>{16, 24},
+    };
+    constexpr std::array<uint8_t, 4> expected = {64, 128, 191, 255};
+    pDisable(GL_DEPTH_TEST);
+    pDisable(GL_BLEND);
+    pDisable(GL_CULL_FACE);
+    pDisable(GL_SCISSOR_TEST);
+    pDisable(GL_STENCIL_TEST);
+    pEnable(0x8642);
+    pColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    pClearColor(0, 0, 0, 1);
+    pClear(GL_COLOR_BUFFER_BIT);
+    if (ok) {
+        pUseProgram(program);
+        pDisable(GL_PRIMITIVE_RESTART);
+        DrawGl draw_gl;
+        DrawSubmissionState draw_state;
+        const uint16_t indices[] = {99, 1, 2};
+        PrimitivePlan primitive;
+        IndexRange range;
+        std::array<Stream, 16> streams{};
+        streams[0] = {sizeof(vertices[0]), 0, 8, 1, true};
+        const VertexElement elements[] = {{0, 0, 1, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}};
+        VertexPlan vertex;
+        const ShaderVertexInput input{0, 0, 0};
+        ShaderVertexPlan plan;
+        ok = primitive_plan(1, 2, primitive) &&
+             indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices, 101, 1,
+                           primitive.count, -1, 1, 2, range) &&
+             vertex_plan(elements, 2, streams, true, range.first, range.last, vertex) &&
+             bind_shader_inputs(vertex, &input, 1, plan) == ShaderVertexResult::ok;
+        for (size_t i = 0; i < vertices.size() && ok; ++i) {
+            BufferSlice slice;
+            const auto uploaded = arena.upload(
+                reinterpret_cast<const uint8_t *>(vertices[i].data()), sizeof(vertices[i]), slice);
+            if (uploaded.status != BufferArenaStatus::ok) {
+                std::fprintf(stderr, "FAIL GL buffer upload status=%u error=0x%x\n",
+                             unsigned(uploaded.status), unsigned(uploaded.gl_error));
+                ok = false;
+                break;
+            }
+            std::array<float, 4> readback{};
+            pBindBuffer(GL_ARRAY_BUFFER, arena.buffer());
+            pGetBufferSubData(GL_ARRAY_BUFFER, GLsizeiptr(slice.offset), sizeof(readback),
+                              readback.data());
+            if (pGetError() != GL_NO_ERROR ||
+                std::memcmp(readback.data(), vertices[i].data(), sizeof(readback)) != 0) {
+                std::fprintf(stderr, "FAIL GL buffer upload readback at byte offset=%zu\n",
+                             slice.offset);
+                ok = false;
+                break;
+            }
+            BufferSlice index;
+            if (arena.upload(reinterpret_cast<const uint8_t *>(indices), sizeof indices, index)
+                    .status != BufferArenaStatus::ok) {
+                ok = false;
+                break;
+            }
+            std::array<BufferSlice, 16> slices{};
+            slices[0] = slice;
+            const auto submitted = submit_arena_shader_draw(draw_gl, arena, primitive, &range, -1,
+                                                            0, plan, vao, slices, index, draw_state);
+            ok = submitted.arena.status == BufferArenaStatus::ok &&
+                 submitted.submission == DrawSubmissionResult::submitted &&
+                 submitted.serial == i + 1 && pixel_is(pixels[i][0], pixels[i][1], expected.data());
+            if (!ok) {
+                std::fprintf(stderr, "FAIL GL buffer draw/sync submission status=%u\n",
+                             unsigned(submitted.arena.status));
+                break;
+            }
+            const auto retired = arena.retire(slice);
+            ok = retired.status == BufferArenaStatus::ok &&
+                 arena.retire(index).status == BufferArenaStatus::ok;
+        }
+    }
+
+    if (vao) {
+        pBindVertexArray(0);
+        pDeleteVertexArrays(1, &vao);
+    }
+    if (program)
+        pDeleteProgram(program);
+    if (vertex_shader)
+        pDeleteShader(vertex_shader);
+    if (fragment_shader)
+        pDeleteShader(fragment_shader);
+    const auto shutdown = arena.shutdown();
+    ok &= shutdown.status == BufferArenaStatus::ok && pGetError() == GL_NO_ERROR;
+    if (ok)
+        std::printf("PASS fixed-store GL buffer upload, draw, and fence reuse\n");
+    else
+        std::fprintf(stderr, "FAIL GL buffer arena shutdown status=%u error=0x%x\n",
+                     unsigned(shutdown.status), unsigned(shutdown.gl_error));
+    return ok;
+}
+
 
 } // namespace
 

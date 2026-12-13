@@ -1,4 +1,4 @@
-#include "../buffer_arena.h"
+#include "../arena_draw.h"
 
 #ifdef NDEBUG
 #undef NDEBUG // Tests must run even in Release builds.
@@ -112,6 +112,132 @@ struct FakeGl {
 
 FakeGl *FakeGl::active = nullptr;
 
+struct FakeDraw {
+    uint32_t object = 0;
+    unsigned calls = 0, draws = 0;
+    size_t attribute_offset = 0, index_offset = 0;
+    void BindVertexArray(uint32_t vao) {
+        assert(vao == 7);
+        ++calls;
+    }
+    void BindBuffer(uint32_t target, uint32_t buffer) {
+        assert((target == 0x8892 || target == 0x8893) && buffer == object);
+        ++calls;
+    }
+    void EnableVertexAttribArray(uint32_t location) {
+        assert(location == 3);
+        ++calls;
+    }
+    void DisableVertexAttribArray(uint32_t) {
+        ++calls;
+    }
+    void VertexAttribDivisor(uint32_t location, uint32_t divisor) {
+        assert(location == 3 && divisor == 0);
+        ++calls;
+    }
+    void VertexAttribPointer(uint32_t location, int components, uint32_t type, bool normalized,
+                             int stride, const void *offset) {
+        assert(location == 3 && components == 1 && type == 0x1406 && !normalized && stride == 4);
+        attribute_offset = reinterpret_cast<uintptr_t>(offset);
+        ++calls;
+    }
+    void DrawElementsBaseVertex(uint32_t mode, int count, uint32_t type, const void *offset,
+                                int base) {
+        assert(mode == 4 && count == 3 && type == 0x1403 && base == -1);
+        index_offset = reinterpret_cast<uintptr_t>(offset);
+        ++calls;
+        ++draws;
+    }
+    void DrawElementsInstancedBaseVertex(uint32_t, int, uint32_t, const void *, int, int) {
+        assert(false);
+    }
+    void DrawArrays(uint32_t mode, int first, int count) {
+        assert(mode == 4 && first == 0 && count == 3);
+        ++calls;
+        ++draws;
+    }
+};
+
+void test_arena_draw() {
+    using namespace d3d9_gl;
+    using Status = BufferArenaStatus;
+    FakeGl storage;
+    FakeGl::active = &storage;
+    GlBufferArena arena(storage.api(), 64, 8);
+    assert(arena.initialize().status == Status::ok);
+    const float vertices[] = {99, 1, 2, 3};
+    const uint16_t indices[] = {99, 1, 2, 3};
+    const uint8_t padding[24]{};
+    BufferSlice prefix, index, tail, reused;
+    std::array<BufferSlice, 16> slices{};
+    assert(arena.upload(padding, 8, prefix).status == Status::ok);
+    assert(arena.upload(reinterpret_cast<const uint8_t *>(vertices), sizeof vertices, slices[0])
+               .status == Status::ok);
+    assert(arena.upload(reinterpret_cast<const uint8_t *>(indices), sizeof indices, index).status ==
+           Status::ok);
+    assert(arena.upload(padding, sizeof padding, tail).status == Status::ok);
+    assert(slices[0].offset == 8 && index.offset == 24);
+
+    PrimitivePlan primitive;
+    IndexRange range;
+    assert(primitive_plan(4, 1, primitive));
+    assert(indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices, 101, 1,
+                         primitive.count, -1, 1, 3, range));
+    std::array<Stream, 16> streams{};
+    streams[0] = {sizeof vertices, 4, 4, 1, true};
+    const VertexElement elements[] = {{0, 0, 0, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}};
+    VertexPlan vertex;
+    assert(vertex_plan(elements, 2, streams, true, range.first, range.last, vertex));
+    const ShaderVertexInput input{0, 0, 3};
+    ShaderVertexPlan plan;
+    assert(bind_shader_inputs(vertex, &input, 1, plan) == ShaderVertexResult::ok);
+    FakeDraw gl;
+    gl.object = arena.buffer();
+    DrawSubmissionState state;
+    auto bad = slices;
+    ++bad[0].size;
+    auto result = submit_arena_shader_draw(gl, arena, primitive, &range, -1, 0, plan, 7, bad,
+                                           index, state);
+    assert(result.arena.status == Status::invalid_slice && result.serial == 0 && gl.calls == 0);
+    auto bad_plan = plan;
+    bad_plan.vertices.attributes[0].offset = 8;
+    result = submit_arena_shader_draw(gl, arena, primitive, &range, -1, 0, bad_plan, 7, slices,
+                                      index, state);
+    assert(result.arena.status == Status::invalid_request && result.serial == 0 && gl.calls == 0);
+    auto bad_range = range;
+    bad_range.byte_offset = 4;
+    result = submit_arena_shader_draw(gl, arena, primitive, &bad_range, -1, 0, plan, 7, slices,
+                                      index, state);
+    assert(result.arena.status == Status::invalid_request && gl.calls == 0);
+
+    result = submit_arena_shader_draw(gl, arena, primitive, &range, -1, 0, plan, 7, slices, index,
+                                      state);
+    assert(result.arena.status == Status::ok && result.serial == 1 &&
+           result.submission == DrawSubmissionResult::submitted);
+    assert(gl.draws == 1 && gl.attribute_offset == 12 && gl.index_offset == 26);
+    assert(arena.retire(prefix).status == Status::ok);
+    assert(arena.retire(slices[0]).status == Status::ok);
+    assert(arena.retire(index).status == Status::ok);
+    assert(arena.retire(tail).status == Status::ok);
+    const unsigned calls = gl.calls;
+    result = submit_arena_shader_draw(gl, arena, primitive, &range, -1, 0, plan, 7, slices, index,
+                                      state);
+    assert(result.arena.status == Status::invalid_slice && gl.calls == calls);
+    assert(arena.upload(padding, sizeof padding, reused).status == Status::ok);
+    assert(reused.offset == 0 && storage.fence_calls == 1 && storage.wait_calls == 1);
+    assert(storage.buffer_data_calls == 1);
+    assert(arena.retire(reused).status == Status::ok);
+
+    assert(arena.upload(reinterpret_cast<const uint8_t *>(vertices), sizeof vertices, slices[0])
+               .status == Status::ok);
+    result = submit_arena_shader_draw(gl, arena, primitive, nullptr, 0, 0, plan, 7, slices, {},
+                                      state);
+    assert(result.arena.status == Status::ok && result.serial == 2 &&
+           result.submission == DrawSubmissionResult::submitted && gl.draws == 2);
+    assert(gl.attribute_offset == 4);
+    assert(arena.shutdown().status == Status::ok);
+}
+
 } // namespace
 
 #undef TEST_GL_CALL
@@ -144,6 +270,10 @@ int main() {
     assert(arena.record_draw(&first, 1, serial).status == d3d9_gl::BufferArenaStatus::ok);
     assert(serial == 1);
     assert(arena.retire(first).status == d3d9_gl::BufferArenaStatus::ok);
+    // Retired but still GPU-live is not a valid new draw generation.
+    assert(arena.record_draw(&first, 1, serial).status ==
+           d3d9_gl::BufferArenaStatus::invalid_slice);
+    assert(serial == 0);
 
     assert(arena.upload(second_bytes, sizeof(second_bytes), second).status ==
            d3d9_gl::BufferArenaStatus::ok);
@@ -168,4 +298,5 @@ int main() {
     assert(full.offset == 0 && gl.buffer_data_calls == 1);
     assert(arena.shutdown().status == d3d9_gl::BufferArenaStatus::ok);
     assert(gl.deleted_buffers == 1 && arena.buffer() == 0);
+    test_arena_draw();
 }
