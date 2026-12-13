@@ -224,7 +224,9 @@ void test_arena_draw() {
                                       state);
     assert(result.arena.status == Status::invalid_slice && gl.calls == calls);
     assert(arena.upload(padding, sizeof padding, reused).status == Status::ok);
-    assert(reused.offset == 0 && storage.fence_calls == 1 && storage.wait_calls == 1);
+    // The unused retired tail is reused directly; the still-used earlier
+    // slices do not need to be fenced because the ranges do not overlap.
+    assert(reused.offset == 32 && storage.fence_calls == 0 && storage.wait_calls == 0);
     assert(storage.buffer_data_calls == 1);
     assert(arena.retire(reused).status == Status::ok);
 
@@ -234,7 +236,7 @@ void test_arena_draw() {
         submit_arena_shader_draw(gl, arena, primitive, nullptr, 0, 0, plan, 7, slices, {}, state);
     assert(result.arena.status == Status::ok && result.serial == 2 &&
            result.submission == DrawSubmissionResult::submitted && gl.draws == 2);
-    assert(gl.attribute_offset == 4);
+    assert(gl.attribute_offset == 36);
     assert(arena.shutdown().status == Status::ok);
 }
 
