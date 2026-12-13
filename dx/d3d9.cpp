@@ -129,7 +129,7 @@ static void d3d9_validate_gl_program(ComObj *dev) {
         if (result.observation == PairObservation::limit_reached) {
             LOGW("d3d9: GL shader pair diagnostic coverage capped at 1024 distinct pairs");
         } else if (result.observation == PairObservation::first) {
-            if (result.error.empty())
+            if (result.uniforms_bound && result.error.empty())
                 LOGW("d3d9: GL shader pair linked and uniform blocks bound vs=%u ps=%u",
                      result.vertex, result.pixel);
             else

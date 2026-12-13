@@ -183,10 +183,8 @@ def build_gl_probe(output, cmake, jobs):
             (ROOT / "graphics/d3d9-gl/texture_resource.h").read_bytes()).hexdigest(),
         "texture_store_sha256": hashlib.sha256(
             (ROOT / "graphics/d3d9-gl/texture_store.h").read_bytes()).hexdigest(),
-        "shader_uniform_sha256": {
-            name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
-            for name in ("shader_uniforms.h", "shader_uniform_buffers.h")
-        },
+        "uniform_buffers_sha256": hashlib.sha256(
+            (ROOT / "graphics/d3d9-gl/uniform_buffers.h").read_bytes()).hexdigest(),
         "dxt_decoder_sha256": {
             name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
             for name in ("dxt_decode.h", "tests/dxt_decode_test.h")

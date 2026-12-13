@@ -38,6 +38,29 @@ std::string shader_log(const ProgramApi &api, GlUInt shader) {
     return std::string(buffer.data(), static_cast<size_t>(std::max<GlSize>(0, written)));
 }
 
+const char *uniform_status_name(UniformStatus status) {
+    switch (status) {
+    case UniformStatus::ok:
+        return "ok";
+    case UniformStatus::invalid_request:
+        return "invalid request";
+    case UniformStatus::missing_entrypoint:
+        return "missing entry point";
+    case UniformStatus::creation_failed:
+        return "buffer creation failed";
+    case UniformStatus::driver_error:
+        return "driver error";
+    }
+    return "unknown status";
+}
+
+std::string uniform_error(const char *operation, UniformResult result) {
+    std::string error = std::string(operation) + ": " + uniform_status_name(result.status);
+    if (result.gl_error)
+        error += " (GL error " + std::to_string(result.gl_error) + ")";
+    return error;
+}
+
 } // namespace
 
 ShaderDiagnostics::~ShaderDiagnostics() {
@@ -49,12 +72,13 @@ ShaderDiagnostics::~ShaderDiagnostics() {
         (!context_.current() && !context_.make_current(error))) {
         if (programs_)
             programs_->forget_context_objects();
-        if (uniform_buffers_)
-            uniform_buffers_->forget_context_objects();
+        // UniformBuffers has no GL-calling destructor; the dying context reclaims its names.
         uniform_buffers_.reset();
         programs_.reset();
         return;
     }
+    if (uniform_buffers_)
+        (void)uniform_buffers_->shutdown();
     uniform_buffers_.reset();
     programs_.reset();
     context_.release_current(error);
@@ -168,10 +192,8 @@ ProgramResult ShaderDiagnostics::link(std::string_view vertex_source,
     return result;
 }
 
-bool ShaderDiagnostics::bind_uniform_blocks(GlUInt program, const ShaderUniformBlocks &blocks,
-                                            bool uses_vpos, bool uses_viewport_size,
-                                            uint32_t viewport_width, uint32_t viewport_height,
-                                            std::string &error) {
+bool ShaderDiagnostics::bind_uniforms(GlUInt program, const UniformSnapshot &uniforms,
+                                      bool uses_viewport_size, bool uses_vpos, std::string &error) {
     std::lock_guard lock(mutex_);
     if (!program) {
         error = "OpenGL shader program handle is zero";
@@ -183,20 +205,26 @@ bool ShaderDiagnostics::bind_uniform_blocks(GlUInt program, const ShaderUniformB
     bool bound = false;
     try {
         if (!uniform_buffers_) {
-            UniformBufferApi uniform_api{};
-            if (!load_uniform_buffer_api(resolve_proc, &context_, uniform_api, error)) {
+            UniformApi uniform_api{};
+            if (!load_uniform_api(resolve_proc, &context_, uniform_api, error)) {
                 release(error);
                 return false;
             }
-            uniform_buffers_ = std::make_unique<ShaderUniformBuffers>(uniform_api);
-            if (!uniform_buffers_->initialize(error)) {
+            uniform_buffers_ = std::make_unique<UniformBuffers>(uniform_api);
+            const auto initialized = uniform_buffers_->initialize();
+            if (initialized.status != UniformStatus::ok) {
+                error =
+                    uniform_error("OpenGL D3D9 uniform-buffer initialization failed", initialized);
                 uniform_buffers_.reset();
                 release(error);
                 return false;
             }
         }
-        bound = uniform_buffers_->bind(program, blocks, uses_vpos, uses_viewport_size,
-                                       viewport_width, viewport_height, error);
+        const auto result =
+            uniform_buffers_->bind(program, uniforms, uses_viewport_size, uses_vpos);
+        bound = result.status == UniformStatus::ok;
+        if (!bound)
+            error = uniform_error("OpenGL D3D9 uniform-buffer binding failed", result);
     } catch (const std::exception &exception) {
         error = exception.what();
     } catch (...) {

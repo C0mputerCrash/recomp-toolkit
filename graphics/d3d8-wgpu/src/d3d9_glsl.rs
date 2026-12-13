@@ -339,7 +339,7 @@ mod tests {
             0,
             dst(1, 0),
             (2 << 24) | 1,
-            dst(6, 0),
+            dst(4, 0),
             src(1, 0),
             END,
         ]
@@ -480,21 +480,36 @@ mod tests {
         let vertex_sm3 = translate(&vertex_position_passthrough(), false).unwrap();
         let pixel_sm2 = translate(&pixel_mov_constant(), true).unwrap();
         let pixel_sm3 = translate(&pixel_mov_constant_sm3(), true).unwrap();
-        assert_eq!(
-            vertex_sm2.source.trim(),
-            include_str!("../../d3d9-gl/tests/fixtures/d3d9_vs2_passthrough.glsl").trim()
+        let matches_fixture = |actual: &str, expected: &str| {
+            actual.trim() == expected.replace("\r\n", "\n").trim()
+        };
+        assert!(
+            matches_fixture(
+                &vertex_sm2.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_vs2_passthrough.glsl")
+            ),
+            "SM2 vertex GLSL fixture drift"
         );
-        assert_eq!(
-            vertex_sm3.source.trim(),
-            include_str!("../../d3d9-gl/tests/fixtures/d3d9_vs3_passthrough.glsl").trim()
+        assert!(
+            matches_fixture(
+                &vertex_sm3.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_vs3_passthrough.glsl")
+            ),
+            "SM3 vertex GLSL fixture drift"
         );
-        assert_eq!(
-            pixel_sm2.source.trim(),
-            include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps2_mov_constant.glsl").trim()
+        assert!(
+            matches_fixture(
+                &pixel_sm2.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps2_mov_constant.glsl")
+            ),
+            "SM2 pixel GLSL fixture drift"
         );
-        assert_eq!(
-            pixel_sm3.source.trim(),
-            include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mov_constant.glsl").trim()
+        assert!(
+            matches_fixture(
+                &pixel_sm3.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mov_constant.glsl")
+            ),
+            "SM3 pixel GLSL fixture drift"
         );
     }
 
