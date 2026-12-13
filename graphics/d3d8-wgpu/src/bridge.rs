@@ -29,6 +29,7 @@ pub mod ffi {
     struct D3d9GlslSourceResult {
         status: Status,
         uses_vpos: bool,
+        uses_viewport_size: bool,
         source: String,
     }
     struct D3d9GlslVariant {
@@ -2315,11 +2316,13 @@ pub fn d3d9_translate_glsl_source(
         Ok(shader) => D3d9GlslSourceResult {
             status: status(StatusCode::Ok, ""),
             uses_vpos: shader.uses_vpos,
+            uses_viewport_size: shader.uses_viewport_size,
             source: shader.source,
         },
         Err(error) => D3d9GlslSourceResult {
             status: status_from_error(error),
             uses_vpos: false,
+            uses_viewport_size: false,
             source: String::new(),
         },
     }

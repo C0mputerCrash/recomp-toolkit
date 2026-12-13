@@ -1,9 +1,9 @@
-use crate::RenderError;
 use crate::shader::{program::Program, specialize};
-use naga::ShaderStage;
+use crate::RenderError;
 use naga::back::glsl;
 use naga::proc::BoundsCheckPolicies;
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
+use naga::ShaderStage;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub struct GlslShaderSource {
     pub pixel: bool,
     pub uses_vpos: bool,
+    pub uses_viewport_size: bool,
     pub source: String,
 }
 
@@ -57,6 +58,42 @@ fn validate_module(module: &naga::Module) -> Result<ModuleInfo, RenderError> {
         .map_err(|error| {
             RenderError::invalid_data("D3D9ToGLSL", format!("WGSL validation: {error:?}"))
         })
+}
+
+fn insert_after_version(source: &mut String, declaration: &str) -> Result<(), RenderError> {
+    let version_end = source
+        .find('\n')
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL version"))?;
+    source.insert_str(version_end + 1, declaration);
+    Ok(())
+}
+
+fn append_to_main(source: &mut String, statement: &str) -> Result<(), RenderError> {
+    let main = source
+        .find("void main(")
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main entry point"))?;
+    let open = source[main..]
+        .find('{')
+        .map(|offset| main + offset)
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main body"))?;
+    let mut depth = 0u32;
+    let close = source.as_bytes()[open..]
+        .iter()
+        .enumerate()
+        .find_map(|(offset, byte)| match byte {
+            b'{' => {
+                depth += 1;
+                None
+            }
+            b'}' => {
+                depth -= 1;
+                (depth == 0).then_some(open + offset)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "unterminated GLSL main body"))?;
+    source.insert_str(close, statement);
+    Ok(())
 }
 
 pub fn translate(bytecode: &[u32], pixel: bool) -> Result<GlslShaderSource, RenderError> {
@@ -120,6 +157,17 @@ pub fn translate_variant(
     writer
         .write()
         .map_err(|error| RenderError::new("D3D9ToGLSL", format!("GLSL emission: {error}")))?;
+    let uses_viewport_size = !pixel;
+    if uses_viewport_size {
+        insert_after_version(
+            &mut source,
+            "layout(location = 1) uniform vec2 d9_viewport_size;\n",
+        )?;
+        append_to_main(
+            &mut source,
+            "    gl_Position.xy += vec2(-1.0 / d9_viewport_size.x, 1.0 / d9_viewport_size.y) * gl_Position.w;\n",
+        )?;
+    }
     let uses_vpos = pixel && program.misc_input_masks[0] != 0;
     if uses_vpos {
         let Some(position) = source.find("V2F vin = V2F(gl_FragCoord,") else {
@@ -132,17 +180,15 @@ pub fn translate_variant(
             position..position + "V2F vin = V2F(gl_FragCoord,".len(),
             "V2F vin = V2F(vec4(gl_FragCoord.x, d9_viewport_height - gl_FragCoord.y, gl_FragCoord.zw),",
         );
-        let version_end = source
-            .find('\n')
-            .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL version"))?;
-        source.insert_str(
-            version_end + 1,
+        insert_after_version(
+            &mut source,
             "layout(location = 0) uniform float d9_viewport_height;\n",
-        );
+        )?;
     }
     Ok(GlslShaderSource {
         pixel,
         uses_vpos,
+        uses_viewport_size,
         source,
     })
 }
@@ -229,6 +275,23 @@ mod tests {
         ]
     }
 
+    fn vertex_mova() -> Vec<u32> {
+        vec![
+            0xfffe_0300,
+            (2 << 24) | 31,
+            0,
+            dst(6, 0),
+            (2 << 24) | 46,
+            dst(3, 0),
+            src(2, 0),
+            (3 << 24) | 1,
+            dst(6, 0),
+            src(2, 0) | (1 << 13),
+            src(3, 0) & !(0xff << 16),
+            END,
+        ]
+    }
+
     fn pixel_misc_input(index: u32) -> Vec<u32> {
         let mask = if index == 0 { 3 } else { 1 };
         let mut declaration = dst(17, index);
@@ -295,13 +358,29 @@ mod tests {
     fn emits_glsl_430_vertex_shader() {
         let result = translate(&vertex_position_passthrough(), false).unwrap();
         assert!(!result.uses_vpos);
+        assert!(result.uses_viewport_size);
         assert!(result.source.starts_with("#version 430"));
         assert!(result.source.contains("gl_Position"));
-        assert!(
-            result
-                .source
-                .contains("gl_Position.z * 2.0 - gl_Position.w")
-        );
+        assert!(result
+            .source
+            .contains("gl_Position.z * 2.0 - gl_Position.w"));
+        let clip_z = result
+            .source
+            .find("gl_Position.z * 2.0 - gl_Position.w")
+            .unwrap();
+        let half_pixel = result.source.find("gl_Position.xy +=").unwrap();
+        assert!(half_pixel > clip_z, "{}", result.source);
+        assert!(result
+            .source
+            .contains("layout(location = 1) uniform vec2 d9_viewport_size;"));
+        assert!(result.source.contains("-1.0 / d9_viewport_size.x"));
+        assert!(result.source.contains("1.0 / d9_viewport_size.y"));
+    }
+
+    #[test]
+    fn translates_mova_with_rounding() {
+        let result = translate(&vertex_mova(), false).unwrap();
+        assert!(result.source.contains("round("), "{}", result.source);
     }
 
     #[test]
@@ -321,23 +400,20 @@ mod tests {
         ];
         let result = translate(&code, false).unwrap();
         assert!(result.source.contains("[256]"), "{}", result.source);
-        assert!(
-            result
-                .source
-                .contains("gl_Position.z * 2.0 - gl_Position.w")
-        );
+        assert!(result
+            .source
+            .contains("gl_Position.z * 2.0 - gl_Position.w"));
     }
 
     #[test]
     fn translates_vpos_as_top_left_screen_coordinates() {
         let result = translate(&pixel_misc_input(0), true).unwrap();
         assert!(result.uses_vpos);
+        assert!(!result.uses_viewport_size);
         assert!(result.source.contains("d9_viewport_height"));
-        assert!(
-            result
-                .source
-                .contains("d9_viewport_height - gl_FragCoord.y")
-        );
+        assert!(result
+            .source
+            .contains("d9_viewport_height - gl_FragCoord.y"));
         assert!(result.source.contains("gl_FragCoord.x"));
     }
 
@@ -380,11 +456,9 @@ mod tests {
     #[test]
     fn assigns_texture_and_sampler_to_the_d3d9_stage_unit() {
         let result = translate(&pixel_sample_2d(), true).unwrap();
-        assert!(
-            result
-                .source
-                .contains("layout(binding = 0) uniform sampler2D")
-        );
+        assert!(result
+            .source
+            .contains("layout(binding = 0) uniform sampler2D"));
         assert!(result.source.contains("texture("));
     }
 
