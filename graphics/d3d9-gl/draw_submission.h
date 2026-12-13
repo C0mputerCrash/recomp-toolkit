@@ -17,6 +17,8 @@ struct DrawBuffers {
 struct DrawSubmissionState {
     std::array<uint32_t, 16> enabled_locations{};
     size_t enabled_count = 0;
+    // State is specific to one VAO. Reset only for a newly created VAO.
+    uint32_t vertex_array = 0;
 };
 
 enum class DrawSubmissionResult {
@@ -37,8 +39,16 @@ DrawSubmissionResult submit_draw(Gl &gl, const PrimitivePlan &primitive, const I
     if (!buffers.vertex_array || primitive.mode > 6 || primitive.mode == 2 ||
         primitive.count > uint32_t(INT32_MAX) || !vertices.instances ||
         vertices.instances > uint32_t(INT32_MAX) || vertices.count > vertices.attributes.size() ||
-        state.enabled_count > state.enabled_locations.size())
+        state.enabled_count > state.enabled_locations.size() ||
+        (state.vertex_array && state.vertex_array != buffers.vertex_array))
         return DrawSubmissionResult::invalid_plan;
+    uint32_t prior_locations = 0;
+    for (size_t i = 0; i < state.enabled_count; ++i) {
+        const uint32_t location = state.enabled_locations[i];
+        if (location >= 16 || (prior_locations & (1u << location)))
+            return DrawSubmissionResult::invalid_plan;
+        prior_locations |= 1u << location;
+    }
     if (indices) {
         const size_t index_size = indices->gl_type == 0x1403   ? 2
                                   : indices->gl_type == 0x1405 ? 4
@@ -88,6 +98,7 @@ DrawSubmissionResult submit_draw(Gl &gl, const PrimitivePlan &primitive, const I
                                reinterpret_cast<const void *>(attribute.offset));
         gl.VertexAttribDivisor(location, attribute.divisor);
     }
+    state.vertex_array = buffers.vertex_array;
     state.enabled_count = vertices.count;
     for (size_t i = 0; i < vertices.count; ++i)
         state.enabled_locations[i] = locations[i];
