@@ -528,6 +528,10 @@ RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height
 void RenderTarget::release() {
     if (framebuffer_ || owned_color_texture_ || depth_renderbuffer_)
         destroy_objects(framebuffer_, owned_color_texture_, depth_renderbuffer_);
+    forget_context_objects();
+}
+
+void RenderTarget::forget_context_objects() noexcept {
     framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
     color_textures_.fill(0);
     color_attachment_count_ = 0;
