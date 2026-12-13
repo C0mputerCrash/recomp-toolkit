@@ -3,6 +3,7 @@
 #include <GL/gl.h>
 
 #include "../gl_program_cache.h"
+#include "../gl_shader_diagnostics.h"
 
 #include <cstdio>
 #include <fstream>
@@ -131,6 +132,24 @@ int main() {
         cache.clear();
     }
 
+    {
+        d3d9_gl::ShaderDiagnostics diagnostics;
+        std::string error;
+        constexpr std::string_view valid_shader =
+            "#version 430 core\nvoid main(){gl_Position=vec4(0.0);}\n";
+        constexpr std::string_view invalid_shader = "#version 430 core\nvoid main(){broken}\n";
+        if (!diagnostics.compile(false, valid_shader, error)) {
+            std::fprintf(stderr, "OpenGL shader validation rejected valid GLSL: %s\n",
+                         error.c_str());
+            result = 7;
+        } else if (diagnostics.compile(false, invalid_shader, error) || error.empty()) {
+            std::fprintf(stderr, "OpenGL shader validation accepted invalid GLSL\n");
+            result = 7;
+        }
+    }
+
+    if (!wglMakeCurrent(dc, context))
+        return 8;
     wglMakeCurrent(nullptr, nullptr);
     wglDeleteContext(context);
     ReleaseDC(window, dc);

@@ -2,10 +2,15 @@
 
 #include "d3d_bridge.h"
 
+#if defined(_WIN32)
+#include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
+#endif
+
 #include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
@@ -56,8 +61,30 @@ struct D3d9HostResource;
 struct D3d9HostDevice {
     rust::Box<recomp::d3d::D3d9Device> value;
     bool native_present_available = true;
+#if defined(_WIN32)
+    std::unique_ptr<d3d9_gl::ShaderDiagnostics> gl_shader_diagnostics;
+    std::mutex gl_shader_diagnostics_mutex;
+#endif
 
     D3d9HostDevice() : value(recomp::d3d::new_d3d9_device()) {}
+
+#if defined(_WIN32)
+    std::string validate_gl_shader(bool pixel, rust::Slice<const uint32_t> code) {
+        std::lock_guard lock(gl_shader_diagnostics_mutex);
+        const auto translated =
+            recomp::d3d::d3d9_translate_glsl_source(pixel, code, recomp::d3d::D3d9GlslVariant{});
+        if (translated.status.code != recomp::d3d::StatusCode::Ok)
+            return std::string("D3D9-to-GLSL translation failed: ") +
+                   std::string(translated.status.message.data(), translated.status.message.size());
+        if (!gl_shader_diagnostics)
+            gl_shader_diagnostics = std::make_unique<d3d9_gl::ShaderDiagnostics>();
+        std::string error;
+        if (!gl_shader_diagnostics->compile(
+                pixel, std::string_view(translated.source.data(), translated.source.size()), error))
+            return error;
+        return {};
+    }
+#endif
 
     recomp::d3d::Status register_resource(uint32_t id, const D3d9HostResource &resource);
     void unregister_resource(uint32_t id) {

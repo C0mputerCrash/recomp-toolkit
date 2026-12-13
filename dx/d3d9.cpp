@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <cstdlib>
+#include <atomic>
 #include <cmath>
 
 #define MAKE_D3DHRESULT(code) (0x88760000u | (uint32_t)(code))
@@ -62,6 +63,43 @@ static void d3d9_setup_guest_fpu(X86 *c, uint32_t behavior_flags) {
     if (!(behavior_flags & 0x2u))
         x87_set_cw(c, (uint16_t)((c->fpu_cw & ~0x0f3fu) | 0x003fu));
 }
+
+#if defined(_WIN32)
+static bool d3d9_gl_shader_validation_enabled() {
+    static const bool enabled = [] {
+#if defined(_MSC_VER)
+        char *value = nullptr;
+        size_t length = 0;
+        if (_dupenv_s(&value, &length, "RECOMP_D3D9_GL_VALIDATE_SHADERS") != 0)
+            return false;
+        const bool result = value && length == 2 && value[0] == '1';
+        std::free(value);
+        return result;
+#else
+        const char *value = std::getenv("RECOMP_D3D9_GL_VALIDATE_SHADERS");
+        return value && value[0] == '1' && value[1] == '\0';
+#endif
+    }();
+    return enabled;
+}
+
+static void d3d9_validate_gl_shader(ComObj *dev, bool pixel, const std::vector<uint32_t> &code) {
+    if (!d3d9_gl_shader_validation_enabled() || !dev || !dev->d3d9_device)
+        return;
+    std::string error = dev->d3d9_device->validate_gl_shader(
+        pixel, rust::Slice<const uint32_t>(code.data(), code.size()));
+    if (!error.empty()) {
+        LOGW("d3d9: translated %s shader failed OpenGL validation (%zu DWORDs): %s",
+             pixel ? "pixel" : "vertex", code.size(), error.c_str());
+        return;
+    }
+    static std::atomic<uint32_t> validations = 0;
+    const uint32_t count = validations.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 16 || (count % 256) == 0)
+        LOGW("d3d9: translated %s shader passed OpenGL validation (%zu DWORDs, count=%u)",
+             pixel ? "pixel" : "vertex", code.size(), count);
+}
+#endif
 
 // Defined with the resources further down.
 struct ComObj;
@@ -6538,6 +6576,9 @@ void Dev_CreateVertexShader(X86 *c) {
         com_ret(c, bridge_result(c, result.status));
         return;
     }
+#if defined(_WIN32)
+    d3d9_validate_gl_shader(dev, false, code);
+#endif
     ComObj *o = d3d9_make_object(dev, K_D3D9VS, IF_D3DVERTEXSHADER9, result.value, out);
     if (!o) {
         dev->d3d9_device->destroy_shader(false, result.value);
@@ -6589,6 +6630,9 @@ void Dev_CreatePixelShader(X86 *c) {
         com_ret(c, bridge_result(c, result.status));
         return;
     }
+#if defined(_WIN32)
+    d3d9_validate_gl_shader(dev, true, code);
+#endif
     ComObj *o = d3d9_make_object(dev, K_D3D9PS, IF_D3DPIXELSHADER9, result.value, out);
     if (!o) {
         dev->d3d9_device->destroy_shader(true, result.value);
