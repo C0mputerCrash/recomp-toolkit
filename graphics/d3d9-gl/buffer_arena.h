@@ -7,7 +7,6 @@
 #include <deque>
 #include <limits>
 #include <new>
-#include <thread>
 
 namespace d3d9_gl {
 
@@ -103,6 +102,8 @@ class GlBufferArena {
         return {};
     }
 
+    // At most one bounded client wait per call. pending_gpu_use means the
+    // caller may retry with the same snapshot at a later scheduling point.
     BufferArenaResult upload(const uint8_t *bytes, size_t size, BufferSlice &out) {
         out = {};
         if (!buffer_ || !bytes || !size || size > capacity_ ||
@@ -110,6 +111,7 @@ class GlBufferArena {
             return {BufferArenaStatus::invalid_request, 0};
 
         BufferSlice slice;
+        bool waited_once = false;
         for (;;) {
             uint64_t wait_for = 0;
             switch (ring_.allocate(size, slice, wait_for)) {
@@ -122,6 +124,9 @@ class GlBufferArena {
             case BufferRingStatus::retained_capacity:
                 return {BufferArenaStatus::retained_capacity, 0};
             case BufferRingStatus::pending_gpu_use: {
+                if (waited_once)
+                    return {BufferArenaStatus::pending_gpu_use, 0};
+                waited_once = true;
                 const BufferArenaResult waited = wait_for_serial(wait_for);
                 if (waited.status != BufferArenaStatus::ok)
                     return waited;
@@ -207,8 +212,7 @@ class GlBufferArena {
     static constexpr uint32_t gl_already_signaled = 0x911a;
     static constexpr uint32_t gl_timeout_expired = 0x911b;
     static constexpr uint32_t gl_condition_satisfied = 0x911c;
-    static constexpr uint32_t gl_wait_failed = 0x911d;
-    static constexpr uint64_t wait_interval_ns = 1000000000ULL;
+    static constexpr uint64_t wait_interval_ns = 5000000ULL; // 5 ms, not a frame deadline
 
     struct Fence {
         uint64_t covered_serial;
@@ -253,29 +257,29 @@ class GlBufferArena {
             fence = std::prev(fences_.end());
         }
 
-        bool flush = true;
-        for (;;) {
-            const uint32_t result = api_.client_wait_sync(
-                fence->sync, flush ? gl_sync_flush_commands_bit : 0, wait_interval_ns);
-            flush = false;
-            if (result == gl_already_signaled || result == gl_condition_satisfied) {
-                const uint64_t completed = fence->covered_serial;
-                ring_.complete(completed);
-                while (!fences_.empty() && fences_.front().covered_serial <= completed) {
-                    api_.delete_sync(fences_.front().sync);
-                    fences_.pop_front();
-                }
-                if (const uint32_t error = api_.get_error())
-                    return {BufferArenaStatus::driver_error, error};
-                return {};
-            }
-            if (result != gl_timeout_expired) {
-                const uint32_t error = api_.get_error();
-                return error ? BufferArenaResult{BufferArenaStatus::driver_error, error}
-                             : BufferArenaResult{BufferArenaStatus::wait_failed, 0};
-            }
-            std::this_thread::yield();
+        const uint32_t result =
+            api_.client_wait_sync(fence->sync, gl_sync_flush_commands_bit, wait_interval_ns);
+        // Never advance the completed serial on an errored or timed-out wait.
+        // Keep the fence for a later retry; no new storage is allocated.
+        if (const uint32_t error = api_.get_error())
+            return {BufferArenaStatus::driver_error, error};
+        if (result == gl_timeout_expired)
+            return {BufferArenaStatus::pending_gpu_use, 0};
+        if (result != gl_already_signaled && result != gl_condition_satisfied)
+            return {BufferArenaStatus::wait_failed, 0};
+
+        const uint64_t completed = fence->covered_serial;
+        ring_.complete(completed);
+        uint32_t first_error = 0;
+        while (!fences_.empty() && fences_.front().covered_serial <= completed) {
+            api_.delete_sync(fences_.front().sync);
+            fences_.pop_front();
+            const uint32_t error = api_.get_error();
+            if (!first_error)
+                first_error = error;
         }
+        return first_error ? BufferArenaResult{BufferArenaStatus::driver_error, first_error}
+                           : BufferArenaResult{};
     }
 
     void destroy_buffer(uint32_t *first_error = nullptr) {
