@@ -3,6 +3,9 @@
 #include <SDL2/SDL_opengl.h>
 #include "../../graphics/d3d9-gl/texture_upload.h"
 #include "../../graphics/d3d9-gl/render_state.h"
+#include "../../graphics/d3d9-gl/sampler_state.h"
+#include "../../graphics/d3d9-gl/vertex_draw_plan.h"
+#include "../../graphics/d3d9-gl/mip_chain.h"
 #include "../../graphics/d3d9-gl/tests/dxt_decode_test.h"
 
 #include <cmath>
@@ -37,6 +40,8 @@ static FILE *report;
     X(decltype(&glCullFace), CullFace)                                                             \
     X(decltype(&glScissor), Scissor)                                                               \
     X(decltype(&glClearStencil), ClearStencil)                                                     \
+    X(decltype(&glGetFloatv), GetFloatv) \
+    X(decltype(&glDeleteTextures), DeleteTextures) \
     X(decltype(&glReadPixels), ReadPixels)
 #define GL_MODERN(X)                                                                               \
     X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D)                                         \
@@ -78,6 +83,17 @@ static FILE *report;
     X(PFNGLSTENCILOPSEPARATEPROC, StencilOpSeparate)                                               \
     X(PFNGLSTENCILMASKSEPARATEPROC, StencilMaskSeparate)                                           \
     X(PFNGLCOLORMASKIPROC, ColorMaski)                                                             \
+    X(PFNGLGENSAMPLERSPROC, GenSamplers) \
+    X(PFNGLDELETESAMPLERSPROC, DeleteSamplers) \
+    X(PFNGLBINDSAMPLERPROC, BindSampler) \
+    X(PFNGLSAMPLERPARAMETERIPROC, SamplerParameteri) \
+    X(PFNGLSAMPLERPARAMETERFPROC, SamplerParameterf) \
+    X(PFNGLSAMPLERPARAMETERFVPROC, SamplerParameterfv) \
+    X(PFNGLDRAWELEMENTSINSTANCEDBASEVERTEXPROC, DrawElementsInstancedBaseVertex) \
+    X(PFNGLDELETEBUFFERSPROC, DeleteBuffers) \
+    X(PFNGLDELETEVERTEXARRAYSPROC, DeleteVertexArrays) \
+    X(PFNGLDELETEPROGRAMPROC, DeleteProgram) \
+    X(PFNGLDELETESHADERPROC, DeleteShader) \
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)
 
 #define DECLARE(type, name) static type p##name;
@@ -415,6 +431,8 @@ static bool exercise_render_states(GLuint instances_buffer) {
     return ok;
 }
 
+#include "resource_fixture.h"
+
 static bool exercise(SDL_Window *window) {
     if (!load_gl())
         return false;
@@ -552,6 +570,19 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     // D3D9-specific upload path. Restore the original image before blitting.
     if (!exercise_d3d9_textures(buffers[2]) || !exercise_render_states(buffers[2]))
         return false;
+    if (!exercise_resource_fixture())
+        return false;
+    if (pGetError() != GL_NO_ERROR) {
+        LOG("FAIL resource fixture cleanup GL error\n");
+        return false;
+    }
+    // Resource fixture owns its own VAO, buffers, shader and texture units.
+    pActiveTexture(GL_TEXTURE0);
+    pBindTexture(GL_TEXTURE_2D, image);
+    pBindVertexArray(vao);
+    pUseProgram(program);
+    pEnable(GL_DEPTH_TEST);
+    pDepthFunc(GL_LESS);
     pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
     pBindBuffer(GL_ARRAY_BUFFER, buffers[2]);
@@ -589,11 +620,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v4-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v5-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v4 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v5 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);
