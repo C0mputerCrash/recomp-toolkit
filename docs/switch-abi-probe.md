@@ -23,7 +23,7 @@ before translation and packaging (original-oracle.json); this is not the
 full randomized Unicorn differential suite,
 nor does equality prove that a private route was taken.
 
-Run the NRO in application mode. It allocates a 256 MiB test arena via calloc
+Run the NRO in application mode. It allocates a 256 MiB test arena via the Switch OS reserve API
 (not a full game arena); it doesn't use the desktop harness's 4 GiB mapping.
 Return sdmc:/switch/recomp-probe/abi-latest.txt, build.json and any failure
 diagnostic. Press PLUS to exit. If memory allocation or cross-compilation
@@ -32,34 +32,35 @@ test-only host, not a Horizon runtime, Win32 shim, game or GPU port.
 
 Repeat with --guest-opt-level 3 only after the default -O2 passes.
 
-## Opt-in 2 GiB flat-arena experiment
+## Selected 1280 MiB flat arena
 
-The default 256 MiB fixture remains available. To test the full flat address
-space layout of a larger guest without physical mapping, set the build-time
-environment variable RECOMP_SWITCH_ABI_ARENA_MIB=2048, then build the same
-switch-abi-probe target into a separate ignored directory. Unset the variable
-afterward. The synthetic game config and every C/C++ translation unit receive
-the same 2 GiB guest size, heap base 0x11000000, heap end 0x80000000 and dynamic
-arena base. The original-x86 oracle runs at heap base + 4096, the last guest
-page and two bytes before that page (the unaligned dword store crosses the
-page boundary); it maps only the small required ranges in Unicorn. The NRO
-runs both ordinary and specialized cases at all three offsets.
+Set RECOMP_SWITCH_ABI_ARENA_MIB=1280 at build time and use an isolated
+build root. The synthetic game config and every translation unit receive
+guest_size=0x50000000, heap_base=0x11000000, heap_end=0x50000000 and
+host_arena_base=0. The remaining guest heap interval is 1008 MiB.
+Desktop game settings are unchanged. The old 2048 MiB option is rejected
+because devkitA64 newlib has a single-allocation limit below 2 GiB.
 
-In application mode the opt-in binary first tries a separate 512 MiB malloc
-witness, then a 2 GiB page-aligned calloc-backed arena. Both allocations must
-coexist; no retry with a smaller witness. The witness is held until the end
-and only its first and last bytes are touched. The probe checks zero and
-independent read/write at two words per page of the arena, including its
-last word, then executes actual generated guest code and releases both
-allocations. Kernel process memory is logged before, during and after; it is
-not allocator free space. This samples every page, not every byte; the witness is not a
-GPU allocation or a proof of adequate memory for the game. A failure is an
-important result. No system heap resizing, clock change or syscall override.
+The probe uses platform/os_switch.cpp's actual os_vm_reserve and
+os_vm_release. The implementation uses bounded malloc with alignment
+padding and explicit zeroing; fixed-address requests are unsupported and
+must fail without replacing an existing allocation. Small allocations
+test zeroing, alignment, invalid/overflow size rejection, fixed-address
+rejection and release/reallocation. This file currently implements only
+the VM and platform-name subset of os.h; it is not the full runtime OS
+layer.
 
-The large variant writes abi-flat2g-latest.txt, separate from the ordinary
-abi-latest.txt. Return it, original-oracle.json, translate-report.json and
-build.json. This tests an alternative to sparse mapping, not a decision to
-replace the runtime memory contract or a complete game build. A successful
-large allocation alone cannot establish renderer, asset, audio or host-code
-memory budgets. Test in isolation; do not combine this large-memory
-experiment with other heavy homebrew processes.
+The 1280 MiB variant holds a separate 512 MiB malloc witness during the
+arena test. It checks zero and independent read/write at two words per
+page, then runs the existing guest ABI fixture at heap base + 4096,
+the last guest page and two bytes before that page (cross-page unaligned
+dword store), in ordinary and specialized routing. The original x86
+Unicorn oracle runs at all three locations before translation.
+
+Return sdmc:/switch/recomp-probe/abi-flat1280-latest.txt,
+original-oracle.json, translate-report.json and build.json. The 256 MiB
+report remains abi-latest.txt; earlier 2 GiB logs are not overwritten.
+Test in application mode, in isolation. No fallback to a smaller arena,
+no physical-memory syscalls, no clock changes. The witness only samples
+its endpoints; it is not actual GPU/host code memory. A successful
+isolated ABI run is not a full game or simultaneous graphics budget proof.
