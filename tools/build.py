@@ -1062,15 +1062,15 @@ def main():
     args, parser = parse_args(sys.argv[1:])
     if args.target == "d3d9-gl-tests":
         cmake = native_cmake_tool("cmake")
-        configure = ["-S", str(ROOT / "graphics/d3d9-gl"), "-B", str(args.build_root),
-                     "-DRECOMP_D3D9_GL_BUILD_TESTS=ON"]
+        configure_args = ["-S", str(ROOT / "graphics/d3d9-gl"), "-B", str(args.build_root),
+                          "-DRECOMP_D3D9_GL_BUILD_TESTS=ON"]
         if os.name == "nt":
-            configure.extend(["-DRECOMP_D3D9_GL_DRIVER_TESTS=ON", "-G",
-                              "Visual Studio 17 2022", "-A", "x64"])
+            configure_args.extend(["-DRECOMP_D3D9_GL_DRIVER_TESTS=ON", "-G",
+                                   "Visual Studio 17 2022", "-A", "x64"])
         try:
             with buildlock.BuildLock(args.build_root.parent,
                                      "tools/build.py --target d3d9-gl-tests"):
-                run_cmake_tool(cmake, "cmake", configure)
+                run_cmake_tool(cmake, "cmake", configure_args)
                 run_cmake_tool(cmake, "cmake", ["--build", str(args.build_root), "--config",
                                                  args.config, "--parallel", str(args.jobs)])
                 run_cmake_tool(cmake, "ctest", ["--test-dir", str(args.build_root),
