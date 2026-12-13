@@ -130,10 +130,10 @@ static void d3d9_validate_gl_program(ComObj *dev) {
             LOGW("d3d9: GL shader pair diagnostic coverage capped at 1024 distinct pairs");
         } else if (result.observation == PairObservation::first) {
             if (result.error.empty())
-                LOGW("d3d9: GL default shader pair linked vs=%u ps=%u", result.vertex,
-                     result.pixel);
+                LOGW("d3d9: GL shader pair linked and uniform blocks bound vs=%u ps=%u",
+                     result.vertex, result.pixel);
             else
-                LOGW("d3d9: GL default shader pair failed vs=%u ps=%u: %s", result.vertex,
+                LOGW("d3d9: GL shader pair setup failed vs=%u ps=%u: %s", result.vertex,
                      result.pixel, result.error.c_str());
         }
     } catch (const std::exception &exception) {

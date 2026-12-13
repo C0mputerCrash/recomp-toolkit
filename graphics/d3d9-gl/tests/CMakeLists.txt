@@ -110,3 +110,7 @@ add_test(NAME buffer_generation_cache_test COMMAND buffer_generation_cache_test)
 add_executable(bound_geometry_test bound_geometry_test.cpp)
 target_compile_features(bound_geometry_test PRIVATE cxx_std_17)
 add_test(NAME bound_geometry_test COMMAND bound_geometry_test)
+
+add_executable(shader_uniform_buffers_test shader_uniform_buffers_test.cpp)
+target_compile_features(shader_uniform_buffers_test PRIVATE cxx_std_17)
+add_test(NAME shader_uniform_buffers_test COMMAND shader_uniform_buffers_test)

@@ -2,6 +2,8 @@
 
 #include "d3d_bridge.h"
 
+#include "../graphics/d3d9-gl/shader_uniforms.h"
+
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
 #include "../graphics/d3d9-gl/shader_pair_tracker.h"
@@ -9,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -91,6 +94,7 @@ struct D3d9HostDevice {
     struct GlPairValidation {
         d3d9_gl::PairObservation observation = d3d9_gl::PairObservation::skip;
         uint32_t vertex = 0, pixel = 0;
+        bool uniforms_bound = false;
         std::string error;
     };
 
@@ -107,7 +111,7 @@ struct D3d9HostDevice {
         result.vertex = vs.value;
         result.pixel = ps.value;
         result.observation = gl_shader_pairs.observe(vs.value, ps.value);
-        if (result.observation != d3d9_gl::PairObservation::first)
+        if (result.observation == d3d9_gl::PairObservation::limit_reached)
             return result;
         const auto vertex_code = shader_function(false, vs.value);
         const auto pixel_code = shader_function(true, ps.value);
@@ -116,13 +120,16 @@ struct D3d9HostDevice {
             result.error = "could not retrieve the bound shader bytecode";
             return result;
         }
+        recomp::d3d::D3d9GlslVariant variant{};
+        variant.dynamic_int = true;
+        variant.dynamic_bool = true;
         const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
             false,
             rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
-            recomp::d3d::D3d9GlslVariant{});
+            variant);
         const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
             true, rust::Slice<const uint32_t>(pixel_code.values.data(), pixel_code.values.size()),
-            recomp::d3d::D3d9GlslVariant{});
+            variant);
         if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
             pixel.status.code != recomp::d3d::StatusCode::Ok) {
             const bool vertex_failed = vertex.status.code != recomp::d3d::StatusCode::Ok;
@@ -137,10 +144,19 @@ struct D3d9HostDevice {
         const auto linked = gl_shader_diagnostics->link(
             std::string_view(vertex.source.data(), vertex.source.size()),
             std::string_view(pixel.source.data(), pixel.source.size()));
-        if (!linked)
+        if (!linked) {
             result.error = linked.error.empty()
                                ? "shader pair validation failed without a diagnostic"
                                : linked.error;
+            return result;
+        }
+        d3d9_gl::ShaderUniformBlocks blocks;
+        uint32_t viewport_width = 0, viewport_height = 0;
+        if (!shader_uniform_blocks(blocks, viewport_width, viewport_height, result.error))
+            return result;
+        result.uniforms_bound = gl_shader_diagnostics->bind_uniform_blocks(
+            linked.program, blocks, pixel.uses_vpos, vertex.uses_viewport_size, viewport_width,
+            viewport_height, result.error);
         return result;
     }
 #endif
@@ -494,6 +510,96 @@ struct D3d9HostDevice {
     }
     recomp::d3d::D3d9BindingSnapshot current_bindings() const {
         return recomp::d3d::d3d9_current_bindings(*value);
+    }
+
+    bool shader_uniform_blocks(d3d9_gl::ShaderUniformBlocks &blocks, uint32_t &viewport_width,
+                               uint32_t &viewport_height, std::string &error) const {
+        const auto vertex_float = shader_constants_f(false, 0, 256);
+        const auto pixel_float = shader_constants_f(true, 0, 224);
+        const auto vertex_int = shader_constants_i(false, 0, 16);
+        const auto pixel_int = shader_constants_i(true, 0, 16);
+        const auto vertex_bool = shader_constants_b(false, 0, 16);
+        const auto pixel_bool = shader_constants_b(true, 0, 16);
+        const auto viewport_state = viewport();
+        if (vertex_float.status.code != recomp::d3d::StatusCode::Ok ||
+            pixel_float.status.code != recomp::d3d::StatusCode::Ok ||
+            vertex_int.status.code != recomp::d3d::StatusCode::Ok ||
+            pixel_int.status.code != recomp::d3d::StatusCode::Ok ||
+            vertex_bool.status.code != recomp::d3d::StatusCode::Ok ||
+            pixel_bool.status.code != recomp::d3d::StatusCode::Ok ||
+            viewport_state.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "could not read D3D9 shader constants or viewport for OpenGL";
+            return false;
+        }
+
+        d3d9_gl::ShaderRasterParameters raster;
+        raster.viewport_width = viewport_state.viewport.width;
+        raster.viewport_height = viewport_state.viewport.height;
+        viewport_width = raster.viewport_width;
+        viewport_height = raster.viewport_height;
+        const auto alpha_enable = render_state(15);
+        const auto alpha_ref = render_state(24);
+        const auto alpha_func = render_state(25);
+        const auto fog_mode = render_state(35);
+        const auto fog_enable = render_state(28);
+        const auto fog_color = render_state(34);
+        const auto fog_start = render_state(36);
+        const auto fog_end = render_state(37);
+        const auto fog_density = render_state(38);
+        const auto srgb_write = render_state(194);
+        const std::array<recomp::d3d::ValueResult, 9> states = {
+            alpha_enable, alpha_ref, alpha_func, fog_mode,   fog_enable,
+            fog_color,    fog_start, fog_end,    fog_density};
+        for (const auto &state : states) {
+            if (state.status.code != recomp::d3d::StatusCode::Ok) {
+                error = "could not read D3D9 raster state for OpenGL";
+                return false;
+            }
+        }
+        if (srgb_write.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "could not read D3D9 sRGB state for OpenGL";
+            return false;
+        }
+        raster.alpha_test_enabled = alpha_enable.value;
+        raster.alpha_ref = alpha_ref.value;
+        raster.alpha_func = alpha_func.value;
+        raster.fog_mode = fog_mode.value;
+        raster.fog_enabled = fog_enable.value;
+        raster.fog_color = fog_color.value;
+        raster.fog_start = fog_start.value;
+        raster.fog_end = fog_end.value;
+        raster.fog_density = fog_density.value;
+        raster.srgb_write = srgb_write.value;
+        for (uint32_t sampler = 0; sampler < raster.sampler_lod_bias.size(); ++sampler) {
+            const auto lod_bias = sampler_state(sampler, 8);
+            if (lod_bias.status.code != recomp::d3d::StatusCode::Ok) {
+                error = "could not read D3D9 sampler LOD bias for OpenGL";
+                return false;
+            }
+            raster.sampler_lod_bias[sampler] = lod_bias.value;
+        }
+
+        std::vector<int32_t> vertex_int_values(vertex_int.values.size());
+        std::vector<int32_t> pixel_int_values(pixel_int.values.size());
+        std::memcpy(vertex_int_values.data(), vertex_int.values.data(),
+                    vertex_int.values.size() * sizeof(uint32_t));
+        std::memcpy(pixel_int_values.data(), pixel_int.values.data(),
+                    pixel_int.values.size() * sizeof(uint32_t));
+
+        const d3d9_gl::ShaderUniformInput input{vertex_float.values.data(),
+                                                vertex_float.values.size(),
+                                                pixel_float.values.data(),
+                                                pixel_float.values.size(),
+                                                vertex_int_values.data(),
+                                                vertex_int_values.size(),
+                                                pixel_int_values.data(),
+                                                pixel_int_values.size(),
+                                                vertex_bool.values.data(),
+                                                vertex_bool.values.size(),
+                                                pixel_bool.values.data(),
+                                                pixel_bool.values.size(),
+                                                raster};
+        return d3d9_gl::build_shader_uniform_blocks(input, blocks, error);
     }
 
     std::unordered_map<uint32_t, uint32_t> shader_views;

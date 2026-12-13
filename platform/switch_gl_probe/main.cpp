@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include "../../graphics/d3d9-gl/gl_program_cache.h"
+#include "../../graphics/d3d9-gl/shader_uniform_buffers.h"
 #include "../../graphics/d3d9-gl/render_target.h"
 #include "../../graphics/d3d9-gl/buffer_arena.h"
 #include "../../graphics/d3d9-gl/texture_upload.h"
@@ -183,6 +184,99 @@ static bool program_cache_tests() {
     }
     LOG("PASS GL program API loader; cache_hit=%d; cache_size=%u; compile_link_and_hit_ms=%.3f\n",
         int(hit.cache_hit), unsigned(cache.size()), compile_link_ms);
+    return true;
+}
+
+static bool shader_uniform_buffer_tests() {
+    d3d9_gl::ProgramApi program_api{};
+    d3d9_gl::UniformBufferApi uniform_api{};
+    std::string error;
+    if (!d3d9_gl::load_program_api(resolve_program_proc, nullptr, program_api, error) ||
+        !d3d9_gl::load_uniform_buffer_api(resolve_program_proc, nullptr, uniform_api, error)) {
+        LOG("FAIL D3D9 GL uniform API load: %s\n", error.c_str());
+        return false;
+    }
+
+    constexpr char vertex[] = R"glsl(#version 430 core
+layout(std140, binding = 0) uniform VCB { vec4 vcb[256]; };
+layout(std140, binding = 1) uniform VSP { vec4 halfpix; vec4 ascale[16]; };
+layout(std140, binding = 2) uniform ICB { ivec4 icb[16]; };
+layout(std140, binding = 3) uniform BCB { uvec4 bcb[4]; };
+void main() {
+    gl_Position = vcb[255] + halfpix + ascale[15] + vec4(icb[15]) + vec4(bcb[3]);
+}
+)glsl";
+    constexpr char fragment[] = R"glsl(#version 430 core
+layout(std140, binding = 4) uniform PCB { vec4 pcb[224]; };
+layout(std140, binding = 5) uniform PSP {
+    float alpha_ref;
+    int alpha_func;
+    int fog_mode;
+    int pad0;
+    vec4 fog_color;
+    float fog_start;
+    float fog_end;
+    float fog_density;
+    float pad1;
+    vec4 lod_bias[4];
+};
+layout(std140, binding = 6) uniform PICB { ivec4 picb[16]; };
+layout(std140, binding = 7) uniform PBCB { uvec4 pbcb[4]; };
+out vec4 color;
+void main() {
+    color = pcb[223] + fog_color * alpha_ref + vec4(float(alpha_func + fog_mode + pad0)) +
+        vec4(fog_start + fog_end + fog_density + pad1) + lod_bias[3] +
+        vec4(picb[15]) + vec4(pbcb[3]);
+}
+)glsl";
+
+    std::array<float, 256 * 4> vertex_float{};
+    std::array<float, 224 * 4> pixel_float{};
+    std::array<int32_t, 16 * 4> vertex_int{}, pixel_int{};
+    std::array<uint32_t, 16> vertex_bool{}, pixel_bool{};
+    d3d9_gl::ShaderRasterParameters raster{};
+    raster.viewport_width = 1280;
+    raster.viewport_height = 720;
+    const d3d9_gl::ShaderUniformInput input{vertex_float.data(),
+                                            vertex_float.size(),
+                                            pixel_float.data(),
+                                            pixel_float.size(),
+                                            vertex_int.data(),
+                                            vertex_int.size(),
+                                            pixel_int.data(),
+                                            pixel_int.size(),
+                                            vertex_bool.data(),
+                                            vertex_bool.size(),
+                                            pixel_bool.data(),
+                                            pixel_bool.size(),
+                                            raster};
+    d3d9_gl::ShaderUniformBlocks blocks{};
+    if (!d3d9_gl::build_shader_uniform_blocks(input, blocks, error)) {
+        LOG("FAIL D3D9 GL uniform layout: %s\n", error.c_str());
+        return false;
+    }
+
+    d3d9_gl::ProgramCache programs(program_api, 1);
+    const auto linked = programs.get_or_create(vertex, fragment);
+    if (!linked) {
+        LOG("FAIL D3D9 GL uniform fixture program: %s\n", linked.error.c_str());
+        return false;
+    }
+    d3d9_gl::ShaderUniformBuffers buffers(uniform_api);
+    if (!buffers.initialize(error) ||
+        !buffers.bind(linked.program, blocks, false, false, raster.viewport_width,
+                      raster.viewport_height, error)) {
+        LOG("FAIL D3D9 GL uniform upload/bind: %s\n", error.c_str());
+        return false;
+    }
+    if (pGetError() != GL_NO_ERROR) {
+        LOG("FAIL D3D9 GL uniform upload/bind left a GL error\n");
+        return false;
+    }
+    LOG("PASS D3D9 GL uniform blocks bindings=8 VS=%u/%u/%u/%u PS=%u/%u/%u/%u\n",
+        unsigned(blocks.size(0)), unsigned(blocks.size(1)), unsigned(blocks.size(2)),
+        unsigned(blocks.size(3)), unsigned(blocks.size(4)), unsigned(blocks.size(5)),
+        unsigned(blocks.size(6)), unsigned(blocks.size(7)));
     return true;
 }
 
@@ -641,6 +735,10 @@ static bool exercise(SDL_Window *window) {
         LOG("FAIL GL program cache fixture left a GL error\n");
         return false;
     }
+    if (!shader_uniform_buffer_tests() || pGetError() != GL_NO_ERROR) {
+        LOG("FAIL D3D9 GL uniform block fixture left a GL error\n");
+        return false;
+    }
     for (GLenum cap : {GL_MAX_TEXTURE_SIZE, GL_MAX_VERTEX_ATTRIBS, GL_MAX_UNIFORM_BLOCK_SIZE,
                        GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_DRAW_BUFFERS, GL_MAX_SAMPLES}) {
         GLint value = 0;
@@ -832,11 +930,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v16-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v18-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v16 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v18 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);

@@ -157,6 +157,51 @@ int main() {
                          first.error.c_str());
             result = 8;
         }
+        constexpr std::string_view uniform_vertex = R"glsl(#version 430 core
+layout(std140, binding = 0) uniform VCB { vec4 vcb[256]; };
+layout(std140, binding = 1) uniform VSP { vec4 halfpix; vec4 ascale[16]; };
+layout(std140, binding = 2) uniform ICB { ivec4 icb[16]; };
+layout(std140, binding = 3) uniform BCB { uvec4 bcb[4]; };
+void main() {
+    gl_Position = vcb[255] + halfpix + ascale[15] + vec4(icb[15]) + vec4(bcb[3]);
+}
+)glsl";
+        constexpr std::string_view uniform_fragment = R"glsl(#version 430 core
+layout(std140, binding = 4) uniform PCB { vec4 pcb[224]; };
+layout(std140, binding = 5) uniform PSP {
+    float alpha_ref;
+    int alpha_func;
+    int fog_mode;
+    int pad0;
+    vec4 fog_color;
+    float fog_start;
+    float fog_end;
+    float fog_density;
+    float pad1;
+    vec4 lod_bias[4];
+};
+layout(std140, binding = 6) uniform PICB { ivec4 picb[16]; };
+layout(std140, binding = 7) uniform PBCB { uvec4 pbcb[4]; };
+out vec4 color;
+void main() {
+    color = pcb[223] + fog_color * alpha_ref + vec4(float(alpha_func + fog_mode + pad0)) +
+        vec4(fog_start + fog_end + fog_density + pad1) + lod_bias[3] +
+        vec4(picb[15]) + vec4(pbcb[3]);
+}
+)glsl";
+        const auto uniform_program = diagnostics.link(uniform_vertex, uniform_fragment);
+        d3d9_gl::ShaderUniformBlocks uniform_blocks{};
+        const bool uniform_bound = uniform_program && diagnostics.bind_uniform_blocks(
+                                                          uniform_program.program, uniform_blocks,
+                                                          false, false, 1280, 720, error);
+        if (!uniform_bound) {
+            std::fprintf(stderr,
+                         "OpenGL D3D9 uniform blocks failed: program=%d bound=%d "
+                         "program_error=%s bind_error=%s\n",
+                         static_cast<bool>(uniform_program), uniform_bound,
+                         uniform_program.error.c_str(), error.c_str());
+            result = 10;
+        }
         const auto invalid_pair = diagnostics.link(valid_shader, invalid_shader);
         if (invalid_pair || invalid_pair.error.empty()) {
             std::fprintf(stderr, "OpenGL diagnostic program cache accepted invalid GLSL\n");

@@ -49,9 +49,13 @@ ShaderDiagnostics::~ShaderDiagnostics() {
         (!context_.current() && !context_.make_current(error))) {
         if (programs_)
             programs_->forget_context_objects();
+        if (uniform_buffers_)
+            uniform_buffers_->forget_context_objects();
+        uniform_buffers_.reset();
         programs_.reset();
         return;
     }
+    uniform_buffers_.reset();
     programs_.reset();
     context_.release_current(error);
 }
@@ -162,6 +166,45 @@ ProgramResult ShaderDiagnostics::link(std::string_view vertex_source,
         result.program = 0;
     }
     return result;
+}
+
+bool ShaderDiagnostics::bind_uniform_blocks(GlUInt program, const ShaderUniformBlocks &blocks,
+                                            bool uses_vpos, bool uses_viewport_size,
+                                            uint32_t viewport_width, uint32_t viewport_height,
+                                            std::string &error) {
+    std::lock_guard lock(mutex_);
+    if (!program) {
+        error = "OpenGL shader program handle is zero";
+        return false;
+    }
+    if (!activate(error))
+        return false;
+
+    bool bound = false;
+    try {
+        if (!uniform_buffers_) {
+            UniformBufferApi uniform_api{};
+            if (!load_uniform_buffer_api(resolve_proc, &context_, uniform_api, error)) {
+                release(error);
+                return false;
+            }
+            uniform_buffers_ = std::make_unique<ShaderUniformBuffers>(uniform_api);
+            if (!uniform_buffers_->initialize(error)) {
+                uniform_buffers_.reset();
+                release(error);
+                return false;
+            }
+        }
+        bound = uniform_buffers_->bind(program, blocks, uses_vpos, uses_viewport_size,
+                                       viewport_width, viewport_height, error);
+    } catch (const std::exception &exception) {
+        error = exception.what();
+    } catch (...) {
+        error = "unexpected exception while binding OpenGL shader uniform blocks";
+    }
+
+    const bool released = release(error);
+    return bound && released && error.empty();
 }
 
 } // namespace d3d9_gl
