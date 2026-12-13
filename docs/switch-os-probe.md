@@ -52,7 +52,7 @@ foreign/ambiguous device paths and missing or non-directory intermediates.
 It preserves the spelling of components rather than querying FAT's
 canonical case. This is path resolution, not a sandbox boundary.
 os_directory_contains performs case-insensitive directory enumeration.
-Temporary files/directories use native mkstemp/mkdtemp. Environment
+Temporary files/directories use bounded exclusive creation (see below). Environment
 functions preserve the distinction between absent and empty values.
 
 The probe uses only its newly created unique fixture directory and
@@ -77,3 +77,28 @@ References (API shape, not hardware results):
 - https://switchbrew.github.io/libnx/svc_8h.html
 - https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/devices/fs_dev.c
 - https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/newlib.c
+
+## SD temporary creation after the v2 hardware failure
+
+The v2 hardware report stopped its path checks at FAIL exclusive temporary
+directory, without errno or a native FS result for that operation.
+The underlying newlib mkdtemp failure is not symbolized. The replacement
+uses the already hardware-tested os_mkdir and O_CREAT|O_EXCL descriptor
+open, not the native mkdtemp/mkstemp name generator. It accepts a final
+six-X template, uses six uppercase base-36 digits (case-insensitive FAT),
+and tries at most 128 distinct candidates. Only EEXIST is retried. Other
+errors are returned immediately; on failure the template is restored.
+Names are not cryptographically unpredictable: exclusivity prevents
+overwriting, not disclosure. No stat-before-create, delete, truncate,
+rename, or fallback to another directory is performed.
+
+Run the portable regression with a C11 compiler, for example:
+    cc -std=c11 -Wall -Wextra -Werror platform/tests/switch_temp_create_test.c -o temp-test
+    ./temp-test
+
+The hardware probe logs the temporary-directory errno and FS result,
+plus both temporary-file descriptor results, before doing any subsequent
+operation. A successful directory creation allows the previously skipped
+path, configuration, file and rename tests to execute. The device report
+must confirm them separately. This fix does not claim to resolve the
+subsequent hbloader exit abort.

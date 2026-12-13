@@ -1,6 +1,8 @@
 #include <stdbool.h>
 #include "os.h"
 #include "os_switch_paths.h"
+#include "switch_temp_create.h"
+#include <stdatomic.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -178,12 +180,24 @@ int os_rename(const char *from, const char *to) {
     return rename(from, to);
 }
 
+static atomic_uint temp_sequence;
+
+static uint64_t temp_seed(void) {
+    // Uniqueness comes from exclusive creation, not secrecy or the clock.
+    return os_monotonic_ns() ^ ((uint64_t)os_process_id() << 32) ^
+           atomic_fetch_add_explicit(&temp_sequence, 1, memory_order_relaxed);
+}
+
+static int create_temp_file(const char *path) {
+    return os_fd_open(path, OS_O_RDWR | OS_O_CREAT | OS_O_EXCL);
+}
+
 int os_mkstemp(char *path) {
-    return mkstemp(path);
+    return switch_temp_create(path, temp_seed(), create_temp_file);
 }
 
 int os_mkdtemp(char *path) {
-    return mkdtemp(path) ? 0 : -1;
+    return switch_temp_create(path, temp_seed(), os_mkdir);
 }
 
 const char *os_getenv(const char *name) {
