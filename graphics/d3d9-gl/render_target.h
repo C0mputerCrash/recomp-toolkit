@@ -121,6 +121,8 @@ class RenderTarget {
                                   size_t count);
     RenderTargetStatus blit_to_default(uint32_t width, uint32_t height);
     void release();
+    // Only after permanent context loss; no GL calls.
+    void forget_context_objects() noexcept;
 
     RtUInt framebuffer() const {
         return framebuffer_;
