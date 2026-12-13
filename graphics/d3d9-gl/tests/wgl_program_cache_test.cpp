@@ -146,6 +146,20 @@ int main() {
             std::fprintf(stderr, "OpenGL shader validation accepted invalid GLSL\n");
             result = 7;
         }
+        constexpr std::string_view valid_fragment =
+            "#version 430 core\nout vec4 color; void main(){color=vec4(1.0);}\n";
+        const auto first = diagnostics.link(valid_shader, valid_fragment);
+        const auto hit = diagnostics.link(valid_shader, valid_fragment);
+        if (!first || first.cache_hit || !hit || !hit.cache_hit || first.program != hit.program) {
+            std::fprintf(stderr, "OpenGL diagnostic program cache failed: %s\n",
+                         first.error.c_str());
+            result = 8;
+        }
+        const auto invalid_pair = diagnostics.link(valid_shader, invalid_shader);
+        if (invalid_pair || invalid_pair.error.empty()) {
+            std::fprintf(stderr, "OpenGL diagnostic program cache accepted invalid GLSL\n");
+            result = 8;
+        }
     }
 
     if (!wglMakeCurrent(dc, context))

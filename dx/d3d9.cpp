@@ -99,6 +99,38 @@ static void d3d9_validate_gl_shader(ComObj *dev, bool pixel, const std::vector<u
         LOGW("d3d9: translated %s shader passed OpenGL validation (%zu DWORDs, count=%u)",
              pixel ? "pixel" : "vertex", code.size(), count);
 }
+
+static bool d3d9_gl_program_validation_enabled() {
+    static const bool enabled = [] {
+#if defined(_MSC_VER)
+        char *value = nullptr;
+        size_t length = 0;
+        if (_dupenv_s(&value, &length, "RECOMP_D3D9_GL_VALIDATE_PROGRAMS") != 0)
+            return false;
+        const bool result = value && length == 2 && value[0] == '1';
+        std::free(value);
+        return result;
+#else
+        const char *value = std::getenv("RECOMP_D3D9_GL_VALIDATE_PROGRAMS");
+        return value && value[0] == '1' && value[1] == '\0';
+#endif
+    }();
+    return enabled;
+}
+
+static void d3d9_validate_gl_program(ComObj *dev) {
+    if (!d3d9_gl_program_validation_enabled() || !dev || !dev->d3d9_device)
+        return;
+    const std::string error = dev->d3d9_device->validate_gl_program();
+    if (!error.empty()) {
+        LOGW("d3d9: current D3D9 shader pair failed OpenGL compile/link: %s", error.c_str());
+        return;
+    }
+    static std::atomic<uint32_t> validations = 0;
+    const uint32_t count = validations.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 16 || (count % 256) == 0)
+        LOGW("d3d9: current D3D9 shader pair passed OpenGL compile/link (count=%u)", count);
+}
 #endif
 
 // Defined with the resources further down.
@@ -6597,8 +6629,12 @@ void Dev_SetVertexShader(X86 *c) {
         return;
     }
     recomp::d3d::Status status = dev->d3d9_device->set_shader(false, s ? s->d3d9_state_handle : 0);
-    if (d3d_bridge_ok(status))
+    if (d3d_bridge_ok(status)) {
         d3d9_bind_slot(dev, 33, s ? s->id : 0);
+#if defined(_WIN32)
+        d3d9_validate_gl_program(dev);
+#endif
+    }
     com_ret(c, bridge_result(c, status));
 }
 void Dev_GetVertexShader(X86 *c) {
@@ -6651,8 +6687,12 @@ void Dev_SetPixelShader(X86 *c) {
         return;
     }
     recomp::d3d::Status status = dev->d3d9_device->set_shader(true, s ? s->d3d9_state_handle : 0);
-    if (d3d_bridge_ok(status))
+    if (d3d_bridge_ok(status)) {
         d3d9_bind_slot(dev, 34, s ? s->id : 0);
+#if defined(_WIN32)
+        d3d9_validate_gl_program(dev);
+#endif
+    }
     com_ret(c, bridge_result(c, status));
 }
 void Dev_GetPixelShader(X86 *c) {

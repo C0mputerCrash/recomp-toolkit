@@ -204,4 +204,9 @@ void ProgramCache::clear() {
     index_.clear();
 }
 
+void ProgramCache::forget_context_objects() noexcept {
+    entries_.clear();
+    index_.clear();
+}
+
 } // namespace d3d9_gl

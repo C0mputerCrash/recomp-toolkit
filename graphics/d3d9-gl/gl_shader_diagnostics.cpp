@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace d3d9_gl {
@@ -33,22 +35,20 @@ std::string shader_log(const ProgramApi &api, GlUInt shader) {
 
 ShaderDiagnostics::~ShaderDiagnostics() {
     std::lock_guard lock(mutex_);
-    if (initialized_ && context_.current()) {
-        std::string error;
-        context_.release_current(error);
+    if (!initialized_)
+        return;
+    std::string error;
+    if (!context_.current() && !context_.make_current(error)) {
+        if (programs_)
+            programs_->forget_context_objects();
+        programs_.reset();
+        return;
     }
+    programs_.reset();
+    context_.release_current(error);
 }
 
-bool ShaderDiagnostics::compile(bool pixel, std::string_view source, std::string &error) {
-    std::lock_guard lock(mutex_);
-    if (source.empty()) {
-        error = "GLSL source is empty";
-        return false;
-    }
-    if (source.size() > static_cast<size_t>(std::numeric_limits<GlInt>::max())) {
-        error = "GLSL source exceeds the GLsizei limit";
-        return false;
-    }
+bool ShaderDiagnostics::activate(std::string &error) {
     if (!initialized_) {
         if (!context_.initialize(error))
             return false;
@@ -66,6 +66,33 @@ bool ShaderDiagnostics::compile(bool pixel, std::string_view source, std::string
         }
         api_loaded_ = true;
     }
+    return true;
+}
+
+bool ShaderDiagnostics::release(std::string &error) {
+    std::string release_error;
+    if (!context_.release_current(release_error)) {
+        if (error.empty())
+            error = std::move(release_error);
+        else
+            error += "; " + release_error;
+        return false;
+    }
+    return true;
+}
+
+bool ShaderDiagnostics::compile(bool pixel, std::string_view source, std::string &error) {
+    std::lock_guard lock(mutex_);
+    if (source.empty()) {
+        error = "GLSL source is empty";
+        return false;
+    }
+    if (source.size() > static_cast<size_t>(std::numeric_limits<GlInt>::max())) {
+        error = "GLSL source exceeds the GLsizei limit";
+        return false;
+    }
+    if (!activate(error))
+        return false;
 
     const GlUInt shader = api_.create_shader(pixel ? gl_fragment_shader : gl_vertex_shader);
     if (!shader) {
@@ -87,15 +114,42 @@ bool ShaderDiagnostics::compile(bool pixel, std::string_view source, std::string
         api_.delete_shader(shader);
     }
 
-    std::string release_error;
-    if (!context_.release_current(release_error)) {
-        if (error.empty())
-            error = release_error;
-        else
-            error += "; " + release_error;
-        return false;
+    const bool released = release(error);
+    return released && error.empty();
+}
+
+ProgramResult ShaderDiagnostics::link(std::string_view vertex_source,
+                                      std::string_view fragment_source) {
+    std::lock_guard lock(mutex_);
+    if (vertex_source.empty() || fragment_source.empty())
+        return {0, false, "both GLSL shader stages must have source"};
+    if (vertex_source.size() > static_cast<size_t>(std::numeric_limits<GlSize>::max()) ||
+        fragment_source.size() > static_cast<size_t>(std::numeric_limits<GlSize>::max()))
+        return {0, false, "GLSL source exceeds the GLsizei limit"};
+    std::string error;
+    if (!activate(error))
+        return {0, false, std::move(error)};
+    ProgramResult result{};
+    try {
+        if (!programs_)
+            programs_ = std::make_unique<ProgramCache>(api_);
+        result = programs_->get_or_create(vertex_source, fragment_source);
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        result.error = error;
+    } catch (...) {
+        error = "unexpected exception while linking OpenGL shader pair";
+        result.error = error;
     }
-    return error.empty();
+    const bool released = release(error);
+    if (!released || !error.empty()) {
+        if (result.error.empty())
+            result.error = std::move(error);
+        else if (!released)
+            result.error += "; " + error;
+        result.program = 0;
+    }
+    return result;
 }
 
 } // namespace d3d9_gl

@@ -64,6 +64,7 @@ class ProgramCache {
 
     ProgramResult get_or_create(std::string_view vertex_source, std::string_view fragment_source);
     void clear();
+    void forget_context_objects() noexcept;
     size_t size() const {
         return entries_.size();
     }

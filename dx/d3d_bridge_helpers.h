@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -83,6 +84,44 @@ struct D3d9HostDevice {
                 pixel, std::string_view(translated.source.data(), translated.source.size()), error))
             return error;
         return {};
+    }
+
+    std::string validate_gl_program() {
+        std::lock_guard lock(gl_shader_diagnostics_mutex);
+        const auto vertex_handle = recomp::d3d::d3d9_get_shader(*value, false);
+        const auto fragment_handle = recomp::d3d::d3d9_get_shader(*value, true);
+        if (vertex_handle.status.code != recomp::d3d::StatusCode::Ok ||
+            fragment_handle.status.code != recomp::d3d::StatusCode::Ok)
+            return "could not read current D3D9 shader handles";
+        if (!vertex_handle.value || !fragment_handle.value)
+            return {};
+
+        const auto vertex_code =
+            recomp::d3d::d3d9_shader_function(*value, false, vertex_handle.value);
+        const auto fragment_code =
+            recomp::d3d::d3d9_shader_function(*value, true, fragment_handle.value);
+        if (vertex_code.status.code != recomp::d3d::StatusCode::Ok ||
+            fragment_code.status.code != recomp::d3d::StatusCode::Ok)
+            return "could not read current D3D9 shader bytecode";
+
+        const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
+            false,
+            rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
+            recomp::d3d::D3d9GlslVariant{});
+        const auto fragment = recomp::d3d::d3d9_translate_glsl_source(
+            true,
+            rust::Slice<const uint32_t>(fragment_code.values.data(), fragment_code.values.size()),
+            recomp::d3d::D3d9GlslVariant{});
+        if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
+            fragment.status.code != recomp::d3d::StatusCode::Ok)
+            return "D3D9-to-GLSL translation failed for the current shader pair";
+
+        if (!gl_shader_diagnostics)
+            gl_shader_diagnostics = std::make_unique<d3d9_gl::ShaderDiagnostics>();
+        auto result = gl_shader_diagnostics->link(
+            std::string_view(vertex.source.data(), vertex.source.size()),
+            std::string_view(fragment.source.data(), fragment.source.size()));
+        return result ? std::string{} : std::move(result.error);
     }
 #endif
 
