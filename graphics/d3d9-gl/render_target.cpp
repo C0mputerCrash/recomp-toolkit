@@ -1,0 +1,263 @@
+#include "render_target.h"
+
+#include <cmath>
+
+namespace d3d9_gl {
+namespace {
+
+constexpr RtEnum gl_texture_2d = 0x0de1;
+constexpr RtEnum gl_texture_min_filter = 0x2801;
+constexpr RtEnum gl_texture_mag_filter = 0x2800;
+constexpr RtEnum gl_texture_wrap_s = 0x2802;
+constexpr RtEnum gl_texture_wrap_t = 0x2803;
+constexpr RtInt gl_nearest = 0x2600;
+constexpr RtInt gl_clamp_to_edge = 0x812f;
+constexpr RtInt gl_rgba8 = 0x8058;
+constexpr RtEnum gl_rgba = 0x1908;
+constexpr RtEnum gl_unsigned_byte = 0x1401;
+constexpr RtEnum gl_framebuffer = 0x8d40;
+constexpr RtEnum gl_read_framebuffer = 0x8ca8;
+constexpr RtEnum gl_draw_framebuffer = 0x8ca9;
+constexpr RtEnum gl_renderbuffer = 0x8d41;
+constexpr RtEnum gl_color_attachment0 = 0x8ce0;
+constexpr RtEnum gl_depth_attachment = 0x8d00;
+constexpr RtEnum gl_stencil_attachment = 0x8d20;
+constexpr RtEnum gl_depth_stencil_attachment = 0x821a;
+constexpr RtEnum gl_depth_component16 = 0x81a5;
+constexpr RtEnum gl_depth_component24 = 0x81a6;
+constexpr RtEnum gl_depth_component32 = 0x81a7;
+constexpr RtEnum gl_depth24_stencil8 = 0x88f0;
+constexpr RtEnum gl_framebuffer_complete = 0x8cd5;
+constexpr RtEnum gl_front = 0x0404;
+constexpr RtEnum gl_back = 0x0405;
+constexpr RtEnum gl_nearest_filter = 0x2600;
+constexpr RtBitfield gl_color_buffer_bit = 0x00004000;
+constexpr RtBitfield gl_depth_buffer_bit = 0x00000100;
+constexpr RtBitfield gl_stencil_buffer_bit = 0x00000400;
+constexpr RtEnum gl_nearest_blit = 0x2600;
+
+bool depth_internal_format(uint32_t format, RtEnum &internal, bool &stencil) {
+    stencil = false;
+    switch (format) {
+    case 0: // No depth surface.
+        internal = 0;
+        return true;
+    case 71: // D3DFMT_D32
+        internal = gl_depth_component32;
+        return true;
+    case 75: // D3DFMT_D24S8
+        internal = gl_depth24_stencil8;
+        stencil = true;
+        return true;
+    case 77: // D3DFMT_D24X8
+        internal = gl_depth_component24;
+        return true;
+    case 80: // D3DFMT_D16
+        internal = gl_depth_component16;
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+bool load_render_target_api(RenderTargetProcResolver resolver, void *context, RenderTargetApi &api,
+                            std::string &error) {
+    if (!resolver) {
+        error = "OpenGL render-target resolver is null";
+        return false;
+    }
+#define D3D9_GL_LOAD(field, symbol)                                                                \
+    api.field = reinterpret_cast<decltype(api.field)>(resolver(context, "gl" symbol));             \
+    if (!api.field) {                                                                              \
+        error = std::string("missing OpenGL entry point gl") + symbol;                             \
+        return false;                                                                              \
+    }
+    D3D9_GL_LOAD(gen_textures, "GenTextures")
+    D3D9_GL_LOAD(delete_textures, "DeleteTextures")
+    D3D9_GL_LOAD(bind_texture, "BindTexture")
+    D3D9_GL_LOAD(tex_image_2d, "TexImage2D")
+    D3D9_GL_LOAD(tex_parameter_i, "TexParameteri")
+    D3D9_GL_LOAD(gen_framebuffers, "GenFramebuffers")
+    D3D9_GL_LOAD(delete_framebuffers, "DeleteFramebuffers")
+    D3D9_GL_LOAD(bind_framebuffer, "BindFramebuffer")
+    D3D9_GL_LOAD(framebuffer_texture_2d, "FramebufferTexture2D")
+    D3D9_GL_LOAD(check_framebuffer_status, "CheckFramebufferStatus")
+    D3D9_GL_LOAD(gen_renderbuffers, "GenRenderbuffers")
+    D3D9_GL_LOAD(delete_renderbuffers, "DeleteRenderbuffers")
+    D3D9_GL_LOAD(bind_renderbuffer, "BindRenderbuffer")
+    D3D9_GL_LOAD(renderbuffer_storage, "RenderbufferStorage")
+    D3D9_GL_LOAD(framebuffer_renderbuffer, "FramebufferRenderbuffer")
+    D3D9_GL_LOAD(clear_color, "ClearColor")
+    D3D9_GL_LOAD(clear_depth, "ClearDepth")
+    D3D9_GL_LOAD(clear_stencil, "ClearStencil")
+    D3D9_GL_LOAD(color_mask, "ColorMask")
+    D3D9_GL_LOAD(depth_mask, "DepthMask")
+    D3D9_GL_LOAD(stencil_mask_separate, "StencilMaskSeparate")
+    D3D9_GL_LOAD(clear, "Clear")
+    D3D9_GL_LOAD(blit_framebuffer, "BlitFramebuffer")
+#undef D3D9_GL_LOAD
+    error.clear();
+    return true;
+}
+
+RenderTarget::~RenderTarget() {
+    release();
+}
+
+bool RenderTarget::complete_api() const {
+    return api_.gen_textures && api_.delete_textures && api_.bind_texture && api_.tex_image_2d &&
+           api_.tex_parameter_i && api_.gen_framebuffers && api_.delete_framebuffers &&
+           api_.bind_framebuffer && api_.framebuffer_texture_2d && api_.check_framebuffer_status &&
+           api_.gen_renderbuffers && api_.delete_renderbuffers && api_.bind_renderbuffer &&
+           api_.renderbuffer_storage && api_.framebuffer_renderbuffer && api_.clear_color &&
+           api_.clear_depth && api_.clear_stencil && api_.color_mask && api_.depth_mask &&
+           api_.stencil_mask_separate && api_.clear && api_.blit_framebuffer;
+}
+
+void RenderTarget::destroy_objects(RtUInt framebuffer, RtUInt texture, RtUInt renderbuffer) const {
+    if (renderbuffer)
+        api_.delete_renderbuffers(1, &renderbuffer);
+    if (texture)
+        api_.delete_textures(1, &texture);
+    if (framebuffer)
+        api_.delete_framebuffers(1, &framebuffer);
+}
+
+RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_t color_format,
+                                        uint32_t depth_format) {
+    if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu)
+        return RenderTargetStatus::invalid_request;
+    if (color_format != 21 && color_format != 22)
+        return RenderTargetStatus::unsupported_color_format;
+    RtEnum depth_internal = 0;
+    bool has_stencil = false;
+    if (!depth_internal_format(depth_format, depth_internal, has_stencil))
+        return RenderTargetStatus::unsupported_depth_format;
+    if (!complete_api())
+        return RenderTargetStatus::missing_entrypoint;
+
+    RtUInt framebuffer = 0;
+    RtUInt texture = 0;
+    RtUInt renderbuffer = 0;
+    api_.gen_framebuffers(1, &framebuffer);
+    api_.gen_textures(1, &texture);
+    if (depth_format)
+        api_.gen_renderbuffers(1, &renderbuffer);
+    if (!framebuffer || !texture || (depth_format && !renderbuffer)) {
+        destroy_objects(framebuffer, texture, renderbuffer);
+        return RenderTargetStatus::object_creation_failed;
+    }
+
+    api_.bind_texture(gl_texture_2d, texture);
+    api_.tex_parameter_i(gl_texture_2d, gl_texture_min_filter, gl_nearest_filter);
+    api_.tex_parameter_i(gl_texture_2d, gl_texture_mag_filter, gl_nearest);
+    api_.tex_parameter_i(gl_texture_2d, gl_texture_wrap_s, gl_clamp_to_edge);
+    api_.tex_parameter_i(gl_texture_2d, gl_texture_wrap_t, gl_clamp_to_edge);
+    api_.tex_image_2d(gl_texture_2d, 0, gl_rgba8, static_cast<RtSize>(width),
+                      static_cast<RtSize>(height), 0, gl_rgba, gl_unsigned_byte, nullptr);
+    api_.bind_framebuffer(gl_framebuffer, framebuffer);
+    api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0, gl_texture_2d, texture, 0);
+
+    if (depth_format) {
+        api_.bind_renderbuffer(gl_renderbuffer, renderbuffer);
+        api_.renderbuffer_storage(gl_renderbuffer, depth_internal, static_cast<RtSize>(width),
+                                  static_cast<RtSize>(height));
+        const RtEnum attachment = has_stencil ? gl_depth_stencil_attachment : gl_depth_attachment;
+        api_.framebuffer_renderbuffer(gl_framebuffer, attachment, gl_renderbuffer, renderbuffer);
+    }
+    const bool complete = api_.check_framebuffer_status(gl_framebuffer) == gl_framebuffer_complete;
+    api_.bind_framebuffer(gl_framebuffer, 0);
+    api_.bind_texture(gl_texture_2d, 0);
+    api_.bind_renderbuffer(gl_renderbuffer, 0);
+    if (!complete) {
+        destroy_objects(framebuffer, texture, renderbuffer);
+        return RenderTargetStatus::incomplete_framebuffer;
+    }
+
+    release();
+    framebuffer_ = framebuffer;
+    color_texture_ = texture;
+    depth_renderbuffer_ = renderbuffer;
+    width_ = width;
+    height_ = height;
+    color_format_ = color_format;
+    depth_format_ = depth_format;
+    return RenderTargetStatus::ok;
+}
+
+RenderTargetStatus RenderTarget::bind() {
+    if (!framebuffer_)
+        return RenderTargetStatus::invalid_request;
+    if (!api_.bind_framebuffer)
+        return RenderTargetStatus::missing_entrypoint;
+    api_.bind_framebuffer(gl_framebuffer, framebuffer_);
+    return RenderTargetStatus::ok;
+}
+
+RenderTargetStatus RenderTarget::clear(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
+                                       uint8_t color_write_mask, bool depth_write,
+                                       uint32_t stencil_write_mask) {
+    constexpr uint32_t clear_color = 1;
+    constexpr uint32_t clear_depth = 2;
+    constexpr uint32_t clear_stencil = 4;
+    constexpr uint32_t known_flags = clear_color | clear_depth | clear_stencil;
+    if (!framebuffer_ || (flags & ~known_flags) || color_write_mask > 15 || !std::isfinite(depth) ||
+        depth < 0.f || depth > 1.f)
+        return RenderTargetStatus::invalid_request;
+    if ((flags & (clear_depth | clear_stencil)) && !depth_format_)
+        return RenderTargetStatus::unsupported_depth_format;
+    if ((flags & clear_stencil) && depth_format_ != 75)
+        return RenderTargetStatus::unsupported_depth_format;
+    if (!complete_api())
+        return RenderTargetStatus::missing_entrypoint;
+    if (!flags)
+        return RenderTargetStatus::ok;
+
+    api_.bind_framebuffer(gl_framebuffer, framebuffer_);
+    RtBitfield mask = 0;
+    if (flags & clear_color) {
+        api_.color_mask((color_write_mask & 1) != 0, (color_write_mask & 2) != 0,
+                        (color_write_mask & 4) != 0, (color_write_mask & 8) != 0);
+        api_.clear_color(float((argb >> 16) & 0xff) / 255.f, float((argb >> 8) & 0xff) / 255.f,
+                         float(argb & 0xff) / 255.f, float((argb >> 24) & 0xff) / 255.f);
+        mask |= gl_color_buffer_bit;
+    }
+    if (flags & clear_depth) {
+        api_.depth_mask(depth_write);
+        api_.clear_depth(depth);
+        mask |= gl_depth_buffer_bit;
+    }
+    if (flags & clear_stencil) {
+        api_.stencil_mask_separate(gl_front, stencil_write_mask);
+        api_.stencil_mask_separate(gl_back, stencil_write_mask);
+        api_.clear_stencil(static_cast<RtInt>(stencil));
+        mask |= gl_stencil_buffer_bit;
+    }
+    api_.clear(mask);
+    return RenderTargetStatus::ok;
+}
+
+RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height) {
+    if (!framebuffer_ || !width || !height || width > 0x7fffffffu || height > 0x7fffffffu)
+        return RenderTargetStatus::invalid_request;
+    if (!api_.bind_framebuffer || !api_.blit_framebuffer)
+        return RenderTargetStatus::missing_entrypoint;
+    api_.bind_framebuffer(gl_read_framebuffer, framebuffer_);
+    api_.bind_framebuffer(gl_draw_framebuffer, 0);
+    api_.blit_framebuffer(0, 0, static_cast<RtInt>(width_), static_cast<RtInt>(height_), 0, 0,
+                          static_cast<RtInt>(width), static_cast<RtInt>(height),
+                          gl_color_buffer_bit, gl_nearest_blit);
+    api_.bind_framebuffer(gl_read_framebuffer, 0);
+    return RenderTargetStatus::ok;
+}
+
+void RenderTarget::release() {
+    if (framebuffer_ || color_texture_ || depth_renderbuffer_)
+        destroy_objects(framebuffer_, color_texture_, depth_renderbuffer_);
+    framebuffer_ = color_texture_ = depth_renderbuffer_ = 0;
+    width_ = height_ = color_format_ = depth_format_ = 0;
+}
+
+} // namespace d3d9_gl
