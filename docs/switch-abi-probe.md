@@ -40,9 +40,10 @@ environment variable RECOMP_SWITCH_ABI_ARENA_MIB=2048, then build the same
 switch-abi-probe target into a separate ignored directory. Unset the variable
 afterward. The synthetic game config and every C/C++ translation unit receive
 the same 2 GiB guest size, heap base 0x11000000, heap end 0x80000000 and dynamic
-arena base. The original-x86 oracle runs at both heap base + 4096 and the last
-guest page; it maps only the small required ranges in Unicorn. The NRO runs
-both ordinary and specialized cases at both offsets.
+arena base. The original-x86 oracle runs at heap base + 4096, the last guest
+page and two bytes before that page (the unaligned dword store crosses the
+page boundary); it maps only the small required ranges in Unicorn. The NRO
+runs both ordinary and specialized cases at all three offsets.
 
 In application mode the opt-in binary first tries a separate 512 MiB malloc
 witness, then a 2 GiB page-aligned calloc-backed arena. Both allocations must
@@ -50,7 +51,8 @@ coexist; no retry with a smaller witness. The witness is held until the end
 and only its first and last bytes are touched. The probe checks zero and
 independent read/write at two words per page of the arena, including its
 last word, then executes actual generated guest code and releases both
-allocations. This samples every page, not every byte; the witness is not a
+allocations. Kernel process memory is logged before, during and after; it is
+not allocator free space. This samples every page, not every byte; the witness is not a
 GPU allocation or a proof of adequate memory for the game. A failure is an
 important result. No system heap resizing, clock change or syscall override.
 
