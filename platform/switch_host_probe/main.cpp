@@ -216,10 +216,11 @@ bool exercise_gpu(SDL_Window *window, uint8_t *arena, void *witness) {
                 if (ok) {
                     SDL_GL_SwapWindow(window);
                     LOG("swap submitted (visual confirmation separate)\n");
-                    const uint64_t start = os_monotonic_ns();
-                    while (appletMainLoop() && os_monotonic_ns() - start < 2000000000ull) {
+                    bool quit = false;
+                    for (unsigned frame = 0; frame < 120 && !quit && appletMainLoop(); ++frame) {
                         SDL_Event event;
-                        while (SDL_PollEvent(&event)) {}
+                        while (SDL_PollEvent(&event))
+                            quit |= event.type == SDL_QUIT;
                         SDL_Delay(16);
                     }
                 }
