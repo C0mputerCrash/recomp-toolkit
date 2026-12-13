@@ -1,6 +1,6 @@
 use super::interface::{SAMPLER_BINDING, TEXTURE_BINDING};
-use crate::RenderError;
 use crate::shader::program::*;
+use crate::RenderError;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -339,7 +339,8 @@ impl<'a> Gen<'a> {
         let minor = self.p.minor;
         let pixel = self.p.pixel;
         Some(match inst.op {
-            OP_MOV | OP_MOVA => self.s(inst, 0),
+            OP_MOV => self.s(inst, 0),
+            OP_MOVA => format!("round({})", self.s(inst, 0)),
             OP_ADD => format!("({} + {})", self.s(inst, 0), self.s(inst, 1)),
             OP_SUB => format!("({} - {})", self.s(inst, 0), self.s(inst, 1)),
             OP_MUL => format!("({} * {})", self.s(inst, 0), self.s(inst, 1)),

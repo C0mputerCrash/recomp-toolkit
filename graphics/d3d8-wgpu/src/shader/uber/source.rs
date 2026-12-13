@@ -125,7 +125,7 @@ fn pixel_write(r: ptr<function, Registers>, d: vec4<u32>, value: vec4<f32>) {
              switch (i.dst.x & {OPCODE_MASK}u) {{\n\
              {arithmetic}\
              case {OP_SINCOS}u: {{ value = vec4<f32>(cos(a.x), sin(a.x), 0.0, 0.0); }}\n\
-             case {OP_MOVA}u: {{}}\n\
+             case {OP_MOVA}u: {{ value = round(a); }}\n\
              default: {{}}\n\
              }}\n\
              if ((i.dst.x & {SATURATE_FLAG}u) != 0u) {{ value = clamp(value, vec4<f32>(0.0), vec4<f32>(1.0)); }}\n\
