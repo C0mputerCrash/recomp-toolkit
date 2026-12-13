@@ -81,6 +81,13 @@ if(RECOMP_D3D9_GL_DRIVER_TESTS)
   set_target_properties(wgl_context_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
   add_test(NAME wgl_context_test COMMAND wgl_context_test)
 
+  add_executable(wgl_texture_snapshot_test wgl_texture_snapshot_test.cpp)
+  target_link_libraries(wgl_texture_snapshot_test PRIVATE recomp_d3d9_gl)
+  target_compile_definitions(wgl_texture_snapshot_test PRIVATE NOMINMAX)
+  target_compile_features(wgl_texture_snapshot_test PRIVATE cxx_std_17)
+  add_test(NAME wgl_texture_snapshot_test COMMAND wgl_texture_snapshot_test)
+  set_tests_properties(wgl_texture_snapshot_test PROPERTIES SKIP_RETURN_CODE 77)
+
   add_executable(wgl_render_target_test wgl_render_target_test.cpp ../render_target.cpp)
   target_include_directories(wgl_render_target_test PRIVATE ..)
   target_link_libraries(wgl_render_target_test PRIVATE recomp_d3d9_gl opengl32 gdi32 user32)
