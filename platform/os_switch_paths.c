@@ -118,8 +118,8 @@ static int find_directory(const char *entry, void *data) {
 }
 
 int os_directory_contains(const char *path, const char *name) {
-    if (!path || !name || !*name || strpbrk(name, "/\\:") ||
-        !strcmp(name, ".") || !strcmp(name, ".."))
+    if (!path || !name || !*name || strpbrk(name, "/\\:") || !strcmp(name, ".") ||
+        !strcmp(name, ".."))
         return 0;
     char resolved[PATH_CAP];
     if (os_realpath(path, resolved, sizeof resolved))
@@ -162,8 +162,8 @@ int os_user_data_dir(const char *app, char *buf, size_t cap) {
     if (!app || !*app || *app == '.' || app[strlen(app) - 1] == '.')
         return error(EINVAL);
     for (const char *p = app; *p; ++p)
-        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-              (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.'))
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ||
+              *p == '-' || *p == '_' || *p == '.'))
             return error(EINVAL);
     char path[PATH_CAP];
     int n = snprintf(path, sizeof path, "%s/data/%s", writable_root, app);

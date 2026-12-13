@@ -122,12 +122,11 @@ static bool path_stat_check(const char *phase, const char *path, bool follow,
     int rc = follow ? os_stat(path, &st) : os_lstat(path, &st);
     const int error = errno;
     const unsigned fs_result = rc ? (unsigned)fsdevGetLastResult() : 0;
-    bool ok = rc == 0 && st.is_regular && !st.is_dir && !st.is_symlink &&
-              st.size == expected_size;
+    bool ok = rc == 0 && st.is_regular && !st.is_dir && !st.is_symlink && st.size == expected_size;
     LOG("path_metadata phase=%s api=%s rc=%d errno=%d fs_result=%08x"
         " regular=%d dir=%d symlink=%d size=%" PRIu64 " expected=%" PRIu64 "\n",
-        phase, follow ? "stat" : "lstat", rc, error, fs_result, st.is_regular,
-        st.is_dir, st.is_symlink, st.size, expected_size);
+        phase, follow ? "stat" : "lstat", rc, error, fs_result, st.is_regular, st.is_dir,
+        st.is_symlink, st.size, expected_size);
     if (required)
         check(follow ? "closed file stat" : "closed file lstat", ok);
     else
@@ -222,8 +221,7 @@ static bool read_marker(const char *path, uint8_t expected) {
     if (fd < 0)
         return false;
     uint8_t value = 0, extra = 0;
-    bool ok = os_fd_read(fd, &value, 1) == 1 && value == expected &&
-              os_fd_read(fd, &extra, 1) == 0;
+    bool ok = os_fd_read(fd, &value, 1) == 1 && value == expected && os_fd_read(fd, &extra, 1) == 0;
     return os_fd_close(fd) == 0 && ok;
 }
 
@@ -266,7 +264,7 @@ static void test_paths(void) {
     check("short realpath buffer unchanged",
           os_realpath(dir, tiny, sizeof tiny) != 0 && tiny[0] == 0x37 && tiny[1] == 0x12);
     check("SD root parent clamps", os_realpath("sdmc:/../..", resolved, sizeof resolved) == 0 &&
-          !strcmp(resolved, "sdmc:/"));
+                                       !strcmp(resolved, "sdmc:/"));
     check("case-insensitive directory lookup", os_directory_contains(dir, "mixedcase") != 0);
     if (src_ok)
         check("directory lookup rejects file",
@@ -279,28 +277,29 @@ static void test_paths(void) {
         const int changed = os_chdir(dir);
         check("chdir SD fixture", changed == 0);
         if (!changed) {
-            check("relative realpath", os_realpath("MixedCase/..", resolved, sizeof resolved) == 0 &&
-                  !strcmp(resolved, dir));
+            check("relative realpath",
+                  os_realpath("MixedCase/..", resolved, sizeof resolved) == 0 &&
+                      !strcmp(resolved, dir));
             check("restore original cwd", os_chdir(cwd) == 0);
         }
     }
 
     if (src_ok) {
         check("explicit path initialization", os_switch_configure_paths(source, dir) == 0);
-        check("executable path", os_exe_path(resolved, sizeof resolved) == 0 &&
-              !strcmp(resolved, source));
+        check("executable path",
+              os_exe_path(resolved, sizeof resolved) == 0 && !strcmp(resolved, source));
         check("temporary directory", !strcmp(os_temp_dir(), dir));
         snprintf(request, sizeof request, "%s/data/Fixture-1", dir);
         check("user data path", os_user_data_dir("Fixture-1", resolved, sizeof resolved) == 0 &&
-              !strcmp(resolved, request));
-        check("invalid app component", os_user_data_dir(".. ", resolved, sizeof resolved) != 0 &&
-              os_user_data_dir("../bad", resolved, sizeof resolved) != 0);
+                                    !strcmp(resolved, request));
+        check("invalid app component",
+              os_user_data_dir(".. ", resolved, sizeof resolved) != 0 &&
+                  os_user_data_dir("../bad", resolved, sizeof resolved) != 0);
         check("invalid root rejected without changing configuration",
-              os_switch_configure_paths(source, "sdmc:/") != 0 &&
-              !strcmp(os_temp_dir(), dir));
+              os_switch_configure_paths(source, "sdmc:/") != 0 && !strcmp(os_temp_dir(), dir));
         check("invalid executable rejected without changing configuration",
               os_switch_configure_paths(dir, dir) != 0 &&
-              os_exe_path(resolved, sizeof resolved) == 0 && !strcmp(resolved, source));
+                  os_exe_path(resolved, sizeof resolved) == 0 && !strcmp(resolved, source));
     }
 
     bool source_removed = false;
@@ -334,8 +333,8 @@ static void test_environment(void) {
     check("environment write", os_setenv(name, "with spaces") == 0);
     const char *value = os_getenv(name);
     check("environment read", value && !strcmp(value, "with spaces"));
-    check("environment empty value", os_setenv(name, "") == 0 &&
-          os_getenv(name) && !*os_getenv(name));
+    check("environment empty value",
+          os_setenv(name, "") == 0 && os_getenv(name) && !*os_getenv(name));
     check("environment unset", os_unsetenv(name) == 0 && !os_getenv(name));
     check("ASCII case comparison", os_strcasecmp("FiXtUrE", "fixture") == 0);
 }
