@@ -7,6 +7,7 @@
 #include "../render_state.h"
 #include "../sampler_state.h"
 #include "../texture_resource.h"
+#include "../texture_store.h"
 #include "../texture_upload.h"
 #include "../vertex_draw_plan.h"
 

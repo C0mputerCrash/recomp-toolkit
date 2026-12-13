@@ -1,4 +1,5 @@
 #include "../texture_resource.h"
+#include "../texture_store.h"
 
 #include <algorithm>
 #include <array>
@@ -18,9 +19,20 @@ struct Upload {
 
 struct FakeGl {
     uint32_t bound_texture = 0;
+    uint32_t next_texture = 100;
     std::vector<Upload> uploads;
     std::vector<std::array<uint32_t, 3>> parameters;
+    std::vector<uint32_t> deleted;
 } fake;
+
+void gen_textures(int32_t count, uint32_t *textures) {
+    for (int32_t i = 0; i < count; ++i)
+        textures[i] = ++fake.next_texture;
+}
+
+void delete_textures(int32_t count, const uint32_t *textures) {
+    fake.deleted.insert(fake.deleted.end(), textures, textures + count);
+}
 
 void bind_texture(uint32_t, uint32_t texture) {
     fake.bound_texture = texture;
@@ -180,11 +192,58 @@ bool invalid_requests_do_not_mutate_gl() {
                  "unsupported format rejected explicitly");
 }
 
+bool texture_store_lifecycle() {
+    using namespace d3d9_gl;
+    reset();
+    const TextureStoreApi store_api{gen_textures, delete_textures, api};
+    const uint8_t bgra[] = {1, 2, 3, 4};
+    const uint8_t xrgb[] = {5, 6, 7, 0};
+    const MipSource level[] = {{0, 4}};
+    Texture2DStore store(store_api, false);
+
+    if (!check(store.create(7, 21, 1, 1, level, 1, bgra, sizeof bgra) == TextureStoreStatus::ok,
+               "store creates uploaded D3D9 resource"))
+        return false;
+    const TextureStoreEntry *created = store.find(7);
+    if (!check(created && created->object == 101 && created->format == 21 && created->width == 1 &&
+                   created->height == 1 && created->levels == 1 && store.size() == 1,
+               "store reports GL object and resource descriptor") ||
+        !check(store.create(7, 21, 1, 1, level, 1, bgra, sizeof bgra) ==
+                       TextureStoreStatus::already_exists &&
+                   fake.uploads.size() == 1,
+               "duplicate resource does not upload"))
+        return false;
+
+    const MipSource invalid[] = {{1, 4}};
+    if (!check(store.update(7, 22, 1, 1, invalid, 1, xrgb, sizeof xrgb) ==
+                       TextureStoreStatus::invalid_upload &&
+                   store.find(7)->format == 21 && fake.uploads.size() == 1,
+               "invalid update leaves existing resource metadata and GL untouched") ||
+        !check(store.update(7, 22, 1, 1, level, 1, xrgb, sizeof xrgb) == TextureStoreStatus::ok &&
+                   store.find(7)->format == 22 && fake.uploads.size() == 2,
+               "valid update refreshes existing resource"))
+        return false;
+
+    if (!check(store.release(7) == TextureStoreStatus::ok && store.size() == 0 &&
+                   fake.deleted.size() == 1 && fake.deleted[0] == 101,
+               "release deletes GL object and registry entry") ||
+        !check(store.release(7) == TextureStoreStatus::not_found,
+               "release rejects unknown resource"))
+        return false;
+
+    if (!check(store.create(9, 21, 1, 1, level, 1, bgra, sizeof bgra) == TextureStoreStatus::ok,
+               "store creates second resource"))
+        return false;
+    store.clear();
+    return check(store.size() == 0 && fake.deleted.size() == 2 && fake.deleted[1] == 102,
+                 "clear releases all GL objects");
+}
+
 } // namespace
 
 int main() {
     if (!padded_bgra_mips() || !x8_alpha_is_forced_opaque() || !dxt5_upload_paths() ||
-        !invalid_requests_do_not_mutate_gl())
+        !invalid_requests_do_not_mutate_gl() || !texture_store_lifecycle())
         return 1;
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;

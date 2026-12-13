@@ -1,11 +1,12 @@
 #pragma once
 
 #include "../../graphics/d3d9-gl/texture_resource.h"
+#include "../../graphics/d3d9-gl/texture_store.h"
 
 // Included by main.cpp after its GL entrypoint loader, shader and pixel
 // helpers. This fixture owns distinct objects and shares only the test FBO.
 struct ResourceFixture {
-    GLuint vao = 0, buffers[3]{}, textures[3]{}, samplers[2]{};
+    GLuint vao = 0, buffers[3]{}, samplers[2]{};
     GLuint vs = 0, fs = 0, program = 0;
     ~ResourceFixture() {
         pUseProgram(0);
@@ -18,7 +19,6 @@ struct ResourceFixture {
         }
         pActiveTexture(GL_TEXTURE0);
         pDeleteSamplers(2, samplers);
-        pDeleteTextures(3, textures);
         pDeleteBuffers(3, buffers);
         if (vao)
             pDeleteVertexArrays(1, &vao);
@@ -41,8 +41,11 @@ static bool exercise_resource_fixture() {
     using namespace d3d9_gl;
     const TextureUploadApi texture_api{pBindTexture, pTexImage2D, pCompressedTexImage2D,
                                        pTexParameteri};
-    std::vector<uint8_t> upload_scratch;
+    const TextureStoreApi texture_store_api{pGenTextures, pDeleteTextures, texture_api};
     ResourceFixture r;
+    Texture2DStore texture_store(texture_store_api, false);
+    Texture2DStore dxt_store(texture_store_api, false);
+    Texture2DStore native_dxt_store(texture_store_api, true);
     GLint units = 0;
     pGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
     if (units < 2) {
@@ -218,9 +221,6 @@ void main() {
     pBindSampler(0, r.samplers[0]);
     pBindSampler(1, r.samplers[1]);
 
-    pGenTextures(3, r.textures);
-    if (!r.textures[0] || !r.textures[1] || !r.textures[2])
-        return false;
     const auto bind_both = [&](GLuint texture) {
         pActiveTexture(GL_TEXTURE1);
         pBindTexture(GL_TEXTURE_2D, texture);
@@ -241,10 +241,9 @@ void main() {
                 memcpy(bgra + source[level].offset + y * source[level].pitch + x * 4, texels[level],
                        4);
     }
-    if (upload_texture_2d(texture_api, r.textures[0], 21, 4, 4, source, 3, bgra, sizeof bgra, false,
-                          upload_scratch) != TextureUploadStatus::ok)
+    if (texture_store.create(1, 21, 4, 4, source, 3, bgra, sizeof bgra) != TextureStoreStatus::ok)
         return false;
-    bind_both(r.textures[0]);
+    bind_both(texture_store.find(1)->object);
     draw(0);
     if (!pixels("signed-base-divisor2-bgra", left, left, right, right))
         return false;
@@ -261,10 +260,9 @@ void main() {
             for (unsigned x = 0; x < dimension; ++x)
                 bgra[source[level].offset + y * source[level].pitch + x * 4 + 3] = 0;
     }
-    if (upload_texture_2d(texture_api, r.textures[0], 22, 4, 4, source, 3, bgra, sizeof bgra, false,
-                          upload_scratch) != TextureUploadStatus::ok)
+    if (texture_store.update(1, 22, 4, 4, source, 3, bgra, sizeof bgra) != TextureStoreStatus::ok)
         return false;
-    bind_both(r.textures[0]);
+    bind_both(texture_store.find(1)->object);
     draw(1);
     if (!pixels("x8-bgra-mip-alpha-one", red, green, blue, red))
         return false;
@@ -314,11 +312,14 @@ void main() {
         const uint8_t expected[3][4] = {{255, 0, 0, alpha}, {0, 255, 0, alpha}, {0, 0, 255, alpha}};
         const size_t available_bytes =
             compressed_levels[2].offset + chain.levels[2].upload.source_bytes;
-        if (upload_texture_2d(texture_api, r.textures[1], format, 7, 5, compressed_levels.data(), 3,
-                              compressed.data(), available_bytes, false,
-                              upload_scratch) != TextureUploadStatus::ok)
+        const TextureStoreStatus cpu_status =
+            format_index == 0 ? dxt_store.create(2, format, 7, 5, compressed_levels.data(), 3,
+                                                 compressed.data(), available_bytes)
+                              : dxt_store.update(2, format, 7, 5, compressed_levels.data(), 3,
+                                                 compressed.data(), available_bytes);
+        if (cpu_status != TextureStoreStatus::ok)
             return false;
-        bind_both(r.textures[1]);
+        bind_both(dxt_store.find(2)->object);
         draw(1);
         if (!pixels(cpu_names[format_index], expected[0], expected[1], expected[2], expected[0]))
             return false;
@@ -329,11 +330,15 @@ void main() {
                                         : format_index == 1 ? "GL_ANGLE_texture_compression_dxt3"
                                                             : "GL_ANGLE_texture_compression_dxt5");
         if (native) {
-            if (upload_texture_2d(texture_api, r.textures[2], format, 7, 5,
-                                  compressed_levels.data(), 3, compressed.data(), available_bytes,
-                                  true, upload_scratch) != TextureUploadStatus::ok)
+            const TextureStoreStatus native_status =
+                native_dxt_store.find(3)
+                    ? native_dxt_store.update(3, format, 7, 5, compressed_levels.data(), 3,
+                                              compressed.data(), available_bytes)
+                    : native_dxt_store.create(3, format, 7, 5, compressed_levels.data(), 3,
+                                              compressed.data(), available_bytes);
+            if (native_status != TextureStoreStatus::ok)
                 return false;
-            bind_both(r.textures[2]);
+            bind_both(native_dxt_store.find(3)->object);
             draw(1);
             if (!pixels(native_names[format_index], expected[0], expected[1], expected[2],
                         expected[0]))
