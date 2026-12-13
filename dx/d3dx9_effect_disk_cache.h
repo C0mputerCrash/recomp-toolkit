@@ -9,6 +9,7 @@
 class EffectCompileDiskCache {
     static constexpr size_t max_file = 1u << 20;
     static constexpr unsigned slots = 128;
+    static constexpr unsigned ways = 4;
     static constexpr std::string_view magic = "RKFXO001";
     static constexpr size_t header_size = 8 + 6 * 4;
     std::string dir_, identity_;
@@ -66,21 +67,23 @@ class EffectCompileDiskCache {
     EffectCompileDiskCache(std::string dir, std::string identity)
         : dir_(std::move(dir)), identity_(std::move(identity)) {}
 
-    std::string slot_path(const EffectCompileKey &key) const {
+    std::string slot_path(const EffectCompileKey &key, unsigned way = 0) const {
         uint64_t h = hash(identity_.data(), identity_.size());
         h = hash(key.source.data(), key.source.size(), h);
         h = hash(&key.flags, sizeof key.flags, h);
         const uint8_t native = key.native;
         h = hash(&native, sizeof native, h);
         char name[32];
-        std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u.bin", unsigned(h % slots));
+        if (way == 0)
+            std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u.bin", unsigned(h % slots));
+        else
+            std::snprintf(name, sizeof name, "/recomp-fxo-v1-%03u-%u.bin", unsigned(h % slots), way);
         return dir_ + name;
     }
 
-    std::optional<EffectCompileResult> find(const EffectCompileKey &key) const {
-        if (!eligible(key))
-            return std::nullopt;
-        const std::string path = slot_path(key);
+  private:
+    std::optional<EffectCompileResult> find_at(const EffectCompileKey &key,
+                                                const std::string &path) const {
         OsStat st{};
         if (os_lstat(path.c_str(), &st) || !st.is_regular || st.is_symlink ||
             st.size < header_size + 8 || st.size > max_file)
@@ -120,6 +123,16 @@ class EffectCompileDiskCache {
             std::string(reinterpret_cast<const char *>(p + bytes), size_t(diagnostics))};
     }
 
+  public:
+    std::optional<EffectCompileResult> find(const EffectCompileKey &key) const {
+        if (!eligible(key))
+            return std::nullopt;
+        for (unsigned way = 0; way < ways; ++way)
+            if (auto hit = find_at(key, slot_path(key, way)))
+                return hit;
+        return std::nullopt;
+    }
+
     bool store(const EffectCompileKey &key, const void *bytes, size_t size,
                const char *messages) const {
         if (!eligible(key) || !bytes || !size)
@@ -145,7 +158,19 @@ class EffectCompileDiskCache {
         append(file, bytes, size);
         append(file, diagnostics.data(), diagnostics.size());
         append_int(file, hash(file.data(), file.size()), 8);
-        const std::string path = slot_path(key);
+        std::string path, vacant;
+        for (unsigned way = 0; way < ways; ++way) {
+            const std::string candidate = slot_path(key, way);
+            if (find_at(key, candidate)) {
+                path = candidate;
+                break;
+            }
+            OsStat st{};
+            if (vacant.empty() && os_lstat(candidate.c_str(), &st))
+                vacant = candidate;
+        }
+        if (path.empty())
+            path = vacant.empty() ? slot_path(key) : vacant;
         std::string temporary = path + ".tmp-XXXXXX";
         const int fd = os_mkstemp(temporary.data());
         if (fd < 0)
