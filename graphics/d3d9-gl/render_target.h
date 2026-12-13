@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -52,6 +53,15 @@ struct RenderTargetApi {
     void(D3D9_GL_RT_APIENTRY *clear)(RtBitfield) = nullptr;
     void(D3D9_GL_RT_APIENTRY *blit_framebuffer)(RtInt, RtInt, RtInt, RtInt, RtInt, RtInt, RtInt,
                                                 RtInt, RtBitfield, RtEnum) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *get_boolean_v)(RtEnum, RtBoolean *) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *get_boolean_i_v)(RtEnum, RtUInt, RtBoolean *) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *get_integer_v)(RtEnum, RtInt *) = nullptr;
+    RtBoolean(D3D9_GL_RT_APIENTRY *is_enabled)(RtEnum) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *color_mask_i)(RtUInt, RtBoolean, RtBoolean, RtBoolean,
+                                            RtBoolean) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *clear_buffer_fv)(RtEnum, RtInt, const float *) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *read_buffer)(RtEnum) = nullptr;
+    RtEnum(D3D9_GL_RT_APIENTRY *get_error)() = nullptr;
 };
 
 using RenderTargetProcResolver = void *(*)(void *context, const char *name);
@@ -67,9 +77,19 @@ enum class RenderTargetStatus {
     missing_entrypoint,
     object_creation_failed,
     incomplete_framebuffer,
+    driver_error,
 };
 
-// Owns one single-sample D3D9-compatible color target and optional depth target.
+struct ClearViewport {
+    uint32_t x, y, width, height;
+};
+
+struct ClearRect {
+    int32_t left, top, right, bottom;
+};
+
+// Owns one single-sample primary color target and optional depth target;
+// additional color targets are borrowed, not owned.
 // The caller must keep the GL context current for every method, including destruction.
 class RenderTarget {
   public:
@@ -88,9 +108,17 @@ class RenderTarget {
                                     float min_z, float max_z);
     RenderTargetStatus set_scissor(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom,
                                    bool enabled);
+    // Low-level masked clear for GL fixtures, not the D3D9 Clear contract.
     RenderTargetStatus clear(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
                              uint8_t color_write_mask, bool depth_write,
                              uint32_t stencil_write_mask);
+    // D3D9 Clear: intersect guest top-left rectangles with viewport/target;
+    // clear all active color attachments, ignore draw-time write masks and
+    // scissor, restoring them afterward. count == 0 clears the viewport.
+    // Leaves this FBO bound.
+    RenderTargetStatus clear_d3d9(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
+                                   const ClearViewport &viewport, const ClearRect *rects,
+                                   size_t count);
     RenderTargetStatus blit_to_default(uint32_t width, uint32_t height);
     void release();
 
@@ -112,8 +140,8 @@ class RenderTarget {
     uint32_t height() const {
         return height_;
     }
-    uint32_t color_format() const {
-        return color_format_;
+    uint32_t color_format(uint32_t index = 0) const {
+        return index < color_formats_.size() ? color_formats_[index] : 0;
     }
     uint32_t depth_format() const {
         return depth_format_;
@@ -124,11 +152,11 @@ class RenderTarget {
     RtUInt framebuffer_ = 0;
     RtUInt owned_color_texture_ = 0;
     std::array<RtUInt, 8> color_textures_{};
+    std::array<uint32_t, 8> color_formats_{};
     uint32_t color_attachment_count_ = 0;
     RtUInt depth_renderbuffer_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
-    uint32_t color_format_ = 0;
     uint32_t depth_format_ = 0;
 
     bool complete_api() const;
