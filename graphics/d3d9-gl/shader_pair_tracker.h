@@ -12,8 +12,7 @@ enum class PairObservation { skip, first, limit_reached };
 // D3d9Objects lifetime. One tracker belongs to one device/diagnostic epoch.
 // Bound the expensive default-variant compile/link attempts and log once
 // when coverage is capped. Fixed-function draws are outside this scope.
-template <size_t Capacity = 1024>
-class ShaderPairTracker {
+template <size_t Capacity = 1024> class ShaderPairTracker {
     static_assert(Capacity > 0, "positive pair budget");
     std::array<uint64_t, Capacity> keys_{};
     size_t count_ = 0;
@@ -41,7 +40,9 @@ class ShaderPairTracker {
         return PairObservation::first;
     }
 
-    size_t size() const { return count_; }
+    size_t size() const {
+        return count_;
+    }
 
     void reset() {
         count_ = 0;

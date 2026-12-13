@@ -117,7 +117,8 @@ struct D3d9HostDevice {
             return result;
         }
         const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
-            false, rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
+            false,
+            rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
             recomp::d3d::D3d9GlslVariant{});
         const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
             true, rust::Slice<const uint32_t>(pixel_code.values.data(), pixel_code.values.size()),
@@ -126,8 +127,9 @@ struct D3d9HostDevice {
             pixel.status.code != recomp::d3d::StatusCode::Ok) {
             const bool vertex_failed = vertex.status.code != recomp::d3d::StatusCode::Ok;
             const auto &status = vertex_failed ? vertex.status : pixel.status;
-            result.error = std::string(vertex_failed ? "vertex translation: " : "pixel translation: ") +
-                           std::string(status.message.data(), status.message.size());
+            result.error =
+                std::string(vertex_failed ? "vertex translation: " : "pixel translation: ") +
+                std::string(status.message.data(), status.message.size());
             return result;
         }
         if (!gl_shader_diagnostics)
@@ -136,8 +138,9 @@ struct D3d9HostDevice {
             std::string_view(vertex.source.data(), vertex.source.size()),
             std::string_view(pixel.source.data(), pixel.source.size()));
         if (!linked)
-            result.error = linked.error.empty() ? "shader pair validation failed without a diagnostic"
-                                                : linked.error;
+            result.error = linked.error.empty()
+                               ? "shader pair validation failed without a diagnostic"
+                               : linked.error;
         return result;
     }
 #endif
