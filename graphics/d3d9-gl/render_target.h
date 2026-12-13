@@ -121,6 +121,9 @@ class RenderTarget {
                                   size_t count);
     RenderTargetStatus blit_to_default(uint32_t width, uint32_t height);
     void release();
+    // Drop host-side names only after the owning GL context has irreversibly
+    // disappeared. No GL entry point is called.
+    void abandon_context() noexcept;
 
     RtUInt framebuffer() const {
         return framebuffer_;

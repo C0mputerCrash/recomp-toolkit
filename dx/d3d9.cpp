@@ -715,6 +715,11 @@ static void configure_d3d9_shader_model() {
             source);
 }
 
+static bool d3d9_gl_backend_requested() {
+    const char *backend = os_getenv("RECOMP_D3D9_BACKEND");
+    return backend && strcmp(backend, "gl") == 0;
+}
+
 void D9_GetDeviceCaps(X86 *c) {
     uint32_t out = arg(c, 3);
     if (!this_d3d9(c) || arg(c, 1) != 0 || arg(c, 2) < D3DDEVTYPE_HAL || arg(c, 2) > 3 || !out ||
@@ -827,6 +832,21 @@ void D9_CreateDevice(X86 *c) {
         com_release(dev);
         com_ret(c, bridge_result(c, result.status));
         return;
+    }
+    if (d3d9_gl_backend_requested()) {
+        std::string error;
+        const uint32_t depth_format =
+            result.present.enable_auto_depth_stencil ? result.present.auto_depth_stencil_format : 0;
+        if (!dev->d3d9_device->enable_gl_renderer(result.present.width, result.present.height,
+                                                  result.present.format, depth_format, error)) {
+            com_release(dev);
+            com_ret(c, bridge_result(c, recomp::d3d::Status{recomp::d3d::StatusCode::Unsupported,
+                                                            rust::String(error.c_str())}));
+            return;
+        }
+        LOGW("d3d9: selected experimental OpenGL frame backend (%ux%u, format=%u, depth=%u); "
+             "draw submission is not enabled yet",
+             result.present.width, result.present.height, result.present.format, depth_format);
     }
     uint32_t view = com_view(dev, IF_D3DDEVICE9);
     if (!view) {
@@ -1258,6 +1278,32 @@ void Dev_Present(X86 *c) {
     rust::Slice<const recomp::d3d::D3d9Rect> drs(have_dst ? &dr : nullptr, have_dst ? 1 : 0);
     const auto present_params = dev->d3d9_device->effective_present();
     const bool fullscreen = present_params.windowed == 0;
+    if (dev->d3d9_device->gl_renderer_enabled()) {
+        auto result = dev->d3d9_device->present(srs, drs);
+        if (result.status.code != recomp::d3d::StatusCode::Ok) {
+            com_ret(c, bridge_result(c, result.status));
+            return;
+        }
+        if (!result.width || !result.height ||
+            result.bytes.size() != size_t(result.width) * result.height * 4u) {
+            com_ret(c,
+                    bridge_result(
+                        c, recomp::d3d::Status{
+                               recomp::d3d::StatusCode::Backend,
+                               rust::String("D3D9 GL Present returned invalid RGBA8 dimensions")}));
+            return;
+        }
+        dx_dump_frame_rgba(result.bytes.data(), result.width, result.height);
+        std::vector<uint32_t> argb(size_t(result.width) * result.height);
+        for (size_t i = 0; i < argb.size(); ++i)
+            argb[i] = 0xff000000u | uint32_t(result.bytes[i * 4]) << 16 |
+                      uint32_t(result.bytes[i * 4 + 1]) << 8 | uint32_t(result.bytes[i * 4 + 2]);
+        gdi_present_surface(dev->id, dev->hwnd, argb.data(), int(result.width), int(result.height),
+                            fullscreen, !fullscreen);
+        host_display_note_d3d9_present(int(result.width), int(result.height));
+        com_ret(c, D3D_OK9);
+        return;
+    }
     int32_t client_w = 0, client_h = 0;
     const bool direct =
         fullscreen ||

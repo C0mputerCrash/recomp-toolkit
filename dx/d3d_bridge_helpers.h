@@ -1,11 +1,13 @@
 #pragma once
 
 #include "d3d_bridge.h"
+#include "../graphics/d3d9-gl/frame_device.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
 #include "../graphics/d3d9-gl/shader_pair_tracker.h"
+#include "../graphics/d3d9-gl/wgl_context.h"
 #endif
 
 #include <array>
@@ -15,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -64,6 +67,11 @@ struct D3d9HostResource;
 struct D3d9HostDevice {
     rust::Box<recomp::d3d::D3d9Device> value;
     bool native_present_available = true;
+    bool gl_renderer = false;
+#if defined(_WIN32)
+    std::unique_ptr<d3d9_gl::WglContext> gl_context;
+    std::unique_ptr<d3d9_gl::FrameDevice> gl_frame_device;
+#endif
 #if defined(_WIN32)
     std::unique_ptr<d3d9_gl::ShaderDiagnostics> gl_shader_diagnostics;
     std::mutex gl_shader_diagnostics_mutex;
@@ -71,6 +79,206 @@ struct D3d9HostDevice {
 #endif
 
     D3d9HostDevice() : value(recomp::d3d::new_d3d9_device()) {}
+
+    ~D3d9HostDevice() {
+        shutdown_gl_renderer();
+    }
+
+    bool gl_renderer_enabled() const {
+        return gl_renderer;
+    }
+
+    bool enable_gl_renderer(uint32_t width, uint32_t height, uint32_t color_format,
+                            uint32_t depth_format, std::string &error) {
+#if defined(_WIN32)
+        if (gl_renderer || gl_context || gl_frame_device) {
+            error = "D3D9 GL renderer was already initialized";
+            return false;
+        }
+        try {
+            gl_context = std::make_unique<d3d9_gl::WglContext>();
+            if (!gl_context->initialize(error)) {
+                gl_context.reset();
+                return false;
+            }
+            gl_frame_device = std::make_unique<d3d9_gl::FrameDevice>(
+                [](void *context, const char *name) -> void * {
+                    return static_cast<d3d9_gl::WglContext *>(context)->proc_address(name);
+                },
+                [](void *context) {
+                    return static_cast<d3d9_gl::WglContext *>(context)->current();
+                },
+                gl_context.get());
+        } catch (const std::bad_alloc &) {
+            error = "D3D9 GL renderer allocation failed";
+            shutdown_gl_renderer();
+            return false;
+        }
+        const auto result = gl_frame_device->initialize(width, height, color_format, depth_format);
+        if (result.status != d3d9_gl::FrameDeviceStatus::ok) {
+            error = std::string("D3D9 GL backbuffer initialization failed (status=") +
+                    std::to_string(unsigned(result.status)) +
+                    ", GL error=" + std::to_string(result.gl_error) + ")";
+            shutdown_gl_renderer();
+            return false;
+        }
+        std::string release_error;
+        if (!gl_context->release_current(release_error)) {
+            error = "D3D9 GL context release failed: " + release_error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        native_present_available = false;
+        gl_renderer = true;
+        return true;
+#else
+        (void)width;
+        (void)height;
+        (void)color_format;
+        (void)depth_format;
+        error = "D3D9 GL renderer context is not connected on this platform";
+        return false;
+#endif
+    }
+
+    void shutdown_gl_renderer() {
+#if defined(_WIN32)
+        if (gl_frame_device) {
+            std::string error;
+            if (gl_context && gl_context->make_current(error)) {
+                const auto result = gl_frame_device->shutdown();
+                if (result.status != d3d9_gl::FrameDeviceStatus::ok)
+                    LOGW("d3d9: GL renderer shutdown failed (status=%u, GL error=0x%x)",
+                         unsigned(result.status), result.gl_error);
+                if (!gl_context->release_current(error))
+                    LOGW("d3d9: GL renderer context release failed during shutdown: %s",
+                         error.c_str());
+            } else {
+                LOGW("d3d9: abandoning GL renderer objects after context-current failure: %s",
+                     error.c_str());
+                gl_frame_device->abandon_context();
+            }
+            gl_frame_device.reset();
+        }
+        gl_renderer = false;
+        gl_context.reset();
+#else
+        gl_renderer = false;
+#endif
+    }
+
+    recomp::d3d::Status gl_failure(recomp::d3d::StatusCode code, const std::string &message) const {
+        return {code, rust::String(message.c_str())};
+    }
+
+    recomp::d3d::Status gl_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil,
+                                 rust::Slice<const recomp::d3d::D3d9Rect> rects) {
+#if defined(_WIN32)
+        if (!gl_renderer || !gl_context || !gl_frame_device)
+            return gl_failure(recomp::d3d::StatusCode::Unsupported,
+                              "D3D9 GL Clear requested without an initialized GL device");
+        const auto target = render_target();
+        if (target.status.code != recomp::d3d::StatusCode::Ok || target.value != 0)
+            return gl_failure(recomp::d3d::StatusCode::Unsupported,
+                              "D3D9 GL Clear currently supports only the implicit backbuffer");
+        const auto viewport_state = viewport();
+        if (viewport_state.status.code != recomp::d3d::StatusCode::Ok)
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL Clear could not read the live viewport");
+        std::vector<d3d9_gl::ClearRect> clear_rects;
+        try {
+            clear_rects.reserve(rects.size());
+            for (const auto &rect : rects)
+                clear_rects.push_back({rect.left, rect.top, rect.right, rect.bottom});
+        } catch (const std::bad_alloc &) {
+            return gl_failure(recomp::d3d::StatusCode::OutOfMemory,
+                              "D3D9 GL Clear rectangle allocation failed");
+        }
+        std::string error;
+        if (!gl_context->make_current(error))
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL Clear could not make its context current: " + error);
+        const d3d9_gl::ClearViewport vp{viewport_state.viewport.x, viewport_state.viewport.y,
+                                        viewport_state.viewport.width,
+                                        viewport_state.viewport.height};
+        const auto result = gl_frame_device->clear(
+            flags, color, z, stencil, vp, clear_rects.empty() ? nullptr : clear_rects.data(),
+            clear_rects.size());
+        const bool released = gl_context->release_current(error);
+        if (result.status != d3d9_gl::FrameDeviceStatus::ok || !released) {
+            std::string message =
+                "D3D9 GL Clear failed (status=" + std::to_string(unsigned(result.status)) +
+                ", GL error=" + std::to_string(result.gl_error) + ")";
+            if (!released)
+                message += ": context release failed: " + error;
+            return gl_failure(recomp::d3d::StatusCode::Backend, message);
+        }
+        return gl_failure(recomp::d3d::StatusCode::Ok, {});
+#else
+        (void)flags;
+        (void)color;
+        (void)z;
+        (void)stencil;
+        (void)rects;
+        return gl_failure(recomp::d3d::StatusCode::Unsupported,
+                          "D3D9 GL Clear is unavailable on this platform");
+#endif
+    }
+
+    recomp::d3d::D3d9FrameResult gl_present(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
+                                            rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
+        recomp::d3d::D3d9FrameResult frame{};
+#if defined(_WIN32)
+        if (!gl_renderer || !gl_context || !gl_frame_device) {
+            frame.status = gl_failure(recomp::d3d::StatusCode::Unsupported,
+                                      "D3D9 GL Present requested without an initialized GL device");
+            return frame;
+        }
+        if (!src_rect.empty() || !dst_rect.empty()) {
+            frame.status =
+                gl_failure(recomp::d3d::StatusCode::Unsupported,
+                           "D3D9 GL Present source/destination rectangles are not yet supported");
+            return frame;
+        }
+        std::string error;
+        if (!gl_context->make_current(error)) {
+            frame.status =
+                gl_failure(recomp::d3d::StatusCode::Backend,
+                           "D3D9 GL Present could not make its context current: " + error);
+            return frame;
+        }
+        std::vector<uint8_t> pixels;
+        const auto result = gl_frame_device->readback(pixels);
+        const bool released = gl_context->release_current(error);
+        if (result.status != d3d9_gl::FrameDeviceStatus::ok || !released) {
+            std::string message = "D3D9 GL Present readback failed (status=" +
+                                  std::to_string(unsigned(result.status)) +
+                                  ", GL error=" + std::to_string(result.gl_error) + ")";
+            if (!released)
+                message += ": context release failed: " + error;
+            frame.status = gl_failure(recomp::d3d::StatusCode::Backend, message);
+            return frame;
+        }
+        try {
+            frame.bytes.reserve(pixels.size());
+            for (uint8_t pixel : pixels)
+                frame.bytes.push_back(pixel);
+        } catch (const std::bad_alloc &) {
+            frame.status = gl_failure(recomp::d3d::StatusCode::OutOfMemory,
+                                      "D3D9 GL Present frame allocation failed");
+            return frame;
+        }
+        frame.width = gl_frame_device->width();
+        frame.height = gl_frame_device->height();
+        frame.status = gl_failure(recomp::d3d::StatusCode::Ok, {});
+#else
+        (void)src_rect;
+        (void)dst_rect;
+        frame.status = gl_failure(recomp::d3d::StatusCode::Unsupported,
+                                  "D3D9 GL Present is unavailable on this platform");
+#endif
+        return frame;
+    }
 
 #if defined(_WIN32)
     std::string validate_gl_shader(bool pixel, rust::Slice<const uint32_t> code) {
@@ -206,20 +414,32 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status clear(uint32_t flags, uint32_t color, float z, uint32_t stencil,
                               rust::Slice<const recomp::d3d::D3d9Rect> rects) {
+        if (gl_renderer)
+            return gl_clear(flags, color, z, stencil, rects);
         return recomp::d3d::d3d9_clear(*value, flags, color, z, stencil, rects);
+    }
+    recomp::d3d::Status gl_draw_unsupported(const char *operation) const {
+        const std::string message = std::string("D3D9 GL backend does not implement ") + operation;
+        return {recomp::d3d::StatusCode::Unsupported, rust::String(message.c_str())};
     }
     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
                                        uint32_t primitive_count) {
+        if (gl_renderer)
+            return gl_draw_unsupported("DrawPrimitive");
         return recomp::d3d::d3d9_draw_primitive(*value, primitive, start_vertex, primitive_count);
     }
     recomp::d3d::Status draw_indexed_primitive(uint32_t primitive, int32_t base_vertex,
                                                uint32_t min_index, uint32_t num_vertices,
                                                uint32_t start_index, uint32_t primitive_count) {
+        if (gl_renderer)
+            return gl_draw_unsupported("DrawIndexedPrimitive");
         return recomp::d3d::d3d9_draw_indexed_primitive(*value, primitive, base_vertex, min_index,
                                                         num_vertices, start_index, primitive_count);
     }
     recomp::d3d::Status draw_primitive_up(uint32_t primitive, uint32_t primitive_count,
                                           rust::Slice<const uint8_t> vertices, uint32_t stride) {
+        if (gl_renderer)
+            return gl_draw_unsupported("DrawPrimitiveUP");
         return recomp::d3d::d3d9_draw_primitive_up(*value, primitive, primitive_count, vertices,
                                                    stride);
     }
@@ -229,6 +449,8 @@ struct D3d9HostDevice {
                                                   uint32_t index_format,
                                                   rust::Slice<const uint8_t> vertices,
                                                   uint32_t stride) {
+        if (gl_renderer)
+            return gl_draw_unsupported("DrawIndexedPrimitiveUP");
         return recomp::d3d::d3d9_draw_indexed_primitive_up(*value, primitive, min_vertex,
                                                            num_vertices, primitive_count, indices,
                                                            index_format, vertices, stride);
@@ -291,6 +513,8 @@ struct D3d9HostDevice {
     }
     recomp::d3d::D3d9FrameResult present(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
                                          rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
+        if (gl_renderer)
+            return gl_present(src_rect, dst_rect);
         return recomp::d3d::d3d9_present(*value, src_rect, dst_rect);
     }
     recomp::d3d::FrameHandoffResult

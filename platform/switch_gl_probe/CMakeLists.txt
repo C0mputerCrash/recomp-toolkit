@@ -37,6 +37,14 @@ add_executable(recomp_switch_gl_probe main.cpp ../../graphics/d3d9-gl/gl_program
   ../../graphics/d3d9-gl/render_target.cpp)
 configure_switch_gl(recomp_switch_gl_probe)
 
+# Compile the portable renderer device slice for devkitA64 without pulling an
+# unused backend object into the user-facing graphics probe NRO.
+add_library(recomp_switch_d3d9_gl_frame OBJECT ../../graphics/d3d9-gl/frame_device.cpp)
+target_include_directories(recomp_switch_d3d9_gl_frame PRIVATE ../../graphics/d3d9-gl)
+target_compile_features(recomp_switch_d3d9_gl_frame PRIVATE cxx_std_17)
+target_compile_options(recomp_switch_d3d9_gl_frame PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
+add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_frame)
+
 # Separate target; the original graphics-only NRO does not link the VM/OS
 # implementation or inherit the large arena allocation.
 add_executable(recomp_switch_host_probe ../switch_host_probe/main.cpp

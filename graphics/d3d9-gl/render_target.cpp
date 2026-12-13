@@ -535,4 +535,12 @@ void RenderTarget::release() {
     width_ = height_ = depth_format_ = 0;
 }
 
+void RenderTarget::abandon_context() noexcept {
+    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
+    color_textures_.fill(0);
+    color_attachment_count_ = 0;
+    color_formats_.fill(0);
+    width_ = height_ = depth_format_ = 0;
+}
+
 } // namespace d3d9_gl
