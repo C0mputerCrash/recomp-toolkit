@@ -38,6 +38,7 @@ TARGETS = {
     "switch-gl-probe": [],
     "switch-host-probe": [],
     "switch-os-probe": [],
+    "d3d9-gl-tests": [],
     "app": ["recomp_app"],
     "smoke": ["recomp_smoke"],
     "headless": ["recomp_headless"],
@@ -96,6 +97,27 @@ def cmake_tool(name):
     if beside.exists():
         return str(beside)
     return shutil.which(exe) or shutil.which(name) or name
+
+
+def native_cmake_tool(name):
+    """Select a native Windows CMake executable for desktop test builds."""
+    if os.name != "nt":
+        return cmake_tool(name)
+    exe = name if name.endswith(".exe") else name + ".exe"
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory) / exe
+        if candidate.is_file() and "msys2" not in str(candidate).lower():
+            return str(candidate)
+    raise ValueError(f"native Windows {exe} is not available on PATH")
+
+
+def run_cmake_tool(cmake, name, arguments):
+    """Run CMake or CTest from the selected native toolchain directory."""
+    path = Path(cmake).resolve()
+    suffix = ".exe" if os.name == "nt" else ""
+    sibling = path.with_name(name + suffix)
+    executable = sibling if sibling.is_file() else Path(cmake_tool(name))
+    subprocess.run([str(executable), *arguments], check=True)
 
 
 def game_defines(game_dir, build_root):
@@ -920,6 +942,16 @@ def parse_args(argv, system=None):
                         help="Android: push the configured game install minus [bundle].exclude before launch")
     parser.add_argument("--console", action="store_true", help="After launching on the device, stream its console")
     args = parser.parse_args(argv)
+    if args.target == "d3d9-gl-tests":
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
+        if any((args.game, args.game_dir, args.regenerate, args.stub, args.diff_harness,
+                args.translator_harness, args.renderer_consumer, args.compositor_consumer,
+                args.stack_return_report, args.produce_analysis_facts, args.guest_pgo != "off")):
+            parser.error("--target d3d9-gl-tests is an isolated native graphics test build")
+        if args.build_root is None:
+            args.build_root = ROOT / "build/d3d9-gl-tests"
+        return args, parser
     if args.guest_pgo == "use":
         if not args.guest_pgo_profile or not args.guest_pgo_profile.is_file():
             parser.error("--guest-pgo use requires an existing --guest-pgo-profile")
@@ -1028,6 +1060,25 @@ def regenerate_selection(value, cfg, parser):
 def main():
     """Check inputs, translate under the build lock when needed, then configure and build."""
     args, parser = parse_args(sys.argv[1:])
+    if args.target == "d3d9-gl-tests":
+        cmake = native_cmake_tool("cmake")
+        configure = ["-S", str(ROOT / "graphics/d3d9-gl"), "-B", str(args.build_root),
+                     "-DRECOMP_D3D9_GL_BUILD_TESTS=ON"]
+        if os.name == "nt":
+            configure.extend(["-DRECOMP_D3D9_GL_DRIVER_TESTS=ON", "-G",
+                              "Visual Studio 17 2022", "-A", "x64"])
+        try:
+            with buildlock.BuildLock(args.build_root.parent,
+                                     "tools/build.py --target d3d9-gl-tests"):
+                run_cmake_tool(cmake, "cmake", configure)
+                run_cmake_tool(cmake, "cmake", ["--build", str(args.build_root), "--config",
+                                                 args.config, "--parallel", str(args.jobs)])
+                run_cmake_tool(cmake, "ctest", ["--test-dir", str(args.build_root),
+                                                 "--build-config", args.config,
+                                                 "--output-on-failure"])
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f"D3D9 GL test build failed: {error}")
+        return
     if args.target == "switch-abi-probe":
         from build_switch_abi_probe import build_abi_probe
         try:

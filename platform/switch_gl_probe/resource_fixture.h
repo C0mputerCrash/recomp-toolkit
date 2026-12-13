@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../graphics/d3d9-gl/texture_resource.h"
+
 // Included by main.cpp after its GL entrypoint loader, shader and pixel
 // helpers. This fixture owns distinct objects and shares only the test FBO.
 struct ResourceFixture {
@@ -18,10 +20,14 @@ struct ResourceFixture {
         pDeleteSamplers(2, samplers);
         pDeleteTextures(3, textures);
         pDeleteBuffers(3, buffers);
-        if (vao) pDeleteVertexArrays(1, &vao);
-        if (program) pDeleteProgram(program);
-        if (vs) pDeleteShader(vs);
-        if (fs) pDeleteShader(fs);
+        if (vao)
+            pDeleteVertexArrays(1, &vao);
+        if (program)
+            pDeleteProgram(program);
+        if (vs)
+            pDeleteShader(vs);
+        if (fs)
+            pDeleteShader(fs);
     }
 };
 
@@ -33,6 +39,9 @@ struct SamplerGl {
 
 static bool exercise_resource_fixture() {
     using namespace d3d9_gl;
+    const TextureUploadApi texture_api{pBindTexture, pTexImage2D, pCompressedTexImage2D,
+                                       pTexParameteri};
+    std::vector<uint8_t> upload_scratch;
     ResourceFixture r;
     GLint units = 0;
     pGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
@@ -96,78 +105,85 @@ void main() {
 
     // Nonzero stream offsets, nonzero start index, negative base vertex.
     // Two instances share each instance record (divisor 2).
-    const float positions[] = {99,99, -0.3f,-0.3f, 0.3f,-0.3f, 0.3f,0.3f, -0.3f,0.3f};
-    const uint16_t indices[] = {99,4,5,6,4,6,7};
-    struct Instance { float x,y; uint8_t bgra[4]; };
-    struct InstanceData { uint32_t prefix; Instance items[2]; };
+    const float positions[] = {99, 99, -0.3f, -0.3f, 0.3f, -0.3f, 0.3f, 0.3f, -0.3f, 0.3f};
+    const uint16_t indices[] = {99, 4, 5, 6, 4, 6, 7};
+    struct Instance {
+        float x, y;
+        uint8_t bgra[4];
+    };
+    struct InstanceData {
+        uint32_t prefix;
+        Instance items[2];
+    };
     static_assert(sizeof(Instance) == 12 && offsetof(Instance, bgra) == 8 &&
-                  offsetof(InstanceData, items) == 4, "fixture vertex layout");
-    const InstanceData instances = {0, {{-0.5f,0,{16,32,64,128}}, {0.5f,0,{192,64,16,255}}}};
-    const VertexElement elements[] = {{0,0,1,0,0,0}, {1,0,1,0,5,0},
-                                      {1,8,4,0,10,0}, {0xff,0,17,0,0,0}};
-    std::array<Stream,16> streams{};
-    streams[0] = {sizeof positions,8,8,0x40000004,true};
-    streams[1] = {sizeof instances,4,12,0x80000002,true};
+                      offsetof(InstanceData, items) == 4,
+                  "fixture vertex layout");
+    const InstanceData instances = {0,
+                                    {{-0.5f, 0, {16, 32, 64, 128}}, {0.5f, 0, {192, 64, 16, 255}}}};
+    const VertexElement elements[] = {
+        {0, 0, 1, 0, 0, 0}, {1, 0, 1, 0, 5, 0}, {1, 8, 4, 0, 10, 0}, {0xff, 0, 17, 0, 0, 0}};
+    std::array<Stream, 16> streams{};
+    streams[0] = {sizeof positions, 8, 8, 0x40000004, true};
+    streams[1] = {sizeof instances, 4, 12, 0x80000002, true};
     PrimitivePlan primitive;
     IndexRange range;
     VertexPlan plan;
     constexpr int base = -4;
-    if (!primitive_plan(4,2,primitive) ||
-        !indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices,
-                       101,1,primitive.count,base,4,4,range) ||
-        !vertex_plan(elements,4,streams,true,range.first,range.last,plan) ||
+    if (!primitive_plan(4, 2, primitive) ||
+        !indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices, 101, 1,
+                       primitive.count, base, 4, 4, range) ||
+        !vertex_plan(elements, 4, streams, true, range.first, range.last, plan) ||
         plan.count != 3 || plan.instances != 4) {
         LOG("FAIL resource fixture draw plan\n");
         return false;
     }
     LOG("resource draw count=%u base=%d index_offset=%zu instances=%u divisor=%u\n",
         primitive.count, base, range.byte_offset, plan.instances, plan.attributes[2].divisor);
-    pGenVertexArrays(1,&r.vao);
+    pGenVertexArrays(1, &r.vao);
     pBindVertexArray(r.vao);
-    pGenBuffers(3,r.buffers);
+    pGenBuffers(3, r.buffers);
     if (!r.vao || !r.buffers[0] || !r.buffers[1] || !r.buffers[2])
         return false;
-    pBindBuffer(GL_ARRAY_BUFFER,r.buffers[0]);
-    pBufferData(GL_ARRAY_BUFFER,sizeof positions,positions,GL_STATIC_DRAW);
-    pBindBuffer(GL_ARRAY_BUFFER,r.buffers[1]);
-    pBufferData(GL_ARRAY_BUFFER,sizeof instances,&instances,GL_STATIC_DRAW);
-    pBindBuffer(GL_ELEMENT_ARRAY_BUFFER,r.buffers[2]);
-    pBufferData(GL_ELEMENT_ARRAY_BUFFER,sizeof indices,indices,GL_STATIC_DRAW);
+    pBindBuffer(GL_ARRAY_BUFFER, r.buffers[0]);
+    pBufferData(GL_ARRAY_BUFFER, sizeof positions, positions, GL_STATIC_DRAW);
+    pBindBuffer(GL_ARRAY_BUFFER, r.buffers[1]);
+    pBufferData(GL_ARRAY_BUFFER, sizeof instances, &instances, GL_STATIC_DRAW);
+    pBindBuffer(GL_ELEMENT_ARRAY_BUFFER, r.buffers[2]);
+    pBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
     for (size_t i = 0; i < plan.count; ++i) {
         const Attribute &a = plan.attributes[i];
         // Fixture's explicit shader semantic binding, not a general D3D
         // shader declaration translator.
         GLuint location = a.usage == 0 ? 0 : a.usage == 5 ? 1 : 2;
-        pBindBuffer(GL_ARRAY_BUFFER,r.buffers[a.stream]);
+        pBindBuffer(GL_ARRAY_BUFFER, r.buffers[a.stream]);
         pEnableVertexAttribArray(location);
-        pVertexAttribPointer(location,a.format.components,a.format.gl_type,
-                             a.format.normalized,GLsizei(a.stride),
-                             reinterpret_cast<const void *>(a.offset));
-        pVertexAttribDivisor(location,a.divisor);
+        pVertexAttribPointer(location, a.format.components, a.format.gl_type, a.format.normalized,
+                             GLsizei(a.stride), reinterpret_cast<const void *>(a.offset));
+        pVertexAttribDivisor(location, a.divisor);
     }
     RenderState state(false);
-    if (!state.set(22,1))
+    if (!state.set(22, 1))
         return false;
     StateGl gl;
-    apply_draw_state(gl,state.plan(false));
+    apply_draw_state(gl, state.plan(false));
     pDisable(GL_PRIMITIVE_RESTART);
     const auto draw = [&](int m) {
-        pUniform1i(mode,m);
-        pClearColor(0,0,0,1);
+        pUniform1i(mode, m);
+        pClearColor(0, 0, 0, 1);
         pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        pDrawElementsInstancedBaseVertex(primitive.mode,GLsizei(primitive.count),range.gl_type,
+        pDrawElementsInstancedBaseVertex(primitive.mode, GLsizei(primitive.count), range.gl_type,
                                          reinterpret_cast<const void *>(range.byte_offset),
-                                         GLsizei(plan.instances),base);
+                                         GLsizei(plan.instances), base);
     };
-    const auto pixels = [&](const char *name, const uint8_t *a, const uint8_t *b,
-                            const uint8_t *c, const uint8_t *d) {
-        bool ok = pixel_is(16,8,a);
-        ok &= pixel_is(16,24,b);
-        ok &= pixel_is(48,8,c);
-        ok &= pixel_is(48,24,d);
+    const auto pixels = [&](const char *name, const uint8_t *a, const uint8_t *b, const uint8_t *c,
+                            const uint8_t *d) {
+        bool ok = pixel_is(16, 8, a);
+        ok &= pixel_is(16, 24, b);
+        ok &= pixel_is(48, 8, c);
+        ok &= pixel_is(48, 24, d);
         const GLenum error = pGetError();
-        LOG("%s resource_fixture %s gl_error=0x%x\n",
-            ok && error == GL_NO_ERROR ? "PASS" : "FAIL",name,unsigned(error));
+        LOG("%s resource_fixture %s gl_error=0x%x\n", ok && error == GL_NO_ERROR ? "PASS" : "FAIL",
+            name, unsigned(error));
         return ok && error == GL_NO_ERROR;
     };
 
@@ -178,132 +194,156 @@ void main() {
     caps.mirror_once = SDL_GL_ExtensionSupported("GL_ARB_texture_mirror_clamp_to_edge") ||
                        SDL_GL_ExtensionSupported("GL_EXT_texture_mirror_clamp");
     GLint major = 0, minor = 0;
-    pGetIntegerv(GL_MAJOR_VERSION,&major);
-    pGetIntegerv(GL_MINOR_VERSION,&minor);
+    pGetIntegerv(GL_MAJOR_VERSION, &major);
+    pGetIntegerv(GL_MINOR_VERSION, &minor);
     caps.mirror_once |= major > 4 || (major == 4 && minor >= 4);
-    pGetFloatv(GL_MAX_TEXTURE_LOD_BIAS,&caps.max_lod_bias);
+    pGetFloatv(GL_MAX_TEXTURE_LOD_BIAS, &caps.max_lod_bias);
     if (caps.anisotropy)
-        pGetFloatv(0x84ff,&caps.max_anisotropy);
+        pGetFloatv(0x84ff, &caps.max_anisotropy);
     LOG("sampler_caps mirror_once=%d anisotropy=%d max_aniso=%.2f max_lod_bias=%.2f\n",
-        int(caps.mirror_once),int(caps.anisotropy),caps.max_anisotropy,caps.max_lod_bias);
+        int(caps.mirror_once), int(caps.anisotropy), caps.max_anisotropy, caps.max_lod_bias);
     SamplerState repeat, border;
-    SamplerPlan a,b;
-    if (!repeat.set(7,1) || !border.set(7,1) || !border.set(1,4) ||
-        !border.set(4,0xffff00ff) ||
-        repeat.plan(caps,{3,false},a) != SamplerResult::ok ||
-        border.plan(caps,{3,false},b) != SamplerResult::ok ||
-        a.first_level != 0 || b.first_level != 0 || a.level_count != 3 || b.level_count != 3)
+    SamplerPlan a, b;
+    if (!repeat.set(7, 1) || !border.set(7, 1) || !border.set(1, 4) || !border.set(4, 0xffff00ff) ||
+        repeat.plan(caps, {3, false}, a) != SamplerResult::ok ||
+        border.plan(caps, {3, false}, b) != SamplerResult::ok || a.first_level != 0 ||
+        b.first_level != 0 || a.level_count != 3 || b.level_count != 3)
         return false;
-    pGenSamplers(2,r.samplers);
+    pGenSamplers(2, r.samplers);
     if (!r.samplers[0] || !r.samplers[1])
         return false;
     SamplerGl sampler_gl;
-    apply_sampler_state(sampler_gl,r.samplers[0],a);
-    apply_sampler_state(sampler_gl,r.samplers[1],b);
-    pBindSampler(0,r.samplers[0]);
-    pBindSampler(1,r.samplers[1]);
+    apply_sampler_state(sampler_gl, r.samplers[0], a);
+    apply_sampler_state(sampler_gl, r.samplers[1], b);
+    pBindSampler(0, r.samplers[0]);
+    pBindSampler(1, r.samplers[1]);
 
-    pGenTextures(3,r.textures);
+    pGenTextures(3, r.textures);
     if (!r.textures[0] || !r.textures[1] || !r.textures[2])
         return false;
-    const auto bind_chain = [&](GLuint texture) {
-        // Each independently owned resource exposes its entire chain.
-        // No per-sampler texture-level mutation.
-        pActiveTexture(GL_TEXTURE0);
-        pBindTexture(GL_TEXTURE_2D,texture);
-        pTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_BASE_LEVEL,0);
-        pTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAX_LEVEL,2);
-    };
     const auto bind_both = [&](GLuint texture) {
         pActiveTexture(GL_TEXTURE1);
-        pBindTexture(GL_TEXTURE_2D,texture);
+        pBindTexture(GL_TEXTURE_2D, texture);
         pActiveTexture(GL_TEXTURE0);
-        pBindTexture(GL_TEXTURE_2D,texture);
+        pBindTexture(GL_TEXTURE_2D, texture);
     };
-    const uint8_t red[] = {255,0,0,255}, green[] = {0,255,0,255},
-                  blue[] = {0,0,255,255}, magenta[] = {255,0,255,255};
-    const uint8_t left[] = {64,32,16,128}, right[] = {16,64,192,255};
+    const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 255, 0, 255}, blue[] = {0, 0, 255, 255},
+                  magenta[] = {255, 0, 255, 255};
+    const uint8_t left[] = {64, 32, 16, 128}, right[] = {16, 64, 192, 255};
 
-    uint8_t bgra[108]{}, packed[84]{};
-    const MipSource source[] = {{0,20},{80,12},{104,4}};
-    const uint8_t texels[][4] = {{0,0,255,255},{0,255,0,255},{255,0,0,255}};
+    uint8_t bgra[108]{};
+    const MipSource source[] = {{0, 20}, {80, 12}, {104, 4}};
+    const uint8_t texels[][4] = {{0, 0, 255, 255}, {0, 255, 0, 255}, {255, 0, 0, 255}};
     for (unsigned level = 0; level < 3; ++level) {
         unsigned dim = 4 >> level;
         for (unsigned y = 0; y < dim; ++y)
             for (unsigned x = 0; x < dim; ++x)
-                memcpy(bgra + source[level].offset + y*source[level].pitch + x*4,texels[level],4);
+                memcpy(bgra + source[level].offset + y * source[level].pitch + x * 4, texels[level],
+                       4);
     }
-    MipChain chain;
-    if (!pack_mip_chain(21,4,4,source,3,bgra,sizeof bgra,packed,sizeof packed,chain) ||
-        chain.packed_bytes != sizeof packed)
+    if (upload_texture_2d(texture_api, r.textures[0], 21, 4, 4, source, 3, bgra, sizeof bgra, false,
+                          upload_scratch) != TextureUploadStatus::ok)
         return false;
-    bind_chain(r.textures[0]);
-    for (size_t i = 0; i < chain.count; ++i) {
-        const auto &m = chain.levels[i];
-        pTexImage2D(GL_TEXTURE_2D,GLint(i),GLint(m.upload.internal_format),
-                    GLsizei(m.width),GLsizei(m.height),0,m.upload.external_format,
-                    m.upload.type,packed + m.packed_offset);
-    }
     bind_both(r.textures[0]);
     draw(0);
-    if (!pixels("signed-base-divisor2-bgra",left,left,right,right))
+    if (!pixels("signed-base-divisor2-bgra", left, left, right, right))
         return false;
     draw(1);
-    if (!pixels("bgra-mip-lod",red,green,blue,red))
+    if (!pixels("bgra-mip-lod", red, green, blue, red))
         return false;
     draw(2);
-    if (!pixels("independent-repeat-border-samplers",green,magenta,green,magenta))
+    if (!pixels("independent-repeat-border-samplers", green, magenta, green, magenta))
         return false;
 
-    // Odd BC1 base dimensions and the tiny 3x2/1x1 levels still occupy
-    // complete blocks. Padding in the source is removed by the mip planner.
-    uint8_t bc[68]{}, bc_packed[48]{};
-    const MipSource bc_source[] = {{0,24},{44,12},{60,8}};
-    const uint16_t endpoint[] = {0xf800,0x07e0,0x001f};
-    for (unsigned i = 0; i < 3; ++i) {
-        const unsigned blocks = i == 0 ? 2 : 1;
-        for (unsigned y = 0; y < blocks; ++y)
-            for (unsigned x = 0; x < blocks; ++x) {
-                uint8_t *block = bc + bc_source[i].offset + y*bc_source[i].pitch + x*8;
-                block[0] = uint8_t(endpoint[i]);
-                block[1] = uint8_t(endpoint[i] >> 8);
-            }
+    for (unsigned level = 0; level < 3; ++level) {
+        const unsigned dimension = 4 >> level;
+        for (unsigned y = 0; y < dimension; ++y)
+            for (unsigned x = 0; x < dimension; ++x)
+                bgra[source[level].offset + y * source[level].pitch + x * 4 + 3] = 0;
     }
-    constexpr uint32_t dxt1 = 0x31545844;
-    if (!pack_mip_chain(dxt1,7,5,bc_source,3,bc,sizeof bc,bc_packed,sizeof bc_packed,chain) ||
-        chain.packed_bytes != sizeof bc_packed || chain.rgba8_bytes != 168)
+    if (upload_texture_2d(texture_api, r.textures[0], 22, 4, 4, source, 3, bgra, sizeof bgra, false,
+                          upload_scratch) != TextureUploadStatus::ok)
         return false;
-    bind_chain(r.textures[1]);
-    uint8_t decoded[140]{};
-    for (size_t i = 0; i < chain.count; ++i) {
-        const auto &m = chain.levels[i];
-        if (!decode_dxt_rgba(dxt1,m.width,m.height,m.upload.row_bytes,
-                            bc_packed + m.packed_offset,m.upload.tight_bytes,
-                            decoded,sizeof decoded))
-            return false;
-        pTexImage2D(GL_TEXTURE_2D,GLint(i),GL_RGBA8,GLsizei(m.width),GLsizei(m.height),
-                    0,GL_RGBA,GL_UNSIGNED_BYTE,decoded);
-    }
-    bind_both(r.textures[1]);
+    bind_both(r.textures[0]);
     draw(1);
-    if (!pixels("cpu-bc1-odd-mip-lod",red,green,blue,red))
+    if (!pixels("x8-bgra-mip-alpha-one", red, green, blue, red))
         return false;
 
-    if (SDL_GL_ExtensionSupported("GL_EXT_texture_compression_s3tc") ||
-        SDL_GL_ExtensionSupported("GL_EXT_texture_compression_dxt1")) {
-        bind_chain(r.textures[2]);
-        for (size_t i = 0; i < chain.count; ++i) {
-            const auto &m = chain.levels[i];
-            pCompressedTexImage2D(GL_TEXTURE_2D,GLint(i),m.upload.internal_format,
-                                  GLsizei(m.width),GLsizei(m.height),0,
-                                  GLsizei(m.upload.tight_bytes),bc_packed + m.packed_offset);
+    // Odd BC base dimensions and tiny 3x2/1x1 levels still occupy complete
+    // blocks for DXT1, DXT3 and DXT5. Source row and level padding is removed.
+    constexpr uint32_t formats[] = {0x31545844, 0x33545844, 0x35545844};
+    constexpr uint16_t endpoints[] = {0xf800, 0x07e0, 0x001f};
+    constexpr unsigned dimensions[] = {7, 3, 1};
+    constexpr const char *cpu_names[] = {"cpu-dxt1-odd-mip-lod", "cpu-dxt3-odd-mip-lod",
+                                         "cpu-dxt5-odd-mip-lod"};
+    constexpr const char *native_names[] = {"native-dxt1-odd-mip-lod", "native-dxt3-odd-mip-lod",
+                                            "native-dxt5-odd-mip-lod"};
+    for (size_t format_index = 0; format_index < 3; ++format_index) {
+        const uint32_t format = formats[format_index];
+        const size_t block_bytes = format_index == 0 ? 8 : 16;
+        std::array<uint8_t, 128> compressed{};
+        std::array<MipSource, 3> compressed_levels{};
+        size_t next_offset = 0;
+        for (size_t level = 0; level < 3; ++level) {
+            const size_t blocks_x = (dimensions[level] + 3) / 4;
+            const size_t blocks_y = (dimensions[level] + 3) / 4;
+            const size_t row_bytes = blocks_x * block_bytes;
+            const size_t pitch = row_bytes + (blocks_y > 1 ? 8 : 4);
+            compressed_levels[level] = {next_offset, pitch};
+            const size_t source_bytes = (blocks_y - 1) * pitch + row_bytes;
+            for (size_t y = 0; y < blocks_y; ++y) {
+                for (size_t x = 0; x < blocks_x; ++x) {
+                    uint8_t *block = compressed.data() + next_offset + y * pitch + x * block_bytes;
+                    if (format_index == 1)
+                        std::memset(block, 0x88, 8);
+                    else if (format_index == 2)
+                        block[0] = block[1] = 128;
+                    uint8_t *color = block + (format_index == 0 ? 0 : 8);
+                    color[0] = uint8_t(endpoints[level]);
+                    color[1] = uint8_t(endpoints[level] >> 8);
+                }
+            }
+            next_offset += source_bytes + 4;
         }
-        bind_both(r.textures[2]);
-        draw(1);
-        if (!pixels("native-bc1-odd-mip-lod",red,green,blue,red))
+        MipChain chain;
+        if (!plan_mip_chain(format, 7, 5, compressed_levels.data(), 3, compressed.size(),
+                            std::numeric_limits<size_t>::max(), chain) ||
+            chain.rgba8_bytes != 168 || chain.packed_bytes != (format_index == 0 ? 48 : 96))
             return false;
-    } else {
-        LOG("SKIP native BC1 mipchain unsupported; CPU chain tested\n");
+        const uint8_t alpha = format_index == 0 ? 255 : format_index == 1 ? 136 : 128;
+        const uint8_t expected[3][4] = {{255, 0, 0, alpha}, {0, 255, 0, alpha}, {0, 0, 255, alpha}};
+        const size_t available_bytes =
+            compressed_levels[2].offset + chain.levels[2].upload.source_bytes;
+        if (upload_texture_2d(texture_api, r.textures[1], format, 7, 5, compressed_levels.data(), 3,
+                              compressed.data(), available_bytes, false,
+                              upload_scratch) != TextureUploadStatus::ok)
+            return false;
+        bind_both(r.textures[1]);
+        draw(1);
+        if (!pixels(cpu_names[format_index], expected[0], expected[1], expected[2], expected[0]))
+            return false;
+
+        const bool s3tc = SDL_GL_ExtensionSupported("GL_EXT_texture_compression_s3tc");
+        const bool native = s3tc || SDL_GL_ExtensionSupported(
+                                        format_index == 0   ? "GL_EXT_texture_compression_dxt1"
+                                        : format_index == 1 ? "GL_ANGLE_texture_compression_dxt3"
+                                                            : "GL_ANGLE_texture_compression_dxt5");
+        if (native) {
+            if (upload_texture_2d(texture_api, r.textures[2], format, 7, 5,
+                                  compressed_levels.data(), 3, compressed.data(), available_bytes,
+                                  true, upload_scratch) != TextureUploadStatus::ok)
+                return false;
+            bind_both(r.textures[2]);
+            draw(1);
+            if (!pixels(native_names[format_index], expected[0], expected[1], expected[2],
+                        expected[0]))
+                return false;
+        } else {
+            LOG("SKIP native DXT%u mipchain unsupported; CPU chain tested\n", format_index == 0 ? 1u
+                                                                              : format_index == 1
+                                                                                  ? 3u
+                                                                                  : 5u);
+        }
     }
     return true;
 }
