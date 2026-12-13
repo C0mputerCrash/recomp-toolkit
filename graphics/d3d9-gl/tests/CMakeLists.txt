@@ -11,3 +11,12 @@ add_executable(program_cache_test program_cache_test.cpp ../gl_program_cache.cpp
 target_include_directories(program_cache_test PRIVATE ..)
 set_target_properties(program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME program_cache_test COMMAND program_cache_test)
+
+option(RECOMP_D3D9_GL_DRIVER_TESTS "Run D3D9 OpenGL tests against a Windows desktop driver" OFF)
+if(RECOMP_D3D9_GL_DRIVER_TESTS)
+  add_executable(wgl_program_cache_test wgl_program_cache_test.cpp)
+  target_link_libraries(wgl_program_cache_test PRIVATE recomp_d3d9_gl opengl32 gdi32 user32)
+  set_target_properties(wgl_program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+  add_test(NAME wgl_program_cache_test COMMAND wgl_program_cache_test)
+  set_tests_properties(wgl_program_cache_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()

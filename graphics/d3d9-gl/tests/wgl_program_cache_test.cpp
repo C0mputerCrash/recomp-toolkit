@@ -1,0 +1,115 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <GL/gl.h>
+
+#include "../gl_program_cache.h"
+
+#include <cstdio>
+
+namespace {
+
+using CreateContextAttribs = HGLRC(WINAPI *)(HDC, HGLRC, const int *);
+
+PROC load_gl(const char *name) {
+    PROC proc = wglGetProcAddress(name);
+    if (!proc || proc == reinterpret_cast<PROC>(1) || proc == reinterpret_cast<PROC>(2) ||
+        proc == reinterpret_cast<PROC>(3) || proc == reinterpret_cast<PROC>(-1)) {
+        const HMODULE module = GetModuleHandleA("opengl32.dll");
+        proc = module ? GetProcAddress(module, name) : nullptr;
+    }
+    return proc;
+}
+
+LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    return DefWindowProcA(window, message, wparam, lparam);
+}
+
+template <typename T> T load(const char *name) {
+    return reinterpret_cast<T>(load_gl(name));
+}
+
+} // namespace
+
+int main() {
+    const HINSTANCE instance = GetModuleHandleA(nullptr);
+    WNDCLASSA window_class{};
+    window_class.style = CS_OWNDC;
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.lpszClassName = "D3D9GlProgramCacheTest";
+    if (!RegisterClassA(&window_class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return 1;
+
+    HWND window = CreateWindowA(window_class.lpszClassName, "", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
+                                nullptr, nullptr, instance, nullptr);
+    if (!window)
+        return 2;
+    HDC dc = GetDC(window);
+    PIXELFORMATDESCRIPTOR descriptor{};
+    descriptor.nSize = sizeof(descriptor);
+    descriptor.nVersion = 1;
+    descriptor.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    descriptor.iPixelType = PFD_TYPE_RGBA;
+    descriptor.cColorBits = 32;
+    descriptor.cDepthBits = 24;
+    descriptor.cStencilBits = 8;
+    descriptor.iLayerType = PFD_MAIN_PLANE;
+    const int format = ChoosePixelFormat(dc, &descriptor);
+    if (!format || !SetPixelFormat(dc, format, &descriptor))
+        return 3;
+
+    HGLRC bootstrap = wglCreateContext(dc);
+    if (!bootstrap || !wglMakeCurrent(dc, bootstrap))
+        return 4;
+    const auto create_context =
+        reinterpret_cast<CreateContextAttribs>(load_gl("wglCreateContextAttribsARB"));
+    if (!create_context)
+        return 77;
+    constexpr int context_attributes[] = {0x2091, 4, 0x2092, 3, 0x9126, 0x00000001, 0};
+    HGLRC context = create_context(dc, nullptr, context_attributes);
+    if (!context || !wglMakeCurrent(dc, context))
+        return 77;
+    wglDeleteContext(bootstrap);
+
+    d3d9_gl::ProgramApi api{};
+    api.create_shader = load<decltype(api.create_shader)>("glCreateShader");
+    api.shader_source = load<decltype(api.shader_source)>("glShaderSource");
+    api.compile_shader = load<decltype(api.compile_shader)>("glCompileShader");
+    api.get_shader_iv = load<decltype(api.get_shader_iv)>("glGetShaderiv");
+    api.get_shader_info_log = load<decltype(api.get_shader_info_log)>("glGetShaderInfoLog");
+    api.delete_shader = load<decltype(api.delete_shader)>("glDeleteShader");
+    api.create_program = load<decltype(api.create_program)>("glCreateProgram");
+    api.attach_shader = load<decltype(api.attach_shader)>("glAttachShader");
+    api.link_program = load<decltype(api.link_program)>("glLinkProgram");
+    api.get_program_iv = load<decltype(api.get_program_iv)>("glGetProgramiv");
+    api.get_program_info_log = load<decltype(api.get_program_info_log)>("glGetProgramInfoLog");
+    api.delete_program = load<decltype(api.delete_program)>("glDeleteProgram");
+
+    constexpr char vertex[] =
+        "#version 430 core\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}\n";
+    constexpr char fragment_red[] =
+        "#version 430 core\nout vec4 color; void main(){color=vec4(1.0,0.0,0.0,1.0);}\n";
+    constexpr char fragment_green[] =
+        "#version 430 core\nout vec4 color; void main(){color=vec4(0.0,1.0,0.0,1.0);}\n";
+
+    int result = 0;
+    {
+        d3d9_gl::ProgramCache cache(api, 2);
+        const auto first = cache.get_or_create(vertex, fragment_red);
+        const auto hit = cache.get_or_create(vertex, fragment_red);
+        const auto second = cache.get_or_create(vertex, fragment_green);
+        if (!first || first.cache_hit || !hit || !hit.cache_hit || first.program != hit.program ||
+            !second || second.cache_hit || cache.size() != 2) {
+            std::fprintf(stderr, "OpenGL program cache failed: %s\n", first.error.c_str());
+            result = 5;
+        }
+        cache.clear();
+    }
+
+    wglMakeCurrent(nullptr, nullptr);
+    wglDeleteContext(context);
+    ReleaseDC(window, dc);
+    DestroyWindow(window);
+    UnregisterClassA(window_class.lpszClassName, instance);
+    return result;
+}
