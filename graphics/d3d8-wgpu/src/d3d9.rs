@@ -2,7 +2,8 @@ use crate::RenderError;
 use crate::backend::{DepthAttachment, GpuContext, OffscreenTarget};
 use crate::bridge::{
     D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings as BridgeBindings,
-    D3d9BlockBindingsResult, D3d9BufferKind, D3d9BufferRequest, D3d9BufferUnlockResult,
+    D3d9BlockBindingsResult, D3d9BufferDescriptor, D3d9BufferDescriptorResult, D3d9BufferKind,
+    D3d9BufferRequest, D3d9BufferUnlockResult,
     D3d9CapsResult, D3d9CheckDepthStencilRequest, D3d9CheckDeviceFormatRequest,
     D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest, D3d9CheckMultiSampleRequest,
     D3d9CreateResult, D3d9CreationParameters, D3d9CreationParametersResult, D3d9DeclarationResult,
@@ -685,6 +686,92 @@ pub fn d3d9_resource_type(resource: &D3d9Resource) -> ValueResult {
             ),
             value: 0,
         },
+    }
+}
+
+pub fn d3d9_buffer_descriptor(resource: &D3d9Resource) -> D3d9BufferDescriptorResult {
+    match resource.state.as_ref() {
+        Some(resource::ResourceState::Buffer(buffer)) => D3d9BufferDescriptorResult {
+            status: status(StatusCode::Ok, ""),
+            descriptor: D3d9BufferDescriptor {
+                kind: match buffer.kind {
+                    resource::BufferKind::Vertex => D3d9BufferKind::Vertex,
+                    resource::BufferKind::Index => D3d9BufferKind::Index,
+                },
+                size: buffer.size,
+                generation: buffer.generation,
+            },
+        },
+        _ => D3d9BufferDescriptorResult {
+            status: status(
+                StatusCode::InvalidArgument,
+                "D3D9 resource is not an initialized vertex or index buffer",
+            ),
+            descriptor: D3d9BufferDescriptor {
+                kind: D3d9BufferKind::Vertex,
+                size: 0,
+                generation: 0,
+            },
+        },
+    }
+}
+
+pub fn d3d9_buffer_bytes(resource: &D3d9Resource) -> &[u8] {
+    match resource.state.as_ref() {
+        Some(resource::ResourceState::Buffer(buffer)) => &buffer.bytes,
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod buffer_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn buffer_snapshot_reports_kind_size_generation_and_bytes() {
+        let mut buffer = D3d9Resource::new_cpu_buffer(&resource::BufferRequest {
+            kind: resource::BufferKind::Index,
+            size: 8,
+            usage: 0,
+            pool: resource::D3DPOOL_SYSTEMMEM,
+            fvf: 0,
+            format: format::D3DFMT_INDEX16,
+            shared_handle: false,
+        })
+        .unwrap();
+
+        let first = d3d9_buffer_descriptor(&buffer);
+        assert_eq!(first.status.code, StatusCode::Ok);
+        assert_eq!(first.descriptor.kind, D3d9BufferKind::Index);
+        assert_eq!(first.descriptor.size, 8);
+        assert_eq!(first.descriptor.generation, 0);
+        assert_eq!(d3d9_buffer_bytes(&buffer), &[0; 8]);
+
+        buffer
+            .commit_buffer_lock(&resource::BufferLockRequest {
+                offset: 0,
+                size: 8,
+                flags: 0,
+            })
+            .unwrap();
+        let updated = [1, 0, 2, 0, 3, 0, 4, 0];
+        let unlock = buffer.unlock_buffer(&updated);
+        assert!(unlock.closed);
+        assert!(unlock.status.is_ok());
+
+        let second = d3d9_buffer_descriptor(&buffer);
+        assert_eq!(second.descriptor.generation, 1);
+        assert_eq!(d3d9_buffer_bytes(&buffer), updated);
+    }
+
+    #[test]
+    fn buffer_snapshot_rejects_uninitialized_resource() {
+        let resource = D3d9Resource::default();
+        assert_eq!(
+            d3d9_buffer_descriptor(&resource).status.code,
+            StatusCode::InvalidArgument
+        );
+        assert!(d3d9_buffer_bytes(&resource).is_empty());
     }
 }
 

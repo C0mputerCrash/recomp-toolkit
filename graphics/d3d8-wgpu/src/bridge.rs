@@ -373,6 +373,17 @@ pub mod ffi {
         shared_handle: bool,
     }
 
+    struct D3d9BufferDescriptor {
+        kind: D3d9BufferKind,
+        size: u32,
+        generation: u64,
+    }
+
+    struct D3d9BufferDescriptorResult {
+        status: Status,
+        descriptor: D3d9BufferDescriptor,
+    }
+
     struct D3d9GuestBufferCreateResult {
         status: Status,
         request: D3d9BufferRequest,
@@ -1270,6 +1281,8 @@ pub mod ffi {
         fn d3dx_effect_saved_bindings(effect: &D3dxEffect) -> D3d9BindingsResult;
         fn d3dx_effect_shutdown(effect: &mut D3dxEffect, device: &mut D3d9Device);
         fn d3d9_resource_type(resource: &D3d9Resource) -> ValueResult;
+        fn d3d9_buffer_descriptor(resource: &D3d9Resource) -> D3d9BufferDescriptorResult;
+        fn d3d9_buffer_bytes(resource: &D3d9Resource) -> &[u8];
         fn d3d9_texture_descriptor(resource: &D3d9Resource) -> D3d9TextureDescriptorResult;
         fn d3d9_surface_descriptor(resource: &D3d9Resource) -> D3d9SurfaceDescriptorResult;
         fn d3d9_texture_level_descriptor(
@@ -1966,7 +1979,8 @@ use crate::d3d9::{
     d3d9_begin_state_block, d3d9_capture_state_block, d3d9_check_depth_stencil_match,
     d3d9_check_device_format, d3d9_check_device_format_conversion,
     d3d9_check_device_multisample_type, d3d9_check_device_type, d3d9_commit_present,
-    d3d9_commit_resource_reset, d3d9_create_buffer, d3d9_create_device,
+    d3d9_buffer_bytes, d3d9_buffer_descriptor, d3d9_commit_resource_reset, d3d9_create_buffer,
+    d3d9_create_device,
     d3d9_create_fvf_declaration, d3d9_create_shader, d3d9_create_state_block, d3d9_create_surface,
     d3d9_create_texture, d3d9_create_vertex_declaration, d3d9_creation_parameters,
     d3d9_current_bindings, d3d9_d3dx_create_texture, d3d9_d3dx_image_info, d3d9_d3dx_save_surface,
@@ -2032,8 +2046,9 @@ pub use ffi::{
     AdapterInfo, AdapterInfoResult, ApplyStateBlockResult, BindingResult, ConstantRead,
     D3d7RenderStateTranslation, D3d7TextureStageTranslation, D3d7TransformTranslation,
     D3d7TranslationKind, D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings,
-    D3d9BindingsResult, D3d9BlockBindingsResult, D3d9BufferKind, D3d9BufferRequest,
-    D3d9BufferUnlockResult, D3d9CapsResult, D3d9CheckDepthStencilRequest,
+    D3d9BindingsResult, D3d9BlockBindingsResult, D3d9BufferDescriptor,
+    D3d9BufferDescriptorResult, D3d9BufferKind, D3d9BufferRequest, D3d9BufferUnlockResult,
+    D3d9CapsResult, D3d9CheckDepthStencilRequest,
     D3d9CheckDeviceFormatRequest, D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest,
     D3d9CheckMultiSampleRequest, D3d9CreateResult, D3d9CreationParameters,
     D3d9CreationParametersResult, D3d9DeclarationResult, D3d9DeviceRequest, D3d9DisplayMode,

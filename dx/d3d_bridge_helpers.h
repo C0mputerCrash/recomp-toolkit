@@ -579,6 +579,14 @@ struct D3d9HostResource {
         return recomp::d3d::d3d9_resource_type(*value);
     }
 
+    recomp::d3d::D3d9BufferDescriptorResult buffer_descriptor() const {
+        return recomp::d3d::d3d9_buffer_descriptor(*value);
+    }
+
+    rust::Slice<const uint8_t> buffer_bytes() const {
+        return recomp::d3d::d3d9_buffer_bytes(*value);
+    }
+
     recomp::d3d::D3d9TextureDescriptorResult texture_descriptor() const {
         return recomp::d3d::d3d9_texture_descriptor(*value);
     }
