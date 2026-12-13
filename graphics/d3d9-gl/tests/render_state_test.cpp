@@ -56,17 +56,19 @@ static void enums() {
     }
     assert(state.plan(true).depth && state.plan(true).depth_write && state.plan(true).blend &&
            state.plan(true).stencil && state.plan(true).scissor);
-    assert(!state.set(15, 1)); // alpha test needs shader implementation
+    assert(!state.set(15, 1));  // alpha test needs shader implementation
     assert(!state.set(195, 1)); // depth bias not implemented
     assert(!state.set(0xffffffffu, 0));
 }
 
 static void factors() {
     RenderState state(false);
-    const uint32_t rgb[] = {0, 1, 0x0300, 0x0301, 0x0302, 0x0303, 0x0304, 0x0305,
-                            0x0306, 0x0307, 0x0308, 0xffffffffu, 0xffffffffu, 0x8001, 0x8002};
-    const uint32_t alpha[] = {0, 1, 0x0302, 0x0303, 0x0302, 0x0303, 0x0304, 0x0305,
-                              0x0304, 0x0305, 1, 0xffffffffu, 0xffffffffu, 0x8003, 0x8004};
+    const uint32_t rgb[] = {0,      1,           0x0300,      0x0301, 0x0302,
+                            0x0303, 0x0304,      0x0305,      0x0306, 0x0307,
+                            0x0308, 0xffffffffu, 0xffffffffu, 0x8001, 0x8002};
+    const uint32_t alpha[] = {0,      1,           0x0302,      0x0303, 0x0302,
+                              0x0303, 0x0304,      0x0305,      0x0304, 0x0305,
+                              1,      0xffffffffu, 0xffffffffu, 0x8003, 0x8004};
     for (uint32_t v = 0; v <= 18; ++v) {
         const bool source = v >= 1 && v <= 15 && v != 12 && v != 13;
         const bool dest = source && v != 11;
@@ -128,17 +130,33 @@ struct RecordingGl {
             }
         assert(false);
     }
-    void Enable(uint32_t cap) { toggle(cap, true); }
-    void Disable(uint32_t cap) { toggle(cap, false); }
-    void DepthMask(bool v) { depth_write = v; }
-    void DepthFunc(uint32_t v) { depth_func = v; }
+    void Enable(uint32_t cap) {
+        toggle(cap, true);
+    }
+    void Disable(uint32_t cap) {
+        toggle(cap, false);
+    }
+    void DepthMask(bool v) {
+        depth_write = v;
+    }
+    void DepthFunc(uint32_t v) {
+        depth_func = v;
+    }
     void BlendFuncSeparate(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
         factors = {a, b, c, d};
     }
-    void BlendEquationSeparate(uint32_t a, uint32_t b) { equations = {a, b}; }
-    void BlendColor(float r, float g, float b, float a) { color = {r, g, b, a}; }
-    void FrontFace(uint32_t v) { front = v; }
-    void CullFace(uint32_t v) { cull = v; }
+    void BlendEquationSeparate(uint32_t a, uint32_t b) {
+        equations = {a, b};
+    }
+    void BlendColor(float r, float g, float b, float a) {
+        color = {r, g, b, a};
+    }
+    void FrontFace(uint32_t v) {
+        front = v;
+    }
+    void CullFace(uint32_t v) {
+        cull = v;
+    }
     Face &face(uint32_t v) {
         assert(v == 0x0404 || v == 0x0405);
         return faces[v == 0x0404 ? 0 : 1];
@@ -152,7 +170,9 @@ struct RecordingGl {
     void StencilOpSeparate(uint32_t f, uint32_t fail, uint32_t zfail, uint32_t pass) {
         face(f).ops = {fail, zfail, pass};
     }
-    void StencilMaskSeparate(uint32_t f, uint32_t m) { face(f).write = m; }
+    void StencilMaskSeparate(uint32_t f, uint32_t m) {
+        face(f).write = m;
+    }
     void ColorMaski(uint32_t i, bool r, bool g, bool b, bool a) {
         assert(i < masks.size());
         masks[i] = unsigned(r) | unsigned(g) << 1 | unsigned(b) << 2 | unsigned(a) << 3;
@@ -167,9 +187,10 @@ static void apply() {
     assert(state.set(52, 1) && state.set(53, 3) && state.set(54, 7) && state.set(55, 4));
     assert(state.set(56, 3) && state.set(57, 91) && state.set(58, 0x1234) &&
            state.set(59, 0xff00ff0f));
-    assert(!state.set(57, 256));
-    assert(state.set(185, 1) && state.set(186, 8) && state.set(187, 5) &&
-           state.set(188, 6) && state.set(189, 6));
+    assert(state.set(57, 0x1234) && state.plan(true).stencil_ref == 0x34);
+    assert(state.set(57, 91));
+    assert(state.set(185, 1) && state.set(186, 8) && state.set(187, 5) && state.set(188, 6) &&
+           state.set(189, 6));
     assert(state.set(174, 1));
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t rs = i ? i + 189 : 168;

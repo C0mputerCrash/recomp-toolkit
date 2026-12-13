@@ -24,8 +24,7 @@ inline bool boolean(uint32_t v, bool &out) {
     return true;
 }
 
-template <size_t N>
-inline bool enum_value(uint32_t v, const uint32_t (&table)[N], uint32_t &out) {
+template <size_t N> inline bool enum_value(uint32_t v, const uint32_t (&table)[N], uint32_t &out) {
     if (!v || v > N)
         return false;
     out = table[v - 1];
@@ -50,8 +49,9 @@ inline bool stencil_op(uint32_t v, uint32_t &out) {
 }
 
 inline bool blend_factor(uint32_t v, bool source, uint32_t &out) {
-    constexpr uint32_t values[] = {0, 1, 0x0300, 0x0301, src_alpha, inv_src_alpha,
-                                   dst_alpha, inv_dst_alpha, 0x0306, 0x0307, src_alpha_sat};
+    constexpr uint32_t values[] = {
+        0,      1,      0x0300,       0x0301, src_alpha, inv_src_alpha, dst_alpha, inv_dst_alpha,
+        0x0306, 0x0307, src_alpha_sat};
     // Obsolete BOTH* and 9Ex dual-source factors are not implemented.
     if (v == 14 || v == 15) {
         out = v == 14 ? constant_color : inv_constant_color;
@@ -64,14 +64,22 @@ inline bool blend_factor(uint32_t v, bool source, uint32_t &out) {
 
 inline uint32_t alpha_factor(uint32_t rgb) {
     switch (rgb) {
-    case 0x0300: return src_alpha;
-    case 0x0301: return inv_src_alpha;
-    case 0x0306: return dst_alpha;
-    case 0x0307: return inv_dst_alpha;
-    case constant_color: return constant_alpha;
-    case inv_constant_color: return inv_constant_alpha;
-    case src_alpha_sat: return 1; // source-alpha-saturate's alpha component
-    default: return rgb;
+    case 0x0300:
+        return src_alpha;
+    case 0x0301:
+        return inv_src_alpha;
+    case 0x0306:
+        return dst_alpha;
+    case 0x0307:
+        return inv_dst_alpha;
+    case constant_color:
+        return constant_alpha;
+    case inv_constant_color:
+        return inv_constant_alpha;
+    case src_alpha_sat:
+        return 1; // source-alpha-saturate's alpha component
+    default:
+        return rgb;
     }
 }
 
@@ -83,8 +91,8 @@ inline bool color_mask(uint32_t v, uint8_t &out) {
 }
 
 inline std::array<float, 4> argb(uint32_t v) {
-    return {float((v >> 16) & 255) / 255.f, float((v >> 8) & 255) / 255.f,
-            float(v & 255) / 255.f, float(v >> 24) / 255.f};
+    return {float((v >> 16) & 255) / 255.f, float((v >> 8) & 255) / 255.f, float(v & 255) / 255.f,
+            float(v >> 24) / 255.f};
 }
 } // namespace draw_detail
 
@@ -116,7 +124,7 @@ class RenderState {
     uint32_t alpha_src_ = 1, alpha_dst_ = 0, alpha_op_ = draw_detail::add;
     StencilFace ccw_;
 
-public:
+  public:
     // D3D9's initial ZENABLE depends on automatic depth/stencil creation.
     explicit RenderState(bool auto_depth_stencil) {
         state_.depth = auto_depth_stencil;
@@ -127,44 +135,75 @@ public:
     bool set(uint32_t state, uint32_t v) {
         using namespace draw_detail;
         switch (state) {
-        case 7: return boolean(v, state_.depth); // ZENABLE: no W-buffer
-        case 14: return boolean(v, state_.depth_write);
-        case 19: return blend_factor(v, true, state_.src_rgb);
-        case 20: return blend_factor(v, false, state_.dst_rgb);
+        case 7:
+            return boolean(v, state_.depth); // ZENABLE: no W-buffer
+        case 14:
+            return boolean(v, state_.depth_write);
+        case 19:
+            return blend_factor(v, true, state_.src_rgb);
+        case 20:
+            return blend_factor(v, false, state_.dst_rgb);
         case 22:
             if (v < 1 || v > 3)
                 return false;
             cull_ = v;
             return true;
-        case 23: return comparison(v, state_.depth_func);
-        case 27: return boolean(v, state_.blend);
-        case 52: return boolean(v, state_.stencil);
-        case 53: return stencil_op(v, state_.front_stencil.fail);
-        case 54: return stencil_op(v, state_.front_stencil.zfail);
-        case 55: return stencil_op(v, state_.front_stencil.pass);
-        case 56: return comparison(v, state_.front_stencil.func);
+        case 23:
+            return comparison(v, state_.depth_func);
+        case 27:
+            return boolean(v, state_.blend);
+        case 52:
+            return boolean(v, state_.stencil);
+        case 53:
+            return stencil_op(v, state_.front_stencil.fail);
+        case 54:
+            return stencil_op(v, state_.front_stencil.zfail);
+        case 55:
+            return stencil_op(v, state_.front_stencil.pass);
+        case 56:
+            return comparison(v, state_.front_stencil.func);
         case 57:
-            if (v > 255)
-                return false;
-            state_.stencil_ref = v;
+            state_.stencil_ref = v & 255;
             return true;
-        case 58: state_.stencil_read_mask = v & 255; return true;
-        case 59: state_.stencil_write_mask = v & 255; return true;
-        case 168: return color_mask(v, state_.color_mask[0]);
-        case 171: return operation(v, state_.rgb_op);
-        case 174: return boolean(v, state_.scissor);
-        case 185: return boolean(v, two_sided_);
-        case 186: return stencil_op(v, ccw_.fail);
-        case 187: return stencil_op(v, ccw_.zfail);
-        case 188: return stencil_op(v, ccw_.pass);
-        case 189: return comparison(v, ccw_.func);
-        case 190: case 191: case 192: return color_mask(v, state_.color_mask[state - 189]);
-        case 193: state_.blend_color = argb(v); return true;
-        case 206: return boolean(v, separate_alpha_);
-        case 207: return blend_factor(v, true, alpha_src_);
-        case 208: return blend_factor(v, false, alpha_dst_);
-        case 209: return operation(v, alpha_op_);
-        default: return false;
+        case 58:
+            state_.stencil_read_mask = v & 255;
+            return true;
+        case 59:
+            state_.stencil_write_mask = v & 255;
+            return true;
+        case 168:
+            return color_mask(v, state_.color_mask[0]);
+        case 171:
+            return operation(v, state_.rgb_op);
+        case 174:
+            return boolean(v, state_.scissor);
+        case 185:
+            return boolean(v, two_sided_);
+        case 186:
+            return stencil_op(v, ccw_.fail);
+        case 187:
+            return stencil_op(v, ccw_.zfail);
+        case 188:
+            return stencil_op(v, ccw_.pass);
+        case 189:
+            return comparison(v, ccw_.func);
+        case 190:
+        case 191:
+        case 192:
+            return color_mask(v, state_.color_mask[state - 189]);
+        case 193:
+            state_.blend_color = argb(v);
+            return true;
+        case 206:
+            return boolean(v, separate_alpha_);
+        case 207:
+            return blend_factor(v, true, alpha_src_);
+        case 208:
+            return blend_factor(v, false, alpha_dst_);
+        case 209:
+            return operation(v, alpha_op_);
+        default:
+            return false;
         }
     }
 
@@ -189,8 +228,7 @@ public:
 // named as below). Requires at least four draw buffers. Apply full state,
 // including disabled features, so consecutive draws cannot inherit masks or
 // separate face/alpha settings. Clear-state and shader semantics are separate.
-template <class Gl>
-inline void apply_draw_state(Gl &gl, const DrawState &s) {
+template <class Gl> inline void apply_draw_state(Gl &gl, const DrawState &s) {
     using namespace draw_detail;
     const auto toggle = [&gl](uint32_t cap, bool enabled) {
         if (enabled)
