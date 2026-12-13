@@ -196,8 +196,8 @@ void test_arena_draw() {
     DrawSubmissionState state;
     auto bad = slices;
     ++bad[0].size;
-    auto result = submit_arena_shader_draw(gl, arena, primitive, &range, -1, 0, plan, 7, bad,
-                                           index, state);
+    auto result =
+        submit_arena_shader_draw(gl, arena, primitive, &range, -1, 0, plan, 7, bad, index, state);
     assert(result.arena.status == Status::invalid_slice && result.serial == 0 && gl.calls == 0);
     auto bad_plan = plan;
     bad_plan.vertices.attributes[0].offset = 8;
@@ -230,8 +230,8 @@ void test_arena_draw() {
 
     assert(arena.upload(reinterpret_cast<const uint8_t *>(vertices), sizeof vertices, slices[0])
                .status == Status::ok);
-    result = submit_arena_shader_draw(gl, arena, primitive, nullptr, 0, 0, plan, 7, slices, {},
-                                      state);
+    result =
+        submit_arena_shader_draw(gl, arena, primitive, nullptr, 0, 0, plan, 7, slices, {}, state);
     assert(result.arena.status == Status::ok && result.serial == 2 &&
            result.submission == DrawSubmissionResult::submitted && gl.draws == 2);
     assert(gl.attribute_offset == 4);

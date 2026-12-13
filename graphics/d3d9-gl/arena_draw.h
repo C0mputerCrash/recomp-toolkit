@@ -17,13 +17,12 @@ struct ArenaDrawResult {
 // helper does not read GPU memory. The caller owns shaders, textures, GL
 // context and VAO state. No concurrent arena operations or reentrant GL calls.
 template <class Gl>
-ArenaDrawResult submit_arena_shader_draw(Gl &gl, GlBufferArena &arena,
-                                         const PrimitivePlan &primitive, const IndexRange *indices,
-                                         int32_t base_vertex, uint32_t first_vertex,
-                                         const ShaderVertexPlan &plan, uint32_t vao,
-                                         const std::array<BufferSlice, 16> &streams,
-                                         const BufferSlice &index_slice,
-                                         DrawSubmissionState &state) {
+ArenaDrawResult
+submit_arena_shader_draw(Gl &gl, GlBufferArena &arena, const PrimitivePlan &primitive,
+                         const IndexRange *indices, int32_t base_vertex, uint32_t first_vertex,
+                         const ShaderVertexPlan &plan, uint32_t vao,
+                         const std::array<BufferSlice, 16> &streams, const BufferSlice &index_slice,
+                         DrawSubmissionState &state) {
     if (!primitive.count)
         return {{}, DrawSubmissionResult::empty, 0};
 

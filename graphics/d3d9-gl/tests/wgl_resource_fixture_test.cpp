@@ -733,8 +733,8 @@ bool exercise_buffer_arena() {
             }
             std::array<BufferSlice, 16> slices{};
             slices[0] = slice;
-            const auto submitted = submit_arena_shader_draw(draw_gl, arena, primitive, &range, -1,
-                                                            0, plan, vao, slices, index, draw_state);
+            const auto submitted = submit_arena_shader_draw(
+                draw_gl, arena, primitive, &range, -1, 0, plan, vao, slices, index, draw_state);
             ok = submitted.arena.status == BufferArenaStatus::ok &&
                  submitted.submission == DrawSubmissionResult::submitted &&
                  submitted.serial == i + 1 && pixel_is(pixels[i][0], pixels[i][1], expected.data());
@@ -768,7 +768,6 @@ bool exercise_buffer_arena() {
                      unsigned(shutdown.status), unsigned(shutdown.gl_error));
     return ok;
 }
-
 
 } // namespace
 
