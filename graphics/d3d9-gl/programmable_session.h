@@ -94,7 +94,8 @@ template <class Input> struct SessionShaders {
 };
 
 // One executable programmable drawing session with a single owned
-// backbuffer/depth target. No WGPU calls or implicit fallback. The host
+// backbuffer/depth target. A host may lend an existing target so draw, clear,
+// and presentation share the same framebuffer. No WGPU calls or implicit fallback. The host
 // supplies the context, live resource lookup, translated source/metadata and
 // complete raster/sampler application (including rejecting unsupported
 // features). All calls are serialized on its owning context thread.
@@ -102,12 +103,14 @@ template <class Input> struct SessionShaders {
 // but must not switch context, submit draws, or replace this target/program.
 // No implicit swap, resource/view registry, fixed function or UP support.
 // A successful shutdown must precede context destruction. On loss, call
-// abandon_context once the context's objects no longer exist.
+// abandon_context once the context's objects no longer exist. A borrowed
+// target must outlive the session and be shut down by its owner.
 class ProgrammableSession {
   public:
     using Current = GeometryDevice::Current;
-    ProgrammableSession(SessionApi api, Current current, void *context)
-        : api_(api), current_(current), context_(context) {}
+    ProgrammableSession(SessionApi api, Current current, void *context,
+                        RenderTarget *borrowed_target = nullptr)
+        : api_(api), current_(current), context_(context), borrowed_target_(borrowed_target) {}
     ProgrammableSession(const ProgrammableSession &) = delete;
     ProgrammableSession &operator=(const ProgrammableSession &) = delete;
     ~ProgrammableSession() {
@@ -123,7 +126,7 @@ class ProgrammableSession {
         using S = SessionStatus;
         if (!is_current())
             return session_result(S::wrong_context);
-        if (target_)
+        if (ready_ || programs_ || uniforms_ || geometry_ || owned_target_)
             return session_result(S::already_initialized);
         if (!api_.use_program || !api_.get_error || !config.width || !config.height ||
             !config.arena_bytes || !config.arena_alignment || !config.buffer_entries ||
@@ -132,7 +135,8 @@ class ProgrammableSession {
         if (auto e = api_.get_error())
             return driver_error(e);
         try {
-            target_ = std::make_unique<RenderTarget>(api_.targets);
+            if (!borrowed_target_)
+                owned_target_ = std::make_unique<RenderTarget>(api_.targets);
             programs_ = std::make_unique<ProgramCache>(api_.programs, config.program_entries);
             uniforms_ = std::make_unique<UniformBuffers>(api_.uniforms);
             geometry_ = std::make_unique<GeometryDevice>(api_.geometry, current_, context_);
@@ -144,13 +148,23 @@ class ProgrammableSession {
             return session_result(S::invalid_request);
         }
         SessionResult r;
-        r.target =
-            target_->create(config.width, config.height, config.color_format, config.depth_format);
-        if (r.target != RenderTargetStatus::ok) {
+        RenderTarget *render_target = active_target();
+        if (!render_target ||
+            (borrowed_target_ &&
+             (render_target->framebuffer() == 0 || render_target->width() != config.width ||
+              render_target->height() != config.height ||
+              render_target->color_format() != config.color_format ||
+              render_target->depth_format() != config.depth_format))) {
             r.status = S::target_failed;
-        } else if ((r.gl_error = api_.get_error()) != 0) {
+        } else if (owned_target_) {
+            r.target = render_target->create(config.width, config.height, config.color_format,
+                                             config.depth_format);
+            if (r.target != RenderTargetStatus::ok)
+                r.status = S::target_failed;
+        }
+        if (r.status == S::ok && (r.gl_error = api_.get_error()) != 0) {
             r.status = S::driver_error;
-        } else {
+        } else if (r.status == S::ok) {
             r.uniforms = uniforms_->initialize();
             if (r.uniforms.status != UniformStatus::ok) {
                 r.status = S::uniforms_failed;
@@ -184,7 +198,7 @@ class ProgrammableSession {
             (!shaders.inputs && shaders.input_count))
             return session_result(S::invalid_request);
         UniformSnapshot snapshot;
-        if (!capture_uniforms(device, target_->height(), snapshot))
+        if (!capture_uniforms(device, active_target()->height(), snapshot))
             return session_result(S::uniforms_failed);
         BoundGeometry validation;
         r.geometry.preparation = prepare_bound_geometry(device, lookup, request, shaders.inputs,
@@ -204,13 +218,13 @@ class ProgrammableSession {
             return r;
         }
         r.program_cache_hit = linked.cache_hit;
-        r.target = target_->bind();
+        r.target = active_target()->bind();
         if (r.target != RenderTargetStatus::ok) {
             r.status = S::target_failed;
             return r;
         }
         // State planning must be complete, including texture/sampler binds.
-        const bool prepared = prepare_state(*target_, linked.program);
+        const bool prepared = prepare_state(*active_target(), linked.program);
         if (!is_current()) {
             faulted_ = true;
             return session_result(S::wrong_context);
@@ -245,7 +259,7 @@ class ProgrammableSession {
         auto r = check();
         if (!r)
             return r;
-        r.target = target_->clear_d3d9(flags, argb, depth, stencil, viewport, rects, count);
+        r.target = active_target()->clear_d3d9(flags, argb, depth, stencil, viewport, rects, count);
         return target_result(r);
     }
 
@@ -255,7 +269,7 @@ class ProgrammableSession {
         auto r = check();
         if (!r)
             return r;
-        r.target = target_->blit_to_default(width, height);
+        r.target = active_target()->blit_to_default(width, height);
         return target_result(r);
     }
 
@@ -290,11 +304,13 @@ class ProgrammableSession {
         }
         if (programs_)
             programs_->clear();
-        if (target_)
-            target_->release();
+        if (owned_target_)
+            owned_target_->release();
         if (api_.get_error && (r.gl_error = api_.get_error()) != 0 && r)
             r.status = S::driver_error;
+        RenderTarget *borrowed_target = borrowed_target_;
         abandon_context();
+        borrowed_target_ = borrowed_target;
         return r;
     }
 
@@ -310,14 +326,15 @@ class ProgrammableSession {
     void abandon_context() noexcept {
         if (programs_)
             programs_->forget_context_objects();
-        if (target_)
-            target_->forget_context_objects();
+        if (owned_target_)
+            owned_target_->forget_context_objects();
         if (geometry_)
             geometry_->abandon_context();
         geometry_.reset();
         uniforms_.reset();
         programs_.reset();
-        target_.reset();
+        owned_target_.reset();
+        borrowed_target_ = nullptr;
         ready_ = faulted_ = false;
     }
 
@@ -325,16 +342,22 @@ class ProgrammableSession {
         return ready_ && !faulted_;
     }
     uint32_t width() const {
-        return target_ ? target_->width() : 0;
+        const auto *target = active_target();
+        return ready_ && target ? target->width() : 0;
     }
     uint32_t height() const {
-        return target_ ? target_->height() : 0;
+        const auto *target = active_target();
+        return ready_ && target ? target->height() : 0;
     }
     uint32_t framebuffer() const {
-        return target_ ? target_->framebuffer() : 0;
+        const auto *target = active_target();
+        return ready_ && target ? target->framebuffer() : 0;
     }
 
   private:
+    RenderTarget *active_target() const {
+        return owned_target_ ? owned_target_.get() : borrowed_target_;
+    }
     bool is_current() const {
         return current_ && current_(context_);
     }
@@ -366,7 +389,8 @@ class ProgrammableSession {
     SessionApi api_;
     Current current_;
     void *context_;
-    std::unique_ptr<RenderTarget> target_;
+    std::unique_ptr<RenderTarget> owned_target_;
+    RenderTarget *borrowed_target_ = nullptr;
     std::unique_ptr<ProgramCache> programs_;
     std::unique_ptr<UniformBuffers> uniforms_;
     std::unique_ptr<GeometryDevice> geometry_;

@@ -74,6 +74,7 @@ struct D3d9HostDevice {
 #if defined(_WIN32)
     std::unique_ptr<d3d9_gl::WglContext> gl_context;
     std::unique_ptr<d3d9_gl::FrameDevice> gl_frame_device;
+    std::unique_ptr<d3d9_gl::ProgrammableSession> gl_session;
 #endif
 #if defined(_WIN32)
     std::unique_ptr<d3d9_gl::ShaderDiagnostics> gl_shader_diagnostics;
@@ -94,7 +95,7 @@ struct D3d9HostDevice {
     bool enable_gl_renderer(uint32_t width, uint32_t height, uint32_t color_format,
                             uint32_t depth_format, std::string &error) {
 #if defined(_WIN32)
-        if (gl_renderer || gl_context || gl_frame_device) {
+        if (gl_renderer || gl_context || gl_frame_device || gl_session) {
             error = "D3D9 GL renderer was already initialized";
             return false;
         }
@@ -125,6 +126,48 @@ struct D3d9HostDevice {
             shutdown_gl_renderer();
             return false;
         }
+        if (!gl_context->make_current(error)) {
+            error =
+                "D3D9 GL context could not be made current for session initialization: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        d3d9_gl::SessionApi session_api{};
+        if (!d3d9_gl::load_session_api(
+                [](void *context, const char *name) -> void * {
+                    return static_cast<d3d9_gl::WglContext *>(context)->proc_address(name);
+                },
+                gl_context.get(), session_api, error)) {
+            error = "D3D9 GL session API loading failed: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        try {
+            gl_session = std::make_unique<d3d9_gl::ProgrammableSession>(
+                session_api,
+                [](void *context) {
+                    return static_cast<d3d9_gl::WglContext *>(context)->current();
+                },
+                gl_context.get(), gl_frame_device->render_target());
+        } catch (const std::bad_alloc &) {
+            error = "D3D9 GL session allocation failed";
+            shutdown_gl_renderer();
+            return false;
+        }
+        const d3d9_gl::SessionConfig session_config{
+            width, height, color_format, depth_format, 32u * 1024u * 1024u, 16, 512, 256};
+        const auto session_result = gl_session->initialize(session_config);
+        if (!session_result) {
+            error = "D3D9 GL programmable session initialization failed (status=" +
+                    std::to_string(unsigned(session_result.status)) +
+                    ", geometry=" + std::to_string(unsigned(session_result.geometry.status)) +
+                    ", target=" + std::to_string(unsigned(session_result.target)) +
+                    ", GL error=" + std::to_string(session_result.gl_error) + ")";
+            if (!session_result.message.empty())
+                error += ": " + session_result.message;
+            shutdown_gl_renderer();
+            return false;
+        }
         std::string release_error;
         if (!gl_context->release_current(release_error)) {
             error = "D3D9 GL context release failed: " + release_error;
@@ -146,6 +189,20 @@ struct D3d9HostDevice {
 
     void shutdown_gl_renderer() {
 #if defined(_WIN32)
+        if (gl_session) {
+            std::string error;
+            if (gl_context && gl_context->make_current(error)) {
+                const auto result = gl_session->shutdown();
+                if (result.status != d3d9_gl::SessionStatus::ok)
+                    LOGW("d3d9: GL programmable session shutdown failed (status=%u, GL error=0x%x)",
+                         unsigned(result.status), result.gl_error);
+            } else {
+                LOGW("d3d9: abandoning GL session after context-current failure: %s",
+                     error.c_str());
+                gl_session->abandon_context();
+            }
+            gl_session.reset();
+        }
         if (gl_frame_device) {
             std::string error;
             if (gl_context && gl_context->make_current(error)) {

@@ -73,6 +73,9 @@ class FrameDevice {
     uint32_t height() const {
         return target_ ? target_->height() : 0;
     }
+    RenderTarget *render_target() const {
+        return target_.get();
+    }
 
   private:
     bool is_current() const;

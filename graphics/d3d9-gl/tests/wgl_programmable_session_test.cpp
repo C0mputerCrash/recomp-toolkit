@@ -1,6 +1,8 @@
 #include "../programmable_session.h"
+#include "../frame_device.h"
 #include "../wgl_context.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <fstream>
@@ -134,13 +136,19 @@ int main() {
         WglContext *context;
         bool *allow;
     } current{&context, &allow};
+    FrameDevice frame_device(
+        [](void *p, const char *name) { return static_cast<WglContext *>(p)->proc_address(name); },
+        [](void *p) { return static_cast<WglContext *>(p)->current(); }, &context);
+    if (!check(frame_device.initialize(16, 16, 21, 75).status == FrameDeviceStatus::ok,
+               "frame device initialize"))
+        return 2;
     ProgrammableSession session(
         api,
         [](void *p) {
             const auto &c = *static_cast<Current *>(p);
             return *c.allow && c.context->current();
         },
-        &current);
+        &current, frame_device.render_target());
     const SessionConfig config{16, 16, 21, 75, 4096, 16, 8, 2};
     allow = false;
     if (!check(session.initialize(config).status == SessionStatus::wrong_context, "wrong context"))
@@ -198,9 +206,13 @@ int main() {
         return session.clear(7, 0xff000000, 1, 0, {0, 0, 16, 16}, nullptr, 0);
     };
     const auto pixel = [&](std::array<uint8_t, 4> expected) {
-        std::array<uint8_t, 4> actual{};
-        read_pixels(8, 8, 1, 1, 0x1908, 0x1401, actual.data());
-        return actual == expected && !api.get_error();
+        std::vector<uint8_t> actual;
+        if (frame_device.readback(actual).status != FrameDeviceStatus::ok ||
+            actual.size() != 16u * 16u * 4u)
+            return false;
+        const size_t offset = (8u * 16u + 8u) * 4u;
+        return std::equal(expected.begin(), expected.end(), actual.begin() + offset) &&
+               !api.get_error();
     };
     const BoundDrawRequest nonindexed{4, 1, false, 0, 0, 0, 0};
     const BoundDrawRequest indexed{4, 1, true, 1, -1, 1, 3};
@@ -272,7 +284,10 @@ int main() {
     ok &= check(r && !r.program_cache_hit && pixel({0, 255, 0, 255}),
                 "reset recreates program, UBOs and geometry");
     ok &= check(bool(session.shutdown()) && !session.ready() && !session.framebuffer(), "shutdown");
+    ok &= check(pixel({0, 255, 0, 255}), "borrowed frame target survives session shutdown");
     ok &= check(bool(session.shutdown()), "idempotent shutdown");
+    ok &= check(frame_device.shutdown().status == FrameDeviceStatus::ok,
+                "frame device shutdown after session");
     if (ok)
         std::puts("PASS combined programmable session translated draws, clear, blit and reset");
     return ok ? 0 : 3;
