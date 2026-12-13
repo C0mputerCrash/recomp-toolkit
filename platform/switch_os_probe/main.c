@@ -276,6 +276,7 @@ static void test_paths(void) {
               os_exe_path(resolved, sizeof resolved) == 0 && !strcmp(resolved, source));
     }
 
+    bool source_removed = false;
     if (src_ok && dst_ok) {
         errno = 0;
         const int renamed = os_rename(source, target);
@@ -286,13 +287,13 @@ static void test_paths(void) {
             OsStat st;
             check("replacement contents and source removed",
                   read_marker(target, 0x37) && os_lstat(source, &st) != 0 && errno == ENOENT);
-            src_ok = false;
+            source_removed = true;
         } else {
             check("refused replacement preserved both files",
                   read_marker(source, 0x37) && read_marker(target, 0x91));
         }
     }
-    if (src >= 0 && (src_ok || !dst_ok))
+    if (src >= 0 && !source_removed)
         check("source cleanup", os_unlink(source) == 0);
     if (dst >= 0)
         check("target cleanup", os_unlink(target) == 0);
