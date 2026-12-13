@@ -1,6 +1,7 @@
 #pragma once
 
 #include "d3d_bridge.h"
+#include "../graphics/d3d9-gl/uniform_buffers.h"
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
@@ -471,6 +472,11 @@ struct D3d9HostDevice {
     recomp::d3d::ValuesResult shader_constants_b(bool pixel, uint32_t start, uint32_t count) const {
         return recomp::d3d::d3d9_get_shader_constants_b(*value, pixel, start, count);
     }
+    // GL backend reads the authoritative live Rust state, including state blocks/effects.
+    bool capture_gl_uniforms(uint32_t target_height, d3d9_gl::UniformSnapshot &out) const {
+        return d3d9_gl::capture_uniforms(*this, target_height, out);
+    }
+
     recomp::d3d::ValueResult create_state_block(uint32_t type) {
         return recomp::d3d::d3d9_create_state_block(*value, type);
     }
