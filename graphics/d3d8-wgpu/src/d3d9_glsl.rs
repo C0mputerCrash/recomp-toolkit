@@ -68,7 +68,7 @@ fn insert_after_version(source: &mut String, declaration: &str) -> Result<(), Re
     Ok(())
 }
 
-fn append_to_main(source: &mut String, statement: &str) -> Result<(), RenderError> {
+fn insert_before_main_returns(source: &mut String, statement: &str) -> Result<(), RenderError> {
     let main = source
         .find("void main(")
         .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main entry point"))?;
@@ -92,7 +92,30 @@ fn append_to_main(source: &mut String, statement: &str) -> Result<(), RenderErro
             _ => None,
         })
         .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "unterminated GLSL main body"))?;
-    source.insert_str(close, statement);
+    let returns: Vec<usize> = source.as_bytes()[open + 1..close]
+        .windows(b"return;".len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == b"return;").then_some(open + 1 + offset))
+        .collect();
+    if returns.is_empty() {
+        return Err(RenderError::invalid_data(
+            "D3D9ToGLSL",
+            "missing GLSL main return statement",
+        ));
+    }
+    for position in returns.into_iter().rev() {
+        let line_start = source[..position]
+            .rfind('\n')
+            .map_or(open + 1, |offset| offset + 1);
+        let indent = &source[line_start..position];
+        if !indent.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+            return Err(RenderError::invalid_data(
+                "D3D9ToGLSL",
+                "GLSL main return is not on its own line",
+            ));
+        }
+        source.insert_str(line_start, &format!("{indent}{statement}\n"));
+    }
     Ok(())
 }
 
@@ -163,9 +186,9 @@ pub fn translate_variant(
             &mut source,
             "layout(location = 1) uniform vec2 d9_viewport_size;\n",
         )?;
-        append_to_main(
+        insert_before_main_returns(
             &mut source,
-            "    gl_Position.xy += vec2(-1.0 / d9_viewport_size.x, 1.0 / d9_viewport_size.y) * gl_Position.w;\n",
+            "gl_Position.xy += vec2(-1.0 / d9_viewport_size.x, 1.0 / d9_viewport_size.y) * gl_Position.w;",
         )?;
     }
     let uses_vpos = pixel && program.misc_input_masks[0] != 0;
@@ -255,6 +278,12 @@ mod tests {
         vec![0xffff_0200, (2 << 24) | 1, dst(8, 0), src(2, 0), END]
     }
 
+    fn pixel_mov_constant_sm3() -> Vec<u32> {
+        let mut code = pixel_mov_constant();
+        code[0] = 0xffff_0300;
+        code
+    }
+
     fn pixel_depth_output() -> Vec<u32> {
         vec![0xffff_0200, (2 << 24) | 1, dst(9, 0), src(2, 0), END]
     }
@@ -268,6 +297,19 @@ mod tests {
             (2 << 24) | 31,
             0,
             dst(6, 0),
+            (2 << 24) | 1,
+            dst(6, 0),
+            src(1, 0),
+            END,
+        ]
+    }
+
+    fn vertex_position_passthrough_sm2() -> Vec<u32> {
+        vec![
+            0xfffe_0200,
+            (2 << 24) | 31,
+            0,
+            dst(1, 0),
             (2 << 24) | 1,
             dst(6, 0),
             src(1, 0),
@@ -370,11 +412,48 @@ mod tests {
             .unwrap();
         let half_pixel = result.source.find("gl_Position.xy +=").unwrap();
         assert!(half_pixel > clip_z, "{}", result.source);
+        let main = result.source.find("void main(").unwrap();
+        let main_return = main + result.source[main..].find("return;").unwrap();
+        assert!(half_pixel < main_return, "{}", result.source);
         assert!(result
             .source
             .contains("layout(location = 1) uniform vec2 d9_viewport_size;"));
         assert!(result.source.contains("-1.0 / d9_viewport_size.x"));
         assert!(result.source.contains("1.0 / d9_viewport_size.y"));
+    }
+
+    #[test]
+    fn desktop_gl_fixtures_match_d3d9_translation() {
+        let vertex_sm2 = translate(&vertex_position_passthrough_sm2(), false).unwrap();
+        let vertex_sm3 = translate(&vertex_position_passthrough(), false).unwrap();
+        let pixel_sm2 = translate(&pixel_mov_constant(), true).unwrap();
+        let pixel_sm3 = translate(&pixel_mov_constant_sm3(), true).unwrap();
+        assert_eq!(
+            vertex_sm2.source.trim(),
+            include_str!("../../d3d9-gl/tests/fixtures/d3d9_vs2_passthrough.glsl").trim()
+        );
+        assert_eq!(
+            vertex_sm3.source.trim(),
+            include_str!("../../d3d9-gl/tests/fixtures/d3d9_vs3_passthrough.glsl").trim()
+        );
+        assert_eq!(
+            pixel_sm2.source.trim(),
+            include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps2_mov_constant.glsl").trim()
+        );
+        assert_eq!(
+            pixel_sm3.source.trim(),
+            include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mov_constant.glsl").trim()
+        );
+    }
+
+    #[test]
+    fn inserts_vertex_adjustment_before_every_main_return() {
+        let mut source =
+            "void main() {\n    if (flag) {\n        return;\n    }\n    return;\n}\n".to_owned();
+        insert_before_main_returns(&mut source, "adjust();").unwrap();
+        assert_eq!(source.matches("adjust();").count(), 2);
+        assert!(source.contains("        adjust();\n        return;"));
+        assert!(source.contains("    adjust();\n    return;"));
     }
 
     #[test]

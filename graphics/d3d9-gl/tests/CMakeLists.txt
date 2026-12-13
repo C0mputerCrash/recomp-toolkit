@@ -29,6 +29,11 @@ add_test(NAME mip_chain_test COMMAND mip_chain_test)
 
 option(RECOMP_D3D9_GL_DRIVER_TESTS "Run D3D9 OpenGL tests against a Windows desktop driver" OFF)
 if(RECOMP_D3D9_GL_DRIVER_TESTS)
+  configure_file(fixtures/d3d9_vs2_passthrough.glsl d3d9_vs2_passthrough.glsl COPYONLY)
+  configure_file(fixtures/d3d9_vs3_passthrough.glsl d3d9_vs3_passthrough.glsl COPYONLY)
+  configure_file(fixtures/d3d9_ps2_mov_constant.glsl d3d9_ps2_mov_constant.glsl COPYONLY)
+  configure_file(fixtures/d3d9_ps3_mov_constant.glsl d3d9_ps3_mov_constant.glsl COPYONLY)
+
   add_executable(wgl_program_cache_test wgl_program_cache_test.cpp)
   target_link_libraries(wgl_program_cache_test PRIVATE recomp_d3d9_gl opengl32 gdi32 user32)
   target_compile_definitions(wgl_program_cache_test PRIVATE NOMINMAX)

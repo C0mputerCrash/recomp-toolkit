@@ -5,6 +5,9 @@
 #include "../gl_program_cache.h"
 
 #include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 namespace {
 
@@ -26,6 +29,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 
 template <typename T> T load(const char *name) {
     return reinterpret_cast<T>(load_gl(name));
+}
+
+std::string read_source(const char *path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return {};
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
 } // namespace
@@ -95,6 +105,28 @@ int main() {
     int result = 0;
     {
         d3d9_gl::ProgramCache cache(api, 2);
+        const std::string translated_vertex_sm2 = read_source("d3d9_vs2_passthrough.glsl");
+        const std::string translated_vertex_sm3 = read_source("d3d9_vs3_passthrough.glsl");
+        const std::string translated_pixel_sm2 = read_source("d3d9_ps2_mov_constant.glsl");
+        const std::string translated_pixel_sm3 = read_source("d3d9_ps3_mov_constant.glsl");
+        if (translated_vertex_sm2.empty() || translated_vertex_sm3.empty() ||
+            translated_pixel_sm2.empty() || translated_pixel_sm3.empty()) {
+            std::fprintf(stderr, "D3D9 GLSL translation fixtures could not be read\n");
+            result = 6;
+        } else {
+            const auto translated_sm2 =
+                cache.get_or_create(translated_vertex_sm2, translated_pixel_sm2);
+            const auto translated_sm3 =
+                cache.get_or_create(translated_vertex_sm3, translated_pixel_sm3);
+            if (!translated_sm2 || !translated_sm3) {
+                const auto &error = translated_sm2 ? translated_sm3.error : translated_sm2.error;
+                std::fprintf(stderr, "D3D9 SM2/SM3-translated GLSL failed to compile: %s\n",
+                             error.c_str());
+                result = 6;
+            }
+        }
+        cache.clear();
+
         const auto first = cache.get_or_create(vertex, fragment_red);
         const auto hit = cache.get_or_create(vertex, fragment_red);
         const auto second = cache.get_or_create(vertex, fragment_green);
