@@ -1906,6 +1906,7 @@ struct BatchUpload {
     bytes: Vec<u8>,
     streams: Vec<StreamUpload>,
     deferred_ranges: FastMap<(usize, usize, usize), usize>,
+    retained_sources: FastMap<usize, ()>,
     size: usize,
     retained: usize,
 }
@@ -1919,6 +1920,7 @@ impl BatchUpload {
         self.bytes.clear();
         self.streams.clear();
         self.deferred_ranges.clear();
+        self.retained_sources.clear();
         self.size = 0;
         self.retained = 0;
     }
@@ -1953,20 +1955,28 @@ impl BatchUpload {
 
     fn stream(&mut self, bytes: &Arc<Vec<u8>>, source: usize, size: usize) -> usize {
         let source = source.min(bytes.len());
-        let key = (Arc::as_ptr(bytes) as usize, source, size);
+        let identity = Arc::as_ptr(bytes) as usize;
+        let key = (identity, source, size);
         if let Some(&offset) = self.deferred_ranges.get(&key) {
             stats::record(|s| s.reused_geometry_upload_bytes += size as u64);
             return offset;
         }
         let offset = self.size.next_multiple_of(4);
         self.resize(offset, 0);
-        if self.retained.saturating_add(bytes.capacity()) > 8 << 20 {
+        let already_retained = self.retained_sources.contains_key(&identity);
+        if !already_retained
+            && (self.retained_sources.len() >= 256
+                || self.retained.saturating_add(bytes.capacity()) > 8 << 20)
+        {
             let end = self.size + size;
             self.extend_from_slice(&bytes[source..(source + size).min(bytes.len())]);
             self.resize(end, 0);
             return offset;
         }
-        self.retained += bytes.capacity();
+        if !already_retained {
+            self.retained_sources.insert(identity, ());
+            self.retained += bytes.capacity();
+        }
         self.streams.push(StreamUpload {
             bytes: Arc::clone(bytes),
             source,
@@ -5276,7 +5286,61 @@ mod deferred_geometry_reuse_tests {
         assert_eq!(batch.streams[3].bytes[4], 99);
         batch.clear();
         assert!(batch.deferred_ranges.is_empty());
+        assert!(batch.retained_sources.is_empty());
+        assert_eq!(batch.retained, 0);
         assert_eq!(batch.stream(&old_source, 4, 9), 0);
+    }
+
+    #[test]
+    fn retention_budget_counts_shared_allocations_once() {
+        let mut batch = BatchUpload::default();
+        let mut source = Arc::new(vec![7; 3 << 20]);
+        for offset in [0, 4, 8, 12] {
+            batch.stream(&source, offset, 4);
+        }
+        assert_eq!(batch.retained, source.capacity());
+        assert_eq!(batch.retained_sources.len(), 1);
+        assert_eq!(batch.streams.len(), 4);
+        assert!(batch.bytes.is_empty());
+
+        // A changed snapshot owns a different backing allocation.
+        let old = Arc::clone(&source);
+        Arc::make_mut(&mut source)[0] = 9;
+        batch.stream(&source, 0, 4);
+        assert_eq!(batch.retained, old.capacity() + source.capacity());
+        assert_eq!(batch.retained_sources.len(), 2);
+        assert_eq!(batch.streams[0].bytes[0], 7);
+        assert_eq!(batch.streams[4].bytes[0], 9);
+
+        let other = Arc::new(vec![3; 3 << 20]);
+        batch.stream(&other, 0, 4);
+        assert_eq!(batch.streams.len(), 5);
+        assert_eq!(batch.bytes, [3, 3, 3, 3]);
+        assert_eq!(batch.retained, old.capacity() + source.capacity());
+        batch.stream(&old, 16, 4);
+        assert_eq!(batch.streams.len(), 6);
+        assert_eq!(batch.retained_sources.len(), 2);
+
+        batch.clear();
+        assert_eq!(batch.retained, 0);
+        assert!(batch.retained_sources.is_empty());
+        batch.stream(&other, 0, 4);
+        assert_eq!(batch.retained, other.capacity());
+    }
+
+    #[test]
+    fn retention_identity_table_is_bounded_even_for_small_sources() {
+        let mut batch = BatchUpload::default();
+        let sources: Vec<_> = (0..257).map(|_| Arc::new(vec![1; 4])).collect();
+        for source in &sources {
+            batch.stream(source, 0, 4);
+        }
+        assert_eq!(batch.retained_sources.len(), 256);
+        assert_eq!(batch.streams.len(), 256);
+        assert_eq!(batch.bytes, [1, 1, 1, 1]);
+        batch.stream(&sources[0], 1, 2);
+        assert_eq!(batch.streams.len(), 257);
+        assert_eq!(batch.retained_sources.len(), 256);
     }
 
     #[test]
