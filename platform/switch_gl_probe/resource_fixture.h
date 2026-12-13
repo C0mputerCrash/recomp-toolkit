@@ -157,9 +157,11 @@ void main() {
                   "fixture vertex layout");
     const InstanceData instances = {0,
                                     {{-0.5f, 0, {16, 32, 64, 128}}, {0.5f, 0, {192, 64, 16, 255}}}};
-    const VertexElement elements[] = {
-        {0, 0, 1, 0, 0, 0}, {1, 0, 1, 0, 5, 0}, {1, 8, 4, 0, 10, 0},
-        {1, 8, 4, 0, 10, 1}, {0xff, 0, 17, 0, 0, 0}};
+    const VertexElement elements[] = {{0, 0, 1, 0, 0, 0},
+                                      {1, 0, 1, 0, 5, 0},
+                                      {1, 8, 4, 0, 10, 0},
+                                      {1, 8, 4, 0, 10, 1},
+                                      {0xff, 0, 17, 0, 0, 0}};
     std::array<Stream, 16> streams{};
     streams[0] = {sizeof positions, 8, 8, 0x40000004, true};
     streams[1] = {sizeof instances, 4, 12, 0x80000002, true};
@@ -215,9 +217,8 @@ void main() {
         pUniform1i(mode, m);
         pClearColor(0, 0, 0, 1);
         pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        const auto result =
-            submit_shader_draw(draw_gl, primitive, &range, base, 0, shader_plan, draw_buffers,
-                               submission_state);
+        const auto result = submit_shader_draw(draw_gl, primitive, &range, base, 0, shader_plan,
+                                               draw_buffers, submission_state);
         if (result != DrawSubmissionResult::submitted)
             LOG("FAIL resource fixture draw submission result=%u\n", unsigned(result));
     };

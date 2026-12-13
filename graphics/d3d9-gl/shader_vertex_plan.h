@@ -82,10 +82,9 @@ DrawSubmissionResult submit_shader_draw(Gl &gl, const PrimitivePlan &primitive,
                                         const IndexRange *indices, int32_t base_vertex,
                                         uint32_t first_vertex, const ShaderVertexPlan &plan,
                                         const DrawBuffers &buffers, DrawSubmissionState &state) {
-    return submit_draw(gl, primitive, indices, base_vertex, first_vertex, plan.vertices,
-                       buffers, state, [&plan](uint8_t usage, uint8_t index) {
-                           return plan.location_for(usage, index);
-                       });
+    return submit_draw(
+        gl, primitive, indices, base_vertex, first_vertex, plan.vertices, buffers, state,
+        [&plan](uint8_t usage, uint8_t index) { return plan.location_for(usage, index); });
 }
 
 } // namespace d3d9_gl

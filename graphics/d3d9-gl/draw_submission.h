@@ -34,9 +34,9 @@ DrawSubmissionResult submit_draw(Gl &gl, const PrimitivePlan &primitive, const I
                                  DrawSubmissionState &state, LocationFor location_for) {
     if (primitive.count == 0)
         return DrawSubmissionResult::empty;
-    if (!buffers.vertex_array || primitive.mode > 6 || primitive.mode == 2 || primitive.count > uint32_t(INT32_MAX) ||
-        !vertices.instances || vertices.instances > uint32_t(INT32_MAX) ||
-        vertices.count > vertices.attributes.size() ||
+    if (!buffers.vertex_array || primitive.mode > 6 || primitive.mode == 2 ||
+        primitive.count > uint32_t(INT32_MAX) || !vertices.instances ||
+        vertices.instances > uint32_t(INT32_MAX) || vertices.count > vertices.attributes.size() ||
         state.enabled_count > state.enabled_locations.size())
         return DrawSubmissionResult::invalid_plan;
     if (indices) {

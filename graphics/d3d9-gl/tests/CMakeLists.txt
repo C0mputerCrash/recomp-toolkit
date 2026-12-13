@@ -27,6 +27,11 @@ target_include_directories(draw_submission_test PRIVATE ..)
 set_target_properties(draw_submission_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME draw_submission_test COMMAND draw_submission_test)
 
+add_executable(shader_vertex_plan_test shader_vertex_plan_test.cpp)
+target_include_directories(shader_vertex_plan_test PRIVATE ..)
+set_target_properties(shader_vertex_plan_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+add_test(NAME shader_vertex_plan_test COMMAND shader_vertex_plan_test)
+
 add_executable(mip_chain_test mip/mip_chain_test.cpp)
 target_include_directories(mip_chain_test PRIVATE ..)
 set_target_properties(mip_chain_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)

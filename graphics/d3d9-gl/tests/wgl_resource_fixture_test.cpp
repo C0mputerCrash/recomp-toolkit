@@ -7,6 +7,7 @@
 #include "../mip_chain.h"
 #include "../render_state.h"
 #include "../sampler_state.h"
+#include "../shader_vertex_plan.h"
 #include "../texture_resource.h"
 #include "../texture_store.h"
 #include "../texture_upload.h"

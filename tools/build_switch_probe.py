@@ -187,7 +187,8 @@ def build_gl_probe(output, cmake, jobs):
             (ROOT / "graphics/d3d9-gl/render_state.h").read_bytes()).hexdigest(),
         "resource_plan_sha256": {
             name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
-            for name in ("sampler_state.h", "vertex_draw_plan.h", "mip_chain.h", "draw_submission.h")
+            for name in ("sampler_state.h", "vertex_draw_plan.h", "mip_chain.h", "draw_submission.h",
+                         "shader_vertex_plan.h")
         },
         "program_cache_sha256": {
             name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
