@@ -71,3 +71,7 @@ add_executable(texture_resource_test texture_resource_test.cpp)
 target_include_directories(texture_resource_test PRIVATE ..)
 set_target_properties(texture_resource_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME texture_resource_test COMMAND texture_resource_test)
+
+add_executable(shader_vertex_edge_test shader_vertex_edge_test.cpp)
+target_compile_features(shader_vertex_edge_test PRIVATE cxx_std_17)
+add_test(NAME shader_vertex_edge_test COMMAND shader_vertex_edge_test)
