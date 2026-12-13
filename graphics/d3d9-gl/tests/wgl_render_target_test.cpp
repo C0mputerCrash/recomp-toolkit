@@ -1,4 +1,4 @@
-#include "../render_target.h"
+#include "../live_raster.h"
 #include "../wgl_context.h"
 
 #include <cmath>
@@ -147,6 +147,58 @@ int main() {
         std::fprintf(stderr, "Blit did not restore MRT read-buffer selection\n");
         return 10;
     }
+    d3d9_gl::RasterApi raster_api;
+    if (!d3d9_gl::load_raster_api(resolve, &context, raster_api, error)) {
+        std::fprintf(stderr, "Raster resolver failed: %s\n", error.c_str());
+        return 11;
+    }
+    d3d9_gl::RasterPlan raster;
+    raster.target_width = 16;
+    raster.target_height = 8;
+    raster.x = 2;
+    raster.y = 1;
+    raster.width = 10;
+    raster.height = 6;
+    raster.left = 3;
+    raster.top = 2;
+    raster.right = 8;
+    raster.bottom = 5;
+    raster.draw.depth = true;
+    raster.draw.depth_write = false;
+    raster.draw.scissor = true;
+    raster.draw.stencil = true;
+    raster.draw.stencil_ref = 17;
+    raster.draw.color_mask = {5, 10, 15, 15};
+    if (d3d9_gl::apply_raster(raster_api, target, raster).status != d3d9_gl::RasterStatus::ok)
+        return 12;
+    d3d9_gl::RtInt vp[4]{};
+    api.get_integer_v(0x0ba2, vp);
+    api.get_integer_v(0x0c10, box);
+    api.get_boolean_i_v(0x0c23, 0, color_mask);
+    api.get_boolean_i_v(0x0c23, 1, second_mask);
+    api.get_boolean_v(0x0b72, &depth_mask);
+    if (vp[0] != 2 || vp[1] != 1 || vp[2] != 10 || vp[3] != 6 ||
+        box[0] != 3 || box[1] != 3 || box[2] != 5 || box[3] != 3 ||
+        !api.is_enabled(0x0c11) || !api.is_enabled(0x0b71) ||
+        !api.is_enabled(0x0b90) || depth_mask ||
+        !color_mask[0] || color_mask[1] || !color_mask[2] || color_mask[3] ||
+        second_mask[0] || !second_mask[1] || second_mask[2] || !second_mask[3] ||
+        get_error() != gl_no_error)
+        return 13;
+    raster.target_height = 9;
+    if (d3d9_gl::apply_raster(raster_api, target, raster).status !=
+        d3d9_gl::RasterStatus::incompatible_target)
+        return 14;
+    raster.target_height = 8;
+    raster.draw = {};
+    if (d3d9_gl::apply_raster(raster_api, target, raster).status != d3d9_gl::RasterStatus::ok ||
+        api.is_enabled(0x0c11) || api.is_enabled(0x0b71) || api.is_enabled(0x0b90))
+        return 15;
+    api.get_boolean_i_v(0x0c23, 1, second_mask);
+    api.get_boolean_v(0x0b72, &depth_mask);
+    if (!second_mask[0] || !second_mask[1] || !second_mask[2] || !second_mask[3] ||
+        !depth_mask || get_error() != gl_no_error)
+        return 16;
     target.release();
     api.delete_textures(1, &second_color);
     std::printf("PASS WGL D3D9 color/depth target, MRT clear, readback and blit\n");
