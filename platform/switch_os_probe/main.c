@@ -1,6 +1,7 @@
 #include <switch.h>
 #include "../os.h"
 #include "../os_switch_paths.h"
+#include "../os_switch_publication.h"
 #include "../os_switch_thread.h"
 
 #include <errno.h>
@@ -350,7 +351,9 @@ static void test_paths(void) {
         const int renamed = os_rename(source, target);
         const int rename_error = errno;
         LOG("rename_replace rc=%d errno=%d\n", renamed, rename_error);
-        check("native replacement rename", renamed == 0);
+        LOG("capability native_rename_replace=%s\n",
+            !renamed ? "SUPPORTED" : rename_error == EEXIST ? "UNSUPPORTED" : "ERROR");
+        check("native rename outcome classified", !renamed || rename_error == EEXIST);
         if (!renamed) {
             OsStat st;
             check("replacement contents and source removed",
@@ -370,6 +373,85 @@ static void test_paths(void) {
     check("temporary directory cleanup", os_rmdir(dir) == 0);
 }
 
+static bool create_publication_marker(const char *path, uint8_t value) {
+    int fd = os_fd_open(path, OS_O_RDWR | OS_O_CREAT | OS_O_EXCL);
+    if (fd < 0)
+        return false;
+    bool ok = os_fd_write(fd, &value, 1) == 1 && os_fd_fsync(fd) == 0;
+    return os_fd_close(fd) == 0 && ok;
+}
+
+static bool publication_state(const PubOps *ops, PubState expected) {
+    PubState state = PUB_CONFLICT;
+    int rc = pub_inspect(ops, &state);
+    LOG("publication state=%d expected=%d rc=%d errno=%d\n",
+        (int)state, (int)expected, rc, rc ? errno : 0);
+    return rc == 0 && state == expected;
+}
+
+static void test_publication(void) {
+    char dir[] = "sdmc:/switch/recomp-probe/publication-XXXXXX";
+    if (os_mkdtemp(dir)) {
+        check("publication private directory", false);
+        return;
+    }
+    SwitchPublication p;
+    if (switch_pub_open(dir, &p)) {
+        check("publication initialization", false);
+        return;
+    }
+    PubOps ops = switch_pub_ops(&p);
+    const char *current = p.paths[PUB_CURRENT];
+    const char *incoming = p.paths[PUB_INCOMING];
+    const char *previous = p.paths[PUB_PREVIOUS];
+
+    bool ok = publication_state(&ops, PUB_EMPTY) &&
+              create_publication_marker(incoming, 0x31) &&
+              pub_publish(&ops) == 0 &&
+              publication_state(&ops, PUB_CURRENT_ONLY) && read_marker(current, 0x31);
+    check("publication first file", ok);
+    if (!ok)
+        goto preserve;
+    ok = create_publication_marker(incoming, 0x72) &&
+         publication_state(&ops, PUB_REPLACE_READY);
+    check("publication replacement staged", ok);
+    if (!ok)
+        goto preserve;
+    // Simulate process interruption at the boundary between the two native
+    // renames; reopen the protocol from its directory, not in-memory state.
+    ok = ops.move(ops.context, PUB_CURRENT, PUB_PREVIOUS) == 0 &&
+         publication_state(&ops, PUB_INTERRUPTED) &&
+         read_marker(previous, 0x31) && read_marker(incoming, 0x72);
+    check("publication interrupted window preserves both files", ok);
+    if (!ok)
+        goto preserve;
+    ok = switch_pub_open(dir, &p) == 0 && pub_recover(&ops) == 0 &&
+         pub_recover(&ops) == 0 && publication_state(&ops, PUB_REPLACE_READY) &&
+         read_marker(current, 0x31) && read_marker(incoming, 0x72);
+    check("publication restart recovery and repeat", ok);
+    if (!ok)
+        goto preserve;
+    ok = pub_publish(&ops) == 0 && publication_state(&ops, PUB_PUBLISHED) &&
+         pub_recover(&ops) == 0 && read_marker(current, 0x72) && read_marker(previous, 0x31);
+    check("publication replacement retains previous", ok);
+    if (!ok)
+        goto preserve;
+    errno = 0;
+    ok = pub_publish(&ops) == -1 && errno == EBUSY &&
+         read_marker(current, 0x72) && read_marker(previous, 0x31);
+    check("publication rejects second commit before archive", ok);
+    if (!ok)
+        goto preserve;
+    // Only the synthetic fixture may be removed, after verification.
+    check("publication fixture current cleanup", os_unlink(current) == 0);
+    check("publication fixture previous cleanup", os_unlink(previous) == 0);
+    check("publication fixture directory cleanup", os_rmdir(dir) == 0);
+    return;
+
+preserve:
+    LOG("publication fixture preserved for inspection: %s\n", dir);
+}
+
 static void test_environment(void) {
     const char *name = "RECOMP_SWITCH_PROBE_TEST_ENV";
     check("environment write", os_setenv(name, "with spaces") == 0);
@@ -387,8 +469,8 @@ int main(void) {
     PadState pad;
     padInitializeDefault(&pad);
     os_mkdir("sdmc:/switch/recomp-probe");
-    report = fopen("sdmc:/switch/recomp-probe/os-contract-v3-latest.txt", "w");
-    LOG("recomp Switch OS contract probe v3 applet_type=%d pointer_bits=%zu hos_version=%08x\n",
+    report = fopen("sdmc:/switch/recomp-probe/os-contract-v4-latest.txt", "w");
+    LOG("recomp Switch OS contract probe v4 applet_type=%d pointer_bits=%zu hos_version=%08x\n",
         (int)appletGetAppletType(), sizeof(void *) * 8, (unsigned)hosversionGet());
     check("report opened", report != NULL);
     if (report) {
@@ -396,6 +478,7 @@ int main(void) {
         test_time();
         test_files();
         test_paths();
+        test_publication();
         test_environment();
     }
     LOG("tests_result=%s failures=%u\n", failures ? "FAIL" : "PASS", failures);
