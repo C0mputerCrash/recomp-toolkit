@@ -132,6 +132,8 @@ int main() {
         cache.clear();
     }
 
+    if (!wglMakeCurrent(nullptr, nullptr))
+        return 8;
     {
         d3d9_gl::ShaderDiagnostics diagnostics;
         std::string error;
@@ -160,7 +162,36 @@ int main() {
             std::fprintf(stderr, "OpenGL diagnostic program cache accepted invalid GLSL\n");
             result = 8;
         }
+        constexpr std::string_view pair_vertex =
+            "#version 430 core\nout vec3 tint; void main(){tint=vec3(1); gl_Position=vec4(0);}\n";
+        constexpr std::string_view pair_fragment =
+            "#version 430 core\nin vec3 tint; out vec4 color; void main(){color=vec4(tint,1);}\n";
+        constexpr std::string_view mismatched_fragment =
+            "#version 430 core\nin vec4 tint; out vec4 color; void main(){color=tint;}\n";
+        if (!diagnostics.compile(true, mismatched_fragment, error)) {
+            std::fprintf(stderr, "mismatched fragment did not compile individually: %s\n",
+                         error.c_str());
+            result = 9;
+        }
+        const auto good = diagnostics.link(pair_vertex, pair_fragment);
+        const auto bad = diagnostics.link(pair_vertex, mismatched_fragment);
+        const auto again = diagnostics.link(pair_vertex, pair_fragment);
+        if (!good || bad || bad.error.empty() || !again || !again.cache_hit ||
+            wglGetCurrentContext()) {
+            std::fprintf(stderr, "OpenGL pair interface validation regression failed\n");
+            result = 9;
+        }
+        if (!wglMakeCurrent(dc, context))
+            return 8;
+        const auto foreign = diagnostics.link(pair_vertex, pair_fragment);
+        if (foreign || foreign.error.empty() || wglGetCurrentContext() != context) {
+            std::fprintf(stderr, "OpenGL diagnostic disturbed the caller context\n");
+            result = 9;
+        }
+        // Destruction must also preserve the foreign context.
     }
+    if (wglGetCurrentContext() != context)
+        return 9;
 
     if (!wglMakeCurrent(dc, context))
         return 8;
