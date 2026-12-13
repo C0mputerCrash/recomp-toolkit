@@ -7,8 +7,16 @@
 namespace d3d9_gl {
 
 enum class LiveSamplerStatus {
-    ok, getter_failed, unsupported_texture, unsupported_state, missing_resource,
-    unsupported_view, invalid_plan, wrong_context, missing_entrypoint, driver_error,
+    ok,
+    getter_failed,
+    unsupported_texture,
+    unsupported_state,
+    missing_resource,
+    unsupported_view,
+    invalid_plan,
+    wrong_context,
+    missing_entrypoint,
+    driver_error,
 };
 
 struct LiveSamplerResult {
@@ -31,9 +39,8 @@ struct LiveSamplerPlan {
 // specialization. Do not query unused slots or invent a dummy texture.
 // The current execution subset only supports ordinary linear 2D views.
 template <class Device, class Lookup, class Shader>
-LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup,
-                                        const Shader &shader, const SamplerCaps &caps,
-                                        LiveSamplerPlan &out) {
+LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, const Shader &shader,
+                                        const SamplerCaps &caps, LiveSamplerPlan &out) {
     LiveSamplerPlan p;
     p.sampled = shader.sampled_stages;
     if (shader.bound_stages != shader.sampled_stages)
@@ -60,8 +67,7 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup,
             lod.status.code != decltype(lod.status.code)::Ok)
             return {LiveSamplerStatus::getter_failed, stage};
         const auto &d = result.descriptor;
-        if (d.resource_type != 3 || d.depth != 1 || !d.levels || d.pool > 1 ||
-            (d.usage & 0x403u) ||
+        if (d.resource_type != 3 || d.depth != 1 || !d.levels || d.pool > 1 || (d.usage & 0x403u) ||
             !(d.format == 21 || d.format == 22 || d.format == 0x31545844 ||
               d.format == 0x33545844 || d.format == 0x35545844))
             return {LiveSamplerStatus::unsupported_texture, stage};
@@ -124,9 +130,12 @@ inline bool load_live_sampler_api(void *(*resolve)(void *, const char *), void *
         error = "null GL sampler resolver";
         return false;
     }
-#define D9_LOAD(name) \
-    api.name = reinterpret_cast<decltype(api.name)>(resolve(context, "gl" #name)); \
-    if (!api.name) { error = "missing gl" #name; return false; }
+#define D9_LOAD(name)                                                                              \
+    api.name = reinterpret_cast<decltype(api.name)>(resolve(context, "gl" #name));                 \
+    if (!api.name) {                                                                               \
+        error = "missing gl" #name;                                                                \
+        return false;                                                                              \
+    }
     D9_LOAD(GenSamplers)
     D9_LOAD(DeleteSamplers)
     D9_LOAD(BindSampler)
@@ -155,14 +164,19 @@ class LiveSamplerBindings {
     LiveSamplerBindings &operator=(const LiveSamplerBindings &) = delete;
 
     LiveSamplerResult initialize() {
-        if (!is_current()) return {LiveSamplerStatus::wrong_context};
-        if (ready_) return {LiveSamplerStatus::invalid_plan};
-        if (!api_.complete()) return {LiveSamplerStatus::missing_entrypoint};
-        if (auto e = api_.GetError()) return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
+        if (!is_current())
+            return {LiveSamplerStatus::wrong_context};
+        if (ready_)
+            return {LiveSamplerStatus::invalid_plan};
+        if (!api_.complete())
+            return {LiveSamplerStatus::missing_entrypoint};
+        if (auto e = api_.GetError())
+            return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
         api_.GenSamplers(16, ids_.data());
         auto e = api_.GetError();
         bool complete = true;
-        for (auto id : ids_) complete &= id != 0;
+        for (auto id : ids_)
+            complete &= id != 0;
         if (e || !complete) {
             shutdown();
             return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
@@ -177,14 +191,17 @@ class LiveSamplerBindings {
     template <class ResolveTexture>
     LiveSamplerResult bind(const LiveSamplerPlan &p, uint16_t shader_bound,
                            ResolveTexture resolve_texture) {
-        if (!is_current()) return {LiveSamplerStatus::wrong_context};
+        if (!is_current())
+            return {LiveSamplerStatus::wrong_context};
         if (!ready_ || p.bound != shader_bound || (p.bound & p.unbound) ||
             (p.bound | p.unbound) != p.sampled)
             return {LiveSamplerStatus::invalid_plan};
-        if (auto e = api_.GetError()) return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
+        if (auto e = api_.GetError())
+            return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
         std::array<uint32_t, 16> objects{};
         for (uint32_t stage = 0; stage < 16; ++stage) {
-            if (!(p.bound & (1u << stage))) continue;
+            if (!(p.bound & (1u << stage)))
+                continue;
             const auto &s = p.stages[stage];
             if (!s.id || !s.levels || s.sampler.first_level || s.sampler.srgb ||
                 s.sampler.lod_bias != 0.f)
@@ -194,8 +211,10 @@ class LiveSamplerBindings {
                     objects[stage] = objects[prior];
                     break;
                 }
-            if (!objects[stage]) objects[stage] = resolve_texture(s.id);
-            if (!objects[stage]) return {LiveSamplerStatus::missing_resource, stage};
+            if (!objects[stage])
+                objects[stage] = resolve_texture(s.id);
+            if (!objects[stage])
+                return {LiveSamplerStatus::missing_resource, stage};
         }
         for (uint32_t stage = 0; stage < 16; ++stage) {
             api_.ActiveTexture(0x84c0 + stage);
@@ -207,25 +226,36 @@ class LiveSamplerBindings {
                 return {LiveSamplerStatus::driver_error, stage, 0, 0, e};
         }
         api_.ActiveTexture(0x84c0);
-        if (auto e = api_.GetError()) return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
+        if (auto e = api_.GetError())
+            return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
         return {};
     }
 
     LiveSamplerResult shutdown() {
-        if (!is_current()) return {LiveSamplerStatus::wrong_context};
-        if (!api_.DeleteSamplers || !api_.GetError())
+        if (!is_current())
+            return {LiveSamplerStatus::wrong_context};
+        if (!api_.DeleteSamplers || !api_.GetError)
             return {LiveSamplerStatus::missing_entrypoint};
+        const auto initial_error = api_.GetError();
         api_.DeleteSamplers(16, ids_.data());
         ids_.fill(0);
         ready_ = false;
-        if (auto e = api_.GetError()) return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
+        const auto error = api_.GetError();
+        if (initial_error || error)
+            return {LiveSamplerStatus::driver_error, 0, 0, 0,
+                    initial_error ? initial_error : error};
         return {};
     }
     // Only after permanent context destruction.
-    void abandon_context() { ids_.fill(0); ready_ = false; }
+    void abandon_context() {
+        ids_.fill(0);
+        ready_ = false;
+    }
 
   private:
-    bool is_current() const { return current_ && current_(context_); }
+    bool is_current() const {
+        return current_ && current_(context_);
+    }
     LiveSamplerApi api_;
     Current current_;
     void *context_;

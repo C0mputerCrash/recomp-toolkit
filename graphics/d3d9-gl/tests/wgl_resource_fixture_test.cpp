@@ -648,12 +648,22 @@ struct GeometryFixtureResource {
     };
     Descriptor descriptor{};
     std::vector<uint8_t> bytes;
-    Result buffer_descriptor() const { return {{}, descriptor}; }
-    const std::vector<uint8_t> &buffer_bytes() const { return bytes; }
+    Result buffer_descriptor() const {
+        return {{}, descriptor};
+    }
+    const std::vector<uint8_t> &buffer_bytes() const {
+        return bytes;
+    }
 };
 struct GeometryFixtureDevice {
-    struct Value { GeometryFixtureStatus status{}; uint32_t value; };
-    struct Binding { GeometryFixtureStatus status{}; uint32_t buffer, offset, stride; };
+    struct Value {
+        GeometryFixtureStatus status{};
+        uint32_t value;
+    };
+    struct Binding {
+        GeometryFixtureStatus status{};
+        uint32_t buffer, offset, stride;
+    };
     struct Element {
         uint16_t stream, offset;
         uint8_t element_type, method, usage, usage_index;
@@ -662,13 +672,21 @@ struct GeometryFixtureDevice {
         GeometryFixtureStatus status{};
         std::array<Element, 2> elements;
     };
-    Value vertex_declaration() const { return {{}, 1}; }
+    Value vertex_declaration() const {
+        return {{}, 1};
+    }
     Declaration declaration_elements(uint32_t) const {
         return {{}, {{{0, 0, 1, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}}}};
     }
-    Value stream_freq(uint32_t) const { return {{}, 1}; }
-    Binding stream_source(uint32_t) const { return {{}, 1, 0, 8}; }
-    Value indices() const { return {{}, 2}; }
+    Value stream_freq(uint32_t) const {
+        return {{}, 1};
+    }
+    Binding stream_source(uint32_t) const {
+        return {{}, 1, 0, 8};
+    }
+    Value indices() const {
+        return {{}, 2};
+    }
 };
 
 bool exercise_geometry_device(const std::array<std::array<float, 4>, 3> &vertices,
@@ -677,15 +695,15 @@ bool exercise_geometry_device(const std::array<std::array<float, 4>, 3> &vertice
     using namespace d3d9_gl;
     GeometryApi api;
     std::string error;
-    if (!load_geometry_api([](void *, const char *name) {
-            return reinterpret_cast<void *>(load_gl(name));
-        }, nullptr, api, error)) {
+    if (!load_geometry_api(
+            [](void *, const char *name) { return reinterpret_cast<void *>(load_gl(name)); },
+            nullptr, api, error)) {
         LOG("FAIL GL geometry device resolver: %s\n", error.c_str());
         return false;
     }
-    GeometryDevice owner(api, [](void *context) {
-        return wglGetCurrentContext() == static_cast<HGLRC>(context);
-    }, wglGetCurrentContext());
+    GeometryDevice owner(
+        api, [](void *context) { return wglGetCurrentContext() == static_cast<HGLRC>(context); },
+        wglGetCurrentContext());
     if (owner.initialize(64, 8, 4).status != GeometryDeviceStatus::ok)
         return false;
     GeometryFixtureDevice device;
@@ -695,8 +713,8 @@ bool exercise_geometry_device(const std::array<std::array<float, 4>, 3> &vertice
     const uint16_t indices[] = {99, 1, 2};
     const auto *index_bytes = reinterpret_cast<const uint8_t *>(indices);
     ib.bytes.assign(index_bytes, index_bytes + sizeof(indices));
-    const auto lookup = [&](uint32_t id, BufferSnapshotKind kind)
-        -> const GeometryFixtureResource * {
+    const auto lookup = [&](uint32_t id,
+                            BufferSnapshotKind kind) -> const GeometryFixtureResource * {
         if (id == 1 && kind == BufferSnapshotKind::vertex)
             return &vb;
         if (id == 2 && kind == BufferSnapshotKind::index)
@@ -716,8 +734,8 @@ bool exercise_geometry_device(const std::array<std::array<float, 4>, 3> &vertice
              result.draw.submission == DrawSubmissionResult::submitted &&
              pixel_is(pixels[i][0], pixels[i][1], expected.data());
         if (!ok)
-            LOG("FAIL live geometry device draw status=%u error=0x%x\n",
-                unsigned(result.status), unsigned(result.gl_error));
+            LOG("FAIL live geometry device draw status=%u error=0x%x\n", unsigned(result.status),
+                unsigned(result.gl_error));
         // Release the ID while the submitted draw may still be GPU-live;
         // the next generation must allocate/fence rather than resurrect it.
         if (ok)
@@ -734,19 +752,21 @@ bool exercise_live_sampler_bindings() {
     using namespace d3d9_gl;
     LiveSamplerApi api;
     std::string error;
-    if (!load_live_sampler_api([](void *, const char *name) {
-            return reinterpret_cast<void *>(load_gl(name));
-        }, nullptr, api, error)) {
+    if (!load_live_sampler_api(
+            [](void *, const char *name) { return reinterpret_cast<void *>(load_gl(name)); },
+            nullptr, api, error)) {
         LOG("FAIL GL sampler binding resolver: %s\n", error.c_str());
         return false;
     }
     using GetSamplerParameter = void(WINAPI *)(GLuint, GLenum, GLint *);
     auto get_sampler = reinterpret_cast<GetSamplerParameter>(load_gl("glGetSamplerParameteriv"));
-    if (!get_sampler) return false;
-    LiveSamplerBindings owner(api, [](void *p) {
-        return wglGetCurrentContext() == static_cast<HGLRC>(p);
-    }, wglGetCurrentContext());
-    if (owner.initialize().status != LiveSamplerStatus::ok) return false;
+    if (!get_sampler)
+        return false;
+    LiveSamplerBindings owner(
+        api, [](void *p) { return wglGetCurrentContext() == static_cast<HGLRC>(p); },
+        wglGetCurrentContext());
+    if (owner.initialize().status != LiveSamplerStatus::ok)
+        return false;
     GLuint texture = 0;
     pGenTextures(1, &texture);
     pActiveTexture(GL_TEXTURE0);
@@ -760,7 +780,8 @@ bool exercise_live_sampler_bindings() {
     plan.stages[7].sampler.mag = 0x2601;
     unsigned resolves = 0;
     auto resolve = [&](uint32_t id) {
-        if (id != 11) return 0u;
+        if (id != 11)
+            return 0u;
         ++resolves;
         return texture;
     };
@@ -776,6 +797,9 @@ bool exercise_live_sampler_bindings() {
     }
     ok = ok && resolves == 1 && sampler0 && sampler7 && sampler0 != sampler7 &&
          uint32_t(bound) == texture && mag0 == 0x2600 && mag7 == 0x2601;
+    if (!ok)
+        LOG("FAIL GL sampler initial bind resolves=%u sampler0=%d sampler7=%d bound=%d mag=%x/%x\n",
+            resolves, sampler0, sampler7, bound, mag0, mag7);
     plan.bound = 1;
     plan.unbound = 0x80;
     ok = ok && owner.bind(plan, plan.bound, resolve).status == LiveSamplerStatus::ok;
@@ -783,11 +807,17 @@ bool exercise_live_sampler_bindings() {
     pGetIntegerv(0x8919, &sampler7);
     pGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
     ok = ok && resolves == 2 && !sampler7 && !bound;
+    if (!ok)
+        LOG("FAIL GL sampler unbind resolves=%u sampler7=%d bound=%d\n", resolves, sampler7, bound);
     pActiveTexture(GL_TEXTURE0);
     const auto stopped = owner.shutdown();
     pDeleteTextures(1, &texture);
     ok = ok && stopped.status == LiveSamplerStatus::ok && pGetError() == GL_NO_ERROR;
-    if (ok) LOG("PASS live GL per-stage sampler objects and unbound transition\n");
+    if (!ok)
+        LOG("FAIL GL sampler shutdown status=%u GL error=0x%x\n", unsigned(stopped.status),
+            unsigned(pGetError()));
+    if (ok)
+        LOG("PASS live GL per-stage sampler objects and unbound transition\n");
     return ok;
 }
 
@@ -1014,7 +1044,8 @@ int main() {
             }
             pViewport(0, 0, 64, 32);
             if (!result && (!exercise_resource_fixture() || !exercise_texture_formats() ||
-                            !exercise_buffer_arena() || !exercise_live_sampler_bindings() || pGetError() != GL_NO_ERROR))
+                            !exercise_buffer_arena() || !exercise_live_sampler_bindings() ||
+                            pGetError() != GL_NO_ERROR))
                 result = 7;
             pBindFramebuffer(GL_FRAMEBUFFER, 0);
             pDeleteRenderbuffers(1, &depth);

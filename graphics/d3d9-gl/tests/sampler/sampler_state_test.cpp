@@ -35,19 +35,33 @@ static uint32_t bits(float v) {
 
 namespace {
 enum class Code { Ok, Failed };
-struct Status { Code code = Code::Ok; };
-struct Value { Status status{}; uint32_t value = 0; };
+struct Status {
+    Code code = Code::Ok;
+};
+struct Value {
+    Status status{};
+    uint32_t value = 0;
+};
 struct Shader {
     uint16_t sampled_stages = 0x85, bound_stages = 0x85;
     uint16_t cube_stages = 0, volume_stages = 0, depth_stages = 0;
 };
 struct Resource {
-    struct Desc { uint32_t resource_type, depth, levels, pool, usage, format; };
-    struct Result { Status status{}; Desc descriptor; };
+    struct Desc {
+        uint32_t resource_type, depth, levels, pool, usage, format;
+    };
+    struct Result {
+        Status status{};
+        Desc descriptor;
+    };
     Desc desc{3, 1, 4, 1, 0, 21};
     uint32_t level = 0;
-    Result texture_descriptor() const { return {{}, desc}; }
-    Value lod() const { return {{}, level}; }
+    Result texture_descriptor() const {
+        return {{}, desc};
+    }
+    Value lod() const {
+        return {{}, level};
+    }
 };
 struct Device {
     std::array<uint32_t, 16> ids{};
@@ -81,10 +95,13 @@ struct Gl {
     static inline std::array<uint32_t, 16> textures{}, samplers{}, mags{};
     static void TEST_CALL gen(int32_t n, uint32_t *p) {
         assert(n == 16);
-        for (int32_t i = 0; i < n; ++i) p[i] = 100 + i;
+        for (int32_t i = 0; i < n; ++i)
+            p[i] = 100 + i;
     }
     static void TEST_CALL del(int32_t n, const uint32_t *p) {
-        for (int32_t i = 0; i < n; ++i) if (p[i]) ++deleted;
+        for (int32_t i = 0; i < n; ++i)
+            if (p[i])
+                ++deleted;
     }
     static void TEST_CALL active_texture(uint32_t unit) {
         assert(unit >= 0x84c0 && unit < 0x84d0);
@@ -95,15 +112,23 @@ struct Gl {
         assert(target == 0x0de1);
         textures[active] = id;
     }
-    static void TEST_CALL sampler(uint32_t stage, uint32_t id) { samplers[stage] = id; }
+    static void TEST_CALL sampler(uint32_t stage, uint32_t id) {
+        samplers[stage] = id;
+    }
     static void TEST_CALL integer(uint32_t id, uint32_t pname, int32_t value) {
-        if (pname == 0x2800) mags[id-100] = value;
+        if (pname == 0x2800)
+            mags[id - 100] = value;
     }
     static void TEST_CALL scalar(uint32_t, uint32_t pname, float value) {
-        if (pname == 0x8501) assert(value == 0.f);
+        if (pname == 0x8501)
+            assert(value == 0.f);
     }
     static void TEST_CALL vector(uint32_t, uint32_t, const float *) {}
-    static uint32_t TEST_CALL get_error() { auto e = error; error = 0; return e; }
+    static uint32_t TEST_CALL get_error() {
+        auto e = error;
+        error = 0;
+        return e;
+    }
     static LiveSamplerApi api() {
         return {gen, del, sampler, active_texture, texture, integer, scalar, vector, get_error};
     }
@@ -142,7 +167,11 @@ void live_sampler_regression() {
     current = true;
     assert(owner.initialize().status == S::ok);
     unsigned resolves = 0;
-    const auto resolve = [&](uint32_t id) { assert(id == 11); ++resolves; return 73u; };
+    const auto resolve = [&](uint32_t id) {
+        assert(id == 11);
+        ++resolves;
+        return 73u;
+    };
     assert(owner.bind(plan, 0x85, resolve).status == S::invalid_plan && !resolves);
     assert(owner.bind(plan, plan.bound, resolve).status == S::ok && resolves == 1);
     assert(Gl::textures[0] == 73 && Gl::textures[7] == 73 && Gl::textures[2] == 0);
@@ -158,7 +187,10 @@ void live_sampler_regression() {
     current = false;
     assert(owner.shutdown().status == S::wrong_context && !Gl::deleted);
     current = true;
-    assert(owner.shutdown().status == S::ok && Gl::deleted == 16);
+    const auto stopped = owner.shutdown();
+    std::fprintf(stderr, "live sampler shutdown status=%u deleted=%u\n", unsigned(stopped.status),
+                 Gl::deleted);
+    assert(stopped.status == S::ok && Gl::deleted == 16);
 }
 } // namespace
 
