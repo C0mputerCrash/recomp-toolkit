@@ -300,7 +300,9 @@ static void test_paths(void) {
     if (!sub_created)
         check("case fixture cleanup", os_rmdir(sub) == 0);
     check("temporary directory cleanup", os_rmdir(dir) == 0);
+}
 
+static void test_environment(void) {
     const char *name = "RECOMP_SWITCH_PROBE_TEST_ENV";
     check("environment write", os_setenv(name, "with spaces") == 0);
     const char *value = os_getenv(name);
@@ -326,6 +328,7 @@ int main(void) {
         test_time();
         test_files();
         test_paths();
+        test_environment();
     }
     LOG("result=%s failures=%u\n", failures ? "FAIL" : "PASS", failures);
     if (report) {
