@@ -9094,6 +9094,118 @@ static void test_mss32_stream() {
     CHECK_EQ(os_rmdir(dir), 0);
 }
 
+static unsigned miles_file_mode, miles_file_reads, miles_file_closes, miles_file_seeks;
+static size_t miles_file_pos;
+static constexpr uint32_t miles_file_handle = 0x1234;
+
+static void fixture_miles_open(X86 *c) {
+    CHECK(gm_str(arg(c, 0)) == "callback-only.mp3");
+    miles_file_pos = 0;
+    wr32(arg(c, 1), miles_file_handle);
+    set_eax(c, miles_file_mode == 1 ? 0 : 1);
+}
+
+static void fixture_miles_close(X86 *c) {
+    CHECK_EQ(arg(c, 0), miles_file_handle);
+    ++miles_file_closes;
+    set_eax(c, 0);
+}
+
+static void fixture_miles_seek(X86 *c) {
+    CHECK_EQ(arg(c, 0), miles_file_handle);
+    CHECK_EQ(arg(c, 1), 0u);
+    ++miles_file_seeks;
+    if (arg(c, 2) == 2) {
+        miles_file_pos = sizeof kToneMp3;
+        set_eax(c, miles_file_mode == 2 ? 0xffffffffu : uint32_t(miles_file_pos));
+    } else {
+        CHECK_EQ(arg(c, 2), 0u);
+        if (miles_file_mode == 3) {
+            set_eax(c, 0xffffffffu);
+            return;
+        }
+        miles_file_pos = 0;
+        set_eax(c, 0);
+    }
+}
+
+static void fixture_miles_read(X86 *c) {
+    CHECK_EQ(arg(c, 0), miles_file_handle);
+    ++miles_file_reads;
+    const uint32_t want = arg(c, 2);
+    if (miles_file_mode == 4 && miles_file_reads > 1) {
+        set_eax(c, 0);
+        return;
+    }
+    if (miles_file_mode == 5) {
+        set_eax(c, want + 1);
+        return;
+    }
+    const size_t n = std::min({size_t(want), sizeof kToneMp3 - miles_file_pos, size_t(17)});
+    memcpy(gm_ptr(arg(c, 1)), kToneMp3 + miles_file_pos, n);
+    miles_file_pos += n;
+    set_eax(c, uint32_t(n));
+}
+
+static void test_mss32_file_callbacks() {
+    cpu_reset();
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-mss32-callback-XXXXXX", os_temp_dir());
+    const int created = os_mkdtemp(dir);
+    CHECK_EQ(created, 0);
+    if (created)
+        return;
+    win32_init(dir);
+    const uint32_t callbacks = tramp("mss32.dll", "_AIL_set_file_callbacks@16");
+    const uint32_t open = imports_alloc_trampoline("TEST", "MilesOpen", fixture_miles_open, 2);
+    const uint32_t close = imports_alloc_trampoline("TEST", "MilesClose", fixture_miles_close, 1);
+    const uint32_t seek = imports_alloc_trampoline("TEST", "MilesSeek", fixture_miles_seek, 3);
+    const uint32_t read = imports_alloc_trampoline("TEST", "MilesRead", fixture_miles_read, 3);
+    call_shim(callbacks, {open, close, seek, read});
+    const uint32_t name = sc(0x100);
+    gm_put_str(name, "callback-only.mp3", 0x100);
+    const uint32_t stream_open = tramp("mss32.dll", "_AIL_open_stream@12");
+    const uint32_t stream_close = tramp("mss32.dll", "_AIL_close_stream@4");
+    for (unsigned mode : {0u, 1u, 2u, 3u, 4u, 5u}) {
+        miles_file_mode = mode;
+        miles_file_reads = miles_file_closes = miles_file_seeks = 0;
+        const uint32_t stream = call_shim(stream_open, {1, name, 0});
+        CHECK_EQ(stream != 0, mode == 0);
+        CHECK_EQ(miles_file_closes, mode == 1 ? 0u : 1u);
+        CHECK_EQ(miles_file_seeks, mode == 1 ? 0u : mode == 2 ? 1u : 2u);
+        if (mode == 0) {
+            CHECK_EQ(miles_file_pos, sizeof kToneMp3);
+            CHECK(miles_file_reads > 1);
+        } else if (mode <= 3) {
+            CHECK_EQ(miles_file_reads, 0u);
+        } else {
+            CHECK_EQ(miles_file_reads, mode == 4 ? 2u : 1u);
+        }
+        if (stream)
+            call_shim(stream_close, {stream});
+    }
+
+    // The host resolver remains available after callback failure.
+    const std::string file = std::string(dir) + "/callback-only.mp3";
+    FILE *f = fopen(file.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) {
+        CHECK_EQ(fwrite(kToneMp3, 1, sizeof kToneMp3, f), sizeof kToneMp3);
+        CHECK_EQ(fclose(f), 0);
+        miles_file_mode = 3;
+        miles_file_reads = miles_file_closes = miles_file_seeks = 0;
+        const uint32_t stream = call_shim(stream_open, {1, name, 0});
+        CHECK(stream != 0);
+        CHECK_EQ(miles_file_reads, 0u);
+        CHECK_EQ(miles_file_closes, 1u);
+        if (stream)
+            call_shim(stream_close, {stream});
+        CHECK_EQ(remove(file.c_str()), 0);
+    }
+    call_shim(callbacks, {0, 0, 0, 0});
+    CHECK_EQ(os_rmdir(dir), 0);
+}
+
 static void test_bink_smack_stubs() {
     cpu_reset();
     uint32_t name = sc(0x100);
@@ -14896,6 +15008,7 @@ int main() {
         {"Legacy audio", test_legacy_audio},
         {"AVI reader", test_avi_reader},
         {"Miles streams", test_mss32_stream},
+        {"Miles file callbacks", test_mss32_file_callbacks},
         {"Bink/Smacker stubs", test_bink_smack_stubs},
         {"Bink entry points resolve", test_bink_entry_points_resolve},
         {"video frame conversion", test_video_frame_convert},
