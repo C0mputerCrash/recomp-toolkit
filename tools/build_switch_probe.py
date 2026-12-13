@@ -179,6 +179,8 @@ def build_gl_probe(output, cmake, jobs):
             name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
             for name in ("dxt_decode.h", "tests/dxt_decode_test.h")
         },
+        "render_state_sha256": hashlib.sha256(
+            (ROOT / "graphics/d3d9-gl/render_state.h").read_bytes()).hexdigest(),
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
         "nro_bytes": nro.stat().st_size,
     }
