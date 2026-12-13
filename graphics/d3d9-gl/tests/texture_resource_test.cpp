@@ -249,19 +249,37 @@ bool texture_store_lifecycle() {
 }
 
 enum class SnapshotCode { Ok, Failed };
-struct SnapshotStatus { SnapshotCode code = SnapshotCode::Ok; };
+struct SnapshotStatus {
+    SnapshotCode code = SnapshotCode::Ok;
+};
 struct SnapshotResource {
-    struct Descriptor { uint32_t format, resource_type, usage, pool, width, height, depth, levels; };
-    struct DescResult { SnapshotStatus status{}; Descriptor descriptor; };
-    struct LevelDesc { uint32_t format, width, height, depth, levels; };
-    struct LevelResult { SnapshotStatus status{}; LevelDesc descriptor; };
-    struct Snapshot { SnapshotStatus status{}; uint32_t pitch, size; uint64_t generation; };
+    struct Descriptor {
+        uint32_t format, resource_type, usage, pool, width, height, depth, levels;
+    };
+    struct DescResult {
+        SnapshotStatus status{};
+        Descriptor descriptor;
+    };
+    struct LevelDesc {
+        uint32_t format, width, height, depth, levels;
+    };
+    struct LevelResult {
+        SnapshotStatus status{};
+        LevelDesc descriptor;
+    };
+    struct Snapshot {
+        SnapshotStatus status{};
+        uint32_t pitch, size;
+        uint64_t generation;
+    };
     Descriptor desc{21, 3, 0, 1, 4, 2, 1, 2};
-    std::array<std::vector<uint8_t>, 2> data = {
-        std::vector<uint8_t>(32, 0x22), std::vector<uint8_t>(8, 0x77)};
+    std::array<std::vector<uint8_t>, 2> data = {std::vector<uint8_t>(32, 0x22),
+                                                std::vector<uint8_t>(8, 0x77)};
     std::array<uint64_t, 2> generations{};
     int stale = -1;
-    DescResult texture_descriptor() const { return {{}, desc}; }
+    DescResult texture_descriptor() const {
+        return {{}, desc};
+    }
     LevelResult texture_level_descriptor(uint32_t face, uint32_t level) const {
         assert(face == 0 && level < 2);
         return {{}, {desc.format, desc.width >> level, desc.height >> level, 1, desc.levels}};
@@ -269,7 +287,9 @@ struct SnapshotResource {
     Snapshot cpu_texture_snapshot_level(uint32_t level) const {
         assert(level < 2);
         return {{int(level) == stale ? SnapshotCode::Failed : SnapshotCode::Ok},
-                16u >> level, uint32_t(data[level].size()), generations[level]};
+                16u >> level,
+                uint32_t(data[level].size()),
+                generations[level]};
     }
     const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
         assert(face == 0);
@@ -288,8 +308,8 @@ void snapshot_cache() {
     reset();
     const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
     bool current = false;
-    TextureSnapshotCache cache(snapshot_api, [](void *p) { return *static_cast<bool *>(p); },
-                               &current, false, 2, 80);
+    TextureSnapshotCache cache(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 2, 80);
     SnapshotResource resource;
     assert(cache.resolve(1, resource).status == S::wrong_context && fake.uploads.empty());
     current = true;

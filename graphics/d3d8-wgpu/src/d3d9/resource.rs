@@ -1,6 +1,6 @@
+use super::TargetRect;
 use super::format;
 use super::gpu::D3d9Gpu;
-use super::TargetRect;
 use crate::RenderError;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2061,19 +2061,28 @@ pub fn cpu_texture_snapshot_level(
         || t.gpu_levels != t.levels
         || t.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_AUTOGENMIPMAP) != 0
     {
-        return Err(unsupported("GLTextureSnapshot", "texture requires GPU-side storage or views"));
+        return Err(unsupported(
+            "GLTextureSnapshot",
+            "texture requires GPU-side storage or views",
+        ));
     }
     let l = resource.level(0, level)?;
     if l.lock_count.load(Ordering::Acquire) != 0 {
         return Err(invalid("GLTextureSnapshot", "texture level is locked"));
     }
     if l.gpu_newer.load(Ordering::Acquire) {
-        return Err(unsupported("GLTextureSnapshot", "CPU texture bytes are stale"));
+        return Err(unsupported(
+            "GLTextureSnapshot",
+            "CPU texture bytes are stale",
+        ));
     }
     // A managed NO_DIRTY_UPDATE write can change the CPU shadow without
     // publishing it to the current GPU image. Do not silently sample it.
     if t.pool == D3DPOOL_MANAGED && !l.dirty && l.generation != l.gpu_generation {
-        return Err(unsupported("GLTextureSnapshot", "managed texture has deferred writes"));
+        return Err(unsupported(
+            "GLTextureSnapshot",
+            "managed texture has deferred writes",
+        ));
     }
     let pitch = format::row_pitch(t.format, l.width)
         .ok_or_else(|| invalid("GLTextureSnapshot", "invalid row pitch"))?;
@@ -3293,8 +3302,15 @@ mod cpu_texture_snapshot_tests {
         r.state = Some(ResourceState::Texture(TextureState {
             kind: TextureKind::Texture2D,
             format: format::D3DFMT_A8R8G8B8,
-            width: 4, height: 2, depth: 1, levels: 2, gpu_levels: 2,
-            usage: 0, pool: D3DPOOL_SYSTEMMEM, lockable: true, autogen: false,
+            width: 4,
+            height: 2,
+            depth: 1,
+            levels: 2,
+            gpu_levels: 2,
+            usage: 0,
+            pool: D3DPOOL_SYSTEMMEM,
+            lockable: true,
+            autogen: false,
             autogen_filter: AUTOGEN_FILTER_LINEAR,
             subresources: vec![
                 LevelState::new(vec![0; 32], 4, 2, 1),
@@ -3328,26 +3344,46 @@ mod cpu_texture_snapshot_tests {
         r.write_subresource(0, 1, &[7; 8]).unwrap();
         assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 1));
         assert_eq!(level_bytes(&r, 0, 1).unwrap(), &[7; 8]);
-        r.level(0, 1).unwrap().lock_count.store(1, Ordering::Release);
+        r.level(0, 1)
+            .unwrap()
+            .lock_count
+            .store(1, Ordering::Release);
         assert!(cpu_texture_snapshot_level(&r, 1).is_err());
-        r.level(0, 1).unwrap().lock_count.store(0, Ordering::Release);
-        r.level(0, 1).unwrap().gpu_newer.store(true, Ordering::Release);
+        r.level(0, 1)
+            .unwrap()
+            .lock_count
+            .store(0, Ordering::Release);
+        r.level(0, 1)
+            .unwrap()
+            .gpu_newer
+            .store(true, Ordering::Release);
         assert!(cpu_texture_snapshot_level(&r, 1).is_err());
         assert!(cpu_texture_snapshot_level(&r, 0).is_ok());
-        r.level(0, 1).unwrap().gpu_newer.store(false, Ordering::Release);
-        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        r.level(0, 1)
+            .unwrap()
+            .gpu_newer
+            .store(false, Ordering::Release);
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else {
+            panic!("texture");
+        };
         t.usage = D3DUSAGE_RENDERTARGET;
         assert!(cpu_texture_snapshot_level(&r, 0).is_err());
-        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else {
+            panic!("texture");
+        };
         t.usage = 0;
         t.autogen = true;
         assert!(cpu_texture_snapshot_level(&r, 0).is_err());
-        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else {
+            panic!("texture");
+        };
         t.autogen = false;
         t.pool = D3DPOOL_MANAGED;
         t.subresources[1].dirty = false;
         assert!(cpu_texture_snapshot_level(&r, 1).is_err());
-        let Some(ResourceState::Texture(t)) = r.state.as_mut() else { panic!("texture"); };
+        let Some(ResourceState::Texture(t)) = r.state.as_mut() else {
+            panic!("texture");
+        };
         t.subresources[1].dirty = true;
         assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 1));
     }
