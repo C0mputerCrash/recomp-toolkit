@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(d3d9_gl_mip_tests CXX)
+enable_testing()
+add_executable(mip_chain_test mip_chain_test.cpp)
+set_target_properties(mip_chain_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+add_test(NAME mip_chain_test COMMAND mip_chain_test)
