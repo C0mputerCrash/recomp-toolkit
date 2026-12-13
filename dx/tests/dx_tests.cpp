@@ -14610,8 +14610,8 @@ static void test_effect_compile_disk_cache() {
     CHECK(replay && replay->diagnostics == "warning");
     CHECK(!find_native_fxo_replay(reader, key.source, 0));
     CHECK(!find_native_fxo_replay(reader, "other source", key.flags));
-    CHECK(!find_native_fxo_replay(EffectCompileDiskCache(dir, "wrong identity"),
-                                  key.source, key.flags));
+    CHECK(!find_native_fxo_replay(EffectCompileDiskCache(dir, "wrong identity"), key.source,
+                                  key.flags));
     CHECK(native_fxo_replay_enabled(true, false, true));
     CHECK(!native_fxo_replay_enabled(false, false, true));
     CHECK(!native_fxo_replay_enabled(true, true, true));

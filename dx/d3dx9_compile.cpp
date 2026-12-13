@@ -809,9 +809,9 @@ void EfxCompiler_CompileEffect(X86 *c) {
     const char *force = recomp_env("D3DX_FORCE_VKD3D");
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
     const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
-    const bool replay = native_fxo_replay_enabled(
-        replay_option && std::strcmp(replay_option, "1") == 0, force_vkd3d,
-        effect_recovery_enabled());
+    const bool replay =
+        native_fxo_replay_enabled(replay_option && std::strcmp(replay_option, "1") == 0,
+                                  force_vkd3d, effect_recovery_enabled());
     if (replay) {
         const auto *replay_disk = native_fxo_replay_disk();
         if (!replay_disk) {

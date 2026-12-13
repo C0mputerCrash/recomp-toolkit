@@ -67,8 +67,8 @@ static bool trace_close_message(uint32_t msg, uint32_t wp) {
     return enabled;
 }
 
-static void close_trace(const char *event, uint32_t tid, uint32_t hwnd, uint32_t msg,
-                        uint32_t wp, uint32_t lp, uint32_t proc = 0, uint32_t result = 0) {
+static void close_trace(const char *event, uint32_t tid, uint32_t hwnd, uint32_t msg, uint32_t wp,
+                        uint32_t lp, uint32_t proc = 0, uint32_t result = 0) {
     if (!trace_close_message(msg, wp))
         return;
     static unsigned count = 0;

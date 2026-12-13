@@ -1041,13 +1041,10 @@ void heap_budget_report(const char *phase) {
             "live_rounded=%llu live_requested=%llu peak_rounded=%llu peak_requested=%llu "
             "highest_end=%llx peak_extent=%llu largest_available=%u quarantined=%llu\n",
             phase, (unsigned)GUEST_SIZE, HEAP_BASE, HEAP_LIMIT,
-            (unsigned long long)g_budget.live_rounded,
-            (unsigned long long)g_budget.live_requested,
-            (unsigned long long)g_budget.peak_rounded,
-            (unsigned long long)g_budget.peak_requested,
-            (unsigned long long)g_budget.highest_end,
-            (unsigned long long)extent, free_max_size(g_free_root),
-            (unsigned long long)g_held_bytes);
+            (unsigned long long)g_budget.live_rounded, (unsigned long long)g_budget.live_requested,
+            (unsigned long long)g_budget.peak_rounded, (unsigned long long)g_budget.peak_requested,
+            (unsigned long long)g_budget.highest_end, (unsigned long long)extent,
+            free_max_size(g_free_root), (unsigned long long)g_held_bytes);
     fflush(stderr);
 }
 
