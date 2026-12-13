@@ -51,7 +51,7 @@ smallvec = { version = "1", features = ["const_generics", "union"] }
 texpresso = "2"
 wgpu.workspace = true
 winit = { version = "0.30", optional = true }
-naga = { workspace = true, features = ["wgsl-in"] }
+naga = { workspace = true, features = ["wgsl-in", "glsl-out"] }
 
 [build-dependencies]
 cxx-build = "=1.0.171"

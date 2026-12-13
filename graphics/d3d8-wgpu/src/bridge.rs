@@ -26,6 +26,22 @@ pub mod ffi {
         status: Status,
         handle: u32,
     }
+    struct D3d9GlslSourceResult {
+        status: Status,
+        uses_vpos: bool,
+        source: String,
+    }
+    struct D3d9GlslVariant {
+        unbound: u16,
+        cube: u16,
+        volume: u16,
+        projected: u16,
+        depth: u16,
+        alpha: u16,
+        raw_inputs: u16,
+        dynamic_int: bool,
+        dynamic_bool: bool,
+    }
     struct VertexStream<'a> {
         stream: u32,
         stride: u32,
@@ -892,6 +908,11 @@ pub mod ffi {
         fn d3d9_set_vertex_declaration(device: &mut D3d9Device, handle: u32) -> Status;
         fn d3d9_get_vertex_declaration(device: &D3d9Device) -> ValueResult;
         fn d3d9_create_shader(device: &mut D3d9Device, pixel: bool, code: &[u32]) -> ValueResult;
+        fn d3d9_translate_glsl_source(
+            pixel: bool,
+            code: &[u32],
+            variant: D3d9GlslVariant,
+        ) -> D3d9GlslSourceResult;
         fn d3d9_destroy_shader(device: &mut D3d9Device, pixel: bool, handle: u32) -> Status;
         fn d3d9_set_shader(device: &mut D3d9Device, pixel: bool, handle: u32) -> Status;
         fn d3d9_get_shader(device: &D3d9Device, pixel: bool) -> ValueResult;
@@ -1955,18 +1976,19 @@ use crate::d3d9::{
     d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
     d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh,
     d3d9_number_of_swap_chains, d3d9_preload, d3d9_prepare_resource_reset, d3d9_present,
-    d3d9_present_deferred, d3d9_present_handoff, d3d9_present_readback, d3d9_priority, d3d9_readback_level,
-    d3d9_register_resource, d3d9_registered_resource_ids, d3d9_reset, d3d9_reset_ready,
-    d3d9_resource_type, d3d9_set_autogen_filter, d3d9_set_clip_plane, d3d9_set_fvf_binding,
-    d3d9_set_indices, d3d9_set_light, d3d9_set_light_enable, d3d9_set_lod, d3d9_set_material,
-    d3d9_set_priority, d3d9_set_private_data, d3d9_set_render_state, d3d9_set_sampler_state,
-    d3d9_set_scissor, d3d9_set_shader, d3d9_set_shader_constants_b, d3d9_set_shader_constants_f,
-    d3d9_set_shader_constants_i, d3d9_set_stream_freq, d3d9_set_stream_source, d3d9_set_texture,
-    d3d9_set_texture_stage_state, d3d9_set_transform, d3d9_set_vertex_declaration,
-    d3d9_set_viewport, d3d9_shader_function, d3d9_shader_size, d3d9_state_block_bindings,
-    d3d9_surface_descriptor, d3d9_test_cooperative_level, d3d9_texture_descriptor,
-    d3d9_texture_level_descriptor, d3d9_texture_volume_descriptor, d3d9_unregister_resource,
-    d3d9_upload_buffer, d3d9_upload_level, new_d3d9_device, new_d3d9_resource,
+    d3d9_present_deferred, d3d9_present_handoff, d3d9_present_readback, d3d9_priority,
+    d3d9_readback_level, d3d9_register_resource, d3d9_registered_resource_ids, d3d9_reset,
+    d3d9_reset_ready, d3d9_resource_type, d3d9_set_autogen_filter, d3d9_set_clip_plane,
+    d3d9_set_fvf_binding, d3d9_set_indices, d3d9_set_light, d3d9_set_light_enable, d3d9_set_lod,
+    d3d9_set_material, d3d9_set_priority, d3d9_set_private_data, d3d9_set_render_state,
+    d3d9_set_sampler_state, d3d9_set_scissor, d3d9_set_shader, d3d9_set_shader_constants_b,
+    d3d9_set_shader_constants_f, d3d9_set_shader_constants_i, d3d9_set_stream_freq,
+    d3d9_set_stream_source, d3d9_set_texture, d3d9_set_texture_stage_state, d3d9_set_transform,
+    d3d9_set_vertex_declaration, d3d9_set_viewport, d3d9_shader_function, d3d9_shader_size,
+    d3d9_state_block_bindings, d3d9_surface_descriptor, d3d9_test_cooperative_level,
+    d3d9_texture_descriptor, d3d9_texture_level_descriptor, d3d9_texture_volume_descriptor,
+    d3d9_unregister_resource, d3d9_upload_buffer, d3d9_upload_level, new_d3d9_device,
+    new_d3d9_resource,
 };
 use crate::d3d9::{
     D3dxConstantTable, d3dx_constant_table_apply, d3dx_constant_table_constant,
@@ -2008,27 +2030,28 @@ pub use ffi::{
     D3d9CheckDeviceFormatRequest, D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest,
     D3d9CheckMultiSampleRequest, D3d9CreateResult, D3d9CreationParameters,
     D3d9CreationParametersResult, D3d9DeclarationResult, D3d9DeviceRequest, D3d9DisplayMode,
-    D3d9DisplayModeRequest, D3d9DisplayModeResult, D3d9FrameResult, D3d9GuestBufferCreateResult,
-    D3d9GuestRectRequest, D3d9GuestRectRequestResult, D3d9GuestSurfaceCreateResult,
-    D3d9GuestTextureCreateResult, D3d9LevelDescriptor, D3d9LevelDescriptorResult,
-    D3d9LevelLockRequest, D3d9LevelLockResult, D3d9LightResult, D3d9LockBox, D3d9LockRect,
-    D3d9PresentParams, D3d9PrivateDataResult, D3d9Rect, D3d9ResetRequest, D3d9ResetResult,
-    D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor, D3d9SurfaceDescriptorResult,
-    D3d9SurfaceRequest, D3d9TextureCreateResult, D3d9TextureDescriptor,
-    D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest, D3d9VertexElement,
-    D3dxBytesResult, D3dxConstantDesc, D3dxConstantDescResult, D3dxConstantTableDesc,
-    D3dxConstantTableResult, D3dxCreateRequest, D3dxCreateResult, D3dxEffectCommand,
-    D3dxEffectCommandKind, D3dxEffectCreateResult, D3dxEffectDesc, D3dxEffectDescResult,
-    D3dxEffectParamDesc, D3dxEffectParamDescResult, D3dxEffectPassDesc, D3dxEffectPassDescResult,
-    D3dxEffectRunResult, D3dxEffectShadersResult, D3dxEffectTechniqueDesc,
-    D3dxEffectTechniqueDescResult, D3dxEffectTextureSetResult, D3dxImageInfo, D3dxImageInfoResult,
-    D3dxMatrixInverseResult, D3dxMatrixResult, D3dxProfilesResult, D3dxSemantic,
-    D3dxSemanticsResult, D3dxSurfaceReadResult, D3dxTextureRefCounts, DeviceInfo, DeviceInfoResult,
-    FloatValuesResult, FrameHandoff, FrameHandoffResult, HandleResult, LevelLayout,
-    LevelLayoutResult, Light, LightResult, Material, MaterialResult, PresentParams, Rect,
-    ResourceConfigurationResult, ResourceGenerationResult, ResourceInfo, ResourceLevel,
-    ResourceLevelResult, ShaderHandleResult, StateBlockError, Status, StatusCode, TextureBindings,
-    TextureLevel, TextureSetResult, ValueResult, ValuesResult, Viewport, ViewportResult,
+    D3d9DisplayModeRequest, D3d9DisplayModeResult, D3d9FrameResult, D3d9GlslSourceResult,
+    D3d9GlslVariant, D3d9GuestBufferCreateResult, D3d9GuestRectRequest, D3d9GuestRectRequestResult,
+    D3d9GuestSurfaceCreateResult, D3d9GuestTextureCreateResult, D3d9LevelDescriptor,
+    D3d9LevelDescriptorResult, D3d9LevelLockRequest, D3d9LevelLockResult, D3d9LightResult,
+    D3d9LockBox, D3d9LockRect, D3d9PresentParams, D3d9PrivateDataResult, D3d9Rect,
+    D3d9ResetRequest, D3d9ResetResult, D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor,
+    D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
+    D3d9TextureDescriptor, D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest,
+    D3d9VertexElement, D3dxBytesResult, D3dxConstantDesc, D3dxConstantDescResult,
+    D3dxConstantTableDesc, D3dxConstantTableResult, D3dxCreateRequest, D3dxCreateResult,
+    D3dxEffectCommand, D3dxEffectCommandKind, D3dxEffectCreateResult, D3dxEffectDesc,
+    D3dxEffectDescResult, D3dxEffectParamDesc, D3dxEffectParamDescResult, D3dxEffectPassDesc,
+    D3dxEffectPassDescResult, D3dxEffectRunResult, D3dxEffectShadersResult,
+    D3dxEffectTechniqueDesc, D3dxEffectTechniqueDescResult, D3dxEffectTextureSetResult,
+    D3dxImageInfo, D3dxImageInfoResult, D3dxMatrixInverseResult, D3dxMatrixResult,
+    D3dxProfilesResult, D3dxSemantic, D3dxSemanticsResult, D3dxSurfaceReadResult,
+    D3dxTextureRefCounts, DeviceInfo, DeviceInfoResult, FloatValuesResult, FrameHandoff,
+    FrameHandoffResult, HandleResult, LevelLayout, LevelLayoutResult, Light, LightResult, Material,
+    MaterialResult, PresentParams, Rect, ResourceConfigurationResult, ResourceGenerationResult,
+    ResourceInfo, ResourceLevel, ResourceLevelResult, ShaderHandleResult, StateBlockError, Status,
+    StatusCode, TextureBindings, TextureLevel, TextureSetResult, ValueResult, ValuesResult,
+    Viewport, ViewportResult,
 };
 
 pub struct Device {
@@ -2270,6 +2293,36 @@ pub(crate) fn status_from_error(error: RenderError) -> Status {
         RenderErrorKind::OutOfMemory => StatusCode::OutOfMemory,
     };
     status(code, error.to_string())
+}
+
+pub fn d3d9_translate_glsl_source(
+    pixel: bool,
+    code: &[u32],
+    variant: D3d9GlslVariant,
+) -> D3d9GlslSourceResult {
+    let variant = crate::d3d9_glsl::GlslShaderVariant {
+        unbound: variant.unbound,
+        cube: variant.cube,
+        volume: variant.volume,
+        projected: variant.projected,
+        depth: variant.depth,
+        alpha: variant.alpha,
+        raw_inputs: variant.raw_inputs,
+        dynamic_int: variant.dynamic_int,
+        dynamic_bool: variant.dynamic_bool,
+    };
+    match crate::d3d9_glsl::translate_variant(code, pixel, variant) {
+        Ok(shader) => D3d9GlslSourceResult {
+            status: status(StatusCode::Ok, ""),
+            uses_vpos: shader.uses_vpos,
+            source: shader.source,
+        },
+        Err(error) => D3d9GlslSourceResult {
+            status: status_from_error(error),
+            uses_vpos: false,
+            source: String::new(),
+        },
+    }
 }
 
 impl Default for Device {

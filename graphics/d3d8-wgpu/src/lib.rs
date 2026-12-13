@@ -11,6 +11,7 @@ pub(crate) mod bridge_render;
 pub(crate) mod bridge_translate;
 pub mod d3d8;
 pub mod d3d9;
+pub mod d3d9_glsl;
 pub mod guest;
 pub(crate) mod host_gpu;
 pub(crate) mod kit;

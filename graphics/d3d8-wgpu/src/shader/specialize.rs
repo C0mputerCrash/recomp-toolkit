@@ -1,6 +1,6 @@
 use super::interface::{SAMPLER_BINDING, TEXTURE_BINDING};
-use crate::shader::program::*;
 use crate::RenderError;
+use crate::shader::program::*;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -12,6 +12,8 @@ pub struct Variant {
     pub depth: u16,
     pub alpha: u16,
     pub raw_inputs: u16,
+    pub dynamic_int: bool,
+    pub dynamic_bool: bool,
 }
 
 const PRELUDE: &str = r#"diagnostic(off, derivative_uniformity);
@@ -95,6 +97,24 @@ impl<'a> Gen<'a> {
                     format!("iv[{}]", s.index)
                 }
             }
+            R_MISCTYPE => {
+                let declared = self
+                    .p
+                    .misc_input_masks
+                    .get(s.index as usize)
+                    .is_some_and(|mask| *mask != 0);
+                if !declared {
+                    self.fail(format!(
+                        "miscellaneous input {} is read without a declaration",
+                        s.index
+                    ));
+                    "vec4<f32>(0.0)".into()
+                } else if s.index == 0 {
+                    "vec4<f32>(vin.pos.xy, 0.0, 0.0)".into()
+                } else {
+                    "vec4<f32>(select(-1.0, 1.0, vin.face), 0.0, 0.0, 0.0)".into()
+                }
+            }
             R_CONST => {
                 let bank = if pixel { "pcb" } else { "vcb" };
                 if s.rel {
@@ -124,6 +144,7 @@ impl<'a> Gen<'a> {
             }
             R_CONSTINT => match self.p.idefs.get(&s.index) {
                 Some(v) => format!("vec4<f32>({}.0, {}.0, {}.0, {}.0)", v[0], v[1], v[2], v[3]),
+                None if self.variant.dynamic_int => format!("vec4<f32>(icb[{}])", s.index),
                 None => {
                     self.fail(format!("integer constant i{} has no defi", s.index));
                     "vec4<f32>(0.0)".into()
@@ -132,6 +153,11 @@ impl<'a> Gen<'a> {
             R_CONSTBOOL => match self.p.bdefs.get(&s.index) {
                 Some(true) => "vec4<f32>(1.0)".into(),
                 Some(false) => "vec4<f32>(0.0)".into(),
+                None if self.variant.dynamic_bool => format!(
+                    "vec4<f32>(select(0.0, 1.0, bcb[{}][{}] != 0u))",
+                    s.index / 4,
+                    s.index % 4
+                ),
                 None => {
                     self.fail(format!("boolean constant b{} has no defb", s.index));
                     "vec4<f32>(0.0)".into()
@@ -210,10 +236,7 @@ impl<'a> Gen<'a> {
                 }
                 format!("oc[{}]", d.index)
             }
-            R_DEPTHOUT => {
-                self.fail("pixel shader depth output is not implemented");
-                "junk".into()
-            }
+            R_DEPTHOUT => "od".into(),
             _ => {
                 self.fail(format!("destination register type {}", d.ty));
                 "junk".into()
@@ -795,6 +818,15 @@ impl<'a> Gen<'a> {
             "@group(0) @binding({binding}) var<uniform> {bank}: array<vec4<f32>, {}>;\n",
             self.const_limit()
         );
+        if self.variant.dynamic_int {
+            let binding = if self.p.pixel { 4 } else { 2 };
+            s +=
+                &format!("@group(0) @binding({binding}) var<uniform> icb: array<vec4<i32>, 16>;\n");
+        }
+        if self.variant.dynamic_bool {
+            let binding = if self.p.pixel { 5 } else { 3 };
+            s += &format!("@group(0) @binding({binding}) var<uniform> bcb: array<vec4<u32>, 4>;\n");
+        }
         for (index, value) in &self.p.defs {
             let b = value.map(f32::to_bits);
             s += &format!(
@@ -923,7 +955,33 @@ impl<'a> Gen<'a> {
                 SAMPLER_BINDING + stage
             );
         }
-        s += "@fragment\nfn ps_main(vin: V2F) -> @location(0) vec4<f32> {\n";
+        let face_input = self.p.misc_input_masks[1] != 0;
+        if face_input {
+            let varyings = super::interface::VARYINGS
+                .strip_prefix("struct V2F {")
+                .map(str::trim_end)
+                .and_then(|fields| fields.strip_suffix('}'))
+                .expect("V2F interface shape");
+            s += "struct PIn {";
+            s += varyings;
+            s += ", @builtin(front_facing) face: bool }\n";
+        }
+        let input_type = if face_input { "PIn" } else { "V2F" };
+        let depth_output = self
+            .p
+            .code
+            .iter()
+            .any(|inst| inst.dst.ty == R_DEPTHOUT && inst.dst.mask != 0);
+        if depth_output {
+            s +=
+                "struct PSOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 }\n";
+        }
+        let output_type = if depth_output {
+            "PSOut"
+        } else {
+            "@location(0) vec4<f32>"
+        };
+        s += &format!("@fragment\nfn ps_main(vin: {input_type}) -> {output_type} {{\n");
         s += "    var r: array<vec4<f32>, 32>;\n";
         s += "    var tc = array<vec4<f32>, 8>(vin.t0, vin.t1, vin.t2, vin.t3, vin.t4, vin.t5, vin.t6, vin.t7);\n";
         s += "    var t = tc;\n";
@@ -949,13 +1007,20 @@ impl<'a> Gen<'a> {
             s += "    var iv = array<vec4<f32>, 2>(vin.d0, vin.d1);\n";
         }
         s += "    var oc: array<vec4<f32>, 4>;\n";
+        if depth_output {
+            s += "    var od = vec4<f32>(0.0);\n";
+        }
         s += &self.body;
         if self.p.major >= 2 {
             s += "    var col = oc[0];\n";
         } else {
             s += "    var col = clamp(r[0], vec4<f32>(0.0), vec4<f32>(1.0));\n";
         }
-        s += "    return col;\n}\n";
+        if depth_output {
+            s += "    return PSOut(col, od.x);\n}\n";
+        } else {
+            s += "    return col;\n}\n";
+        }
         s
     }
 

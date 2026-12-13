@@ -15,6 +15,7 @@ pub(crate) const R_COLOROUT: u32 = 8;
 pub(crate) const R_DEPTHOUT: u32 = 9;
 pub(crate) const R_SAMPLER: u32 = 10;
 pub(crate) const R_CONSTBOOL: u32 = 14;
+pub(crate) const R_MISCTYPE: u32 = 17;
 
 pub(crate) const S_CUBE: u32 = 3;
 pub(crate) const S_VOLUME: u32 = 4;
@@ -69,6 +70,7 @@ pub struct Program {
     pub code: Vec<Inst>,
     pub inputs: Vec<DclIn>,
     pub outputs: Vec<DclIn>,
+    pub misc_input_masks: [u8; 2],
     pub samplers: BTreeMap<u32, u32>,
     sampled_slots: u16,
     pub defs: BTreeMap<u32, [f32; 4]>,
@@ -129,16 +131,8 @@ fn operand_count(op: u32, major: u32, minor: u32, pixel: bool) -> Option<u32> {
             }
         }
         OP_TEXKILL => 1,
-        OP_TEXREG2AR
-        | OP_TEXREG2GB
-        | OP_TEXREG2RGB
-        | OP_TEXM3X2PAD
-        | OP_TEXM3X2TEX
-        | OP_TEXM3X3PAD
-        | OP_TEXM3X3TEX
-        | OP_TEXM3X3VSPEC
-        | OP_TEXM3X3
-        | OP_TEXDP3TEX => 2,
+        OP_TEXREG2AR | OP_TEXREG2GB | OP_TEXREG2RGB | OP_TEXM3X2PAD | OP_TEXM3X2TEX
+        | OP_TEXM3X3PAD | OP_TEXM3X3TEX | OP_TEXM3X3VSPEC | OP_TEXM3X3 | OP_TEXDP3TEX => 2,
         OP_TEXM3X3SPEC => 3,
         OP_TEX => {
             if major >= 2 {
@@ -360,6 +354,11 @@ fn check_reg(
                 return Err(invalid("boolean constant"));
             }
         }
+        R_MISCTYPE => {
+            if !pixel || major < 3 || dest || index > 1 {
+                return Err(invalid("miscellaneous input"));
+            }
+        }
         _ => return Err(invalid("register type")),
     }
     Ok(())
@@ -417,6 +416,29 @@ impl Program {
                 p.declaration_modifiers |= d.modifiers;
                 let mut seen = false;
                 match d.ty {
+                    R_MISCTYPE => {
+                        check_reg(R_MISCTYPE, d.index, p.pixel, p.major, p.minor, false)?;
+                        let valid_mask = match d.index {
+                            0 => matches!(d.mask, 1 | 2 | 3),
+                            1 => d.mask == 1,
+                            _ => false,
+                        };
+                        if !valid_mask {
+                            return Err(fail(format!(
+                                "miscellaneous input {} has invalid declaration mask {:#x}",
+                                d.index, d.mask
+                            )));
+                        }
+                        if p.misc_input_masks[d.index as usize] != 0
+                            && p.misc_input_masks[d.index as usize] != d.mask as u8
+                        {
+                            return Err(fail(format!(
+                                "miscellaneous input {} is declared with conflicting masks",
+                                d.index
+                            )));
+                        }
+                        p.misc_input_masks[d.index as usize] = d.mask as u8;
+                    }
                     R_SAMPLER => {
                         check_reg(R_SAMPLER, d.index, p.pixel, p.major, p.minor, false)?;
                         let kind = (decl >> 27) & 0xf;
@@ -647,15 +669,10 @@ impl Program {
         p.sampled_slots = p.code.iter().fold(0, |slots, inst| {
             let stage = match inst.op {
                 OP_TEX if p.major >= 2 => Some(inst.src[1].index),
-                OP_TEX
-                | OP_TEXREG2AR
-                | OP_TEXREG2GB
-                | OP_TEXREG2RGB
-                | OP_TEXM3X2TEX
-                | OP_TEXM3X3TEX
-                | OP_TEXM3X3SPEC
-                | OP_TEXM3X3VSPEC
-                | OP_TEXDP3TEX => Some(inst.dst.index),
+                OP_TEX | OP_TEXREG2AR | OP_TEXREG2GB | OP_TEXREG2RGB | OP_TEXM3X2TEX
+                | OP_TEXM3X3TEX | OP_TEXM3X3SPEC | OP_TEXM3X3VSPEC | OP_TEXDP3TEX => {
+                    Some(inst.dst.index)
+                }
                 _ => None,
             };
             slots | stage.and_then(|stage| 1u16.checked_shl(stage)).unwrap_or(0)

@@ -1,0 +1,92 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+#if defined(_WIN32)
+#define D3D9_GL_APIENTRY __stdcall
+#else
+#define D3D9_GL_APIENTRY
+#endif
+
+namespace d3d9_gl {
+
+using GlEnum = uint32_t;
+using GlUInt = uint32_t;
+using GlInt = int32_t;
+using GlSize = int32_t;
+
+struct ProgramApi {
+    GlUInt(D3D9_GL_APIENTRY *create_shader)(GlEnum) = nullptr;
+    void(D3D9_GL_APIENTRY *shader_source)(GlUInt, GlSize, const char *const *,
+                                          const GlInt *) = nullptr;
+    void(D3D9_GL_APIENTRY *compile_shader)(GlUInt) = nullptr;
+    void(D3D9_GL_APIENTRY *get_shader_iv)(GlUInt, GlEnum, GlInt *) = nullptr;
+    void(D3D9_GL_APIENTRY *get_shader_info_log)(GlUInt, GlSize, GlSize *, char *) = nullptr;
+    void(D3D9_GL_APIENTRY *delete_shader)(GlUInt) = nullptr;
+    GlUInt(D3D9_GL_APIENTRY *create_program)() = nullptr;
+    void(D3D9_GL_APIENTRY *attach_shader)(GlUInt, GlUInt) = nullptr;
+    void(D3D9_GL_APIENTRY *link_program)(GlUInt) = nullptr;
+    void(D3D9_GL_APIENTRY *get_program_iv)(GlUInt, GlEnum, GlInt *) = nullptr;
+    void(D3D9_GL_APIENTRY *get_program_info_log)(GlUInt, GlSize, GlSize *, char *) = nullptr;
+    void(D3D9_GL_APIENTRY *delete_program)(GlUInt) = nullptr;
+};
+
+struct ProgramResult {
+    GlUInt program = 0;
+    bool cache_hit = false;
+    std::string error;
+
+    explicit operator bool() const {
+        return program != 0;
+    }
+};
+
+// Owns linked GL programs. Call clear() while the owning GL context is current.
+// The cache stores linked programs in memory and never reads or writes GL binaries.
+class ProgramCache {
+  public:
+    explicit ProgramCache(ProgramApi api, size_t capacity = 256);
+    ~ProgramCache();
+
+    ProgramCache(const ProgramCache &) = delete;
+    ProgramCache &operator=(const ProgramCache &) = delete;
+    ProgramCache(ProgramCache &&) = delete;
+    ProgramCache &operator=(ProgramCache &&) = delete;
+
+    ProgramResult get_or_create(std::string_view vertex_source, std::string_view fragment_source);
+    void clear();
+    size_t size() const {
+        return entries_.size();
+    }
+
+  private:
+    struct Entry {
+        uint64_t hash;
+        std::string vertex_source;
+        std::string fragment_source;
+        GlUInt program;
+    };
+
+    using EntryList = std::list<Entry>;
+    using EntryIterator = EntryList::iterator;
+
+    ProgramApi api_;
+    size_t capacity_;
+    EntryList entries_;
+    std::unordered_multimap<uint64_t, EntryIterator> index_;
+
+    static uint64_t source_hash(std::string_view vertex_source, std::string_view fragment_source);
+    GlUInt compile_shader(GlEnum type, std::string_view source, std::string &error);
+    std::string shader_log(GlUInt shader);
+    std::string program_log(GlUInt program);
+    void erase(EntryIterator entry);
+};
+
+} // namespace d3d9_gl
+
+#undef D3D9_GL_APIENTRY

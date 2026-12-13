@@ -1,0 +1,15 @@
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  cmake_minimum_required(VERSION 3.16)
+  project(d3d9_gl_cpu_tests CXX)
+  enable_testing()
+  set(RECOMP_D3D9_GL_BUILD_TESTS ON)
+endif()
+
+add_library(recomp_d3d9_gl STATIC gl_program_cache.cpp)
+target_include_directories(recomp_d3d9_gl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(recomp_d3d9_gl PUBLIC cxx_std_17)
+
+option(RECOMP_D3D9_GL_BUILD_TESTS "Build D3D9 OpenGL CPU tests" OFF)
+if(RECOMP_D3D9_GL_BUILD_TESTS)
+  add_subdirectory(tests)
+endif()
