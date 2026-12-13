@@ -12,10 +12,14 @@ void *resolve(void *context, const char *name) {
 
 using ReadPixels = void(__stdcall *)(int, int, int, int, unsigned int, unsigned int, void *);
 using GetError = unsigned int(__stdcall *)(void);
+using ReadBuffer = void(__stdcall *)(unsigned int);
 
 constexpr unsigned int gl_rgba = 0x1908;
 constexpr unsigned int gl_unsigned_byte = 0x1401;
 constexpr unsigned int gl_no_error = 0;
+constexpr unsigned int gl_texture_2d = 0x0de1;
+constexpr unsigned int gl_rgba8 = 0x8058;
+constexpr unsigned int gl_color_attachment1 = 0x8ce1;
 
 } // namespace
 
@@ -33,7 +37,8 @@ int main() {
     }
     const auto read_pixels = reinterpret_cast<ReadPixels>(context.proc_address("glReadPixels"));
     const auto get_error = reinterpret_cast<GetError>(context.proc_address("glGetError"));
-    if (!read_pixels || !get_error) {
+    const auto read_buffer = reinterpret_cast<ReadBuffer>(context.proc_address("glReadBuffer"));
+    if (!read_pixels || !get_error || !read_buffer) {
         std::fprintf(stderr, "OpenGL readback entrypoints are unavailable\n");
         return 1;
     }
@@ -41,6 +46,9 @@ int main() {
     d3d9_gl::RenderTarget target(api);
     if (target.create(16, 8, 21, 75) != d3d9_gl::RenderTargetStatus::ok ||
         target.bind() != d3d9_gl::RenderTargetStatus::ok ||
+        target.set_viewport(0, 0, 16, 8, 0.f, 1.f) != d3d9_gl::RenderTargetStatus::ok ||
+        target.set_scissor(0, 0, 16, 8, true) != d3d9_gl::RenderTargetStatus::ok ||
+        target.set_scissor(0, 0, 16, 8, false) != d3d9_gl::RenderTargetStatus::ok ||
         target.clear(7, 0xff336699, 0.5f, 3, 0xf, true, 0xff) != d3d9_gl::RenderTargetStatus::ok) {
         std::fprintf(stderr, "OpenGL target creation or clear failed\n");
         return 2;
@@ -53,12 +61,32 @@ int main() {
                      pixel[1], pixel[2], pixel[3]);
         return 3;
     }
+    d3d9_gl::RtUInt second_color = 0;
+    api.gen_textures(1, &second_color);
+    api.bind_texture(gl_texture_2d, second_color);
+    api.tex_image_2d(gl_texture_2d, 0, gl_rgba8, 16, 8, 0, gl_rgba, gl_unsigned_byte, nullptr);
+    if (target.attach_color(1, second_color, 16, 8, 21) != d3d9_gl::RenderTargetStatus::ok ||
+        target.color_attachment_count() != 2 || target.bind() != d3d9_gl::RenderTargetStatus::ok ||
+        target.clear(1, 0xff336699, 0.5f, 3, 0xf, true, 0xff) != d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "OpenGL MRT attachment or clear failed\n");
+        return 4;
+    }
+    read_buffer(gl_color_attachment1);
+    unsigned char second_pixel[4]{};
+    read_pixels(0, 0, 1, 1, gl_rgba, gl_unsigned_byte, second_pixel);
+    if (second_pixel[0] != 0x33 || second_pixel[1] != 0x66 || second_pixel[2] != 0x99 ||
+        second_pixel[3] != 0xff || get_error() != gl_no_error) {
+        std::fprintf(stderr, "OpenGL MRT clear/readback mismatch: %u,%u,%u,%u\n", second_pixel[0],
+                     second_pixel[1], second_pixel[2], second_pixel[3]);
+        return 5;
+    }
     if (target.blit_to_default(16, 8) != d3d9_gl::RenderTargetStatus::ok ||
         get_error() != gl_no_error) {
         std::fprintf(stderr, "OpenGL framebuffer blit failed\n");
-        return 4;
+        return 6;
     }
     target.release();
-    std::printf("PASS WGL D3D9 color/depth target clear, readback and blit\n");
+    api.delete_textures(1, &second_color);
+    std::printf("PASS WGL D3D9 color/depth target, MRT clear, readback and blit\n");
     return 0;
 }

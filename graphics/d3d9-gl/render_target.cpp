@@ -20,6 +20,7 @@ constexpr RtEnum gl_read_framebuffer = 0x8ca8;
 constexpr RtEnum gl_draw_framebuffer = 0x8ca9;
 constexpr RtEnum gl_renderbuffer = 0x8d41;
 constexpr RtEnum gl_color_attachment0 = 0x8ce0;
+constexpr RtEnum gl_none = 0;
 constexpr RtEnum gl_depth_attachment = 0x8d00;
 constexpr RtEnum gl_stencil_attachment = 0x8d20;
 constexpr RtEnum gl_depth_stencil_attachment = 0x821a;
@@ -35,6 +36,7 @@ constexpr RtBitfield gl_color_buffer_bit = 0x00004000;
 constexpr RtBitfield gl_depth_buffer_bit = 0x00000100;
 constexpr RtBitfield gl_stencil_buffer_bit = 0x00000400;
 constexpr RtEnum gl_nearest_blit = 0x2600;
+constexpr RtEnum gl_scissor_test = 0x0c11;
 
 bool depth_internal_format(uint32_t format, RtEnum &internal, bool &stencil) {
     stencil = false;
@@ -89,6 +91,12 @@ bool load_render_target_api(RenderTargetProcResolver resolver, void *context, Re
     D3D9_GL_LOAD(bind_renderbuffer, "BindRenderbuffer")
     D3D9_GL_LOAD(renderbuffer_storage, "RenderbufferStorage")
     D3D9_GL_LOAD(framebuffer_renderbuffer, "FramebufferRenderbuffer")
+    D3D9_GL_LOAD(draw_buffers, "DrawBuffers")
+    D3D9_GL_LOAD(viewport, "Viewport")
+    D3D9_GL_LOAD(depth_range, "DepthRange")
+    D3D9_GL_LOAD(scissor, "Scissor")
+    D3D9_GL_LOAD(enable, "Enable")
+    D3D9_GL_LOAD(disable, "Disable")
     D3D9_GL_LOAD(clear_color, "ClearColor")
     D3D9_GL_LOAD(clear_depth, "ClearDepth")
     D3D9_GL_LOAD(clear_stencil, "ClearStencil")
@@ -112,8 +120,9 @@ bool RenderTarget::complete_api() const {
            api_.bind_framebuffer && api_.framebuffer_texture_2d && api_.check_framebuffer_status &&
            api_.gen_renderbuffers && api_.delete_renderbuffers && api_.bind_renderbuffer &&
            api_.renderbuffer_storage && api_.framebuffer_renderbuffer && api_.clear_color &&
-           api_.clear_depth && api_.clear_stencil && api_.color_mask && api_.depth_mask &&
-           api_.stencil_mask_separate && api_.clear && api_.blit_framebuffer;
+           api_.draw_buffers && api_.viewport && api_.depth_range && api_.scissor && api_.enable &&
+           api_.disable && api_.clear_depth && api_.clear_stencil && api_.color_mask &&
+           api_.depth_mask && api_.stencil_mask_separate && api_.clear && api_.blit_framebuffer;
 }
 
 void RenderTarget::destroy_objects(RtUInt framebuffer, RtUInt texture, RtUInt renderbuffer) const {
@@ -159,6 +168,8 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
                       static_cast<RtSize>(height), 0, gl_rgba, gl_unsigned_byte, nullptr);
     api_.bind_framebuffer(gl_framebuffer, framebuffer);
     api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0, gl_texture_2d, texture, 0);
+    const RtEnum draw_buffer = gl_color_attachment0;
+    api_.draw_buffers(1, &draw_buffer);
 
     if (depth_format) {
         api_.bind_renderbuffer(gl_renderbuffer, renderbuffer);
@@ -178,7 +189,9 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
 
     release();
     framebuffer_ = framebuffer;
-    color_texture_ = texture;
+    owned_color_texture_ = texture;
+    color_textures_[0] = texture;
+    color_attachment_count_ = 1;
     depth_renderbuffer_ = renderbuffer;
     width_ = width;
     height_ = height;
@@ -193,6 +206,82 @@ RenderTargetStatus RenderTarget::bind() {
     if (!api_.bind_framebuffer)
         return RenderTargetStatus::missing_entrypoint;
     api_.bind_framebuffer(gl_framebuffer, framebuffer_);
+    return RenderTargetStatus::ok;
+}
+
+RenderTargetStatus RenderTarget::attach_color(uint32_t index, RtUInt texture, uint32_t width,
+                                              uint32_t height, uint32_t color_format) {
+    if (!framebuffer_ || index >= color_textures_.size() || (index == 0 && !texture) ||
+        width != width_ || height != height_ || (color_format != 21 && color_format != 22))
+        return RenderTargetStatus::invalid_request;
+    if (!api_.bind_framebuffer || !api_.framebuffer_texture_2d || !api_.draw_buffers ||
+        !api_.check_framebuffer_status)
+        return RenderTargetStatus::missing_entrypoint;
+
+    const RtUInt old_texture = color_textures_[index];
+    color_textures_[index] = texture;
+    uint32_t count = 0;
+    for (size_t i = 0; i < color_textures_.size(); ++i)
+        if (color_textures_[i])
+            count = static_cast<uint32_t>(i + 1);
+    std::array<RtEnum, 8> draw_buffers{};
+    draw_buffers.fill(gl_none);
+    for (uint32_t i = 0; i < count; ++i)
+        if (color_textures_[i])
+            draw_buffers[i] = gl_color_attachment0 + i;
+
+    api_.bind_framebuffer(gl_framebuffer, framebuffer_);
+    api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0 + index, gl_texture_2d,
+                                texture, 0);
+    api_.draw_buffers(static_cast<RtSize>(count), draw_buffers.data());
+    const bool complete = api_.check_framebuffer_status(gl_framebuffer) == gl_framebuffer_complete;
+    if (!complete) {
+        color_textures_[index] = old_texture;
+        api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0 + index, gl_texture_2d,
+                                    old_texture, 0);
+        count = 0;
+        for (size_t i = 0; i < color_textures_.size(); ++i)
+            if (color_textures_[i])
+                count = static_cast<uint32_t>(i + 1);
+        draw_buffers.fill(gl_none);
+        for (uint32_t i = 0; i < count; ++i)
+            if (color_textures_[i])
+                draw_buffers[i] = gl_color_attachment0 + i;
+        api_.draw_buffers(static_cast<RtSize>(count), draw_buffers.data());
+    } else {
+        color_attachment_count_ = count;
+    }
+    api_.bind_framebuffer(gl_framebuffer, 0);
+    return complete ? RenderTargetStatus::ok : RenderTargetStatus::incomplete_framebuffer;
+}
+
+RenderTargetStatus RenderTarget::set_viewport(uint32_t x, uint32_t y, uint32_t width,
+                                              uint32_t height, float min_z, float max_z) {
+    if (!framebuffer_ || !width || !height || uint64_t(x) + width > width_ ||
+        uint64_t(y) + height > height_ || !std::isfinite(min_z) || !std::isfinite(max_z) ||
+        min_z < 0.f || max_z > 1.f || min_z > max_z)
+        return RenderTargetStatus::invalid_request;
+    if (!api_.viewport || !api_.depth_range)
+        return RenderTargetStatus::missing_entrypoint;
+    api_.viewport(static_cast<RtInt>(x), static_cast<RtInt>(height_ - (y + height)),
+                  static_cast<RtSize>(width), static_cast<RtSize>(height));
+    api_.depth_range(min_z, max_z);
+    return RenderTargetStatus::ok;
+}
+
+RenderTargetStatus RenderTarget::set_scissor(uint32_t left, uint32_t top, uint32_t right,
+                                             uint32_t bottom, bool enabled) {
+    if (!framebuffer_ || left > right || top > bottom || right > width_ || bottom > height_)
+        return RenderTargetStatus::invalid_request;
+    if (!api_.scissor || !api_.enable || !api_.disable)
+        return RenderTargetStatus::missing_entrypoint;
+    if (enabled) {
+        api_.enable(gl_scissor_test);
+        api_.scissor(static_cast<RtInt>(left), static_cast<RtInt>(height_ - bottom),
+                     static_cast<RtSize>(right - left), static_cast<RtSize>(bottom - top));
+    } else {
+        api_.disable(gl_scissor_test);
+    }
     return RenderTargetStatus::ok;
 }
 
@@ -254,9 +343,11 @@ RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height
 }
 
 void RenderTarget::release() {
-    if (framebuffer_ || color_texture_ || depth_renderbuffer_)
-        destroy_objects(framebuffer_, color_texture_, depth_renderbuffer_);
-    framebuffer_ = color_texture_ = depth_renderbuffer_ = 0;
+    if (framebuffer_ || owned_color_texture_ || depth_renderbuffer_)
+        destroy_objects(framebuffer_, owned_color_texture_, depth_renderbuffer_);
+    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
+    color_textures_.fill(0);
+    color_attachment_count_ = 0;
     width_ = height_ = color_format_ = depth_format_ = 0;
 }
 

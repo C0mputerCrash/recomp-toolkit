@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -36,6 +37,12 @@ struct RenderTargetApi {
     void(D3D9_GL_RT_APIENTRY *bind_renderbuffer)(RtEnum, RtUInt) = nullptr;
     void(D3D9_GL_RT_APIENTRY *renderbuffer_storage)(RtEnum, RtEnum, RtSize, RtSize) = nullptr;
     void(D3D9_GL_RT_APIENTRY *framebuffer_renderbuffer)(RtEnum, RtEnum, RtEnum, RtUInt) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *draw_buffers)(RtSize, const RtEnum *) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *viewport)(RtInt, RtInt, RtSize, RtSize) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *depth_range)(double, double) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *scissor)(RtInt, RtInt, RtSize, RtSize) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *enable)(RtEnum) = nullptr;
+    void(D3D9_GL_RT_APIENTRY *disable)(RtEnum) = nullptr;
     void(D3D9_GL_RT_APIENTRY *clear_color)(float, float, float, float) = nullptr;
     void(D3D9_GL_RT_APIENTRY *clear_depth)(double) = nullptr;
     void(D3D9_GL_RT_APIENTRY *clear_stencil)(RtInt) = nullptr;
@@ -75,6 +82,12 @@ class RenderTarget {
     RenderTargetStatus create(uint32_t width, uint32_t height, uint32_t color_format,
                               uint32_t depth_format);
     RenderTargetStatus bind();
+    RenderTargetStatus attach_color(uint32_t index, RtUInt texture, uint32_t width, uint32_t height,
+                                    uint32_t color_format);
+    RenderTargetStatus set_viewport(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                                    float min_z, float max_z);
+    RenderTargetStatus set_scissor(uint32_t left, uint32_t top, uint32_t right, uint32_t bottom,
+                                   bool enabled);
     RenderTargetStatus clear(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
                              uint8_t color_write_mask, bool depth_write,
                              uint32_t stencil_write_mask);
@@ -84,8 +97,11 @@ class RenderTarget {
     RtUInt framebuffer() const {
         return framebuffer_;
     }
-    RtUInt color_texture() const {
-        return color_texture_;
+    RtUInt color_texture(uint32_t index = 0) const {
+        return index < color_textures_.size() ? color_textures_[index] : 0;
+    }
+    uint32_t color_attachment_count() const {
+        return color_attachment_count_;
     }
     RtUInt depth_renderbuffer() const {
         return depth_renderbuffer_;
@@ -106,7 +122,9 @@ class RenderTarget {
   private:
     RenderTargetApi api_;
     RtUInt framebuffer_ = 0;
-    RtUInt color_texture_ = 0;
+    RtUInt owned_color_texture_ = 0;
+    std::array<RtUInt, 8> color_textures_{};
+    uint32_t color_attachment_count_ = 0;
     RtUInt depth_renderbuffer_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;

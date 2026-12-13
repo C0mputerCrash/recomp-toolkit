@@ -50,7 +50,8 @@ static FILE *report;
     X(decltype(&glClearStencil), ClearStencil)                                                     \
     X(decltype(&glGetFloatv), GetFloatv)                                                           \
     X(decltype(&glDeleteTextures), DeleteTextures)                                                 \
-    X(decltype(&glReadPixels), ReadPixels)
+    X(decltype(&glReadPixels), ReadPixels)                                                         \
+    X(decltype(&glReadBuffer), ReadBuffer)
 #define GL_MODERN(X)                                                                               \
     X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D)                                         \
     X(PFNGLCREATESHADERPROC, CreateShader)                                                         \
@@ -694,6 +695,29 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     if (target_result != d3d9_gl::RenderTargetStatus::ok ||
         render_target.bind() != d3d9_gl::RenderTargetStatus::ok)
         return false;
+    if (render_target.set_viewport(0, 0, width, height, 0.f, 1.f) !=
+            d3d9_gl::RenderTargetStatus::ok ||
+        render_target.set_scissor(3, 4, 19, 21, true) != d3d9_gl::RenderTargetStatus::ok ||
+        render_target.set_scissor(3, 4, 19, 21, false) != d3d9_gl::RenderTargetStatus::ok)
+        return false;
+    GLuint mrt_texture = 0;
+    pGenTextures(1, &mrt_texture);
+    pBindTexture(GL_TEXTURE_2D, mrt_texture);
+    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    if (render_target.attach_color(1, mrt_texture, width, height, 21) !=
+            d3d9_gl::RenderTargetStatus::ok ||
+        render_target.clear(1, 0xff336699, 1.f, 0, 0xf, true, 0xff) !=
+            d3d9_gl::RenderTargetStatus::ok)
+        return false;
+    pReadBuffer(GL_COLOR_ATTACHMENT1);
+    const uint8_t mrt_expected[] = {0x33, 0x66, 0x99, 0xff};
+    if (!pixel_is(0, 0, mrt_expected) ||
+        render_target.attach_color(1, 0, width, height, 21) != d3d9_gl::RenderTargetStatus::ok ||
+        render_target.bind() != d3d9_gl::RenderTargetStatus::ok)
+        return false;
+    pReadBuffer(GL_COLOR_ATTACHMENT0);
+    pDeleteTextures(1, &mrt_texture);
+    LOG("PASS D3D9 GL RenderTarget viewport/scissor/MRT color readback\n");
 
     pActiveTexture(GL_TEXTURE0);
     pGenTextures(1, &image);
@@ -731,7 +755,9 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     if (sampler < 0)
         return false;
     pUniform1i(sampler, 0);
-    pViewport(0, 0, width, height);
+    if (render_target.set_viewport(0, 0, width, height, 0.f, 1.f) !=
+        d3d9_gl::RenderTargetStatus::ok)
+        return false;
     if (render_target.clear(7, 0xff000000, 1.f, 0, 0xf, true, 0xff) !=
         d3d9_gl::RenderTargetStatus::ok)
         return false;
@@ -806,11 +832,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v15-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v16-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v15 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v16 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);

@@ -28,6 +28,12 @@ struct Calls {
     RtUInt stencil_mask = 0;
     RtInt blit_source_width = 0;
     RtInt blit_destination_width = 0;
+    RtSize draw_buffer_count = 0;
+    RtEnum draw_buffer_values[8]{};
+    RtInt viewport_values[4]{};
+    double depth_range_values[2]{};
+    RtInt scissor_values[4]{};
+    bool scissor_enabled = false;
     int created = 0;
     int deleted = 0;
 } calls;
@@ -73,6 +79,33 @@ void TEST_APIENTRY renderbuffer_storage(RtEnum, RtEnum format, RtSize, RtSize) {
 }
 void TEST_APIENTRY framebuffer_renderbuffer(RtEnum, RtEnum attachment, RtEnum, RtUInt) {
     calls.attachment = attachment;
+}
+void TEST_APIENTRY draw_buffers(RtSize count, const RtEnum *buffers) {
+    calls.draw_buffer_count = count;
+    for (RtSize i = 0; i < count; ++i)
+        calls.draw_buffer_values[i] = buffers[i];
+}
+void TEST_APIENTRY viewport(RtInt x, RtInt y, RtSize width, RtSize height) {
+    calls.viewport_values[0] = x;
+    calls.viewport_values[1] = y;
+    calls.viewport_values[2] = width;
+    calls.viewport_values[3] = height;
+}
+void TEST_APIENTRY depth_range(double min_z, double max_z) {
+    calls.depth_range_values[0] = min_z;
+    calls.depth_range_values[1] = max_z;
+}
+void TEST_APIENTRY scissor(RtInt x, RtInt y, RtSize width, RtSize height) {
+    calls.scissor_values[0] = x;
+    calls.scissor_values[1] = y;
+    calls.scissor_values[2] = width;
+    calls.scissor_values[3] = height;
+}
+void TEST_APIENTRY enable(RtEnum) {
+    calls.scissor_enabled = true;
+}
+void TEST_APIENTRY disable(RtEnum) {
+    calls.scissor_enabled = false;
 }
 void TEST_APIENTRY clear_color(float r, float g, float b, float a) {
     calls.clear_rgba[0] = r;
@@ -124,6 +157,12 @@ RenderTargetApi api() {
     result.bind_renderbuffer = bind_renderbuffer;
     result.renderbuffer_storage = renderbuffer_storage;
     result.framebuffer_renderbuffer = framebuffer_renderbuffer;
+    result.draw_buffers = draw_buffers;
+    result.viewport = viewport;
+    result.depth_range = depth_range;
+    result.scissor = scissor;
+    result.enable = enable;
+    result.disable = disable;
     result.clear_color = clear_color;
     result.clear_depth = clear_depth;
     result.clear_stencil = clear_stencil;
@@ -143,6 +182,30 @@ int main() {
     const RtUInt old_framebuffer = target.framebuffer();
     assert(old_framebuffer != 0 && target.width() == 1280 && target.height() == 720);
     assert(calls.depth_internal == 0x88f0 && calls.attachment == 0x821a);
+    assert(calls.draw_buffer_count == 1 && calls.draw_buffer_values[0] == 0x8ce0);
+
+    assert(target.set_viewport(10, 20, 100, 200, 0.1f, 0.9f) == RenderTargetStatus::ok);
+    assert(calls.viewport_values[0] == 10 && calls.viewport_values[1] == 500 &&
+           calls.viewport_values[2] == 100 && calls.viewport_values[3] == 200);
+    assert(calls.depth_range_values[0] == 0.1 && calls.depth_range_values[1] == 0.9);
+    assert(target.set_scissor(5, 6, 20, 26, true) == RenderTargetStatus::ok);
+    assert(calls.scissor_enabled && calls.scissor_values[0] == 5 &&
+           calls.scissor_values[1] == 694 && calls.scissor_values[2] == 15 &&
+           calls.scissor_values[3] == 20);
+    assert(target.set_scissor(5, 6, 20, 26, false) == RenderTargetStatus::ok);
+    assert(!calls.scissor_enabled);
+
+    assert(target.attach_color(2, 900, 1280, 720, 22) == RenderTargetStatus::ok);
+    assert(target.color_texture(2) == 900 && target.color_attachment_count() == 3);
+    assert(calls.draw_buffer_count == 3 && calls.draw_buffer_values[0] == 0x8ce0 &&
+           calls.draw_buffer_values[1] == 0 && calls.draw_buffer_values[2] == 0x8ce2);
+    calls.framebuffer_status = 0x8cd6;
+    assert(target.attach_color(1, 800, 1280, 720, 21) ==
+           RenderTargetStatus::incomplete_framebuffer);
+    assert(target.color_texture(1) == 0 && target.color_attachment_count() == 3);
+    calls.framebuffer_status = 0x8cd5;
+    assert(target.attach_color(2, 0, 1280, 720, 21) == RenderTargetStatus::ok);
+    assert(target.color_texture(2) == 0 && target.color_attachment_count() == 1);
 
     assert(target.clear(7, 0x80402010, 0.25f, 0x7f, 5, true, 0x55aa) == RenderTargetStatus::ok);
     assert(calls.clear_mask == (0x00004000 | 0x00000100 | 0x00000400));
