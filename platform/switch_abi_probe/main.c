@@ -92,11 +92,20 @@ static void fixture(bool ordinary, uint32_t out) {
     check("return sentinel unchanged", rd32(esp) == 0x0deac000u);
 }
 
+static void memory_sample(const char *stage) {
+    u64 total = 0, used = 0;
+    Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    Result b = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    LOG("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n", stage,
+        (uint64_t)total, (uint64_t)used, (unsigned)a, (unsigned)b);
+}
+
 static void exercise_flat_arena(void) {
     enum { PAGE = 4096 };
     const size_t arena_bytes = GUEST_SIZE;
     const size_t guard_bytes = GUEST_SIZE > 0x10000000u ? 512ull * 1024 * 1024 : 0;
     uint8_t *guard = NULL;
+    memory_sample("before-allocations");
     if (guard_bytes) {
         LOG("allocating independent headroom witness bytes=%zu\n", guard_bytes);
         guard = malloc(guard_bytes);
@@ -106,6 +115,7 @@ static void exercise_flat_arena(void) {
         volatile uint8_t *sample = guard;
         sample[0] = 0x37;
         sample[guard_bytes - 1] = 0x91;
+        memory_sample("headroom-witness");
     }
     LOG("allocating flat zeroed arena bytes=%zu alignment=%d\n", arena_bytes, PAGE);
     uint8_t *raw = calloc(1, arena_bytes + PAGE - 1);
@@ -116,6 +126,7 @@ static void exercise_flat_arena(void) {
     }
     g_mem = (uint8_t *)(((uintptr_t)raw + PAGE - 1) & ~(uintptr_t)(PAGE - 1));
     check("page-aligned arena", ((uintptr_t)g_mem & (PAGE - 1)) == 0);
+    memory_sample("arena-allocated");
     if (guard_bytes) {
         LOG("checking first and last word of every arena page\n");
         bool zero = true, readback = true;
@@ -149,6 +160,8 @@ static void exercise_flat_arena(void) {
     if (guard_bytes) {
         fixture(false, GUEST_SIZE - PAGE);
         fixture(true, GUEST_SIZE - PAGE);
+        fixture(false, GUEST_SIZE - PAGE - 2);
+        fixture(true, GUEST_SIZE - PAGE - 2);
         volatile uint8_t *sample = guard;
         check("independent headroom witness survived arena use",
               sample[0] == 0x37 && sample[guard_bytes - 1] == 0x91);
@@ -157,6 +170,7 @@ static void exercise_flat_arena(void) {
     g_mem = NULL;
     free(guard);
     LOG("arena and headroom witness released\n");
+    memory_sample("released");
 }
 
 int main(void) {
