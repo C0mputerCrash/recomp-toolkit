@@ -720,6 +720,13 @@ pub mod ffi {
         descriptor: D3d9SurfaceDescriptor,
     }
 
+    struct D3d9CpuTextureLevelResult {
+        status: Status,
+        pitch: u32,
+        size: u32,
+        generation: u64,
+    }
+
     struct D3d9LevelDescriptorResult {
         status: Status,
         descriptor: D3d9LevelDescriptor,
@@ -1306,6 +1313,7 @@ pub mod ffi {
             request: &D3d9LevelLockRequest,
         ) -> D3d9LevelLockResult;
         fn d3d9_level_bytes(resource: &D3d9Resource, face: u32, level: u32) -> &[u8];
+        fn d3d9_cpu_texture_snapshot_level(resource: &D3d9Resource, level: u32) -> D3d9CpuTextureLevelResult;
         fn d3d9_level_unlock(
             resource: &mut D3d9Resource,
             face: u32,
@@ -1997,7 +2005,7 @@ use crate::d3d9::{
     d3d9_get_shader, d3d9_get_shader_constants_b, d3d9_get_shader_constants_f,
     d3d9_get_shader_constants_i, d3d9_get_stream_freq, d3d9_get_stream_source, d3d9_get_texture,
     d3d9_get_texture_stage_state, d3d9_get_transform, d3d9_get_vertex_declaration,
-    d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
+    d3d9_cpu_texture_snapshot_level, d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
     d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh,
     d3d9_number_of_swap_chains, d3d9_preload, d3d9_prepare_resource_reset, d3d9_present,
     d3d9_present_deferred, d3d9_present_handoff, d3d9_present_readback, d3d9_priority,
@@ -2058,7 +2066,7 @@ pub use ffi::{
     D3d9DisplayModeRequest, D3d9DisplayModeResult, D3d9FrameResult, D3d9GlslInput,
     D3d9GlslSourceResult, D3d9GlslVariant, D3d9GuestBufferCreateResult, D3d9GuestRectRequest,
     D3d9GuestRectRequestResult, D3d9GuestSurfaceCreateResult, D3d9GuestTextureCreateResult,
-    D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest, D3d9LevelLockResult,
+    D3d9CpuTextureLevelResult, D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest, D3d9LevelLockResult,
     D3d9LightResult, D3d9LockBox, D3d9LockRect, D3d9PresentParams, D3d9PrivateDataResult, D3d9Rect,
     D3d9ResetRequest, D3d9ResetResult, D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor,
     D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
