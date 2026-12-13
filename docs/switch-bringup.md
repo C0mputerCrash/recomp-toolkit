@@ -74,7 +74,8 @@ timing, tests an RGBA8 render target with D24S8 depth/stencil, sampled RGBA8
 texture, indexed instanced draws with per-instance vertex attributes,
 depth rejection and exact/tolerance-1 pixel values. Blits to the window and
 submits one swap; red/green blocks should be visible for up to eight seconds.
-The report is sdmc:/switch/recomp-probe/graphics-latest.txt. Preserve it and
+The v2 report is sdmc:/switch/recomp-probe/graphics-v2-latest.txt (v1 used
+graphics-latest.txt). Preserve it and
 the build manifest. Report whether the image was actually visible.
 
 This is synthetic, not a game benchmark. No D3D9 compatibility, shared
@@ -125,3 +126,29 @@ map is still a skip. Do not use the bounded-heap binary in applet mode.
 
 See libnx v4.12.0 nx/source/runtime/init.c (heap initialization precedence):
 https://github.com/switchbrew/libnx/blob/v4.12.0/nx/source/runtime/init.c
+
+### OpenGL probe v2: D3D9 texture uploads
+
+The same switch-gl-probe target now tests the reusable
+graphics/d3d9-gl/texture_upload.h layout helper. It validates dimensions,
+source extent and row/block-row pitch, packs padded rows without reading
+their padding, and leaves tight inputs zero-copy. The first format subset
+is A8R8G8B8/X8R8G8B8 (little-endian BGRA upload, X8 alpha swizzled to one)
+and DXT1/3/5 (BC1/2/3). Unsupported formats or truncated data are rejected.
+The manifest records the helper hash.
+
+The existing instancing/depth test runs first. The same geometry with
+white tint then samples a pitched 2x2 BGRA image at (0.75,0.75) and
+checks the four channels, including ignored X8 alpha. A native S3TC
+capability line reports DXT1/3/5 independently; where advertised,
+synthetic compressed blocks must sample the expected RGBA (including
+DXT3/5 alpha) without GL errors. Unadvertised native compressed formats
+are explicitly skipped, not claimed supported; a CPU decode fallback
+would still be required. The original smoke image is restored for swap.
+
+This is a backend building block and driver probe, not full D3D9
+resource management. Mips, sRGB, lock/update, cubemaps, render-target
+formats, compressed fallback, shaders and device state remain open.
+The graphics result PASS means required cases and advertised compressed
+cases passed; inspect native_s3tc and SKIP lines before choosing a backend
+policy. No persistent GL program binaries are used.
