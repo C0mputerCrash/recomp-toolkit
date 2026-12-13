@@ -232,7 +232,10 @@ static bool write_marker(int fd, uint8_t value) {
 
 static void test_paths(void) {
     char dir[] = "sdmc:/switch/recomp-probe/path-XXXXXX";
+    errno = 0;
     int made = os_mkdtemp(dir);
+    LOG("temporary_directory rc=%d errno=%d fs_result=%08x\n",
+        made, errno, made ? (unsigned)fsdevGetLastResult() : 0);
     check("exclusive temporary directory", made == 0);
     if (made)
         return;
@@ -240,7 +243,12 @@ static void test_paths(void) {
     snprintf(sub, sizeof sub, "%s/MixedCase", dir);
     snprintf(source, sizeof source, "%s/source-XXXXXX", dir);
     snprintf(target, sizeof target, "%s/target-XXXXXX", dir);
-    int src = os_mkstemp(source), dst = os_mkstemp(target);
+    errno = 0;
+    int src = os_mkstemp(source);
+    LOG("temporary_source fd=%d errno=%d\n", src, errno);
+    errno = 0;
+    int dst = os_mkstemp(target);
+    LOG("temporary_target fd=%d errno=%d\n", dst, errno);
     check("two exclusive temporary files", src >= 0 && dst >= 0 && strcmp(source, target));
     bool src_ok = src >= 0 && write_marker(src, 0x37);
     bool dst_ok = dst >= 0 && write_marker(dst, 0x91);
