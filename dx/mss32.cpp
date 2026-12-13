@@ -120,7 +120,7 @@ struct Sample {
     float obstruction = 0.0f, occlusion = 0.0f;
     uint32_t user[8] = {};
 };
-std::vector<Sample> g_samples(64);
+std::vector<Sample> g_samples(128);
 std::mutex g_stream_mutex;
 std::condition_variable g_stream_condition;
 OsThread *g_stream_thread = nullptr;
@@ -1340,8 +1340,50 @@ void stream_close_driver(uint32_t driver) {
             stream_release(s);
 }
 
-// Read through the runtime resolver, sharing CreateFileA's overlays, drive
-// mapping and case folding. Open does not play until AIL_start_stream.
+uint32_t g_file_open_cb = 0, g_file_close_cb = 0, g_file_seek_cb = 0, g_file_read_cb = 0;
+
+bool read_stream_via_callbacks(X86 *c, uint32_t guest_name, std::vector<uint8_t> &bytes) {
+    if (!g_file_open_cb || !g_file_close_cb || !g_file_seek_cb || !g_file_read_cb)
+        return false;
+    uint32_t handle_slot = heap_alloc(4, true);
+    if (!handle_slot)
+        return false;
+    uint32_t ok = guest_call(c, g_file_open_cb, guest_name, handle_slot);
+    uint32_t fhandle = rd32(handle_slot);
+    heap_free(handle_slot);
+    if (!ok)
+        return false;
+    int32_t size = (int32_t)guest_call(c, g_file_seek_cb, fhandle, 0, 2);
+    guest_call(c, g_file_seek_cb, fhandle, 0, 0);
+    bool success = false;
+    if (size > 0 && size <= (64 << 20)) {
+        bytes.resize((size_t)size);
+        const uint32_t chunk_cap = (uint32_t)std::min<int32_t>(size, 256 * 1024);
+        uint32_t buf = heap_alloc(chunk_cap, false);
+        if (buf) {
+            size_t got = 0;
+            while (got < bytes.size()) {
+                uint32_t want = (uint32_t)std::min<size_t>(chunk_cap, bytes.size() - got);
+                uint32_t n = guest_call(c, g_file_read_cb, fhandle, buf, want);
+                if (!n || n > want)
+                    break;
+                memcpy(bytes.data() + got, g_mem + buf, n);
+                got += n;
+            }
+            heap_free(buf);
+            if (got == bytes.size())
+                success = true;
+            else
+                bytes.clear();
+        }
+    }
+    guest_call(c, g_file_close_cb, fhandle);
+    return success;
+}
+
+// Read through installed Miles file callbacks first, then through the runtime
+// resolver (sharing CreateFileA's overlays, drive mapping and case folding).
+// Open does not play until AIL_start_stream.
 void ail_open_stream(X86 *c) {
     set_eax(c, 0);
     uint32_t name = arg(c, 1);
@@ -1350,30 +1392,34 @@ void ail_open_stream(X86 *c) {
         return;
     }
     std::string guest = gm_str(name);
-    std::string path = win32_host_path_op(guest, WIN32_FILE_READ);
-    int fd = path.empty() ? -1 : os_fd_open(path.c_str(), OS_O_RDONLY);
-    if (fd < 0) {
-        LOGW("mss32: open_stream(%s): cannot open %s", guest.c_str(), path.c_str());
-        return;
-    }
-    OsStat st{};
-    if (os_fd_stat(fd, &st) != 0 || !st.is_regular || !st.size || st.size > UINT32_MAX) {
-        LOGW("mss32: open_stream(%s): cannot stat %s", guest.c_str(), path.c_str());
+    std::vector<uint8_t> bytes;
+    std::string path;
+    if (!read_stream_via_callbacks(c, name, bytes)) {
+        path = win32_host_path_op(guest, WIN32_FILE_READ);
+        int fd = path.empty() ? -1 : os_fd_open(path.c_str(), OS_O_RDONLY);
+        if (fd < 0) {
+            LOGW("mss32: open_stream(%s): cannot open %s", guest.c_str(), path.c_str());
+            return;
+        }
+        OsStat st{};
+        if (os_fd_stat(fd, &st) != 0 || !st.is_regular || !st.size || st.size > UINT32_MAX) {
+            LOGW("mss32: open_stream(%s): cannot stat %s", guest.c_str(), path.c_str());
+            os_fd_close(fd);
+            return;
+        }
+        bytes.resize((size_t)st.size);
+        size_t got = 0;
+        while (got < bytes.size()) {
+            int64_t n = os_fd_read(fd, bytes.data() + got, bytes.size() - got);
+            if (n <= 0)
+                break;
+            got += (size_t)n;
+        }
         os_fd_close(fd);
-        return;
-    }
-    std::vector<uint8_t> bytes((size_t)st.size);
-    size_t got = 0;
-    while (got < bytes.size()) {
-        int64_t n = os_fd_read(fd, bytes.data() + got, bytes.size() - got);
-        if (n <= 0)
-            break;
-        got += (size_t)n;
-    }
-    os_fd_close(fd);
-    if (got != bytes.size()) {
-        LOGW("mss32: open_stream(%s): short read of %s", guest.c_str(), path.c_str());
-        return;
+        if (got != bytes.size()) {
+            LOGW("mss32: open_stream(%s): short read of %s", guest.c_str(), path.c_str());
+            return;
+        }
     }
     StreamSource source;
     if (!source.open(bytes)) {
@@ -2244,12 +2290,11 @@ void ail_digital_handle_toggle(X86 *c) {
     set_eax(c, 1);
 }
 
-// AIL_set_file_callbacks installs guest file I/O for Miles' own opens. The shim
-// reads stream and sample files through the VFS, so the callbacks are not used.
 void ail_set_file_callbacks(X86 *c) {
-    if (arg(c, 0) || arg(c, 1) || arg(c, 2) || arg(c, 3))
-        log_once("mss32:file_callbacks",
-                 "mss32: AIL_set_file_callbacks ignored; Miles files open through the VFS");
+    g_file_open_cb = arg(c, 0);
+    g_file_close_cb = arg(c, 1);
+    g_file_seek_cb = arg(c, 2);
+    g_file_read_cb = arg(c, 3);
 }
 
 // AIL_serve() pumps Miles' stream buffers. The host worker refills the streams
@@ -2683,6 +2728,7 @@ void mss32_frame_pump(X86 *c) {
 // dx_reset discards them. The provider name block and the sample WAVE images
 // are guest heap allocations; the digital drivers and channels are host state.
 void mss32_reset() {
+    g_file_open_cb = g_file_close_cb = g_file_seek_cb = g_file_read_cb = 0;
     mss32_shutdown();
     std::lock_guard<std::mutex> lock(g_stream_mutex);
     for (auto &s : g_streams)
