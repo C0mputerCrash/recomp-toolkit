@@ -43,6 +43,7 @@
 #include "input_script.h"
 #include "page_overlay.h"
 #include "../runtime/guest.h"
+#include "../runtime/memory.h"
 #include "../runtime/loader.h"
 #include "../runtime/win32.h"
 #include "../runtime/gdi32_internal.h"
@@ -643,6 +644,8 @@ void headless_tick() {
         printf("[host] terminal visual gate completed frame=%u elapsed_ms=%.3f tail_seconds=%d\n",
                g_present_count, g_gate_completed_at * 1000.0, g_after_gate_seconds);
         fflush(stdout);
+        if (sched_holds_baton())
+            heap_budget_report("visual-gate");
     }
     if (!over_frames && !over_time && !over_gate)
         return;
@@ -666,6 +669,8 @@ void headless_tick() {
         }
     }
 #endif
+    if (sched_holds_baton())
+        heap_budget_report(over_gate && !over_frames && !over_time ? "visual-tail" : "cap");
     boot_request_close(reason);
     printf("[host] %s (%u frames, %.1fs)\n", reason, g_present_count, boot_elapsed());
     fflush(stdout);
