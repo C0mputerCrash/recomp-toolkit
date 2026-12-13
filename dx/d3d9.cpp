@@ -7,6 +7,7 @@
 #include "frame_dump.h"
 #include "d3d9_constants.inc"
 #include "d3d_bridge_helpers.h"
+#include "../graphics/d3d9-gl/bound_geometry.h"
 #include "guest_memory.h"
 #include "d3dx9shader_shim.h"
 #include "d3dx9effect_shim.h"
@@ -5117,6 +5118,69 @@ static uint32_t inline_bytes(uint64_t count, uint32_t stride) {
     return static_cast<uint32_t>(count) * stride;
 }
 
+// Bounded, opt-in CPU validation on real bound draws. This is the same
+// preparation path the GL device will use with its BufferGenerationCache.
+// Do not change WGPU's status or perform any GL work in this diagnostic.
+static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawRequest &request) {
+    static const bool enabled = [] {
+        const char *value = os_getenv("RECOMP_D3D9_GL_VALIDATE_GEOMETRY");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (!enabled)
+        return;
+    static std::atomic<uint32_t> attempts{0};
+    uint32_t attempt = attempts.load(std::memory_order_relaxed);
+    do {
+        if (attempt >= 65)
+            return;
+    } while (!attempts.compare_exchange_weak(attempt, attempt + 1, std::memory_order_relaxed));
+    if (attempt == 64) {
+        LOGW("d3d9: GL bound geometry diagnostic capped at 64 attempted draws");
+        return;
+    }
+
+    try {
+        const auto &device = *dev->d3d9_device;
+        const auto shader = device.shader(false);
+        if (shader.status.code != recomp::d3d::StatusCode::Ok || !shader.value) {
+            LOGW("d3d9: GL bound geometry skipped: no programmable vertex shader");
+            return;
+        }
+        const auto code = device.shader_function(false, shader.value);
+        if (code.status.code != recomp::d3d::StatusCode::Ok) {
+            LOGW("d3d9: GL bound geometry skipped: vertex shader bytecode unavailable");
+            return;
+        }
+        const auto translated = recomp::d3d::d3d9_translate_glsl_source(
+            false, rust::Slice<const uint32_t>(code.values.data(), code.values.size()),
+            recomp::d3d::D3d9GlslVariant{});
+        if (translated.status.code != recomp::d3d::StatusCode::Ok) {
+            LOGW("d3d9: GL bound geometry skipped: vertex shader translation failed");
+            return;
+        }
+        const auto lookup = [dev](uint32_t id, d3d9_gl::BufferSnapshotKind kind)
+            -> const D3d9HostResource * {
+            const ComObj *resource = com_get(id);
+            if (!resource || resource->dev_d3d != dev->id ||
+                (kind == d3d9_gl::BufferSnapshotKind::vertex && resource->kind != K_D3D9VB) ||
+                (kind == d3d9_gl::BufferSnapshotKind::index && resource->kind != K_D3D9IB))
+                return nullptr;
+            return resource->d3d9_resource.get();
+        };
+        d3d9_gl::BoundGeometry plan;
+        const auto result = d3d9_gl::prepare_bound_geometry(
+            device, lookup, request, translated.inputs.data(), translated.inputs.size(), nullptr,
+            plan);
+        LOGW("d3d9: GL bound geometry %s vs=%u indexed=%u status=%u attributes=%zu count=%u",
+             result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected",
+             shader.value, unsigned(request.indexed), unsigned(result.status),
+             plan.shader.vertices.count, plan.primitive.count);
+    } catch (const std::exception &exception) {
+        log_once("d3d9.gl-geometry.exception", "d3d9: GL geometry diagnostic exception: %s",
+                 exception.what());
+    }
+}
+
 // (this, PrimitiveType, StartVertex, PrimitiveCount)
 void Dev_DrawPrimitive(X86 *c) {
     if (draw_worth_reporting())
@@ -5134,6 +5198,7 @@ void Dev_DrawPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
+    d3d9_validate_gl_geometry(dev, {arg(c, 1), prim_count, false, arg(c, 2), 0, 0, 0});
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
@@ -5160,6 +5225,8 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
     }
     if (!d3d9_sync_locked_buffers(c, dev))
         return;
+    d3d9_validate_gl_geometry(dev, {arg(c, 1), prim_count, true, arg(c, 5),
+                                    (int32_t)arg(c, 2), arg(c, 3), arg(c, 4)});
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
