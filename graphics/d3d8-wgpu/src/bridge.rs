@@ -36,6 +36,11 @@ pub mod ffi {
         uses_vpos: bool,
         uses_viewport_size: bool,
         inputs: Vec<D3d9GlslInput>,
+        sampled_stages: u16,
+        bound_stages: u16,
+        cube_stages: u16,
+        volume_stages: u16,
+        depth_stages: u16,
         source: String,
     }
     struct D3d9GlslVariant {
@@ -2341,6 +2346,11 @@ pub fn d3d9_translate_glsl_source(
             status: status(StatusCode::Ok, ""),
             uses_vpos: shader.uses_vpos,
             uses_viewport_size: shader.uses_viewport_size,
+            sampled_stages: shader.sampled_stages,
+            bound_stages: shader.bound_stages,
+            cube_stages: shader.cube_stages,
+            volume_stages: shader.volume_stages,
+            depth_stages: shader.depth_stages,
             inputs: shader
                 .inputs
                 .into_iter()
@@ -2356,6 +2366,11 @@ pub fn d3d9_translate_glsl_source(
             status: status_from_error(error),
             uses_vpos: false,
             uses_viewport_size: false,
+            sampled_stages: 0,
+            bound_stages: 0,
+            cube_stages: 0,
+            volume_stages: 0,
+            depth_stages: 0,
             inputs: Vec::new(),
             source: String::new(),
         },
