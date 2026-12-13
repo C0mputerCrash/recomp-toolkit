@@ -1,6 +1,7 @@
 #include <switch.h>
 #include "../os.h"
 #include "../os_switch_paths.h"
+#include "../os_switch_thread.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -42,12 +43,31 @@ static void *worker(void *data) {
     return NULL;
 }
 
-static atomic_bool detached_done;
+static atomic_bool detached_release;
+static atomic_uint detached_done;
 
-static void *detached_worker(void *unused) {
-    (void)unused;
-    atomic_store_explicit(&detached_done, true, memory_order_release);
+static void *detached_worker(void *arg) {
+    while (!atomic_load_explicit(&detached_release, memory_order_acquire))
+        os_sleep_us(1000);
+    atomic_fetch_add_explicit(&detached_done, 1, memory_order_release);
+    if (arg)
+        os_thread_exit();
     return NULL;
+}
+
+static bool drain_detached(const char *phase) {
+    size_t pending = 0;
+    for (unsigned i = 0; i < 2000; ++i) {
+        const int rc = os_switch_reap_detached(&pending);
+        if (rc || !pending) {
+            LOG("detached_reap phase=%s rc=%d pending=%zu errno=%d\n", phase, rc, pending,
+                rc ? errno : 0);
+            return rc == 0;
+        }
+        os_sleep_us(1000);
+    }
+    LOG("detached_reap phase=%s timeout pending=%zu\n", phase, pending);
+    return false;
 }
 
 static void test_threads(void) {
@@ -68,15 +88,29 @@ static void test_threads(void) {
               w.id == id && w.id != self && w.profile_id && w.profile_id != profile_id &&
                   w.process_id == process_id && w.marker == 0x13572468);
     }
-    atomic_store(&detached_done, false);
-    OsThread *t = os_thread_create(detached_worker, NULL, 0);
-    check("detached worker created", t != NULL);
-    if (t) {
-        os_thread_detach(t);
-        for (unsigned i = 0;
-             i < 1000 && !atomic_load_explicit(&detached_done, memory_order_acquire); ++i)
-            os_sleep_us(1000);
-        check("detached worker completed", atomic_load(&detached_done));
+    for (unsigned round = 0; round < 8; ++round) {
+        atomic_store(&detached_release, false);
+        atomic_store(&detached_done, 0);
+        unsigned created = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            OsThread *t = os_thread_create(detached_worker, i % 2 ? &detached_done : NULL, 0);
+            check("detached worker created", t != NULL);
+            if (t) {
+                ++created;
+                os_thread_detach(t);
+            }
+        }
+        size_t pending = 0;
+        check("running detached workers remain queued", os_switch_reap_detached(&pending) == 0 &&
+                                                            pending == created &&
+                                                            atomic_load(&detached_done) == 0);
+        atomic_store_explicit(&detached_release, true, memory_order_release);
+        const bool drained = drain_detached("thread-regression");
+        check("detached kernel exit and join", drained);
+        check("detached worker results visible", atomic_load(&detached_done) == created);
+        // Do not reset the shared gate or counters while any thread remains.
+        if (!drained)
+            break;
     }
 }
 
@@ -353,8 +387,8 @@ int main(void) {
     PadState pad;
     padInitializeDefault(&pad);
     os_mkdir("sdmc:/switch/recomp-probe");
-    report = fopen("sdmc:/switch/recomp-probe/os-contract-v2-latest.txt", "w");
-    LOG("recomp Switch OS contract probe v2 applet_type=%d pointer_bits=%zu hos_version=%08x\n",
+    report = fopen("sdmc:/switch/recomp-probe/os-contract-v3-latest.txt", "w");
+    LOG("recomp Switch OS contract probe v3 applet_type=%d pointer_bits=%zu hos_version=%08x\n",
         (int)appletGetAppletType(), sizeof(void *) * 8, (unsigned)hosversionGet());
     check("report opened", report != NULL);
     if (report) {
@@ -364,18 +398,32 @@ int main(void) {
         test_paths();
         test_environment();
     }
-    LOG("result=%s failures=%u\n", failures ? "FAIL" : "PASS", failures);
-    if (report) {
-        fclose(report);
-        report = NULL;
-    }
+    LOG("tests_result=%s failures=%u\n", failures ? "FAIL" : "PASS", failures);
     LOG("Press PLUS to exit.\n");
+    bool plus = false;
     while (appletMainLoop()) {
         padUpdate(&pad);
-        if (padGetButtonsDown(&pad) & HidNpadButton_Plus)
+        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) {
+            plus = true;
             break;
+        }
         consoleUpdate(NULL);
     }
+    LOG("exit_stage=request reason=%s\n", plus ? "plus" : "applet");
+    check("detached queue drained before shutdown", drain_detached("shutdown"));
+    // No console calls after consoleExit. Keep the report open to distinguish
+    // console teardown from later libc/libnx/loader teardown.
+    LOG("exit_stage=before-console-exit\n");
     consoleExit(NULL);
+    if (report) {
+        fprintf(report, "exit_stage=after-console-exit\n");
+        fflush(report);
+        fprintf(report, "result=%s failures=%u\n", failures ? "FAIL" : "PASS", failures);
+        fprintf(report, "exit_stage=before-report-close-and-main-return\n");
+        fflush(report);
+        if (fclose(report))
+            ++failures;
+        report = NULL;
+    }
     return failures ? 1 : 0;
 }

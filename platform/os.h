@@ -24,9 +24,10 @@ typedef uint64_t OsThreadId;
 // `stack_bytes` 0 means the platform default. NULL when the thread could not
 // be created; nothing has started in that case.
 OsThread *os_thread_create(void *(*fn)(void *), void *arg, size_t stack_bytes);
-void os_thread_join(OsThread *t);   // waits, then frees the handle
-void os_thread_detach(OsThread *t); // frees the handle; the thread runs on
-void os_thread_exit(void);          // ends the calling thread; never returns
+void os_thread_join(OsThread *t); // waits, then frees the handle
+void os_thread_detach(
+    OsThread *t);          // consumes the handle; the thread runs on, reclamation may be deferred
+void os_thread_exit(void); // ends the calling thread; never returns
 // Asks the scheduler to keep the calling thread on the fastest cores: the
 // guest's threads draw every frame. A no-op where there is no such control.
 void os_thread_prefer_performance(void);
