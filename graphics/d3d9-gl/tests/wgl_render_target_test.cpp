@@ -1,6 +1,7 @@
 #include "../render_target.h"
 #include "../wgl_context.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -65,7 +66,7 @@ int main() {
     api.gen_textures(1, &second_color);
     api.bind_texture(gl_texture_2d, second_color);
     api.tex_image_2d(gl_texture_2d, 0, gl_rgba8, 16, 8, 0, gl_rgba, gl_unsigned_byte, nullptr);
-    if (target.attach_color(1, second_color, 16, 8, 21) != d3d9_gl::RenderTargetStatus::ok ||
+    if (target.attach_color(1, second_color, 16, 8, 22) != d3d9_gl::RenderTargetStatus::ok ||
         target.color_attachment_count() != 2 || target.bind() != d3d9_gl::RenderTargetStatus::ok ||
         target.clear(1, 0xff336699, 0.5f, 3, 0xf, true, 0xff) != d3d9_gl::RenderTargetStatus::ok) {
         std::fprintf(stderr, "OpenGL MRT attachment or clear failed\n");
@@ -80,10 +81,73 @@ int main() {
                      second_pixel[1], second_pixel[2], second_pixel[3]);
         return 5;
     }
+    // Deliberately install draw state that would suppress/clamp a raw glClear.
+    // D3D9 clear must ignore it and clip against its own viewport and rectangles.
+    api.color_mask_i(0, 0, 1, 0, 1);
+    api.color_mask_i(1, 1, 0, 1, 0);
+    api.depth_mask(0);
+    api.stencil_mask_separate(0x0404, 0x12);
+    api.stencil_mask_separate(0x0405, 0x34);
+    api.scissor(0, 0, 1, 1);
+    api.enable(0x0c11);
+    const d3d9_gl::ClearViewport viewport{2, 1, 10, 6};
+    const d3d9_gl::ClearRect rect{-1, -2, 5, 3};
+    if (target.clear_d3d9(7, 0x80402010, 0.25f, 0x5a, viewport, &rect, 1) !=
+        d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "D3D9 rectangle clear failed\n");
+        return 7;
+    }
+    const auto pixel_matches = [&](int x, int y, bool changed, bool x8) {
+        unsigned char color[4]{}, stencil = 0;
+        float depth = 0;
+        read_pixels(x, y, 1, 1, gl_rgba, gl_unsigned_byte, color);
+        read_pixels(x, y, 1, 1, 0x1902, 0x1406, &depth); // DEPTH_COMPONENT / FLOAT
+        read_pixels(x, y, 1, 1, 0x1901, gl_unsigned_byte, &stencil); // STENCIL_INDEX
+        return color[0] == (changed ? 0x40 : 0x33) &&
+               color[1] == (changed ? 0x20 : 0x66) &&
+               color[2] == (changed ? 0x10 : 0x99) &&
+               color[3] == (changed && !x8 ? 0x80 : 0xff) &&
+               std::fabs(depth - (changed ? 0.25f : 0.5f)) < 0.0001f &&
+               stencil == (changed ? 0x5a : 3) && get_error() == gl_no_error;
+    };
+    const auto check_attachment = [&](unsigned int attachment, bool x8) {
+        read_buffer(attachment);
+        return pixel_matches(3, 6, true, x8) && pixel_matches(3, 1, false, x8) &&
+               pixel_matches(0, 6, false, x8) && pixel_matches(5, 6, false, x8);
+    };
+    if (!check_attachment(0x8ce0, false) || !check_attachment(0x8ce1, true)) {
+        std::fprintf(stderr, "D3D9 rectangle clear pixel/depth/stencil mismatch\n");
+        return 8;
+    }
+    d3d9_gl::RtBoolean color_mask[4]{}, second_mask[4]{}, depth_mask = 1;
+    d3d9_gl::RtInt box[4]{}, front = 0, back = 0;
+    api.get_boolean_i_v(0x0c23, 0, color_mask);
+    api.get_boolean_i_v(0x0c23, 1, second_mask);
+    api.get_boolean_v(0x0b72, &depth_mask);
+    api.get_integer_v(0x0c10, box);
+    api.get_integer_v(0x0b98, &front);
+    api.get_integer_v(0x8ca5, &back);
+    if (color_mask[0] || !color_mask[1] || color_mask[2] || !color_mask[3] || depth_mask ||
+        !second_mask[0] || second_mask[1] || !second_mask[2] || second_mask[3] ||
+        !api.is_enabled(0x0c11) || box[0] || box[1] || box[2] != 1 || box[3] != 1 ||
+        front != 0x12 || back != 0x34 || get_error() != gl_no_error) {
+        std::fprintf(stderr, "D3D9 rectangle clear did not restore draw state\n");
+        return 7;
+    }
     if (target.blit_to_default(16, 8) != d3d9_gl::RenderTargetStatus::ok ||
         get_error() != gl_no_error) {
         std::fprintf(stderr, "OpenGL framebuffer blit failed\n");
         return 6;
+    }
+    if (!api.is_enabled(0x0c11) || target.bind() != d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "Blit did not restore scissor enable\n");
+        return 9;
+    }
+    d3d9_gl::RtInt previous_read = 0;
+    api.get_integer_v(0x0c02, &previous_read);
+    if (previous_read != int(gl_color_attachment1) || get_error() != gl_no_error) {
+        std::fprintf(stderr, "Blit did not restore MRT read-buffer selection\n");
+        return 10;
     }
     target.release();
     api.delete_textures(1, &second_color);
