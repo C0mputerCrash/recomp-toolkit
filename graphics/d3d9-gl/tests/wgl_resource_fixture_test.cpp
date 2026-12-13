@@ -9,6 +9,7 @@
 #include "../sampler_state.h"
 #include "../shader_vertex_plan.h"
 #include "../arena_draw.h"
+#include "../geometry_device.h"
 #include "../texture_resource.h"
 #include "../texture_store.h"
 #include "../texture_upload.h"
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstddef>
+#include <vector>
 
 using GLchar = char;
 using GLsizeiptr = std::ptrdiff_t;
@@ -626,6 +628,107 @@ void main() {
 
 #include "../../../platform/switch_gl_probe/resource_fixture.h"
 
+// CXX-shaped live resource/device stubs drive the same owner used by the
+// future COM dispatch. The GL objects, uploads, draws and readbacks are real.
+enum class GeometryFixtureCode { Ok };
+struct GeometryFixtureStatus {
+    GeometryFixtureCode code = GeometryFixtureCode::Ok;
+};
+struct GeometryFixtureResource {
+    enum class Kind { Vertex, Index };
+    struct Descriptor {
+        Kind kind;
+        uint32_t size, format;
+        uint64_t generation;
+    };
+    struct Result {
+        GeometryFixtureStatus status{};
+        Descriptor descriptor;
+    };
+    Descriptor descriptor{};
+    std::vector<uint8_t> bytes;
+    Result buffer_descriptor() const { return {{}, descriptor}; }
+    const std::vector<uint8_t> &buffer_bytes() const { return bytes; }
+};
+struct GeometryFixtureDevice {
+    struct Value { GeometryFixtureStatus status{}; uint32_t value; };
+    struct Binding { GeometryFixtureStatus status{}; uint32_t buffer, offset, stride; };
+    struct Element {
+        uint16_t stream, offset;
+        uint8_t element_type, method, usage, usage_index;
+    };
+    struct Declaration {
+        GeometryFixtureStatus status{};
+        std::array<Element, 2> elements;
+    };
+    Value vertex_declaration() const { return {{}, 1}; }
+    Declaration declaration_elements(uint32_t) const {
+        return {{}, {{{0, 0, 1, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}}}};
+    }
+    Value stream_freq(uint32_t) const { return {{}, 1}; }
+    Binding stream_source(uint32_t) const { return {{}, 1, 0, 8}; }
+    Value indices() const { return {{}, 2}; }
+};
+
+bool exercise_geometry_device(const std::array<std::array<float, 4>, 3> &vertices,
+                              const std::array<std::array<int, 2>, 3> &pixels,
+                              const std::array<uint8_t, 4> &expected) {
+    using namespace d3d9_gl;
+    GeometryApi api;
+    std::string error;
+    if (!load_geometry_api([](void *, const char *name) {
+            return reinterpret_cast<void *>(load_gl(name));
+        }, nullptr, api, error)) {
+        LOG("FAIL GL geometry device resolver: %s\n", error.c_str());
+        return false;
+    }
+    GeometryDevice owner(api, [](void *context) {
+        return wglGetCurrentContext() == static_cast<HGLRC>(context);
+    }, wglGetCurrentContext());
+    if (owner.initialize(64, 8, 4).status != GeometryDeviceStatus::ok)
+        return false;
+    GeometryFixtureDevice device;
+    GeometryFixtureResource vb, ib;
+    vb.descriptor = {GeometryFixtureResource::Kind::Vertex, 16, 0, 0};
+    ib.descriptor = {GeometryFixtureResource::Kind::Index, 6, 101, 0};
+    const uint16_t indices[] = {99, 1, 2};
+    const auto *index_bytes = reinterpret_cast<const uint8_t *>(indices);
+    ib.bytes.assign(index_bytes, index_bytes + sizeof(indices));
+    const auto lookup = [&](uint32_t id, BufferSnapshotKind kind)
+        -> const GeometryFixtureResource * {
+        if (id == 1 && kind == BufferSnapshotKind::vertex)
+            return &vb;
+        if (id == 2 && kind == BufferSnapshotKind::index)
+            return &ib;
+        return nullptr;
+    };
+    const ShaderVertexInput input{0, 0, 0};
+    const BoundDrawRequest req{1, 2, true, 1, -1, 1, 2};
+    pClear(GL_COLOR_BUFFER_BIT);
+    bool ok = true;
+    for (size_t i = 0; i < vertices.size() && ok; ++i) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(vertices[i].data());
+        vb.bytes.assign(bytes, bytes + sizeof(vertices[i]));
+        vb.descriptor.generation = i;
+        const auto result = owner.draw(device, lookup, req, &input, 1);
+        ok = result.status == GeometryDeviceStatus::ok &&
+             result.draw.submission == DrawSubmissionResult::submitted &&
+             pixel_is(pixels[i][0], pixels[i][1], expected.data());
+        if (!ok)
+            LOG("FAIL live geometry device draw status=%u error=0x%x\n",
+                unsigned(result.status), unsigned(result.gl_error));
+        // Release the ID while the submitted draw may still be GPU-live;
+        // the next generation must allocate/fence rather than resurrect it.
+        if (ok)
+            ok = owner.release_resource(1).status == BufferArenaStatus::ok;
+    }
+    const auto stopped = owner.shutdown();
+    ok = ok && stopped.status == GeometryDeviceStatus::ok && pGetError() == GL_NO_ERROR;
+    if (ok)
+        LOG("PASS live GL geometry device owner draw/readback and release\n");
+    return ok;
+}
+
 bool exercise_buffer_arena() {
     using namespace d3d9_gl;
     const BufferArenaApi api{pGenBuffers, pDeleteBuffers,  pBindBuffer, pBufferData, pBufferSubData,
@@ -748,6 +851,9 @@ bool exercise_buffer_arena() {
                  arena.retire(index).status == BufferArenaStatus::ok;
         }
     }
+
+    if (ok)
+        ok = exercise_geometry_device(vertices, pixels, expected);
 
     if (vao) {
         pBindVertexArray(0);
