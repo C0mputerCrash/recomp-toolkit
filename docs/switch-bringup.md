@@ -74,8 +74,8 @@ timing, tests an RGBA8 render target with D24S8 depth/stencil, sampled RGBA8
 texture, indexed instanced draws with per-instance vertex attributes,
 depth rejection and exact/tolerance-1 pixel values. Blits to the window and
 submits one swap; red/green blocks should be visible for up to eight seconds.
-The v3 report is sdmc:/switch/recomp-probe/graphics-v3-latest.txt (earlier
-versions used graphics-latest.txt and graphics-v2-latest.txt). Preserve it and
+The v4 report is sdmc:/switch/recomp-probe/graphics-v4-latest.txt (earlier
+versions used graphics-latest.txt, graphics-v2-latest.txt and graphics-v3-latest.txt). Preserve it and
 the build manifest. Report whether the image was actually visible.
 
 This is synthetic, not a game benchmark. No D3D9 compatibility, shared
@@ -174,3 +174,32 @@ A software RGBA8 fallback consumes more texture memory (up to 8x BC1 or
 real asset budgets, speed, sRGB, mipchains or the game renderer. Preserve
 native compression where verified; use CPU decode as a fallback, not as
 a global default. No hardware results are assumed from v2.
+
+### OpenGL probe v4: draw-state translation
+
+graphics/d3d9-gl/render_state.h implements a portable, validated subset
+of D3D9 render states: depth enable/write/function, alpha blending with
+separate RGB/alpha factors and equations, ARGB blend constant, culling
+with explicit guest-to-GL winding convention, two-sided stencil on an
+8-bit stencil attachment, four color-write masks, scissor enable.
+Unsupported values and states return false without silently mutating the
+stored state. The adapter reapplies all supported fields, including
+disabled features. The caller must handle shader alpha test/fog, viewport
+and scissor rectangles, attachment selection, clear-time mask overrides,
+coordinate conversion and stateblock/GetRenderState integration. This is
+not the complete D3D9 state machine. BOTH* and 9Ex dual-source blend
+factors, W-buffer, depth bias and non-solid fill are not implemented.
+The GL mapping of the subset still needs device validation.
+
+Portable CPU regression:
+    cmake -S graphics/d3d9-gl/tests -B build/gl-state-cpu
+    cmake --build build/gl-state-cpu --config Release
+    ctest --test-dir build/gl-state-cpu -C Release --output-on-failure
+
+The v4 graphics probe retains v3's texture tests, then uses the actual
+adapter and D24S8 FBO to test separate alpha blending, color write mask,
+depth-write disable and depth rejection, cull/winding flip, stencil
+write/reject/accept and two-sided selection, and scissor enable/disable.
+Each case checks a known pixel and GL error, then restores the old
+fixture before the final red/green blit. Manifest hashes the new header.
+No renderer-wide wiring, asset draws, shader translation or FPS claim.
