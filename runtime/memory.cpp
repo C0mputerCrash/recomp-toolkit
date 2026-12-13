@@ -218,6 +218,34 @@ const Blk *kHashTomb = (const Blk *)1;
 Blk *g_free_root = nullptr;
 uint64_t g_total_allocs = 0, g_total_frees = 0;
 
+struct HeapBudget {
+    bool enabled = false;
+    uint64_t live_rounded = 0, live_requested = 0;
+    uint64_t peak_rounded = 0, peak_requested = 0;
+    uint64_t highest_end = 0;
+};
+HeapBudget g_budget;
+
+void budget_change(uint32_t addr, uint32_t old_size, uint32_t old_req, uint32_t new_size,
+                   uint32_t new_req) {
+    if (!g_budget.enabled)
+        return;
+    constexpr uint64_t milestone = 64ull << 20;
+    const uint64_t old_peak = g_budget.peak_rounded;
+    const uint64_t old_end = g_budget.highest_end;
+    g_budget.live_rounded = g_budget.live_rounded - old_size + new_size;
+    g_budget.live_requested = g_budget.live_requested - old_req + new_req;
+    g_budget.peak_rounded = std::max(g_budget.peak_rounded, g_budget.live_rounded);
+    g_budget.peak_requested = std::max(g_budget.peak_requested, g_budget.live_requested);
+    if (new_size)
+        g_budget.highest_end = std::max(g_budget.highest_end, uint64_t(addr) + new_size);
+    const uint64_t old_extent = old_end ? old_end - HEAP_BASE : 0;
+    const uint64_t extent = g_budget.highest_end ? g_budget.highest_end - HEAP_BASE : 0;
+    if (g_budget.peak_rounded / milestone != old_peak / milestone ||
+        extent / milestone != old_extent / milestone)
+        heap_budget_report("milestone");
+}
+
 uint32_t free_max_size(const Blk *n) {
     return n ? n->free_max_size : 0;
 }
@@ -671,6 +699,9 @@ void heap_reset() {
     g_block_tail = nullptr;
     block_add(nullptr, HEAP_BASE, HEAP_LIMIT - HEAP_BASE, 0, false);
     g_total_allocs = g_total_frees = 0;
+    g_budget = {};
+    const char *budget = recomp_env("HEAP_BUDGET_TRACE");
+    g_budget.enabled = budget && strcmp(budget, "1") == 0;
 }
 
 uint8_t *reserve_arena() {
@@ -802,6 +833,7 @@ uint32_t heap_alloc(uint32_t size, bool zero, uint32_t align) {
         ++g_total_allocs;
         live_set(user, heap_site(), size);
         canary_fill(user, *used_block);
+        budget_change(user, 0, 0, used_block->size, used_block->req);
         canary_tick();
         return user;
     }
@@ -878,6 +910,7 @@ bool heap_free(uint32_t addr) {
     }
     canary_check(addr, *b, "free");
     g_canary_reported.erase(addr);
+    budget_change(addr, b->size, b->req, 0, 0);
     b->used = false;
     b->req = 0;
     ++g_total_frees;
@@ -965,6 +998,7 @@ uint32_t heap_realloc(uint32_t addr, uint32_t new_size, bool zero) {
         if (zero && new_size > old_req)
             memset(g_mem + addr + old_req, 0, new_size - old_req);
         canary_fill(addr, *b);
+        budget_change(addr, have, old_req, b->size, b->req);
         return addr;
     }
 
@@ -983,6 +1017,7 @@ uint32_t heap_realloc(uint32_t addr, uint32_t new_size, bool zero) {
         if (zero)
             memset(g_mem + addr + old_req, 0, new_size - old_req);
         canary_fill(addr, *b);
+        budget_change(addr, have, old_req, b->size, b->req);
         return addr;
     }
 
@@ -995,6 +1030,25 @@ uint32_t heap_realloc(uint32_t addr, uint32_t new_size, bool zero) {
         memset(g_mem + fresh + copy, 0, new_size - copy);
     heap_free(addr);
     return fresh;
+}
+
+void heap_budget_report(const char *phase) {
+    if (!g_budget.enabled || !g_block_head)
+        return;
+    const uint64_t extent = g_budget.highest_end ? g_budget.highest_end - HEAP_BASE : 0;
+    fprintf(stderr,
+            "[heap-budget] phase=%s arena_bytes=%u heap_base=%08x heap_end=%08x "
+            "live_rounded=%llu live_requested=%llu peak_rounded=%llu peak_requested=%llu "
+            "highest_end=%llx peak_extent=%llu largest_available=%u quarantined=%llu\n",
+            phase, (unsigned)GUEST_SIZE, HEAP_BASE, HEAP_LIMIT,
+            (unsigned long long)g_budget.live_rounded,
+            (unsigned long long)g_budget.live_requested,
+            (unsigned long long)g_budget.peak_rounded,
+            (unsigned long long)g_budget.peak_requested,
+            (unsigned long long)g_budget.highest_end,
+            (unsigned long long)extent, free_max_size(g_free_root),
+            (unsigned long long)g_held_bytes);
+    fflush(stderr);
 }
 
 HeapStats heap_stats() {
