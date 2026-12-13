@@ -8,7 +8,7 @@ use crate::bridge::{
     D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest, D3d9CheckMultiSampleRequest,
     D3d9CreateResult, D3d9CreationParameters, D3d9CreationParametersResult, D3d9DeclarationResult,
     D3d9DeviceRequest, D3d9DisplayMode, D3d9DisplayModeRequest, D3d9DisplayModeResult,
-    D3d9FrameResult, D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest,
+    D3d9FrameResult, D3d9CpuTextureLevelResult, D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest,
     D3d9LevelLockResult, D3d9LightResult, D3d9PresentParams, D3d9PrivateDataResult,
     D3d9ResetRequest, D3d9ResetResult, D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor,
     D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
@@ -1122,6 +1122,22 @@ pub fn d3d9_level_lock_commit(
             total: result.total,
         },
         Err(error) => lock_result_fail(error),
+    }
+}
+
+pub fn d3d9_cpu_texture_snapshot_level(
+    resource: &D3d9Resource,
+    level: u32,
+) -> D3d9CpuTextureLevelResult {
+    match resource::cpu_texture_snapshot_level(resource, level) {
+        Ok((pitch, size, generation)) => D3d9CpuTextureLevelResult {
+            status: status(StatusCode::Ok, ""),
+            pitch, size, generation,
+        },
+        Err(error) => D3d9CpuTextureLevelResult {
+            status: bridge_error(error),
+            pitch: 0, size: 0, generation: 0,
+        },
     }
 }
 
