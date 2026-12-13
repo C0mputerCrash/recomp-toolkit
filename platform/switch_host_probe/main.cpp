@@ -23,7 +23,11 @@ constexpr int tex_size = 2048, tex_count = 4;
 FILE *report;
 unsigned failures;
 
-#define LOG(...) do { std::fprintf(report, __VA_ARGS__); std::fflush(report); } while (0)
+#define LOG(...)                                                                                   \
+    do {                                                                                           \
+        std::fprintf(report, __VA_ARGS__);                                                         \
+        std::fflush(report);                                                                       \
+    } while (0)
 
 bool check(const char *label, bool ok) {
     LOG("%s %s\n", ok ? "PASS" : "FAIL", label);
@@ -35,8 +39,8 @@ void memory_info(const char *stage) {
     u64 total = 0, used = 0;
     Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     Result b = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    LOG("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n",
-        stage, uint64_t(total), uint64_t(used), unsigned(a), unsigned(b));
+    LOG("memory %s total=%" PRIu64 " used=%" PRIu64 " rc=%08x/%08x\n", stage, uint64_t(total),
+        uint64_t(used), unsigned(a), unsigned(b));
 }
 
 struct Worker {
@@ -64,8 +68,7 @@ void *worker_main(void *arg) {
         for (size_t i = 0; i < sizeof data; ++i)
             data[i] = uint8_t((i * 13 + 19) & 255);
         OsStat st{};
-        w.file_ok = os_fd_write(fd, data, sizeof data) == sizeof data &&
-                    os_fd_fsync(fd) == 0 &&
+        w.file_ok = os_fd_write(fd, data, sizeof data) == sizeof data && os_fd_fsync(fd) == 0 &&
                     os_fd_stat(fd, &st) == 0 && st.is_regular && st.size == sizeof data &&
                     os_fd_seek(fd, 0, OS_SEEK_SET) == 0 &&
                     os_fd_read(fd, readback, sizeof readback) == sizeof readback &&
@@ -85,34 +88,37 @@ void *worker_main(void *arg) {
     return nullptr;
 }
 
-#define GL_API(X) \
-    X(decltype(&glGetString), GetString) \
-    X(decltype(&glGetIntegerv), GetIntegerv) \
-    X(decltype(&glGetError), GetError) \
-    X(decltype(&glGenTextures), GenTextures) \
-    X(decltype(&glDeleteTextures), DeleteTextures) \
-    X(decltype(&glBindTexture), BindTexture) \
-    X(decltype(&glTexImage2D), TexImage2D) \
-    X(decltype(&glTexParameteri), TexParameteri) \
-    X(decltype(&glViewport), Viewport) \
-    X(decltype(&glClearColor), ClearColor) \
-    X(decltype(&glClear), Clear) \
-    X(decltype(&glReadPixels), ReadPixels) \
-    X(decltype(&glFinish), Finish) \
-    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) \
-    X(PFNGLDELETEFRAMEBUFFERSPROC, DeleteFramebuffers) \
-    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer) \
-    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D) \
-    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) \
+#define GL_API(X)                                                                                  \
+    X(decltype(&glGetString), GetString)                                                           \
+    X(decltype(&glGetIntegerv), GetIntegerv)                                                       \
+    X(decltype(&glGetError), GetError)                                                             \
+    X(decltype(&glGenTextures), GenTextures)                                                       \
+    X(decltype(&glDeleteTextures), DeleteTextures)                                                 \
+    X(decltype(&glBindTexture), BindTexture)                                                       \
+    X(decltype(&glTexImage2D), TexImage2D)                                                         \
+    X(decltype(&glTexParameteri), TexParameteri)                                                   \
+    X(decltype(&glViewport), Viewport)                                                             \
+    X(decltype(&glClearColor), ClearColor)                                                         \
+    X(decltype(&glClear), Clear)                                                                   \
+    X(decltype(&glReadPixels), ReadPixels)                                                         \
+    X(decltype(&glFinish), Finish)                                                                 \
+    X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers)                                                   \
+    X(PFNGLDELETEFRAMEBUFFERSPROC, DeleteFramebuffers)                                             \
+    X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)                                                   \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D)                                         \
+    X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus)                                     \
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)
 
 #define DECLARE(type, name) type name = nullptr;
 struct Gl {
     GL_API(DECLARE)
     bool load() {
-#define LOAD(type, name) \
-    name = reinterpret_cast<type>(SDL_GL_GetProcAddress("gl" #name)); \
-    if (!name) { LOG("FAIL missing gl%s\n", #name); return false; }
+#define LOAD(type, name)                                                                           \
+    name = reinterpret_cast<type>(SDL_GL_GetProcAddress("gl" #name));                              \
+    if (!name) {                                                                                   \
+        LOG("FAIL missing gl%s\n", #name);                                                         \
+        return false;                                                                              \
+    }
         GL_API(LOAD)
 #undef LOAD
         return true;
@@ -154,15 +160,16 @@ bool exercise_gpu(SDL_Window *window, uint8_t *arena, void *witness) {
         gl.BindTexture(GL_TEXTURE_2D, textures[i]);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tex_size, tex_size, 0,
-                      GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tex_size, tex_size, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                      nullptr);
         GLenum error = gl.GetError();
-        LOG("texture_create index=%d name=%u error=%x\n", i, unsigned(textures[i]), unsigned(error));
+        LOG("texture_create index=%d name=%u error=%x\n", i, unsigned(textures[i]),
+            unsigned(error));
         ok = check("texture allocation and attachment",
                    textures[i] && error == GL_NO_ERROR && attach(gl, textures[i]));
         if (ok) {
-            gl.ClearColor(colors[i][0] / 255.f, colors[i][1] / 255.f,
-                          colors[i][2] / 255.f, colors[i][3] / 255.f);
+            gl.ClearColor(colors[i][0] / 255.f, colors[i][1] / 255.f, colors[i][2] / 255.f,
+                          colors[i][3] / 255.f);
             gl.Clear(GL_COLOR_BUFFER_BIT);
             ok = check("texture clear", gl.GetError() == GL_NO_ERROR);
         }
@@ -192,8 +199,9 @@ bool exercise_gpu(SDL_Window *window, uint8_t *arena, void *witness) {
         if (thread) {
             os_thread_join(thread);
             LOG("worker errno=%d\n", worker.error);
-            ok &= check("worker identity and SD IO",
-                        worker.id == expected_id && worker.id != os_thread_self() && worker.file_ok);
+            ok &=
+                check("worker identity and SD IO",
+                      worker.id == expected_id && worker.id != os_thread_self() && worker.file_ok);
             ok &= check("worker fixture cleanup", worker.cleaned);
             uint32_t marker = 0;
             memcpy(&marker, arena + worker_offset, sizeof marker);
@@ -210,8 +218,8 @@ bool exercise_gpu(SDL_Window *window, uint8_t *arena, void *witness) {
             gl.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
             gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
             if (w > 0 && h > 0) {
-                gl.BlitFramebuffer(0, 0, tex_size, tex_size, 0, 0, w, h,
-                                   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                gl.BlitFramebuffer(0, 0, tex_size, tex_size, 0, 0, w, h, GL_COLOR_BUFFER_BIT,
+                                   GL_NEAREST);
                 ok &= check("blit", gl.GetError() == GL_NO_ERROR);
                 if (ok) {
                     SDL_GL_SwapWindow(window);
@@ -244,8 +252,8 @@ int main() {
     if (!report)
         return 1;
     const AppletType mode = appletGetAppletType();
-    LOG("recomp Switch combined host probe v1 applet_type=%d hos_version=%08x\n",
-        int(mode), unsigned(hosversionGet()));
+    LOG("recomp Switch combined host probe v1 applet_type=%d hos_version=%08x\n", int(mode),
+        unsigned(hosversionGet()));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("result=SKIP application mode required\n");
         std::fclose(report);
@@ -269,7 +277,8 @@ int main() {
         witness = std::malloc(witness_bytes);
         ok &= check("512MiB host witness allocation after arena", witness != nullptr);
         if (witness)
-            ok &= check("witness stamp", pages(witness, witness_bytes, witness_seed, PageOp::stamp));
+            ok &=
+                check("witness stamp", pages(witness, witness_bytes, witness_seed, PageOp::stamp));
     }
     SDL_Window *window = nullptr;
     SDL_GLContext context = nullptr;
@@ -282,9 +291,10 @@ int main() {
         if (ok) {
             ok &= check("SDL context attributes",
                         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3) == 0 &&
-                        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3) == 0 &&
-                        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE) == 0 &&
-                        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1) == 0);
+                            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3) == 0 &&
+                            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                                                SDL_GL_CONTEXT_PROFILE_CORE) == 0 &&
+                            SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1) == 0);
         }
         if (ok) {
             window = SDL_CreateWindow("Recomp combined host probe", SDL_WINDOWPOS_CENTERED,
@@ -310,9 +320,11 @@ int main() {
     if (sdl_attempted)
         SDL_Quit();
     if (arena)
-        ok &= check("arena markers after SDL quit", pages(arena, arena_bytes, arena_seed, PageOp::verify));
+        ok &= check("arena markers after SDL quit",
+                    pages(arena, arena_bytes, arena_seed, PageOp::verify));
     if (witness)
-        ok &= check("witness markers after SDL quit", pages(witness, witness_bytes, witness_seed, PageOp::verify));
+        ok &= check("witness markers after SDL quit",
+                    pages(witness, witness_bytes, witness_seed, PageOp::verify));
     std::free(witness);
     os_vm_release(arena, arena_bytes);
     memory_info("released");

@@ -49,8 +49,8 @@ inline bool page_selftest() {
     if (pages(p, 2 * page_bytes, seed, PageOp::verify))
         return false;
     return !pages(p, page_bytes - 1, seed, PageOp::stamp) &&
-           !pages(nullptr, page_bytes, seed, PageOp::stamp) &&
-           fixture[0] == 0x37 && fixture[sizeof fixture - 1] == 0x91;
+           !pages(nullptr, page_bytes, seed, PageOp::stamp) && fixture[0] == 0x37 &&
+           fixture[sizeof fixture - 1] == 0x91;
 }
 
 } // namespace switch_host_probe
