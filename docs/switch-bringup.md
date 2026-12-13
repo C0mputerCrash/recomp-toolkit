@@ -74,8 +74,8 @@ timing, tests an RGBA8 render target with D24S8 depth/stencil, sampled RGBA8
 texture, indexed instanced draws with per-instance vertex attributes,
 depth rejection and exact/tolerance-1 pixel values. Blits to the window and
 submits one swap; red/green blocks should be visible for up to eight seconds.
-The v2 report is sdmc:/switch/recomp-probe/graphics-v2-latest.txt (v1 used
-graphics-latest.txt). Preserve it and
+The v3 report is sdmc:/switch/recomp-probe/graphics-v3-latest.txt (earlier
+versions used graphics-latest.txt and graphics-v2-latest.txt). Preserve it and
 the build manifest. Report whether the image was actually visible.
 
 This is synthetic, not a game benchmark. No D3D9 compatibility, shared
@@ -152,3 +152,25 @@ formats, compressed fallback, shaders and device state remain open.
 The graphics result PASS means required cases and advertised compressed
 cases passed; inspect native_s3tc and SKIP lines before choosing a backend
 policy. No persistent GL program binaries are used.
+
+### OpenGL probe v3: software DXT fallback
+
+The reusable graphics/d3d9-gl/dxt_decode.h decodes one pitched BC1/2/3 mip
+into caller-owned, tightly packed RGBA8 without a GL context. It validates
+source and output extents before writing, handles partial edge blocks,
+DXT1 transparent mode, DXT3 explicit alpha, and both DXT5 alpha modes.
+Source and output must not overlap. It does not allocate or silently
+change the format; callers must enforce their upload and memory budgets.
+
+The v3 probe runs a CPU selftest for palette selectors, alpha selectors,
+pitched 5x7 edges, canaries and rejection of truncated spans, then forces
+software uploads of all three formats and a transparent DXT1 block even
+when native S3TC is advertised. Native advertised cases still run
+separately. Missing native compression is no longer a blocker for these
+synthetic cases. Both new headers are hashed in build.json.
+
+A software RGBA8 fallback consumes more texture memory (up to 8x BC1 or
+4x BC2/3 for dimensions divisible by four), and these tests do not measure
+real asset budgets, speed, sRGB, mipchains or the game renderer. Preserve
+native compression where verified; use CPU decode as a fallback, not as
+a global default. No hardware results are assumed from v2.
