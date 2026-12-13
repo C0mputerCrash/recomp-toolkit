@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "../graphics/d3d9-gl/texture_snapshot_cache.h"
+
 struct D3dTextureSync {
     bool valid = false;
     uint32_t texture_id = 0;
@@ -612,6 +614,11 @@ struct D3d9HostResource {
     recomp::d3d::D3d9LevelLockResult
     level_lock_commit(const recomp::d3d::D3d9LevelLockRequest &request) {
         return recomp::d3d::d3d9_level_lock_commit(*value, request);
+    }
+
+    d3d9_gl::TextureSnapshotResult resolve_gl_texture(d3d9_gl::TextureSnapshotCache &cache,
+                                                      uint32_t id) const {
+        return cache.resolve(id, *this);
     }
 
     recomp::d3d::D3d9CpuTextureLevelResult cpu_texture_snapshot_level(uint32_t level) const {
