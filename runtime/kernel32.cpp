@@ -3629,7 +3629,19 @@ bool guest_yield() {
 // DirectInput service threads indefinitely, expired 200 ms waits and all.  Any
 // call into the runtime is a checkpoint, and a thread yields at most once per
 // millisecond so the check costs a clock read on the hot path.
-const double SCHED_SLICE_SECONDS = 0.001;
+const double SCHED_SLICE_SECONDS = 0.008;
+
+double sched_slice_seconds() {
+    static const double slice = [] {
+        if (const char *v = recomp_env("SCHED_SLICE_MS")) {
+            double ms = strtod(v, nullptr);
+            if (ms >= 0.1 && ms <= 100.0)
+                return ms / 1000.0;
+        }
+        return SCHED_SLICE_SECONDS;
+    }();
+    return slice;
+}
 
 } // namespace
 
@@ -3780,7 +3792,7 @@ void sched_checkpoint() {
         return;
     GuestThread *me = threads()[t_self];
     double now = sched_now();
-    if (now - me->slice_started < SCHED_SLICE_SECONDS)
+    if (now - me->slice_started < sched_slice_seconds())
         return;
     guest_yield();
 }
