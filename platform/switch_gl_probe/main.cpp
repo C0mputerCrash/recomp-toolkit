@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include "../../graphics/d3d9-gl/gl_program_cache.h"
+#include "../../graphics/d3d9-gl/render_target.h"
 #include "../../graphics/d3d9-gl/buffer_arena.h"
 #include "../../graphics/d3d9-gl/texture_upload.h"
 #include "../../graphics/d3d9-gl/render_state.h"
@@ -150,6 +151,10 @@ static GLuint compile_shader(GLenum type, const char *source) {
 }
 
 static void *resolve_program_proc(void *, const char *name) {
+    return SDL_GL_GetProcAddress(name);
+}
+
+static void *resolve_render_target_proc(void *, const char *name) {
     return SDL_GL_GetProcAddress(name);
 }
 
@@ -606,6 +611,14 @@ static bool exercise_render_states(GLuint instances_buffer) {
 static bool exercise(SDL_Window *window) {
     if (!load_gl())
         return false;
+    d3d9_gl::RenderTargetApi render_target_api{};
+    std::string render_target_error;
+    if (!d3d9_gl::load_render_target_api(resolve_render_target_proc, nullptr, render_target_api,
+                                         render_target_error)) {
+        LOG("FAIL GL render-target API load: %s\n", render_target_error.c_str());
+        return false;
+    }
+    d3d9_gl::RenderTarget render_target(render_target_api);
     const auto str = [](GLenum name) {
         const auto *value = pGetString(name);
         return value ? reinterpret_cast<const char *>(value) : "(unavailable)";
@@ -675,22 +688,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
         return false;
 
     constexpr int width = 64, height = 32;
-    GLuint fbo = 0, color = 0, depth = 0, image = 0;
-    pGenFramebuffers(1, &fbo);
-    pBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    pGenTextures(1, &color);
-    pBindTexture(GL_TEXTURE_2D, color);
-    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    pFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
-    pGenRenderbuffers(1, &depth);
-    pBindRenderbuffer(GL_RENDERBUFFER, depth);
-    pRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
-    pFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth);
-    GLenum status = pCheckFramebufferStatus(GL_FRAMEBUFFER);
-    LOG("framebuffer_status=0x%x\n", unsigned(status));
-    if (status != GL_FRAMEBUFFER_COMPLETE)
+    GLuint image = 0;
+    const auto target_result = render_target.create(width, height, 21, 75);
+    LOG("d3d9_render_target_create=%u size=%dx%d\n", unsigned(target_result), width, height);
+    if (target_result != d3d9_gl::RenderTargetStatus::ok ||
+        render_target.bind() != d3d9_gl::RenderTargetStatus::ok)
         return false;
 
     pActiveTexture(GL_TEXTURE0);
@@ -730,8 +732,9 @@ void main() { result=tint*texture(image,vec2(0.75)); }
         return false;
     pUniform1i(sampler, 0);
     pViewport(0, 0, width, height);
-    pClearColor(0, 0, 0, 1);
-    pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    if (render_target.clear(7, 0xff000000, 1.f, 0, 0xf, true, 0xff) !=
+        d3d9_gl::RenderTargetStatus::ok)
+        return false;
     pEnable(GL_DEPTH_TEST);
     pDepthFunc(GL_LESS);
     start = SDL_GetPerformanceCounter();
@@ -767,7 +770,10 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
     pBindBuffer(GL_ARRAY_BUFFER, buffers[2]);
     pBufferData(GL_ARRAY_BUFFER, sizeof instances, instances, GL_STATIC_DRAW);
-    pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (render_target.bind() != d3d9_gl::RenderTargetStatus::ok ||
+        render_target.clear(3, 0xff000000, 1.f, 0, 0xf, true, 0xff) !=
+            d3d9_gl::RenderTargetStatus::ok)
+        return false;
     pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 3);
     if (pGetError() != GL_NO_ERROR)
         return false;
@@ -776,9 +782,9 @@ void main() { result=tint*texture(image,vec2(0.75)); }
     SDL_GL_GetDrawableSize(window, &w, &h);
     if (w <= 0 || h <= 0)
         return false;
-    pBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    pBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    pBlitFramebuffer(0, 0, width, height, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    if (render_target.blit_to_default(static_cast<uint32_t>(w), static_cast<uint32_t>(h)) !=
+        d3d9_gl::RenderTargetStatus::ok)
+        return false;
     error = pGetError();
     LOG("blit_error=0x%x drawable=%dx%d\n", unsigned(error), w, h);
     if (error != GL_NO_ERROR)
@@ -800,11 +806,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v14-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v15-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v14 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v15 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);

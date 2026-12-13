@@ -33,7 +33,8 @@ function(configure_switch_gl target)
   target_link_libraries(${target} PRIVATE nx m)
 endfunction()
 
-add_executable(recomp_switch_gl_probe main.cpp ../../graphics/d3d9-gl/gl_program_cache.cpp)
+add_executable(recomp_switch_gl_probe main.cpp ../../graphics/d3d9-gl/gl_program_cache.cpp
+  ../../graphics/d3d9-gl/render_target.cpp)
 configure_switch_gl(recomp_switch_gl_probe)
 
 # Separate target; the original graphics-only NRO does not link the VM/OS
