@@ -13916,6 +13916,71 @@ static void test_d3dx_math() {
             CHECK_EQ(rd32(sc(0) + (r * 4 + col) * 4), float_word(expected[col * 4 + r]));
 }
 
+static void test_d3dx9_transform_abi() {
+    cpu_reset();
+    const auto call = [](const char *name, std::initializer_list<uint32_t> args) {
+        const uint32_t target = tramp("d3dx9_40.dll", name);
+        CHECK(target != 0);
+        return target ? call_shim(target, args) : 0u;
+    };
+    const auto put = [](uint32_t dst, std::initializer_list<float> values) {
+        for (float v : values) {
+            wr32(dst, float_word(v));
+            dst += 4;
+        }
+    };
+    const auto expect = [](uint32_t src, std::initializer_list<float> values) {
+        for (float v : values) {
+            const uint32_t word = rd32(src);
+            float actual;
+            memcpy(&actual, &word, sizeof actual);
+            CHECK(std::fabs(actual - v) < 1e-5f);
+            src += 4;
+        }
+    };
+    const uint32_t out = sc(0x100), center = sc(0x200), quat = sc(0x220),
+                   translation = sc(0x240), scale = sc(0x260), matrix = sc(0x300);
+    wr32(out - 4, 0x12345678);
+    wr32(out + 64, 0x87654321);
+    for (float s : {0.0f, 1.0f, -2.0f}) {
+        CHECK_EQ(call("D3DXMatrixAffineTransformation", {out, float_word(s), 0, 0, 0}), out);
+        expect(out, {s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, 0, 0, 0, 1});
+    }
+
+    put(center, {1, 2, 3});
+    put(quat, {0.5f, 0.5f, 0.5f, 0.5f});
+    put(translation, {4, 5, 6});
+    CHECK_EQ(call("D3DXMatrixAffineTransformation",
+                  {out, float_word(2), center, quat, translation}), out);
+    expect(out, {0, 2, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 2, 6, 7, 1});
+    CHECK_EQ(rd32(out - 4), 0x12345678u);
+    CHECK_EQ(rd32(out + 64), 0x87654321u);
+
+    put(scale, {2, 3, 4});
+    CHECK_EQ(call("D3DXMatrixTransformation", {out, center, quat, scale, 0, 0, translation}),
+             out);
+    expect(out, {4, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 1, 3, 0, 1});
+
+    CHECK_EQ(call("D3DXMatrixRotationQuaternion", {out, quat}), out);
+    expect(out, {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1});
+    put(matrix, {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1});
+    CHECK_EQ(call("D3DXQuaternionRotationMatrix", {out, matrix}), out);
+    expect(out, {0.5f, 0.5f, 0.5f, 0.5f});
+    put(matrix, {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    CHECK_EQ(call("D3DXQuaternionRotationMatrix", {out, matrix}), out);
+    const float h = std::sqrt(0.5f);
+    expect(out, {0, 0, h, h});
+
+    put(center, {0, 0, 3});
+    put(translation, {2, 0, 3});
+    put(scale, {0, 4, 3});
+    CHECK_EQ(call("D3DXPlaneFromPoints", {out, center, translation, scale}), out);
+    expect(out, {0, 0, 1, -3});
+    put(out, {0, 3, 4, -10});
+    CHECK_EQ(call("D3DXPlaneNormalize", {out, out}), out);
+    expect(out, {0, 0.6f, 0.8f, -2});
+}
+
 static void put_guid(uint32_t at, const uint8_t (&g)[16]) {
     for (int i = 0; i < 16; ++i)
         wr8(at + (uint32_t)i, g[i]);
@@ -14799,6 +14864,7 @@ int main() {
         {"overlapping self-blit", test_overlapping_self_blit},
         {"lock write tracking", test_lock_write_tracking},
         {"D3DX math", test_d3dx_math},
+        {"D3DX9 transform ABI", test_d3dx9_transform_abi},
         {"D3DX effect include callbacks", test_effect_include_callbacks},
         {"vtable integrity", test_vtable_integrity},
         {"resolution depth lifetime", test_resolution_depth_lifetime},
