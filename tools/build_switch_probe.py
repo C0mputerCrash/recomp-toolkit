@@ -164,6 +164,8 @@ def build_gl_probe(output, cmake, jobs):
         "cmake_cache": "CMakeCache.txt",
         "source_sha256": {name: hashlib.sha256((source / name).read_bytes()).hexdigest()
                           for name in ("main.cpp", "CMakeLists.txt")},
+        "texture_upload_sha256": hashlib.sha256(
+            (ROOT / "graphics/d3d9-gl/texture_upload.h").read_bytes()).hexdigest(),
         "nro_sha256": hashlib.sha256(nro.read_bytes()).hexdigest(),
         "nro_bytes": nro.stat().st_size,
     }
