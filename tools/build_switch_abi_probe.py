@@ -68,9 +68,17 @@ def validate_original(runner, exe, entry, helper, out=0x01001000):
 def abi_layout(value):
     if value == "256":
         return 0x10000000, 0x01000000, 0x0e000000
-    if value == "2048":
-        return 0x80000000, 0x11000000, 0x80000000
-    raise ValueError("RECOMP_SWITCH_ABI_ARENA_MIB must be 256 or 2048")
+    if value == "1280":
+        return 0x50000000, 0x11000000, 0x50000000
+    raise ValueError("RECOMP_SWITCH_ABI_ARENA_MIB must be 256 or 1280")
+
+
+def abi_locations(layout):
+    size, heap_base, _ = layout
+    locations = [heap_base + 0x1000]
+    if size != 0x10000000:
+        locations.extend((size - 4096, size - 4096 - 2))
+    return locations
 
 
 def compile_commands(sdk, devkit, work, gen, generated, opt, layout=(0x10000000, 0x01000000, 0x0e000000)):
@@ -85,7 +93,7 @@ def compile_commands(sdk, devkit, work, gen, generated, opt, layout=(0x10000000,
     host = [ROOT / name for name in (
         "tools/recomp/tests/harness.c", "tools/recomp/diff/host.c",
         "tools/recomp/diff/host.cpp", "runtime/dispatch.cpp",
-        "runtime/guest_strings.cpp", "platform/switch_abi_probe/main.c")]
+        "runtime/guest_strings.cpp", "platform/os_switch.cpp", "platform/switch_abi_probe/main.c")]
     size, heap_base, heap_end = layout
     common = [*ARCH, "-D__SWITCH__", "-DHARNESS_HAS_ESCAPE=1", "-ffp-contract=off",
               f"-DGUEST_SIZE=0x{size:08x}u", f"-DGUEST_HEAP_BASE=0x{heap_base:08x}u",
@@ -134,9 +142,7 @@ def build_abi_probe(output, opt):
     layout.write_text(f"#define FIXTURE_ENTRY 0x{entry:08x}u\n#define FIXTURE_HELPER 0x{helper:08x}u\n")
     exe = work / "fixture.exe"
     runner.pe_image(cases, exe)
-    locations = [heap_base + 0x1000]
-    if size == 0x80000000:
-        locations.extend((size - 4096, size - 4096 - 2))
+    locations = abi_locations(arena_layout)
     results = {f"{out:08x}": validate_original(runner, exe, entry, helper, out)
                for out in locations}
     # Preserve the original single-location oracle format for the default build.
