@@ -26,10 +26,16 @@ pub mod ffi {
         status: Status,
         handle: u32,
     }
+    struct D3d9GlslInput {
+        usage: u32,
+        usage_index: u32,
+        shader_register: u32,
+    }
     struct D3d9GlslSourceResult {
         status: Status,
         uses_vpos: bool,
         uses_viewport_size: bool,
+        inputs: Vec<D3d9GlslInput>,
         source: String,
     }
     struct D3d9GlslVariant {
@@ -2031,11 +2037,11 @@ pub use ffi::{
     D3d9CheckDeviceFormatRequest, D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest,
     D3d9CheckMultiSampleRequest, D3d9CreateResult, D3d9CreationParameters,
     D3d9CreationParametersResult, D3d9DeclarationResult, D3d9DeviceRequest, D3d9DisplayMode,
-    D3d9DisplayModeRequest, D3d9DisplayModeResult, D3d9FrameResult, D3d9GlslSourceResult,
-    D3d9GlslVariant, D3d9GuestBufferCreateResult, D3d9GuestRectRequest, D3d9GuestRectRequestResult,
-    D3d9GuestSurfaceCreateResult, D3d9GuestTextureCreateResult, D3d9LevelDescriptor,
-    D3d9LevelDescriptorResult, D3d9LevelLockRequest, D3d9LevelLockResult, D3d9LightResult,
-    D3d9LockBox, D3d9LockRect, D3d9PresentParams, D3d9PrivateDataResult, D3d9Rect,
+    D3d9DisplayModeRequest, D3d9DisplayModeResult, D3d9FrameResult, D3d9GlslInput,
+    D3d9GlslSourceResult, D3d9GlslVariant, D3d9GuestBufferCreateResult, D3d9GuestRectRequest,
+    D3d9GuestRectRequestResult, D3d9GuestSurfaceCreateResult, D3d9GuestTextureCreateResult,
+    D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest, D3d9LevelLockResult,
+    D3d9LightResult, D3d9LockBox, D3d9LockRect, D3d9PresentParams, D3d9PrivateDataResult, D3d9Rect,
     D3d9ResetRequest, D3d9ResetResult, D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor,
     D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
     D3d9TextureDescriptor, D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest,
@@ -2317,12 +2323,22 @@ pub fn d3d9_translate_glsl_source(
             status: status(StatusCode::Ok, ""),
             uses_vpos: shader.uses_vpos,
             uses_viewport_size: shader.uses_viewport_size,
+            inputs: shader
+                .inputs
+                .into_iter()
+                .map(|input| D3d9GlslInput {
+                    usage: input.usage,
+                    usage_index: input.usage_index,
+                    shader_register: input.register,
+                })
+                .collect(),
             source: shader.source,
         },
         Err(error) => D3d9GlslSourceResult {
             status: status_from_error(error),
             uses_vpos: false,
             uses_viewport_size: false,
+            inputs: Vec::new(),
             source: String::new(),
         },
     }

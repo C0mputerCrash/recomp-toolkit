@@ -12,7 +12,15 @@ pub struct GlslShaderSource {
     pub pixel: bool,
     pub uses_vpos: bool,
     pub uses_viewport_size: bool,
+    pub inputs: Vec<GlslShaderInput>,
     pub source: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlslShaderInput {
+    pub usage: u32,
+    pub usage_index: u32,
+    pub register: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -208,10 +216,25 @@ pub fn translate_variant(
             "layout(location = 0) uniform float d9_viewport_height;\n",
         )?;
     }
+    let inputs = if pixel {
+        Vec::new()
+    } else {
+        program
+            .inputs
+            .iter()
+            .filter(|input| input.ty == crate::shader::program::R_INPUT)
+            .map(|input| GlslShaderInput {
+                usage: input.usage,
+                usage_index: input.usage_index,
+                register: input.index,
+            })
+            .collect()
+    };
     Ok(GlslShaderSource {
         pixel,
         uses_vpos,
         uses_viewport_size,
+        inputs,
         source,
     })
 }
@@ -399,6 +422,14 @@ mod tests {
     #[test]
     fn emits_glsl_430_vertex_shader() {
         let result = translate(&vertex_position_passthrough(), false).unwrap();
+        assert_eq!(
+            result.inputs,
+            vec![GlslShaderInput {
+                usage: 0,
+                usage_index: 0,
+                register: 0,
+            }]
+        );
         assert!(!result.uses_vpos);
         assert!(result.uses_viewport_size);
         assert!(result.source.starts_with("#version 430"));
@@ -444,6 +475,47 @@ mod tests {
             pixel_sm3.source.trim(),
             include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mov_constant.glsl").trim()
         );
+    }
+
+    #[test]
+    fn vertex_input_semantic_maps_to_shader_register_location() {
+        let code = vec![
+            0xfffe_0300,
+            (2 << 24) | 31,
+            0,
+            dst(1, 0),
+            (2 << 24) | 31,
+            5 | (3 << 16),
+            dst(1, 2),
+            (2 << 24) | 31,
+            0,
+            dst(6, 0),
+            (2 << 24) | 1,
+            dst(6, 0),
+            src(1, 2),
+            (2 << 24) | 1,
+            dst(6, 0),
+            src(1, 0),
+            END,
+        ];
+        let shader = translate(&code, false).unwrap();
+        assert_eq!(
+            shader.inputs,
+            vec![
+                GlslShaderInput {
+                    usage: 0,
+                    usage_index: 0,
+                    register: 0,
+                },
+                GlslShaderInput {
+                    usage: 5,
+                    usage_index: 3,
+                    register: 2,
+                },
+            ]
+        );
+        assert!(shader.source.contains("layout(location = 0) in vec4"));
+        assert!(shader.source.contains("layout(location = 2) in vec4"));
     }
 
     #[test]
