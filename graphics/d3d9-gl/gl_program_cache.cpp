@@ -33,6 +33,36 @@ void hash_length(uint64_t &hash, size_t length) {
 
 } // namespace
 
+bool load_program_api(GlProcResolver resolver, void *context, ProgramApi &api, std::string &error) {
+    api = {};
+    if (!resolver) {
+        error = "OpenGL function resolver is null";
+        return false;
+    }
+#define D3D9_GL_LOAD_PROGRAM_PROC(field, name)                                                     \
+    api.field = reinterpret_cast<decltype(api.field)>(resolver(context, name));                    \
+    if (!api.field) {                                                                              \
+        error = std::string("missing OpenGL entry point ") + name;                                 \
+        api = {};                                                                                  \
+        return false;                                                                              \
+    }
+    D3D9_GL_LOAD_PROGRAM_PROC(create_shader, "glCreateShader")
+    D3D9_GL_LOAD_PROGRAM_PROC(shader_source, "glShaderSource")
+    D3D9_GL_LOAD_PROGRAM_PROC(compile_shader, "glCompileShader")
+    D3D9_GL_LOAD_PROGRAM_PROC(get_shader_iv, "glGetShaderiv")
+    D3D9_GL_LOAD_PROGRAM_PROC(get_shader_info_log, "glGetShaderInfoLog")
+    D3D9_GL_LOAD_PROGRAM_PROC(delete_shader, "glDeleteShader")
+    D3D9_GL_LOAD_PROGRAM_PROC(create_program, "glCreateProgram")
+    D3D9_GL_LOAD_PROGRAM_PROC(attach_shader, "glAttachShader")
+    D3D9_GL_LOAD_PROGRAM_PROC(link_program, "glLinkProgram")
+    D3D9_GL_LOAD_PROGRAM_PROC(get_program_iv, "glGetProgramiv")
+    D3D9_GL_LOAD_PROGRAM_PROC(get_program_info_log, "glGetProgramInfoLog")
+    D3D9_GL_LOAD_PROGRAM_PROC(delete_program, "glDeleteProgram")
+#undef D3D9_GL_LOAD_PROGRAM_PROC
+    error.clear();
+    return true;
+}
+
 ProgramCache::ProgramCache(ProgramApi api, size_t capacity) : api_(api), capacity_(capacity) {
     if (capacity_ == 0)
         throw std::invalid_argument("OpenGL program cache capacity must be nonzero");

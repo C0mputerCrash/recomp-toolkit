@@ -36,6 +36,10 @@ struct ProgramApi {
     void(D3D9_GL_APIENTRY *delete_program)(GlUInt) = nullptr;
 };
 
+using GlProcResolver = void *(*)(void *context, const char *name);
+
+bool load_program_api(GlProcResolver resolver, void *context, ProgramApi &api, std::string &error);
+
 struct ProgramResult {
     GlUInt program = 0;
     bool cache_hit = false;

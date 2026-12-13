@@ -27,8 +27,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     return DefWindowProcA(window, message, wparam, lparam);
 }
 
-template <typename T> T load(const char *name) {
-    return reinterpret_cast<T>(load_gl(name));
+void *resolve_program_proc(void *, const char *name) {
+    return reinterpret_cast<void *>(load_gl(name));
 }
 
 std::string read_source(const char *path) {
@@ -82,18 +82,11 @@ int main() {
     wglDeleteContext(bootstrap);
 
     d3d9_gl::ProgramApi api{};
-    api.create_shader = load<decltype(api.create_shader)>("glCreateShader");
-    api.shader_source = load<decltype(api.shader_source)>("glShaderSource");
-    api.compile_shader = load<decltype(api.compile_shader)>("glCompileShader");
-    api.get_shader_iv = load<decltype(api.get_shader_iv)>("glGetShaderiv");
-    api.get_shader_info_log = load<decltype(api.get_shader_info_log)>("glGetShaderInfoLog");
-    api.delete_shader = load<decltype(api.delete_shader)>("glDeleteShader");
-    api.create_program = load<decltype(api.create_program)>("glCreateProgram");
-    api.attach_shader = load<decltype(api.attach_shader)>("glAttachShader");
-    api.link_program = load<decltype(api.link_program)>("glLinkProgram");
-    api.get_program_iv = load<decltype(api.get_program_iv)>("glGetProgramiv");
-    api.get_program_info_log = load<decltype(api.get_program_info_log)>("glGetProgramInfoLog");
-    api.delete_program = load<decltype(api.delete_program)>("glDeleteProgram");
+    std::string load_error;
+    if (!d3d9_gl::load_program_api(resolve_program_proc, nullptr, api, load_error)) {
+        std::fprintf(stderr, "OpenGL program API load failed: %s\n", load_error.c_str());
+        return 77;
+    }
 
     constexpr char vertex[] =
         "#version 430 core\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}\n";

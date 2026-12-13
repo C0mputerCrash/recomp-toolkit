@@ -113,6 +113,14 @@ void empty_sources_are_rejected_before_gl_calls() {
     assert(fake.shader_creates == 0 && fake.program_creates == 0);
 }
 
+void missing_program_proc_is_reported() {
+    d3d9_gl::ProgramApi loaded{};
+    std::string error;
+    assert(!d3d9_gl::load_program_api(nullptr, nullptr, loaded, error));
+    assert(error.find("resolver is null") != std::string::npos);
+    assert(!loaded.create_shader);
+}
+
 } // namespace
 
 int main() {
@@ -120,4 +128,5 @@ int main() {
     cache_evicts_least_recently_used_programs();
     shader_and_link_failures_are_reported_without_caching();
     empty_sources_are_rejected_before_gl_calls();
+    missing_program_proc_is_reported();
 }
