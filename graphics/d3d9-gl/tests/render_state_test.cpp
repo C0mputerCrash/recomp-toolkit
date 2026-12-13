@@ -1,4 +1,4 @@
-#include "../render_state.h"
+#include "../live_raster.h"
 
 #ifdef NDEBUG
 #undef NDEBUG // Tests must run even in Release builds.
@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 
 using d3d9_gl::RenderState;
 
@@ -247,9 +248,92 @@ static void apply() {
     }
 }
 
+namespace {
+enum class Code { Ok, Failed };
+struct Status { Code code = Code::Ok; };
+struct LiveDevice {
+    struct Value { Status status{}; uint32_t value = 0; };
+    struct Viewport { uint32_t x, y, width, height; float min_z, max_z; };
+    struct VP { Status status{}; Viewport viewport; };
+    struct Scissor { Status status{}; int32_t left, top, right, bottom; };
+    std::array<uint32_t, 210> state{};
+    uint32_t failed = UINT32_MAX;
+    VP vp{{}, {4, 3, 10, 5, 0.1f, 0.9f}};
+    Scissor rect{{}, -5, 2, 20, 20};
+    LiveDevice() {
+        for (auto id : {14, 16, 20, 53, 54, 55, 136, 171, 186, 187, 188, 208, 209})
+            state[id] = 1;
+        state[19] = state[9] = state[207] = 2;
+        state[8] = state[22] = 3;
+        state[23] = 4;
+        state[56] = state[189] = 8;
+        state[58] = state[59] = state[162] = state[193] = UINT32_MAX;
+        state[168] = state[190] = state[191] = state[192] = 15;
+        state[154] = state[178] = state[179] = 0x3f800000;
+    }
+    Value render_state(uint32_t id) const {
+        return {{id == failed ? Code::Failed : Code::Ok}, state.at(id)};
+    }
+    VP viewport() const { return vp; }
+    Scissor scissor() const { return rect; }
+};
+
+void live_capture() {
+    using namespace d3d9_gl;
+    LiveDevice dev;
+    RasterPlan p;
+    dev.state[7] = 1;
+    dev.state[174] = 5; // noncanonical but valid D3D BOOL
+    dev.state[27] = UINT32_MAX;
+    dev.state[168] = 3;
+    assert(capture_raster(dev, 4, false, 16, 12, p).status == RasterStatus::ok);
+    assert(p.draw.depth && p.draw.blend && p.draw.scissor && p.draw.front_face == 0x0901);
+    assert(p.left == 0 && p.top == 2 && p.right == 16 && p.bottom == 12);
+    assert(p.x == 4 && p.y == 3 && p.width == 10 && p.height == 5);
+    assert(p.draw.color_mask[0] == 3);
+    dev.state[27] = 0; // effect/state-block changes appear on next capture
+    dev.state[168] = 15;
+    dev.rect = {{}, -100, 30, -10, 40};
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
+    assert(!p.draw.blend && p.draw.color_mask[0] == 15 && p.draw.front_face == 0x0900);
+    assert(p.left == 0 && p.right == 0 && p.top == 12 && p.bottom == 12);
+    dev.state[7] = 2;
+    auto r = capture_raster(dev, 4, true, 16, 12, p);
+    assert(r.status == RasterStatus::unsupported_state && r.state == 7 && r.value == 2);
+    assert(p.draw.depth && p.top == 12); // no partial publication
+    dev.state[7] = 1;
+    dev.failed = 53;
+    assert(capture_raster(dev, 4, true, 16, 12, p).state == 53);
+    dev.failed = UINT32_MAX;
+    for (auto id : {15u, 28u, 152u, 175u, 194u, 195u, 205u}) {
+        dev.state[id] = 1;
+        r = capture_raster(dev, 4, true, 16, 12, p);
+        assert(r.status == RasterStatus::unsupported_state && r.state == id);
+        dev.state[id] = 0;
+    }
+    dev.state[175] = 0x80000000u;
+    dev.state[157] = 1;
+    assert(capture_raster(dev, 1, true, 16, 12, p).state == 157);
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
+    dev.vp.viewport.x = UINT32_MAX;
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::invalid_viewport);
+    dev.vp.viewport.x = 4;
+    dev.vp.viewport.min_z = std::numeric_limits<float>::quiet_NaN();
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::invalid_viewport);
+    dev.vp.viewport.min_z = 0;
+    dev.rect = {{}, 5, 0, 4, 2};
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::invalid_scissor);
+    dev.state[174] = 0;
+    dev.rect.status.code = Code::Failed; // disabled scissor doesn't read the rectangle
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
+    assert(!p.draw.scissor && p.right == 16 && p.bottom == 12);
+}
+} // namespace
+
 int main() {
     enums();
     factors();
     apply();
+    live_capture();
     std::puts("D3D9 GL state translation and recording adapter PASS");
 }
