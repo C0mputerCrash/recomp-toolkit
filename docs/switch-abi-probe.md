@@ -31,3 +31,33 @@ fails, preserve that result rather than reducing checks. This is still a
 test-only host, not a Horizon runtime, Win32 shim, game or GPU port.
 
 Repeat with --guest-opt-level 3 only after the default -O2 passes.
+
+## Opt-in 2 GiB flat-arena experiment
+
+The default 256 MiB fixture remains available. To test the full flat address
+space layout of a larger guest without physical mapping, set the build-time
+environment variable RECOMP_SWITCH_ABI_ARENA_MIB=2048, then build the same
+switch-abi-probe target into a separate ignored directory. Unset the variable
+afterward. The synthetic game config and every C/C++ translation unit receive
+the same 2 GiB guest size, heap base 0x11000000, heap end 0x80000000 and dynamic
+arena base. The original-x86 oracle runs at both heap base + 4096 and the last
+guest page; it maps only the small required ranges in Unicorn. The NRO runs
+both ordinary and specialized cases at both offsets.
+
+In application mode the opt-in binary first tries a separate 512 MiB malloc
+witness, then a 2 GiB page-aligned calloc-backed arena. Both allocations must
+coexist; no retry with a smaller witness. The witness is held until the end
+and only its first and last bytes are touched. The probe checks zero and
+independent read/write at two words per page of the arena, including its
+last word, then executes actual generated guest code and releases both
+allocations. This samples every page, not every byte; the witness is not a
+GPU allocation or a proof of adequate memory for the game. A failure is an
+important result. No system heap resizing, clock change or syscall override.
+
+The large variant writes abi-flat2g-latest.txt, separate from the ordinary
+abi-latest.txt. Return it, original-oracle.json, translate-report.json and
+build.json. This tests an alternative to sparse mapping, not a decision to
+replace the runtime memory contract or a complete game build. A successful
+large allocation alone cannot establish renderer, asset, audio or host-code
+memory budgets. Test in isolation; do not combine this large-memory
+experiment with other heavy homebrew processes.
