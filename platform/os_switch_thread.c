@@ -48,8 +48,7 @@ void os_thread_exit(void) {
     pthread_exit(NULL);
 }
 
-void os_thread_prefer_performance(void) {
-}
+void os_thread_prefer_performance(void) {}
 
 OsThreadId os_thread_self(void) {
     return (OsThreadId)(uintptr_t)pthread_self();

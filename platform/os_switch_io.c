@@ -11,6 +11,14 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+static size_t max_ssize_count(void) {
+    const size_t size_bits = sizeof(size_t) * CHAR_BIT;
+    const size_t ssize_bits = sizeof(ssize_t) * CHAR_BIT;
+    if (ssize_bits >= size_bits)
+        return (size_t)-1 >> 1;
+    return ((size_t)1 << (ssize_bits - 1)) - 1;
+}
+
 static void fill_stat(const struct stat *st, OsStat *out) {
     *out = (OsStat){
         .size = (uint64_t)st->st_size,
@@ -130,7 +138,7 @@ int os_fd_open(const char *path, int flags) {
 }
 
 int64_t os_fd_read(int fd, void *buf, size_t n) {
-    if (n > (size_t)SSIZE_MAX) {
+    if (n > max_ssize_count()) {
         errno = EINVAL;
         return -1;
     }
@@ -138,7 +146,7 @@ int64_t os_fd_read(int fd, void *buf, size_t n) {
 }
 
 int64_t os_fd_write(int fd, const void *buf, size_t n) {
-    if (n > (size_t)SSIZE_MAX) {
+    if (n > max_ssize_count()) {
         errno = EINVAL;
         return -1;
     }

@@ -72,8 +72,8 @@ static void test_threads(void) {
     check("detached worker created", t != NULL);
     if (t) {
         os_thread_detach(t);
-        for (unsigned i = 0; i < 1000 && !atomic_load_explicit(&detached_done, memory_order_acquire);
-             ++i)
+        for (unsigned i = 0;
+             i < 1000 && !atomic_load_explicit(&detached_done, memory_order_acquire); ++i)
             os_sleep_us(1000);
         check("detached worker completed", atomic_load(&detached_done));
     }
@@ -87,8 +87,8 @@ static void test_time(void) {
         after >= before ? after - before : 0, os_wall_time_us());
     check("monotonic and sleep", before && after >= before && after - before >= 19000000);
     struct tm tm = {0};
-    check("UTC conversion", os_gmtime(1704067200, &tm) == 0 &&
-          tm.tm_year == 124 && tm.tm_mon == 0 && tm.tm_mday == 1 && tm.tm_hour == 0);
+    check("UTC conversion", os_gmtime(1704067200, &tm) == 0 && tm.tm_year == 124 &&
+                                tm.tm_mon == 0 && tm.tm_mday == 1 && tm.tm_hour == 0);
     check("local time conversion", os_localtime(1704067200, &tm) == 0);
     check("wall time available", os_wall_time_us() > 0);
     check("timer resolution explicitly unsupported", !os_timer_resolution_begin(1));
@@ -138,45 +138,50 @@ static void test_files(void) {
             os_fd_close(other);
         const uint8_t bytes[] = {0x41, 0, 0xff, 0x42, 0x43};
         uint8_t readback[sizeof bytes] = {0};
+        errno = 0;
+        check("oversized read rejected",
+              os_fd_read(fd, readback, SIZE_MAX) == -1 && errno == EINVAL);
+        errno = 0;
+        check("oversized write rejected",
+              os_fd_write(fd, bytes, SIZE_MAX) == -1 && errno == EINVAL);
         check("binary write", os_fd_write(fd, bytes, sizeof bytes) == sizeof bytes);
         check("flush", os_fd_fsync(fd) == 0);
-        check("descriptor stat", os_fd_stat(fd, &st) == 0 && st.is_regular &&
-              st.size == sizeof bytes);
-        check("binary seek/read", os_fd_seek(fd, 0, OS_SEEK_SET) == 0 &&
-              os_fd_read(fd, readback, sizeof readback) == sizeof readback &&
-              !memcmp(bytes, readback, sizeof bytes));
+        check("descriptor stat",
+              os_fd_stat(fd, &st) == 0 && st.is_regular && st.size == sizeof bytes);
+        check("binary seek/read",
+              os_fd_seek(fd, 0, OS_SEEK_SET) == 0 &&
+                  os_fd_read(fd, readback, sizeof readback) == sizeof readback &&
+                  !memcmp(bytes, readback, sizeof bytes));
         check("read EOF", os_fd_read(fd, readback, 1) == 0);
         // No write at the large offset: this must not expand the fixture.
         const int64_t large = INT64_C(0x80000010);
         check("64-bit seek (no large write)", os_fd_seek(fd, large, OS_SEEK_SET) == large &&
-              os_fd_seek(fd, 0, OS_SEEK_CUR) == large);
-        check("large seek did not grow file", os_fd_stat(fd, &st) == 0 &&
-              st.size == sizeof bytes);
+                                                  os_fd_seek(fd, 0, OS_SEEK_CUR) == large);
+        check("large seek did not grow file", os_fd_stat(fd, &st) == 0 && st.size == sizeof bytes);
         check("seek from end", os_fd_seek(fd, -2, OS_SEEK_END) == 3);
         int duplicate = os_fd_dup(fd);
         check("duplicate descriptor", duplicate >= 0);
         if (duplicate >= 0) {
             check("duplicate shares file position", os_fd_read(duplicate, readback, 1) == 1 &&
-                  readback[0] == 0x42 && os_fd_seek(fd, 0, OS_SEEK_CUR) == 4);
+                                                        readback[0] == 0x42 &&
+                                                        os_fd_seek(fd, 0, OS_SEEK_CUR) == 4);
             check("duplicate close", os_fd_close(duplicate) == 0);
         }
-        check("truncate", os_fd_truncate(fd, 3) == 0 && os_fd_stat(fd, &st) == 0 &&
-              st.size == 3);
-        check("path stat", os_lstat(file, &st) == 0 && st.is_regular && !st.is_symlink &&
-              st.size == 3);
+        check("truncate", os_fd_truncate(fd, 3) == 0 && os_fd_stat(fd, &st) == 0 && st.size == 3);
+        check("path stat",
+              os_lstat(file, &st) == 0 && st.is_regular && !st.is_symlink && st.size == 3);
         check("seek before fdopen", os_fd_seek(fd, 0, OS_SEEK_SET) == 0);
         FILE *stream = os_fdopen(fd, "rb");
         check("fdopen", stream != NULL);
         if (stream) {
-            check("fdopen read", fread(readback, 1, 3, stream) == 3 &&
-                  !memcmp(bytes, readback, 3));
+            check("fdopen read", fread(readback, 1, 3, stream) == 3 && !memcmp(bytes, readback, 3));
             check("fdopen owns close", fclose(stream) == 0);
         } else {
             check("close", os_fd_close(fd) == 0);
         }
         Directory d = {0};
-        check("directory enumeration", os_listdir(dir, visit, &d) == 0 &&
-              d.entries == 1 && d.found);
+        check("directory enumeration",
+              os_listdir(dir, visit, &d) == 0 && d.entries == 1 && d.found);
         unsigned visits = 0;
         check("directory early stop", os_listdir(dir, visit_stop, &visits) == 0 && visits == 1);
         check("fixture unlink", os_unlink(file) == 0);
