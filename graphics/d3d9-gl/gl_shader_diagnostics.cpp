@@ -2,6 +2,13 @@
 
 #if defined(_WIN32)
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <GL/gl.h>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -38,7 +45,8 @@ ShaderDiagnostics::~ShaderDiagnostics() {
     if (!initialized_)
         return;
     std::string error;
-    if (!context_.current() && !context_.make_current(error)) {
+    if ((!context_.current() && wglGetCurrentContext()) ||
+        (!context_.current() && !context_.make_current(error))) {
         if (programs_)
             programs_->forget_context_objects();
         programs_.reset();
@@ -49,6 +57,10 @@ ShaderDiagnostics::~ShaderDiagnostics() {
 }
 
 bool ShaderDiagnostics::activate(std::string &error) {
+    if (wglGetCurrentContext() && !context_.current()) {
+        error = "another WGL context is current; shader diagnostic skipped";
+        return false;
+    }
     if (!initialized_) {
         if (!context_.initialize(error))
             return false;
