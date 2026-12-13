@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(d3d9_gl_sampler_tests CXX)
+enable_testing()
+add_executable(sampler_state_test sampler_state_test.cpp)
+set_target_properties(sampler_state_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+add_test(NAME sampler_state_test COMMAND sampler_state_test)
