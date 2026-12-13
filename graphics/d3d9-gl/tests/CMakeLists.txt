@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(d3d9_gl_cpu_tests CXX)
+enable_testing()
+add_executable(render_state_test render_state_test.cpp)
+set_target_properties(render_state_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
+add_test(NAME render_state_test COMMAND render_state_test)

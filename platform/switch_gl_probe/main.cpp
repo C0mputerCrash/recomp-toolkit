@@ -2,6 +2,7 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 #include "../../graphics/d3d9-gl/texture_upload.h"
+#include "../../graphics/d3d9-gl/render_state.h"
 #include "../../graphics/d3d9-gl/tests/dxt_decode_test.h"
 
 #include <cmath>
@@ -30,6 +31,12 @@ static FILE *report;
     X(decltype(&glClear), Clear)                                                                   \
     X(decltype(&glEnable), Enable)                                                                 \
     X(decltype(&glDepthFunc), DepthFunc)                                                           \
+    X(decltype(&glDisable), Disable)                                                               \
+    X(decltype(&glDepthMask), DepthMask)                                                           \
+    X(decltype(&glFrontFace), FrontFace)                                                           \
+    X(decltype(&glCullFace), CullFace)                                                             \
+    X(decltype(&glScissor), Scissor)                                                               \
+    X(decltype(&glClearStencil), ClearStencil)                                                     \
     X(decltype(&glReadPixels), ReadPixels)
 #define GL_MODERN(X)                                                                               \
     X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, CompressedTexImage2D)                                         \
@@ -64,6 +71,13 @@ static FILE *report;
     X(PFNGLRENDERBUFFERSTORAGEPROC, RenderbufferStorage)                                           \
     X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer)                                   \
     X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus)                                     \
+    X(PFNGLBLENDFUNCSEPARATEPROC, BlendFuncSeparate)                                               \
+    X(PFNGLBLENDEQUATIONSEPARATEPROC, BlendEquationSeparate)                                       \
+    X(PFNGLBLENDCOLORPROC, BlendColor)                                                             \
+    X(PFNGLSTENCILFUNCSEPARATEPROC, StencilFuncSeparate)                                           \
+    X(PFNGLSTENCILOPSEPARATEPROC, StencilOpSeparate)                                               \
+    X(PFNGLSTENCILMASKSEPARATEPROC, StencilMaskSeparate)                                           \
+    X(PFNGLCOLORMASKIPROC, ColorMaski)                                                             \
     X(PFNGLBLITFRAMEBUFFERPROC, BlitFramebuffer)
 
 #define DECLARE(type, name) static type p##name;
@@ -244,6 +258,163 @@ static void memory_info(const char *stage) {
         (unsigned long long)used, unsigned(a), unsigned(b));
 }
 
+// The adapter uses the same loaded entrypoints as the established probe.
+struct StateGl {
+    decltype(pEnable) Enable = pEnable;
+    decltype(pDisable) Disable = pDisable;
+    decltype(pDepthMask) DepthMask = pDepthMask;
+    decltype(pDepthFunc) DepthFunc = pDepthFunc;
+    decltype(pFrontFace) FrontFace = pFrontFace;
+    decltype(pCullFace) CullFace = pCullFace;
+    decltype(pBlendFuncSeparate) BlendFuncSeparate = pBlendFuncSeparate;
+    decltype(pBlendEquationSeparate) BlendEquationSeparate = pBlendEquationSeparate;
+    decltype(pBlendColor) BlendColor = pBlendColor;
+    decltype(pStencilFuncSeparate) StencilFuncSeparate = pStencilFuncSeparate;
+    decltype(pStencilOpSeparate) StencilOpSeparate = pStencilOpSeparate;
+    decltype(pStencilMaskSeparate) StencilMaskSeparate = pStencilMaskSeparate;
+    decltype(pColorMaski) ColorMaski = pColorMaski;
+};
+
+static bool exercise_render_states(GLuint instances_buffer) {
+    using d3d9_gl::RenderState;
+    StateGl gl;
+    GLint max_buffers = 0;
+    pGetIntegerv(GL_MAX_DRAW_BUFFERS, &max_buffers);
+    if (max_buffers < 4)
+        return false;
+    bool ok = true;
+    const auto apply = [&](const RenderState &state, bool guest_cw_is_gl_cw = false) {
+        d3d9_gl::apply_draw_state(gl, state.plan(guest_cw_is_gl_cw));
+        const GLenum error = pGetError();
+        if (error != GL_NO_ERROR)
+            LOG("FAIL state application gl_error=%x\n", unsigned(error));
+        ok &= error == GL_NO_ERROR;
+    };
+    const auto set = [&](RenderState &state, uint32_t rs, uint32_t value) {
+        if (!state.set(rs, value)) {
+            LOG("FAIL render state %u=%u rejected\n", unsigned(rs), unsigned(value));
+            ok = false;
+        }
+    };
+    const auto draw = [&](float z, float r, float g, float b, float a) {
+        const float instance[] = {-0.5f, 0, z, r, g, b, a};
+        pBindBuffer(GL_ARRAY_BUFFER, instances_buffer);
+        pBufferData(GL_ARRAY_BUFFER, sizeof instance, instance, GL_STATIC_DRAW);
+        pDrawElementsInstanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, nullptr, 1);
+    };
+    const auto pixel = [&](const char *name, const uint8_t expected[4]) {
+        const bool passed = pixel_is(16, 16, expected);
+        const GLenum error = pGetError();
+        LOG("%s render_state %s gl_error=%x\n", passed && error == GL_NO_ERROR ? "PASS" : "FAIL",
+            name, unsigned(error));
+        ok &= passed && error == GL_NO_ERROR;
+    };
+    const uint8_t white[] = {255, 255, 255, 255}, black[] = {0, 0, 0, 255};
+    const uint8_t red[] = {255, 0, 0, 255}, green[] = {0, 255, 0, 255};
+    const uint8_t half_red[] = {128, 0, 0, 128}, masked[] = {255, 0, 0, 255};
+    pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
+    pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+
+    RenderState baseline(false);
+    set(baseline, 22, 1); // no cull
+    const auto clear = [&]() {
+        apply(baseline);
+        pClearColor(0, 0, 0, 1);
+        pClearStencil(0);
+        pClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    };
+
+    clear();
+    RenderState state = baseline;
+    set(state, 27, 1); // alpha blending
+    set(state, 19, 5);
+    set(state, 20, 6); // src alpha, inverse src alpha
+    set(state, 206, 1);
+    set(state, 207, 2);
+    set(state, 208, 1); // alpha: source only
+    apply(state);
+    draw(0, 1, 0, 0, 0.5f);
+    pixel("separate-alpha-blend", half_red);
+
+    clear();
+    state = baseline;
+    set(state, 168, 1); // only red writable
+    apply(state);
+    draw(0, 1, 1, 1, 0);
+    pixel("color-write-mask", masked);
+
+    clear();
+    state = baseline;
+    set(state, 7, 1);
+    set(state, 14, 0);
+    set(state, 23, 2);
+    apply(state);
+    draw(-0.5f, 1, 0, 0, 1);
+    set(state, 14, 1);
+    apply(state);
+    draw(0.5f, 0, 1, 0, 1); // first draw did not write depth
+    pixel("depth-write-disabled", green);
+    draw(0.75f, 1, 0, 0, 1);
+    pixel("depth-test-after-write", green);
+
+    clear();
+    state = baseline;
+    set(state, 22, 2); // cull guest CW; GL quad is CCW
+    apply(state, false);
+    draw(0, 1, 0, 0, 1);
+    pixel("cull-guest-cw", black);
+    apply(state, true);
+    draw(0, 1, 0, 0, 1);
+    pixel("cull-orientation-flip", red);
+
+    clear();
+    state = baseline;
+    set(state, 52, 1);
+    set(state, 57, 7);
+    set(state, 55, 3); // replace stencil on pass
+    set(state, 168, 0);
+    apply(state);
+    draw(0, 1, 0, 0, 1);
+    pixel("stencil-write-no-color", black);
+    set(state, 168, 15);
+    set(state, 55, 1);
+    set(state, 56, 3); // keep/equal
+    set(state, 57, 8);
+    apply(state);
+    draw(0, 1, 0, 0, 1);
+    pixel("stencil-reject", black);
+    set(state, 57, 7);
+    apply(state);
+    draw(0, 0, 1, 0, 1);
+    pixel("stencil-accept", green);
+    // Flip which stencil face is selected for the same CCW quad.
+    set(state, 185, 1);
+    set(state, 189, 1); // CCW face NEVER
+    apply(state, true);
+    draw(0, 1, 0, 0, 1);
+    pixel("two-sided-stencil-back-reject", green);
+    apply(state, false);
+    draw(0, 1, 0, 0, 1);
+    pixel("two-sided-stencil-front-accept", red);
+
+    clear();
+    state = baseline;
+    set(state, 174, 1);
+    pScissor(32, 0, 32, 32);
+    apply(state);
+    draw(0, 1, 0, 0, 1);
+    pixel("scissor-reject", black);
+    apply(baseline);
+    draw(0, 1, 0, 0, 1);
+    pixel("scissor-disabled", red);
+
+    // Restore the original depth/instancing fixture's draw state.
+    set(baseline, 7, 1);
+    set(baseline, 23, 2);
+    apply(baseline);
+    return ok;
+}
+
 static bool exercise(SDL_Window *window) {
     if (!load_gl())
         return false;
@@ -379,7 +550,7 @@ void main() { result=tint*texture(image,vec2(0.75)); }
         return false;
     // Preserve the original instancing/depth smoke result, then run the
     // D3D9-specific upload path. Restore the original image before blitting.
-    if (!exercise_d3d9_textures(buffers[2]))
+    if (!exercise_d3d9_textures(buffers[2]) || !exercise_render_states(buffers[2]))
         return false;
     pTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ALPHA);
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
@@ -418,11 +589,11 @@ void main() { result=tint*texture(image,vec2(0.75)); }
 int main() {
     constexpr const char *directory = "sdmc:/switch/recomp-probe";
     mkdir(directory, 0700);
-    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v3-latest.txt", "w");
+    report = std::fopen("sdmc:/switch/recomp-probe/graphics-v4-latest.txt", "w");
     if (!report)
         return 1;
     AppletType mode = appletGetAppletType();
-    LOG("recomp Switch OpenGL probe v3 applet_type=%d\n", int(mode));
+    LOG("recomp Switch OpenGL probe v4 applet_type=%d\n", int(mode));
     if (mode != AppletType_Application && mode != AppletType_SystemApplication) {
         LOG("SKIP application mode required\n");
         std::fclose(report);
