@@ -1,8 +1,10 @@
+#include "../gl_program_binary.h"
 #include "../gl_program_cache.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <string>
@@ -121,6 +123,109 @@ void missing_program_proc_is_reported() {
     assert(!loaded.create_shader);
 }
 
+struct FakeBinaryGl {
+    d3d9_gl::GlInt num_formats = 1;
+    d3d9_gl::GlEnum stored_format = 0x9999u;
+    std::vector<uint8_t> stored_bytes{0x10, 0x20, 0x30, 0x40, 0x50};
+    bool accept_binary = true;
+    d3d9_gl::GlUInt next_program = 500;
+    int deletes = 0;
+    int retrievable_hints = 0;
+} g_bin;
+
+#if defined(_WIN32)
+#define TEST_BIN_CALL __stdcall
+#else
+#define TEST_BIN_CALL
+#endif
+
+void TEST_BIN_CALL bin_get_integer_v(d3d9_gl::GlEnum pname, d3d9_gl::GlInt *out) {
+    if (pname == d3d9_gl::gl_num_program_binary_formats && out)
+        *out = g_bin.num_formats;
+}
+void TEST_BIN_CALL bin_program_parameter_i(d3d9_gl::GlUInt, d3d9_gl::GlEnum pname,
+                                           d3d9_gl::GlInt value) {
+    if (pname == d3d9_gl::gl_program_binary_retrievable_hint && value == 1)
+        ++g_bin.retrievable_hints;
+}
+void TEST_BIN_CALL bin_get_program_iv(d3d9_gl::GlUInt, d3d9_gl::GlEnum pname, d3d9_gl::GlInt *out) {
+    if (!out)
+        return;
+    if (pname == d3d9_gl::gl_program_binary_length)
+        *out = d3d9_gl::GlInt(g_bin.stored_bytes.size());
+    else if (pname == d3d9_gl::gl_link_status_enum)
+        *out = g_bin.accept_binary ? 1 : 0;
+}
+void TEST_BIN_CALL bin_get_program_binary(d3d9_gl::GlUInt, d3d9_gl::GlSize buf_size,
+                                          d3d9_gl::GlSize *length, d3d9_gl::GlEnum *format,
+                                          void *binary) {
+    const size_t n = std::min(size_t(buf_size), g_bin.stored_bytes.size());
+    std::memcpy(binary, g_bin.stored_bytes.data(), n);
+    if (length)
+        *length = d3d9_gl::GlSize(n);
+    if (format)
+        *format = g_bin.stored_format;
+}
+void TEST_BIN_CALL bin_program_binary(d3d9_gl::GlUInt, d3d9_gl::GlEnum format, const void *data,
+                                      d3d9_gl::GlSize length) {
+    if (format != g_bin.stored_format || size_t(length) != g_bin.stored_bytes.size() ||
+        std::memcmp(data, g_bin.stored_bytes.data(), size_t(length)) != 0)
+        g_bin.accept_binary = false;
+}
+d3d9_gl::GlUInt TEST_BIN_CALL bin_create_program() {
+    return g_bin.next_program++;
+}
+void TEST_BIN_CALL bin_delete_program(d3d9_gl::GlUInt) {
+    ++g_bin.deletes;
+}
+
+void program_binary_roundtrip_and_integrity() {
+    using namespace d3d9_gl;
+    g_bin = {};
+    ProgramBinaryApi bin_api{bin_get_integer_v,      bin_program_parameter_i, bin_get_program_iv,
+                             bin_get_program_binary, bin_program_binary,      bin_create_program,
+                             bin_delete_program};
+    assert(program_binary_supported(bin_api));
+    mark_program_binary_retrievable(bin_api, 42);
+    assert(g_bin.retrievable_hints == 1);
+
+    const uint64_t key1 = program_binary_cache_key("vs", "ps", "Mesa", "NV12B", "4.3 Mesa 24.0");
+    const uint64_t key2 = program_binary_cache_key("vs", "ps", "Mesa", "NV12B", "4.3 Mesa 24.1");
+    assert(key1 != key2);
+
+    GlEnum fmt = 0;
+    std::vector<uint8_t> raw;
+    std::string error;
+    assert(extract_program_binary(bin_api, 42, fmt, raw, error));
+    assert(fmt == 0x9999u && raw == g_bin.stored_bytes);
+
+    std::vector<uint8_t> encoded;
+    assert(encode_program_binary_blob(key1, fmt, raw.data(), raw.size(), encoded));
+
+    ProgramBinaryBlob decoded;
+    assert(decode_program_binary_blob(encoded.data(), encoded.size(), key1, decoded, error));
+    assert(decoded.binary_format == fmt && decoded.bytes == raw);
+
+    assert(!decode_program_binary_blob(encoded.data(), encoded.size(), key2, decoded, error));
+    assert(error.find("cache key") != std::string::npos);
+
+    encoded.back() ^= 0x01u;
+    assert(!decode_program_binary_blob(encoded.data(), encoded.size(), key1, decoded, error));
+    assert(error.find("CRC32") != std::string::npos);
+    encoded.back() ^= 0x01u;
+
+    const GlUInt prog = load_program_binary(bin_api, fmt, raw.data(), raw.size(), error);
+    assert(prog == 500 && g_bin.deletes == 0);
+
+    g_bin.accept_binary = false;
+    assert(load_program_binary(bin_api, fmt, raw.data(), raw.size(), error) == 0);
+    assert(g_bin.deletes == 1);
+
+    g_bin.num_formats = 0;
+    assert(!program_binary_supported(bin_api));
+    assert(!extract_program_binary(bin_api, 42, fmt, raw, error));
+}
+
 } // namespace
 
 int main() {
@@ -129,4 +234,5 @@ int main() {
     shader_and_link_failures_are_reported_without_caching();
     empty_sources_are_rejected_before_gl_calls();
     missing_program_proc_is_reported();
+    program_binary_roundtrip_and_integrity();
 }
