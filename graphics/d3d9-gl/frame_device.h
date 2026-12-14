@@ -17,6 +17,8 @@ namespace d3d9_gl {
 #endif
 
 struct FrameReadbackApi {
+    void(D3D9_GL_FRAME_APIENTRY *bind_framebuffer)(uint32_t, uint32_t) = nullptr;
+    void(D3D9_GL_FRAME_APIENTRY *bind_buffer)(uint32_t, uint32_t) = nullptr;
     void(D3D9_GL_FRAME_APIENTRY *read_buffer)(uint32_t) = nullptr;
     void(D3D9_GL_FRAME_APIENTRY *read_pixels)(int32_t, int32_t, int32_t, int32_t, uint32_t,
                                               uint32_t, void *) = nullptr;
@@ -60,6 +62,8 @@ class FrameDevice {
                                  uint32_t depth_format);
     FrameDeviceResult clear(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
                             const ClearViewport &viewport, const ClearRect *rects, size_t count);
+    // Reads only RT0; preserves read/draw FBO, read selection and pixel-pack state.
+    // On failure the output is unchanged.
     FrameDeviceResult readback(std::vector<uint8_t> &rgba);
     FrameDeviceResult shutdown();
     void abandon_context() noexcept;
