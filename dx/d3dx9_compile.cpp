@@ -11,6 +11,7 @@
 #ifndef RECOMP_NULL_HOST
 #include <vkd3d_shader.h>
 #endif
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <cstdio>
@@ -178,7 +179,52 @@ struct EffectIncludes {
     uint32_t close;
     uint64_t source_id = 0;
     unsigned trace_count = 0;
+    uint64_t trace_id = 0;
+    uint32_t caller = 0;
+    uint32_t source_size = 0;
+    unsigned open_sequence = 0;
+    unsigned failed_opens = 0;
 };
+
+// Use one call ID for the entire preprocessing invocation. A source hash
+// alone is not unique: the same effect can be compiled repeatedly or by
+// different guest threads and include-handler instances.
+void initialize_include_trace(EffectIncludes &include, uint32_t size) {
+    include.source_size = size;
+    const uint32_t sp = include.cpu->r[R_ESP];
+    include.caller = gm_valid(sp, 4) ? rd32(sp) : 0;
+    if (trace_shader_sources()) {
+        static std::atomic<uint64_t> next_id{1};
+        include.trace_id = next_id.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[d3dx-include] begin call=%llu raw=%016llx source=%08x bytes=%u "
+                     "caller=%08x object=%08x open=%08x close=%08x\n",
+                     (unsigned long long)include.trace_id, (unsigned long long)include.source_id,
+                     include.source, size, include.caller, include.object, include.open,
+                     include.close);
+    }
+}
+
+void finish_include_trace(const EffectIncludes &include, int result) {
+    if (include.trace_id)
+        std::fprintf(stderr,
+                     "[d3dx-include] end call=%llu raw=%016llx result=%d opens=%u "
+                     "failed_opens=%u\n",
+                     (unsigned long long)include.trace_id, (unsigned long long)include.source_id,
+                     result, include.open_sequence, include.failed_opens);
+    // Capture only when the caller opted into the existing bounded
+    // failure directory. Raw source is not an FXO replay/cache input.
+    if (result < 0 && include.failed_opens && effect_failure_capture().enabled() &&
+        include.source && gm_valid(include.source, include.source_size)) {
+        const auto *raw = reinterpret_cast<const char *>(gm_ptr(include.source));
+        auto path = effect_failure_capture().save(include.source_id,
+                                                  std::string_view(raw, include.source_size));
+        if (path)
+            std::fprintf(stderr, "[d3dx-include] raw_failure call=%llu raw=%016llx path=%s\n",
+                         (unsigned long long)include.trace_id,
+                         (unsigned long long)include.source_id, path->c_str());
+    }
+}
 
 bool trace_include(EffectIncludes &include) {
     if (!trace_shader_sources() || include.trace_count >= 128)
@@ -190,16 +236,27 @@ bool trace_include(EffectIncludes &include) {
 int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
                         vkd3d_shader_code *out) {
     auto *include = static_cast<EffectIncludes *>(opaque);
-    if (!include || !include->open) {
+    if (out)
+        *out = {};
+    if (!include || !include->open || !out) {
+        if (include)
+            ++include->failed_opens;
         LOGW("D3DX include: no guest include handler for %s", filename);
         return VKD3D_ERROR_INVALID_ARGUMENT;
     }
+    const unsigned sequence = ++include->open_sequence;
     size_t length = std::strlen(filename);
-    if (length >= std::numeric_limits<uint32_t>::max() - 9)
+    if (length >= std::numeric_limits<uint32_t>::max() - 9) {
+        ++include->failed_opens;
         return VKD3D_ERROR_INVALID_ARGUMENT;
+    }
     uint32_t scratch = heap_alloc(8 + uint32_t(length) + 1, true);
-    if (!scratch)
+    if (!scratch) {
+        ++include->failed_opens;
         return VKD3D_ERROR_OUT_OF_MEMORY;
+    }
+    wr32(scratch, 0);
+    wr32(scratch + 4, 0);
     gm_put_str(scratch + 8, filename, uint32_t(length) + 1);
     uint32_t parent_address = 0;
     if (parent) {
@@ -207,6 +264,7 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
         const auto base = reinterpret_cast<uintptr_t>(g_mem);
         if (address < base || address - base >= GUEST_SIZE) {
             heap_free(scratch);
+            ++include->failed_opens;
             LOGW("D3DX effect include: parent is outside guest memory: %s", filename);
             return VKD3D_ERROR_INVALID_ARGUMENT;
         }
@@ -219,35 +277,62 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
     const bool trace = trace_include(*include);
     if (trace)
         std::fprintf(stderr,
-                     "[d3dx-include] open raw=%016llx source=%08x object=%08x callback=%08x "
+                     "[d3dx-include] open call=%llu seq=%u raw=%016llx source=%08x object=%08x "
+                     "callback=%08x "
                      "parent=%08x type=%u file=\"%.240s\"\n",
+                     (unsigned long long)include->trace_id, sequence,
                      (unsigned long long)include->source_id, include->source, include->object,
                      include->open, parent_address, local ? 0u : 1u, filename);
     uint32_t hr = guest_call(include->cpu, include->open, args, 6);
     uint32_t data = rd32(scratch), size = rd32(scratch + 4);
-    const bool valid = data && gm_valid(data, size);
+    // The returned data may be empty (a valid non-null span of length 0),
+    // but must not point into our temporary filename/output allocation.
+    const uint64_t scratch_end = uint64_t(scratch) + 9 + length;
+    const bool aliases_scratch =
+        data && uint64_t(data) < scratch_end && uint64_t(data) + (size ? size : 1) > scratch;
+    const bool valid = data && gm_valid(data, size) && !aliases_scratch;
+    const bool succeeded = int32_t(hr) >= 0;
+    const bool content_known = trace && succeeded && valid && size <= (16u << 20);
+    const uint64_t content_id = content_known ? source_fingerprint(gm_ptr(data), size) : 0;
     heap_free(scratch);
     if (trace)
-        std::fprintf(stderr,
-                     "[d3dx-include] result raw=%016llx parent=%08x hr=%08x data=%08x "
-                     "size=%u valid_span=%u file=\"%.240s\"\n",
-                     (unsigned long long)include->source_id, parent_address, hr, data, size,
-                     unsigned(data && gm_valid(data, size)), filename);
-    if (int32_t(hr) < 0) {
+        std::fprintf(
+            stderr,
+            "[d3dx-include] result call=%llu seq=%u raw=%016llx parent=%08x hr=%08x data=%08x "
+            "size=%u valid_span=%u aliases_scratch=%u content_known=%u content=%016llx "
+            "file=\"%.240s\"\n",
+            (unsigned long long)include->trace_id, sequence, (unsigned long long)include->source_id,
+            parent_address, hr, data, size, unsigned(valid), unsigned(aliases_scratch),
+            unsigned(content_known), (unsigned long long)content_id, filename);
+    if (!succeeded) {
+        ++include->failed_opens;
         LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
              parent_address, hr);
         return VKD3D_ERROR;
     }
     if (!valid) {
+        ++include->failed_opens;
         LOGW("D3DX include: Open returned invalid span for %.240s "
              "(source %08x, parent %08x, type %u, HRESULT %08x, data %08x, size %u)",
              filename, include->source, parent_address, local ? 0u : 1u, hr, data, size);
-        const uint32_t close_hr = guest_call(include->cpu, include->close, include->object, data);
-        if (trace_include(*include))
-            std::fprintf(stderr,
-                         "[d3dx-include] close raw=%016llx data=%08x size=%u hr=%08x "
-                         "invalid_span=1\n",
-                         (unsigned long long)include->source_id, data, size, close_hr);
+        // A successful Open with no returned data has no guest buffer to
+        // close. Never pass NULL or our own freed scratch allocation back
+        // into the guest callback. A non-null malformed guest span still
+        // follows the existing ownership rule: Close its returned pointer.
+        if (data && !aliases_scratch) {
+            const uint32_t close_hr =
+                guest_call(include->cpu, include->close, include->object, data);
+            if (trace_include(*include))
+                std::fprintf(stderr,
+                             "[d3dx-include] close call=%llu raw=%016llx data=%08x size=%u hr=%08x "
+                             "invalid_span=1\n",
+                             (unsigned long long)include->trace_id,
+                             (unsigned long long)include->source_id, data, size, close_hr);
+        } else if (trace) {
+            std::fprintf(stderr, "[d3dx-include] close_skipped call=%llu seq=%u reason=%s\n",
+                         (unsigned long long)include->trace_id, sequence,
+                         aliases_scratch ? "scratch_alias" : "null_data");
+        }
         return VKD3D_ERROR_INVALID_ARGUMENT;
     }
     out->code = gm_ptr(data);
@@ -260,8 +345,10 @@ void effect_include_close(const vkd3d_shader_code *code, void *opaque) {
     uint32_t data = uint32_t(static_cast<const uint8_t *>(code->code) - g_mem);
     const uint32_t result = guest_call(include->cpu, include->close, include->object, data);
     if (trace_include(*include))
-        std::fprintf(stderr, "[d3dx-include] close raw=%016llx data=%08x size=%zu hr=%08x\n",
-                     (unsigned long long)include->source_id, data, code->size, result);
+        std::fprintf(stderr,
+                     "[d3dx-include] close call=%llu raw=%016llx data=%08x size=%zu hr=%08x\n",
+                     (unsigned long long)include->trace_id, (unsigned long long)include->source_id,
+                     data, code->size, result);
 }
 
 struct ShaderOutput {
@@ -571,8 +658,9 @@ void X_D3DXCompileShader(X86 *c) {
              "D3DXCompileShader: invalid entry point or profile string");
         return;
     }
-    const uint64_t shader_id =
-        trace_shader_sources() ? source_fingerprint(gm_ptr(source), source_size) : 0;
+    const uint64_t shader_id = (trace_shader_sources() || effect_failure_capture().enabled())
+                                   ? source_fingerprint(gm_ptr(source), source_size)
+                                   : 0;
     if (trace_shader_sources())
         std::fprintf(
             stderr,
@@ -597,6 +685,7 @@ void X_D3DXCompileShader(X86 *c) {
             return;
         }
     }
+    initialize_include_trace(include, source_size);
     vkd3d_shader_preprocess_info preprocess{};
     preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
     preprocess.macros = macros.data();
@@ -636,6 +725,7 @@ void X_D3DXCompileShader(X86 *c) {
     vkd3d_shader_code bytecode{};
     char *messages = nullptr;
     int result = vkd3d_shader_compile(&info, &bytecode, &messages);
+    finish_include_trace(include, result);
     if (result < 0) {
         const char *message =
             messages && *messages ? messages : "D3DXCompileShader: vkd3d-shader compilation failed";
@@ -730,6 +820,7 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
         }
     }
 
+    initialize_include_trace(include, size);
     vkd3d_shader_preprocess_info preprocess{};
     preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
     preprocess.macros = macros.data();
@@ -746,6 +837,7 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     info.log_level = VKD3D_SHADER_LOG_WARNING;
     ShaderOutput preprocessed;
     int result = vkd3d_shader_preprocess(&info, &preprocessed.code, &preprocessed.messages);
+    finish_include_trace(include, result);
     if (result < 0 || !preprocessed.code.code) {
         const char *message = preprocessed.messages && *preprocessed.messages
                                   ? preprocessed.messages

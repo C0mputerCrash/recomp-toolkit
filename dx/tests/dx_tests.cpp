@@ -13939,6 +13939,35 @@ static void fixture_fx_include_open(X86 *c) {
             set_eax(c, 0);
             return;
         }
+        if (fx_include_failure == 3) {
+            // The observed guest failure: S_OK with untouched NULL outputs.
+            CHECK_EQ(rd32(arg(c, 4)), 0u);
+            CHECK_EQ(rd32(arg(c, 5)), 0u);
+            set_eax(c, 0);
+            return;
+        }
+        if (fx_include_failure == 4) {
+            // Returned data aliases the host's temporary filename.
+            wr32(arg(c, 4), arg(c, 2));
+            wr32(arg(c, 5), 1);
+            set_eax(c, 0);
+            return;
+        }
+        if (fx_include_failure == 5) {
+            // Legitimately empty include with a non-null owned pointer.
+            wr32(arg(c, 4), sc(0x800));
+            wr32(arg(c, 5), 0);
+            set_eax(c, 0);
+            return;
+        }
+        if (fx_include_failure == 6) {
+            // Failed HRESULT must never acquire ownership, even if the
+            // callback populated output pointers.
+            wr32(arg(c, 4), sc(0x800));
+            wr32(arg(c, 5), 1);
+            set_eax(c, 0x80004005u);
+            return;
+        }
         const char *text = "#include \"inner.fxh\"\n";
         gm_put_str(sc(0x800), text, 256);
         wr32(arg(c, 4), sc(0x800));
@@ -13946,6 +13975,10 @@ static void fixture_fx_include_open(X86 *c) {
         set_eax(c, 0);
     } else if (name == "inner.fxh") {
         CHECK_EQ(parent, sc(0x800));
+        if (fx_include_failure == 7) {
+            set_eax(c, 0);
+            return;
+        }
         const char *text = "float4 color;\n";
         gm_put_str(sc(0x900), text, 256);
         wr32(arg(c, 4), sc(0x900));
@@ -13974,9 +14007,9 @@ static void test_effect_include_callbacks() {
     wr32(sc(0x120), imports_alloc_trampoline("TEST", "FxIncludeOpen", fixture_fx_include_open, 6));
     wr32(sc(0x124),
          imports_alloc_trampoline("TEST", "FxIncludeClose", fixture_fx_include_close, 2));
-    const char *source = "#include \"outer.fxh\"\n";
+    const char *source = "#include \"outer.fxh\"\nfloat4 root_color;\n";
     gm_put_str(sc(0x200), source, 256);
-    for (unsigned failure : {0u, 1u, 2u}) {
+    for (unsigned failure : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
         fx_include_failure = failure;
         fx_include_opens.clear();
         fx_include_closes.clear();
@@ -13985,19 +14018,24 @@ static void test_effect_include_callbacks() {
         const uint32_t hr = call_shim(create, {sc(0x200), uint32_t(strlen(source)), 0,
                                                fx_include_object, 0, sc(0x300), sc(0x304)});
         const uint32_t compiler = rd32(sc(0x300)), errors = rd32(sc(0x304));
-        if (failure == 0) {
+        if (failure == 0 || failure == 5) {
             CHECK_EQ(hr, 0u);
             CHECK(compiler != 0);
-            CHECK_EQ(fx_include_opens.size(), 2u);
-            CHECK(fx_include_closes == std::vector<uint32_t>({sc(0x900), sc(0x800)}));
+            CHECK_EQ(fx_include_opens.size(), failure == 0 ? 2u : 1u);
+            if (failure == 0)
+                CHECK(fx_include_closes == std::vector<uint32_t>({sc(0x900), sc(0x800)}));
+            else
+                CHECK(fx_include_closes == std::vector<uint32_t>({sc(0x800)}));
         } else {
             CHECK(int32_t(hr) < 0);
             CHECK_EQ(compiler, 0u);
-            CHECK_EQ(fx_include_opens.size(), 1u);
-            if (failure == 1)
-                CHECK(fx_include_closes.empty());
-            else
+            CHECK_EQ(fx_include_opens.size(), failure == 7 ? 2u : 1u);
+            if (failure == 2)
                 CHECK(fx_include_closes == std::vector<uint32_t>({uint32_t(GUEST_SIZE - 1)}));
+            else if (failure == 7)
+                CHECK(fx_include_closes == std::vector<uint32_t>({sc(0x800)}));
+            else
+                CHECK(fx_include_closes.empty());
         }
         if (compiler && compiler != 0xffffffffu)
             call_method(compiler, 2);
@@ -14050,8 +14088,8 @@ static void test_d3dx9_transform_abi() {
             src += 4;
         }
     };
-    const uint32_t out = sc(0x100), center = sc(0x200), quat = sc(0x220),
-                   translation = sc(0x240), scale = sc(0x260), matrix = sc(0x300);
+    const uint32_t out = sc(0x100), center = sc(0x200), quat = sc(0x220), translation = sc(0x240),
+                   scale = sc(0x260), matrix = sc(0x300);
     wr32(out - 4, 0x12345678);
     wr32(out + 64, 0x87654321);
     for (float s : {0.0f, 1.0f, -2.0f}) {
@@ -14062,15 +14100,15 @@ static void test_d3dx9_transform_abi() {
     put(center, {1, 2, 3});
     put(quat, {0.5f, 0.5f, 0.5f, 0.5f});
     put(translation, {4, 5, 6});
-    CHECK_EQ(call("D3DXMatrixAffineTransformation",
-                  {out, float_word(2), center, quat, translation}), out);
+    CHECK_EQ(
+        call("D3DXMatrixAffineTransformation", {out, float_word(2), center, quat, translation}),
+        out);
     expect(out, {0, 2, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 2, 6, 7, 1});
     CHECK_EQ(rd32(out - 4), 0x12345678u);
     CHECK_EQ(rd32(out + 64), 0x87654321u);
 
     put(scale, {2, 3, 4});
-    CHECK_EQ(call("D3DXMatrixTransformation", {out, center, quat, scale, 0, 0, translation}),
-             out);
+    CHECK_EQ(call("D3DXMatrixTransformation", {out, center, quat, scale, 0, 0, translation}), out);
     expect(out, {4, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 1, 3, 0, 1});
 
     CHECK_EQ(call("D3DXMatrixRotationQuaternion", {out, quat}), out);
