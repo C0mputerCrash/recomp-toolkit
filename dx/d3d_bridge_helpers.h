@@ -627,6 +627,7 @@ struct D3d9HostDevice {
         frame.width = gl_frame_device->width();
         frame.height = gl_frame_device->height();
         frame.status = gl_failure(recomp::d3d::StatusCode::Ok, {});
+        recomp::d3d::d3d9_note_gl_present(*value);
 #else
         (void)src_rect;
         (void)dst_rect;
@@ -1101,7 +1102,7 @@ struct D3d9HostDevice {
     }
     template <class Lookup, class Submit>
     recomp::d3d::Status draw_gl_operation(Lookup lookup, const d3d9_gl::BoundDrawRequest &request,
-                                          Submit submit) {
+                                          Submit submit, bool inline_geometry = false) {
 #if defined(_WIN32)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         using Code = recomp::d3d::StatusCode;
@@ -1113,6 +1114,13 @@ struct D3d9HostDevice {
             return gl_failure(Code::InvalidArgument, "D3D9 Draw requires BeginScene");
         if (!request.primitive_count)
             return gl_failure(Code::Ok, {});
+        recomp::d3d::D3d9GlDrawTrace trace{};
+        trace.primitive = request.type;
+        trace.primitives = request.primitive_count;
+        trace.indexed = request.indexed;
+        trace.inline_geometry = inline_geometry;
+        // Sentinel distinguishes no session invocation from SessionStatus::ok.
+        trace.session = trace.geometry = UINT32_MAX;
         const auto active_target = render_target();
         if (active_target.status.code != Code::Ok)
             return gl_failure(Code::Backend, "D3D9 GL Draw could not read the render target");
@@ -1125,7 +1133,10 @@ struct D3d9HostDevice {
             if (gl_session)
                 gl_session->select_target(nullptr);
             std::string release_error;
-            if (!gl_context->release_current(release_error))
+            const bool released_context = gl_context->release_current(release_error);
+            trace.result = released_context ? code : Code::Backend;
+            recomp::d3d::d3d9_record_gl_draw(*value, trace);
+            if (!released_context)
                 return gl_failure(Code::Backend,
                                   message + "; context release failed: " + release_error);
             return gl_failure(code, message);
@@ -1142,6 +1153,13 @@ struct D3d9HostDevice {
             resolve_gl_render_target(lookup, active_target.value, error);
         if (!target)
             return finish(Code::Unsupported, error);
+        trace.framebuffer = target->framebuffer();
+        trace.color_object = target->color_texture();
+        trace.depth_object = target->depth_texture() ? target->depth_texture()
+                                                      : target->depth_renderbuffer();
+        trace.format = target->color_format();
+        trace.width = target->width();
+        trace.height = target->height();
         const auto selected_target = gl_session->select_target(target);
         if (!selected_target)
             return finish(Code::Backend, "D3D9 GL Draw could not select its framebuffer (session=" +
@@ -1177,6 +1195,7 @@ struct D3d9HostDevice {
             } sampling;
             sampling.sampled_stages = vertex_probe.sampled_stages | pixel_probe.sampled_stages;
             sampling.bound_stages = sampling.sampled_stages;
+            trace.sampled = sampling.sampled_stages;
             sampling.cube_stages = vertex_probe.cube_stages | pixel_probe.cube_stages;
             sampling.volume_stages = vertex_probe.volume_stages | pixel_probe.volume_stages;
             sampling.depth_stages = vertex_probe.depth_stages | pixel_probe.depth_stages;
@@ -1197,6 +1216,8 @@ struct D3d9HostDevice {
                                   ", value=" + std::to_string(captured.value) + reason + ")");
             }
 
+            trace.bound = samplers.bound;
+            trace.unbound = samplers.unbound;
             recomp::d3d::D3d9GlslVariant vertex_variant{};
             recomp::d3d::D3d9GlslVariant pixel_variant{};
             vertex_variant.unbound = pixel_variant.unbound = samplers.unbound;
@@ -1204,6 +1225,7 @@ struct D3d9HostDevice {
             bool state_unsupported = false;
             const auto prepare_state = [&](d3d9_gl::RenderTarget &target, uint32_t program,
                                            const auto &vertex, const auto &pixel) {
+                trace.program = program;
                 if (!program || (vertex.bound_stages | pixel.bound_stages) != samplers.bound) {
                     state_error = "translated shader sampler mask does not match live bindings";
                     state_unsupported = true;
@@ -1286,6 +1308,10 @@ struct D3d9HostDevice {
             };
             const auto result =
                 submit(geometry_lookup, request, vertex_variant, pixel_variant, prepare_state);
+            trace.session = unsigned(result.status);
+            trace.geometry = unsigned(result.geometry.status);
+            trace.may_have_submitted = result.may_have_submitted;
+            trace.gl_error = result.gl_error ? result.gl_error : result.geometry.gl_error;
             if (result)
                 return finish(Code::Ok, {});
             std::string message =
@@ -1315,6 +1341,7 @@ struct D3d9HostDevice {
         (void)lookup;
         (void)request;
         (void)submit;
+        (void)inline_geometry;
         return gl_failure(recomp::d3d::StatusCode::Unsupported,
                           "D3D9 GL Draw is unavailable on this platform");
 #endif
@@ -1342,7 +1369,7 @@ struct D3d9HostDevice {
                                      return draw_gl_session_inline(*gl_session, request, vertices,
                                                                    indices, vertex_variant,
                                                                    pixel_variant, prepare_state);
-                                 });
+                                 }, true);
     }
     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
                                        uint32_t primitive_count) {
