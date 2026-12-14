@@ -83,6 +83,9 @@ struct D3d9HostDevice {
     bool gl_renderer = false;
 #if defined(_WIN32)
     uint64_t gl_present_trace_frame = 0;
+    uint32_t gl_mutation_samples = 0;
+    bool gl_mutation_have_previous = false;
+    uint64_t gl_mutation_previous_hash = 0;
     struct GlTargetBinding {
         uint32_t view_id = 0;
         uint32_t resource_id = 0;
@@ -1391,30 +1394,32 @@ struct D3d9HostDevice {
                                       uint32_t arg1 = 0) {
 #if defined(_WIN32)
         const auto &trace = gl_mutation_trace();
-        static uint32_t samples = 0;
-        static bool have_previous = false;
-        static uint64_t previous_hash = 0;
-        if (!trace.enabled || gl_present_trace_frame != trace.frame || samples >= trace.limit ||
+        if (!trace.enabled || gl_present_trace_frame != trace.frame || gl_mutation_samples >= trace.limit ||
             !gl_frame_device)
             return 0;
-        ++samples;
+        ++gl_mutation_samples;
+        if (gl_mutation_samples == trace.limit)
+            LOGW("[d3d9-gl-mutation-trace] frame=%llu limit=%u reached",
+                 static_cast<unsigned long long>(gl_present_trace_frame), trace.limit);
         std::vector<uint8_t> pixels;
         const auto result = gl_frame_device->readback(pixels);
         if (result.status != d3d9_gl::FrameDeviceStatus::ok) {
             LOGW("[d3d9-gl-mutation-trace] frame=%llu sample=%u op=%s target=%u readback_status=%u "
                  "gl_error=0x%x",
-                 static_cast<unsigned long long>(gl_present_trace_frame), samples, operation,
+                 static_cast<unsigned long long>(gl_present_trace_frame), gl_mutation_samples, operation,
                  target, unsigned(result.status), result.gl_error);
-            return samples;
+            gl_mutation_have_previous = false;
+            return gl_mutation_samples;
         }
         const uint32_t width = gl_frame_device->width();
         const uint32_t height = gl_frame_device->height();
         if (pixels.size() != size_t(width) * height * 4) {
             LOGW("[d3d9-gl-mutation-trace] frame=%llu sample=%u op=%s invalid pixel buffer "
                  "size=%llu",
-                 static_cast<unsigned long long>(gl_present_trace_frame), samples, operation,
+                 static_cast<unsigned long long>(gl_present_trace_frame), gl_mutation_samples, operation,
                  static_cast<unsigned long long>(pixels.size()));
-            return samples;
+            gl_mutation_have_previous = false;
+            return gl_mutation_samples;
         }
         uint64_t non_black = 0;
         uint64_t hash = 14695981039346656037ull;
@@ -1438,18 +1443,18 @@ struct D3d9HostDevice {
                     ++roi_non_black;
             }
         }
-        if (!have_previous || hash != previous_hash) {
+        if (!gl_mutation_have_previous || hash != gl_mutation_previous_hash) {
             const size_t center = (size_t(height / 2) * width + width / 2) * 4;
             LOGW("[d3d9-gl-mutation-trace] frame=%llu sample=%u op=%s target=%u arg0=%u arg1=%u "
                  "size=%ux%u non_black=%llu roi_non_black=%llu center=%u,%u,%u,%u fnv=%016llx",
-                 static_cast<unsigned long long>(gl_present_trace_frame), samples, operation,
+                 static_cast<unsigned long long>(gl_present_trace_frame), gl_mutation_samples, operation,
                  target, arg0, arg1, width, height, static_cast<unsigned long long>(non_black),
                  static_cast<unsigned long long>(roi_non_black), pixels[center], pixels[center + 1],
                  pixels[center + 2], pixels[center + 3], static_cast<unsigned long long>(hash));
-            previous_hash = hash;
-            have_previous = true;
+            gl_mutation_previous_hash = hash;
+            gl_mutation_have_previous = true;
         }
-        return samples;
+        return gl_mutation_samples;
 #else
         (void)operation;
         (void)target;
