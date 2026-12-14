@@ -11,6 +11,14 @@ constexpr uint32_t gl_color_attachment0 = 0x8ce0;
 constexpr uint32_t gl_rgba = 0x1908;
 constexpr uint32_t gl_unsigned_byte = 0x1401;
 constexpr uint32_t gl_pack_alignment = 0x0d05;
+constexpr uint32_t gl_pack_row_length = 0x0d02;
+constexpr uint32_t gl_pack_skip_rows = 0x0d03;
+constexpr uint32_t gl_pack_skip_pixels = 0x0d04;
+constexpr uint32_t gl_read_framebuffer = 0x8ca8;
+constexpr uint32_t gl_read_framebuffer_binding = 0x8caa;
+constexpr uint32_t gl_read_buffer = 0x0c02;
+constexpr uint32_t gl_pixel_pack_buffer = 0x88eb;
+constexpr uint32_t gl_pixel_pack_buffer_binding = 0x88ed;
 constexpr uint32_t gl_no_error = 0;
 
 bool load_readback_api(FrameProcResolver resolver, void *context, FrameReadbackApi &api) {
@@ -20,6 +28,8 @@ bool load_readback_api(FrameProcResolver resolver, void *context, FrameReadbackA
     api.field = reinterpret_cast<decltype(api.field)>(resolver(context, "gl" symbol));             \
     if (!api.field)                                                                                \
     return false
+    D9_LOAD(bind_framebuffer, "BindFramebuffer");
+    D9_LOAD(bind_buffer, "BindBuffer");
     D9_LOAD(read_buffer, "ReadBuffer");
     D9_LOAD(read_pixels, "ReadPixels");
     D9_LOAD(get_integer_v, "GetIntegerv");
@@ -117,39 +127,64 @@ FrameDeviceResult FrameDevice::readback(std::vector<uint8_t> &rgba) {
     const uint32_t initial_error = readback_api_.get_error();
     if (initial_error != gl_no_error)
         return {FrameDeviceStatus::readback_failed, initial_error};
-    if (target_->bind() != RenderTargetStatus::ok) {
-        const uint32_t error = readback_api_.get_error();
-        return {FrameDeviceStatus::readback_failed, error};
-    }
-
-    int32_t old_pack_alignment = 4;
-    readback_api_.get_integer_v(gl_pack_alignment, &old_pack_alignment);
-    const uint32_t state_error = readback_api_.get_error();
-    if (state_error != gl_no_error)
-        return {FrameDeviceStatus::readback_failed, state_error};
-
     std::vector<uint8_t> pixels;
     try {
         pixels.resize(bytes);
     } catch (const std::bad_alloc &) {
         return {FrameDeviceStatus::out_of_memory};
     }
-    readback_api_.pixel_store_i(gl_pack_alignment, 1);
-    const uint32_t alignment_error = readback_api_.get_error();
-    if (alignment_error != gl_no_error) {
-        readback_api_.pixel_store_i(gl_pack_alignment, old_pack_alignment);
-        return {FrameDeviceStatus::readback_failed, alignment_error};
+
+    auto &gl = readback_api_;
+    constexpr uint32_t pack_names[] = {gl_pack_alignment, gl_pack_row_length,
+                                       gl_pack_skip_rows, gl_pack_skip_pixels};
+    int32_t old_pack[4]{};
+    int32_t old_read_fbo = 0, old_pack_buffer = 0;
+    gl.get_integer_v(gl_read_framebuffer_binding, &old_read_fbo);
+    gl.get_integer_v(gl_pixel_pack_buffer_binding, &old_pack_buffer);
+    for (size_t i = 0; i < 4; ++i)
+        gl.get_integer_v(pack_names[i], &old_pack[i]);
+    if (const auto error = gl.get_error())
+        return {FrameDeviceStatus::readback_failed, error};
+
+    // Never touch the draw FBO. Diagnostics may read the backbuffer while
+    // an unrelated offscreen FBO is selected for drawing.
+    gl.bind_framebuffer(gl_read_framebuffer, target_->framebuffer());
+    uint32_t error = gl.get_error();
+    int32_t old_read_buffer = 0;
+    bool read_known = false;
+    if (!error) {
+        gl.get_integer_v(gl_read_buffer, &old_read_buffer);
+        error = gl.get_error();
+        read_known = !error;
     }
-    readback_api_.read_buffer(gl_color_attachment0);
-    readback_api_.read_pixels(0, 0, static_cast<int32_t>(target_->width()),
-                              static_cast<int32_t>(target_->height()), gl_rgba, gl_unsigned_byte,
-                              pixels.data());
-    const uint32_t read_error = readback_api_.get_error();
-    readback_api_.pixel_store_i(gl_pack_alignment, old_pack_alignment);
-    const uint32_t restore_error = readback_api_.get_error();
-    if (read_error != gl_no_error || restore_error != gl_no_error)
-        return {FrameDeviceStatus::readback_failed,
-                read_error != gl_no_error ? read_error : restore_error};
+    bool pack_changed = false;
+    if (!error) {
+        pack_changed = true;
+        gl.bind_buffer(gl_pixel_pack_buffer, 0);
+        gl.pixel_store_i(gl_pack_alignment, 1);
+        for (size_t i = 1; i < 4; ++i)
+            gl.pixel_store_i(pack_names[i], 0);
+        gl.read_buffer(gl_color_attachment0);
+        error = gl.get_error();
+    }
+    if (!error) {
+        gl.read_pixels(0, 0, static_cast<int32_t>(target_->width()),
+                       static_cast<int32_t>(target_->height()), gl_rgba, gl_unsigned_byte,
+                       pixels.data());
+        error = gl.get_error();
+    }
+
+    if (pack_changed) {
+        for (size_t i = 0; i < 4; ++i)
+            gl.pixel_store_i(pack_names[i], old_pack[i]);
+        gl.bind_buffer(gl_pixel_pack_buffer, static_cast<uint32_t>(old_pack_buffer));
+    }
+    if (read_known)
+        gl.read_buffer(static_cast<uint32_t>(old_read_buffer));
+    gl.bind_framebuffer(gl_read_framebuffer, static_cast<uint32_t>(old_read_fbo));
+    const auto restore_error = gl.get_error();
+    if (error || restore_error)
+        return {FrameDeviceStatus::readback_failed, error ? error : restore_error};
 
     const size_t row_bytes = size_t(target_->width()) * 4u;
     for (uint32_t y = 0; y < target_->height() / 2; ++y) {
