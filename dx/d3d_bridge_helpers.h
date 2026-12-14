@@ -1,6 +1,7 @@
 #pragma once
 
 #include "d3d_bridge.h"
+#include "../platform/os.h"
 #include "../graphics/d3d9-gl/frame_device.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/live_sampler_bindings.h"
@@ -16,6 +17,8 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -24,6 +27,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1171,6 +1175,75 @@ struct D3d9HostDevice {
         return {d3d9_gl::TextureSnapshotStatus::missing_entrypoint};
 #endif
     }
+    static const std::set<std::pair<uint32_t, uint32_t>> &gl_draw_readback_shaders() {
+        static const auto shaders = [] {
+            std::set<std::pair<uint32_t, uint32_t>> result;
+            const char *value = os_getenv("RECOMP_D3D9_GL_DRAW_READBACK_SHADERS");
+            if (!value)
+                return result;
+            std::string_view list(value);
+            while (!list.empty()) {
+                const size_t comma = list.find(',');
+                const std::string_view pair = list.substr(0, comma);
+                const size_t slash = pair.find('/');
+                if (slash != std::string_view::npos) {
+                    uint32_t vertex = 0;
+                    uint32_t pixel = 0;
+                    const auto vertex_result =
+                        std::from_chars(pair.data(), pair.data() + slash, vertex);
+                    const auto pixel_result =
+                        std::from_chars(pair.data() + slash + 1, pair.data() + pair.size(), pixel);
+                    if (vertex_result.ec == std::errc{} &&
+                        vertex_result.ptr == pair.data() + slash &&
+                        pixel_result.ec == std::errc{} &&
+                        pixel_result.ptr == pair.data() + pair.size())
+                        result.emplace(vertex, pixel);
+                }
+                if (comma == std::string_view::npos)
+                    break;
+                list.remove_prefix(comma + 1);
+            }
+            return result;
+        }();
+        return shaders;
+    }
+    void trace_gl_draw_readback(uint32_t vertex_shader, uint32_t pixel_shader) {
+#if defined(_WIN32)
+        static std::atomic<uint32_t> captures = 0;
+        const uint32_t capture = captures.fetch_add(1, std::memory_order_relaxed);
+        if (capture >= 16 || !gl_frame_device)
+            return;
+        std::vector<uint8_t> pixels;
+        const auto result = gl_frame_device->readback(pixels);
+        if (result.status != d3d9_gl::FrameDeviceStatus::ok) {
+            LOGW("[d3d9-gl-draw-readback] vs=%u ps=%u failed status=%u gl_error=0x%x",
+                 vertex_shader, pixel_shader, unsigned(result.status), result.gl_error);
+            return;
+        }
+        uint64_t non_black = 0;
+        uint64_t hash = 14695981039346656037ull;
+        for (size_t offset = 0; offset < pixels.size(); offset += 4) {
+            if (pixels[offset] || pixels[offset + 1] || pixels[offset + 2])
+                ++non_black;
+            for (size_t channel = 0; channel < 4; ++channel) {
+                hash ^= pixels[offset + channel];
+                hash *= 1099511628211ull;
+            }
+        }
+        const size_t center = (size_t(gl_frame_device->height() / 2) * gl_frame_device->width() +
+                               gl_frame_device->width() / 2) *
+                              4;
+        LOGW("[d3d9-gl-draw-readback] vs=%u ps=%u capture=%u size=%ux%u non_black=%llu "
+             "center=%u,%u,%u,%u fnv=%016llx",
+             vertex_shader, pixel_shader, capture, gl_frame_device->width(),
+             gl_frame_device->height(), static_cast<unsigned long long>(non_black), pixels[center],
+             pixels[center + 1], pixels[center + 2], pixels[center + 3],
+             static_cast<unsigned long long>(hash));
+#else
+        (void)vertex_shader;
+        (void)pixel_shader;
+#endif
+    }
     template <class Lookup, class Submit>
     recomp::d3d::Status draw_gl_operation(Lookup lookup, const d3d9_gl::BoundDrawRequest &request,
                                           Submit submit, bool inline_geometry = false) {
@@ -1395,8 +1468,12 @@ struct D3d9HostDevice {
             trace.geometry = unsigned(result.geometry.status);
             trace.may_have_submitted = result.may_have_submitted;
             trace.gl_error = result.gl_error ? result.gl_error : result.geometry.gl_error;
-            if (result)
+            if (result) {
+                if (!active_target.value &&
+                    gl_draw_readback_shaders().contains({vs.value, ps.value}))
+                    trace_gl_draw_readback(vs.value, ps.value);
                 return finish(Code::Ok, {});
+            }
             std::string message =
                 "D3D9 GL Draw failed (session=" + std::to_string(unsigned(result.status)) +
                 ", geometry=" + std::to_string(unsigned(result.geometry.status)) +
