@@ -141,3 +141,8 @@ add_test(NAME bound_geometry_test COMMAND bound_geometry_test)
 add_executable(uniform_buffers_test uniform_buffers_test.cpp)
 target_compile_features(uniform_buffers_test PRIVATE cxx_std_17)
 add_test(NAME uniform_buffers_test COMMAND uniform_buffers_test)
+
+add_executable(sdl_gl_context_test sdl_gl_context_test.cpp ../sdl_gl_context.cpp)
+target_include_directories(sdl_gl_context_test PRIVATE ..)
+target_compile_features(sdl_gl_context_test PRIVATE cxx_std_17)
+add_test(NAME sdl_gl_context_test COMMAND sdl_gl_context_test)
