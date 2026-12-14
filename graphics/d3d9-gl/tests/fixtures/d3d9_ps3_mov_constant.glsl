@@ -120,12 +120,13 @@ void main() {
     tc = vec4[8](vin.t0_, vin.t1_, vin.t2_, vin.t3_, vin.t4_, vin.t5_, vin.t6_, vin.t7_);
     vec4 _e11[8] = tc;
     t = _e11;
-    vec4 _e17 = _group_0_binding_2_fs[0];
-    oc[0] = _e17.xyzw;
-    vec4 _e20 = oc[0];
-    col = _e20;
-    vec4 _e22 = col;
-    _fs2p_location0 = _e22;
+    oc[0].w = 1.0;
+    vec4 _e20 = _group_0_binding_2_fs[0];
+    oc[0] = _e20.xyzw;
+    vec4 _e23 = oc[0];
+    col = _e23;
+    vec4 _e25 = col;
+    _fs2p_location0 = _e25;
     if (d9_alpha_test_failed(_fs2p_location0.a)) discard;
     return;
 }

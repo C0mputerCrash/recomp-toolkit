@@ -121,12 +121,13 @@ void main() {
     vec4 _e11[8] = tc;
     t = _e11;
     iv = vec4[2](vin.d0_, vin.d1_);
-    vec4 _e21 = _group_0_binding_2_fs[0];
-    oc[0] = _e21.xyzw;
-    vec4 _e24 = oc[0];
-    col = _e24;
-    vec4 _e26 = col;
-    _fs2p_location0 = _e26;
+    oc[0].w = 1.0;
+    vec4 _e24 = _group_0_binding_2_fs[0];
+    oc[0] = _e24.xyzw;
+    vec4 _e27 = oc[0];
+    col = _e27;
+    vec4 _e29 = col;
+    _fs2p_location0 = _e29;
     if (d9_alpha_test_failed(_fs2p_location0.a)) discard;
     return;
 }

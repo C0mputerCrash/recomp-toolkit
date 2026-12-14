@@ -166,6 +166,20 @@ fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
     )
 }
 
+fn initialize_pixel_alpha(wgsl: &mut String) -> Result<(), RenderError> {
+    // D3D9 leaves unwritten oC0 channels undefined. Choose opaque alpha so
+    // conditional writes and alpha testing do not depend on zero initialization.
+    let declaration = "    var oc: array<vec4<f32>, 4>;\n";
+    let Some(offset) = wgsl.find(declaration) else {
+        return Err(RenderError::invalid_data(
+            "D3D9ToGLSL",
+            "missing pixel color-output register declaration",
+        ));
+    };
+    wgsl.insert_str(offset + declaration.len(), "    oc[0].w = 1.0;\n");
+    Ok(())
+}
+
 pub fn translate(bytecode: &[u32], pixel: bool) -> Result<GlslShaderSource, RenderError> {
     translate_variant(bytecode, pixel, GlslShaderVariant::default())
 }
@@ -176,7 +190,10 @@ pub fn translate_variant(
     variant: GlslShaderVariant,
 ) -> Result<GlslShaderSource, RenderError> {
     let program = Program::decode(bytecode, pixel)?;
-    let (wgsl, samplers) = specialize::translate_with_sampler_usage(&program, &variant.into())?;
+    let (mut wgsl, samplers) = specialize::translate_with_sampler_usage(&program, &variant.into())?;
+    if pixel {
+        initialize_pixel_alpha(&mut wgsl)?;
+    }
     if !pixel && samplers.sampled != 0 {
         return Err(RenderError::invalid_data(
             "D3D9ToGLSL",
@@ -349,11 +366,15 @@ mod tests {
     const SWIZZLE_IDENTITY: u32 = 0x00e4_0000;
 
     fn dst(register_type: u32, index: u32) -> u32 {
+        dst_mask(register_type, index, 0xf)
+    }
+
+    fn dst_mask(register_type: u32, index: u32, mask: u32) -> u32 {
         PARAMETER
             | ((index & 0x7ff) << 0)
             | ((register_type & 7) << 28)
             | ((register_type & 0x18) << 8)
-            | (0xf << 16)
+            | ((mask & 0xf) << 16)
     }
 
     fn src(register_type: u32, index: u32) -> u32 {
@@ -366,6 +387,16 @@ mod tests {
 
     fn pixel_mov_constant() -> Vec<u32> {
         vec![0xffff_0200, (2 << 24) | 1, dst(8, 0), src(2, 0), END]
+    }
+
+    fn pixel_mov_rgb_constant() -> Vec<u32> {
+        vec![
+            0xffff_0200,
+            (2 << 24) | 1,
+            dst_mask(8, 0, 0x7),
+            src(2, 0),
+            END,
+        ]
     }
 
     fn pixel_mov_constant_sm3() -> Vec<u32> {
@@ -507,6 +538,29 @@ mod tests {
     }
 
     #[test]
+    fn rgb_only_pixel_shader_has_opaque_alpha_for_alpha_test() {
+        let result = translate(&pixel_mov_rgb_constant(), true).unwrap();
+        let initialization = result.source.find("oc[0].w = 1.0;").unwrap();
+        let shader_write = result.source.find("oc[0].x =").unwrap();
+        assert!(initialization < shader_write, "{}", result.source);
+        assert!(
+            result
+                .source
+                .contains("if (d9_alpha_test_failed(_fs2p_location0.a)) discard;"),
+            "{}",
+            result.source
+        );
+    }
+
+    #[test]
+    fn pixel_alpha_default_precedes_explicit_shader_writes() {
+        let result = translate(&pixel_mov_constant(), true).unwrap();
+        let initialization = result.source.find("oc[0].w = 1.0;").unwrap();
+        let explicit_write = result.source.find("oc[0] = ").unwrap();
+        assert!(initialization < explicit_write, "{}", result.source);
+    }
+
+    #[test]
     fn translates_d3d9_pixel_depth_output() {
         let result = translate(&pixel_depth_output(), true).unwrap();
         assert!(result.source.contains("gl_FragDepth"), "{}", result.source);
@@ -563,6 +617,33 @@ mod tests {
         let pixel_sm3 = translate(&pixel_mov_constant_sm3(), true).unwrap();
         let matches_fixture =
             |actual: &str, expected: &str| actual.trim() == expected.replace("\r\n", "\n").trim();
+        let fixture_difference = |actual: &str, expected: &str| {
+            let actual_lines: Vec<_> = actual.trim().lines().collect();
+            let expected = expected.replace("\r\n", "\n");
+            let expected_lines: Vec<_> = expected.trim().lines().collect();
+            actual_lines
+                .iter()
+                .zip(&expected_lines)
+                .enumerate()
+                .find(|(_, (actual, expected))| actual != expected)
+                .map_or_else(
+                    || {
+                        format!(
+                            "line counts: actual {}, expected {}",
+                            actual_lines.len(),
+                            expected_lines.len()
+                        )
+                    },
+                    |(line, (actual, expected))| {
+                        format!(
+                            "line {}: actual {:?}, expected {:?}",
+                            line + 1,
+                            actual,
+                            expected
+                        )
+                    },
+                )
+        };
         assert!(
             matches_fixture(
                 &vertex_sm2.source,
@@ -582,7 +663,11 @@ mod tests {
                 &pixel_sm2.source,
                 include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps2_mov_constant.glsl")
             ),
-            "SM2 pixel GLSL fixture drift"
+            "SM2 pixel GLSL fixture drift: {}",
+            fixture_difference(
+                &pixel_sm2.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps2_mov_constant.glsl")
+            )
         );
         assert!(
             matches_fixture(
