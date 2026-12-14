@@ -1230,14 +1230,27 @@ struct D3d9HostDevice {
                 hash *= 1099511628211ull;
             }
         }
+        const uint32_t roi_left = gl_frame_device->width() / 4;
+        const uint32_t roi_right = gl_frame_device->width() - roi_left;
+        const uint32_t roi_top = gl_frame_device->height() / 8;
+        const uint32_t roi_bottom = gl_frame_device->height() * 3 / 4;
+        uint64_t roi_non_black = 0;
+        for (uint32_t y = roi_top; y < roi_bottom; ++y) {
+            for (uint32_t x = roi_left; x < roi_right; ++x) {
+                const size_t offset = (size_t(y) * gl_frame_device->width() + x) * 4;
+                if (pixels[offset] || pixels[offset + 1] || pixels[offset + 2])
+                    ++roi_non_black;
+            }
+        }
         const size_t center = (size_t(gl_frame_device->height() / 2) * gl_frame_device->width() +
                                gl_frame_device->width() / 2) *
                               4;
         LOGW("[d3d9-gl-draw-readback] vs=%u ps=%u capture=%u size=%ux%u non_black=%llu "
-             "center=%u,%u,%u,%u fnv=%016llx",
+             "center_roi=%u,%u-%u,%u roi_non_black=%llu center=%u,%u,%u,%u fnv=%016llx",
              vertex_shader, pixel_shader, capture, gl_frame_device->width(),
-             gl_frame_device->height(), static_cast<unsigned long long>(non_black), pixels[center],
-             pixels[center + 1], pixels[center + 2], pixels[center + 3],
+             gl_frame_device->height(), static_cast<unsigned long long>(non_black), roi_left,
+             roi_top, roi_right, roi_bottom, static_cast<unsigned long long>(roi_non_black),
+             pixels[center], pixels[center + 1], pixels[center + 2], pixels[center + 3],
              static_cast<unsigned long long>(hash));
 #else
         (void)vertex_shader;
