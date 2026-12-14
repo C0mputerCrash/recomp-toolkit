@@ -141,3 +141,8 @@ add_test(NAME bound_geometry_test COMMAND bound_geometry_test)
 add_executable(uniform_buffers_test uniform_buffers_test.cpp)
 target_compile_features(uniform_buffers_test PRIVATE cxx_std_17)
 add_test(NAME uniform_buffers_test COMMAND uniform_buffers_test)
+
+add_executable(up_draw_stager_test up_draw_stager_test.cpp)
+target_include_directories(up_draw_stager_test PRIVATE ..)
+target_compile_features(up_draw_stager_test PRIVATE cxx_std_17)
+add_test(NAME up_draw_stager_test COMMAND up_draw_stager_test)

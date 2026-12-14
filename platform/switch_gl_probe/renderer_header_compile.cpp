@@ -3,6 +3,7 @@
 #include "../../graphics/d3d9-gl/programmable_session.h"
 #include "../../graphics/d3d9-gl/texture_snapshot_cache.h"
 #include "../../graphics/d3d9-gl/render_target_cache.h"
+#include "../../graphics/d3d9-gl/up_draw_stager.h"
 
 static_assert(sizeof(d3d9_gl::LiveSamplerPlan) > 0);
 static_assert(sizeof(d3d9_gl::RasterResult) > 0);
@@ -10,3 +11,4 @@ static_assert(sizeof(d3d9_gl::SessionConfig) > 0);
 static_assert(sizeof(d3d9_gl::ProgrammableSession) > 0);
 static_assert(sizeof(d3d9_gl::TextureSnapshotCache) > 0);
 static_assert(sizeof(d3d9_gl::RenderTargetCache) > 0);
+static_assert(sizeof(d3d9_gl::UpDrawResult) > 0);
