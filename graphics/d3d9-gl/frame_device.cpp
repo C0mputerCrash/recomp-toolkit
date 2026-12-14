@@ -135,8 +135,8 @@ FrameDeviceResult FrameDevice::readback(std::vector<uint8_t> &rgba) {
     }
 
     auto &gl = readback_api_;
-    constexpr uint32_t pack_names[] = {gl_pack_alignment, gl_pack_row_length,
-                                       gl_pack_skip_rows, gl_pack_skip_pixels};
+    constexpr uint32_t pack_names[] = {gl_pack_alignment, gl_pack_row_length, gl_pack_skip_rows,
+                                       gl_pack_skip_pixels};
     int32_t old_pack[4]{};
     int32_t old_read_fbo = 0, old_pack_buffer = 0;
     gl.get_integer_v(gl_read_framebuffer_binding, &old_read_fbo);

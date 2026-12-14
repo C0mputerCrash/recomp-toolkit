@@ -80,7 +80,8 @@ int main() {
     using PixelStore = void(__stdcall *)(uint32_t, int32_t);
     const auto bind_buffer = reinterpret_cast<BindBuffer>(resolve(&context, "glBindBuffer"));
     const auto gen_buffers = reinterpret_cast<BufferNames>(resolve(&context, "glGenBuffers"));
-    const auto delete_buffers = reinterpret_cast<DeleteBuffers>(resolve(&context, "glDeleteBuffers"));
+    const auto delete_buffers =
+        reinterpret_cast<DeleteBuffers>(resolve(&context, "glDeleteBuffers"));
     const auto pixel_store = reinterpret_cast<PixelStore>(resolve(&context, "glPixelStorei"));
     if (!bind_buffer || !gen_buffers || !delete_buffers || !pixel_store)
         return 7;
@@ -106,13 +107,11 @@ int main() {
         api.get_integer_v(pname, &value);
         return value;
     };
-    if (device.readback(pixels).status != d3d9_gl::FrameDeviceStatus::ok ||
-        pixels != baseline ||
+    if (device.readback(pixels).status != d3d9_gl::FrameDeviceStatus::ok || pixels != baseline ||
         uint32_t(query(0x8caa)) != offscreen.framebuffer() ||
-        uint32_t(query(0x8ca6)) != offscreen.framebuffer() ||
-        query(0x0c02) != 0x8ce0 || uint32_t(query(0x88ed)) != pbo ||
-        query(0x0d05) != 8 || query(0x0d02) != 12 || query(0x0d03) != 2 ||
-        query(0x0d04) != 1 || api.get_error())
+        uint32_t(query(0x8ca6)) != offscreen.framebuffer() || query(0x0c02) != 0x8ce0 ||
+        uint32_t(query(0x88ed)) != pbo || query(0x0d05) != 8 || query(0x0d02) != 12 ||
+        query(0x0d03) != 2 || query(0x0d04) != 1 || api.get_error())
         return 9;
     api.bind_framebuffer(0x8ca8, device.render_target()->framebuffer());
     if (query(0x0c02) != 0 || uint32_t(query(0x8ca6)) != offscreen.framebuffer())
@@ -126,8 +125,7 @@ int main() {
     pixel_store(0x0d04, 0);
     // Offscreen writes cannot change the measured backbuffer.
     if (offscreen.color_fill(0xff00ff00, nullptr) != d3d9_gl::RenderTargetStatus::ok ||
-        device.readback(pixels).status != d3d9_gl::FrameDeviceStatus::ok ||
-        pixels != baseline)
+        device.readback(pixels).status != d3d9_gl::FrameDeviceStatus::ok || pixels != baseline)
         return 11;
     offscreen.release();
 
