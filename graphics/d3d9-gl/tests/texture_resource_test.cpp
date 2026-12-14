@@ -481,6 +481,58 @@ void cube_a8_snapshot_cache() {
     assert(cache.shutdown().status == TextureSnapshotStatus::ok);
 }
 
+void lru_eviction_policy() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = true;
+    TextureSnapshotCache cache(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 2, 80,
+        TextureEvictionPolicy::lru);
+    SnapshotResource resource;
+
+    auto r1 = cache.resolve(1, resource);
+    auto r2 = cache.resolve(2, resource);
+    assert(r1.status == S::ok && r2.status == S::ok && cache.size() == 2);
+    assert(r1.object == 101 && r2.object == 102);
+
+    // Touch ID 1 so ID 2 becomes the least-recently-used entry.
+    auto hit1 = cache.resolve(1, resource);
+    assert(hit1.status == S::ok && hit1.cache_hit && hit1.object == 101);
+
+    // Inserting ID 3 evicts ID 2 (object 102), preserving ID 1.
+    auto r3 = cache.resolve(3, resource);
+    assert(r3.status == S::ok && !r3.cache_hit && cache.size() == 2 && cache.evicted_count() == 1);
+    assert(fake.deleted.size() == 1 && fake.deleted[0] == 102);
+    assert(cache.resolve(1, resource).cache_hit);
+
+    // Invalid resource must never trigger eviction of valid entries.
+    resource.stale = 0;
+    assert(cache.resolve(4, resource).status == S::stale_or_locked);
+    assert(cache.size() == 2 && cache.evicted_count() == 1);
+    resource.stale = -1;
+
+    // Replacing ID 1 while full evicts ID 3 so peak replacement fits inside budget.
+    ++resource.generations[0];
+    auto rep1 = cache.resolve(1, resource);
+    assert(rep1.status == S::ok && !rep1.cache_hit && cache.size() == 1 &&
+           cache.evicted_count() == 2 && cache.logical_bytes() == 40);
+
+    // Age-based eviction drops entries older than the given sequence, skipping protected_id.
+    assert(cache.resolve(5, resource).status == S::ok && cache.size() == 2);
+    const uint64_t cutoff = cache.access_sequence();
+    assert(cache.evict_unused_before(cutoff, 1).status == S::ok && cache.size() == 2);
+    assert(cache.evict_unused_before(cutoff).status == S::ok && cache.size() == 1 &&
+           cache.evicted_count() == 3);
+
+    // Oversized resource fails closed without evicting the remaining entry.
+    CubeSnapshotResource big_cube;
+    assert(cache.resolve(9, big_cube).status == S::retained_capacity);
+    assert(cache.size() == 1 && cache.evicted_count() == 3);
+    assert(cache.shutdown().status == S::ok);
+}
+
 } // namespace
 
 int main() {
@@ -490,6 +542,7 @@ int main() {
         return 1;
     snapshot_cache();
     cube_a8_snapshot_cache();
+    lru_eviction_policy();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;
 }

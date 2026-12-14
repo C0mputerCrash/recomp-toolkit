@@ -62,6 +62,11 @@ enum class TextureSnapshotStatus {
     upload_failed,
 };
 
+enum class TextureEvictionPolicy {
+    fail_closed,
+    lru,
+};
+
 struct TextureSnapshotResult {
     TextureSnapshotStatus status = TextureSnapshotStatus::ok;
     uint32_t object = 0;
@@ -85,11 +90,25 @@ class TextureSnapshotCache {
   public:
     using Current = bool (*)(void *);
     TextureSnapshotCache(TextureSnapshotApi api, Current current, void *context, bool native_dxt,
-                         size_t max_entries, size_t byte_budget)
+                         size_t max_entries, size_t byte_budget,
+                         TextureEvictionPolicy eviction_policy = TextureEvictionPolicy::fail_closed)
         : api_(api), current_(current), context_(context), native_dxt_(native_dxt),
-          max_entries_(max_entries), budget_(byte_budget) {}
+          max_entries_(max_entries), budget_(byte_budget), eviction_policy_(eviction_policy) {}
     TextureSnapshotCache(const TextureSnapshotCache &) = delete;
     TextureSnapshotCache &operator=(const TextureSnapshotCache &) = delete;
+
+    void set_eviction_policy(TextureEvictionPolicy policy) {
+        eviction_policy_ = policy;
+    }
+    TextureEvictionPolicy eviction_policy() const {
+        return eviction_policy_;
+    }
+    uint64_t access_sequence() const {
+        return access_seq_;
+    }
+    size_t evicted_count() const {
+        return evicted_count_;
+    }
 
     template <class Resource> TextureSnapshotResult resolve(uint32_t id, const Resource &resource) {
         using Status = TextureSnapshotStatus;
@@ -116,7 +135,10 @@ class TextureSnapshotCache {
             return {Status::invalid_layout};
         const auto it = entries_.find(id);
         const bool exists = it != entries_.end();
-        if (!exists && entries_.size() >= max_entries_)
+        if (!exists && eviction_policy_ == TextureEvictionPolicy::fail_closed &&
+            entries_.size() >= max_entries_)
+            return {Status::retained_capacity};
+        if (!exists && max_entries_ == 0)
             return {Status::retained_capacity};
         Entry candidate;
         candidate.format = desc.format;
@@ -180,13 +202,23 @@ class TextureSnapshotCache {
                 return {Status::invalid_layout};
             logical_bytes_total += logical_face;
         }
-        if (unchanged)
+        if (unchanged) {
+            it->second.last_used = ++access_seq_;
             return {Status::ok, it->second.object, 0, 0, true};
+        }
         candidate.bytes = logical_bytes_total;
+        if (candidate.bytes > budget_ || source_bytes > budget_)
+            return {Status::retained_capacity};
+        if (eviction_policy_ == TextureEvictionPolicy::lru) {
+            const size_t target_entries = exists ? max_entries_ : max_entries_ - 1;
+            const auto evict = evict_lru_to_fit(target_entries, candidate.bytes, id);
+            if (evict.status != Status::ok)
+                return evict;
+        }
         // Count both old and candidate until the replacement succeeds.
         // This is a conservative logical texel budget, not measured VRAM.
         // Caller can explicitly release/evict and retry if necessary.
-        if (candidate.bytes > budget_ - used_ || source_bytes > budget_)
+        if ((!exists && entries_.size() >= max_entries_) || candidate.bytes > budget_ - used_)
             return {Status::retained_capacity};
         try {
             staging_.resize(source_bytes);
@@ -245,14 +277,16 @@ class TextureSnapshotCache {
                                                                         : Status::upload_failed,
                     0, e};
         }
+        candidate.last_used = ++access_seq_;
         if (exists) {
-            api_.textures.delete_textures(1, &it->second.object);
+            const auto current_it = entries_.find(id);
+            api_.textures.delete_textures(1, &current_it->second.object);
             if ((e = api_.get_error()) != 0) {
                 api_.textures.delete_textures(1, &candidate.object);
                 return {Status::driver_error, 0, e};
             }
-            used_ -= it->second.bytes;
-            it->second = candidate;
+            used_ -= current_it->second.bytes;
+            current_it->second = candidate;
         } else {
             try {
                 entries_.emplace(id, candidate);
@@ -286,6 +320,23 @@ class TextureSnapshotCache {
         return {};
     }
 
+    TextureSnapshotResult evict_unused_before(uint64_t min_access_seq, uint32_t protected_id = 0) {
+        using Status = TextureSnapshotStatus;
+        if (!is_current())
+            return {Status::wrong_context};
+        std::vector<uint32_t> stale_ids;
+        for (const auto &kv : entries_)
+            if (kv.first != protected_id && kv.second.last_used < min_access_seq)
+                stale_ids.push_back(kv.first);
+        for (const uint32_t stale_id : stale_ids) {
+            const auto r = release(stale_id);
+            if (r.status != Status::ok)
+                return r;
+            ++evicted_count_;
+        }
+        return {};
+    }
+
     TextureSnapshotResult shutdown() {
         if (!is_current())
             return {TextureSnapshotStatus::wrong_context};
@@ -315,8 +366,32 @@ class TextureSnapshotCache {
     struct Entry {
         uint32_t object = 0, format = 0, width = 0, height = 0, levels = 0, resource_type = 0;
         size_t bytes = 0;
+        uint64_t last_used = 0;
         std::array<std::array<uint64_t, 32>, 6> generations{};
     };
+    TextureSnapshotResult evict_lru_to_fit(size_t target_entries, size_t needed_bytes,
+                                           uint32_t protected_id) {
+        using Status = TextureSnapshotStatus;
+        while (entries_.size() > target_entries || needed_bytes > budget_ - used_) {
+            uint32_t victim = 0;
+            uint64_t oldest_seq = std::numeric_limits<uint64_t>::max();
+            for (const auto &kv : entries_) {
+                if (kv.first == protected_id)
+                    continue;
+                if (kv.second.last_used < oldest_seq) {
+                    oldest_seq = kv.second.last_used;
+                    victim = kv.first;
+                }
+            }
+            if (!victim)
+                return {Status::retained_capacity};
+            const auto r = release(victim);
+            if (r.status != Status::ok)
+                return r;
+            ++evicted_count_;
+        }
+        return {};
+    }
     bool is_current() const {
         return current_ && current_(context_);
     }
@@ -325,6 +400,9 @@ class TextureSnapshotCache {
     void *context_;
     bool native_dxt_;
     size_t max_entries_, budget_, used_ = 0;
+    TextureEvictionPolicy eviction_policy_ = TextureEvictionPolicy::fail_closed;
+    uint64_t access_seq_ = 0;
+    size_t evicted_count_ = 0;
     std::unordered_map<uint32_t, Entry> entries_;
     std::vector<uint8_t> staging_, scratch_;
 };
