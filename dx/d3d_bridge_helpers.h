@@ -636,6 +636,78 @@ struct D3d9HostDevice {
         return frame;
     }
 
+    recomp::d3d::Status gl_color_fill(const d3d9_gl::D3d9ColorView &view, bool backbuffer,
+                                      const recomp::d3d::D3d9Rect *rect, uint32_t color) {
+#if defined(_WIN32)
+        using Code = recomp::d3d::StatusCode;
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+        if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session ||
+            !gl_render_target_cache)
+            return gl_failure(Code::Unsupported, "D3D9 GL ColorFill device unavailable");
+        if (rect && (rect->right < rect->left || rect->bottom < rect->top))
+            return gl_failure(Code::InvalidArgument, "D3D9 GL ColorFill inverted rectangle");
+        std::string error;
+        if (!gl_context->make_current(error))
+            return gl_failure(Code::Backend, "D3D9 GL ColorFill context: " + error);
+        const auto finish = [&](Code code, const std::string &message) {
+            const auto selected = gl_session->select_target(nullptr);
+            std::string final_message = message;
+            if (!selected) {
+                final_message += "; frame target restoration failed";
+                code = Code::Backend;
+            }
+            std::string release_error;
+            if (!gl_context->release_current(release_error)) {
+                final_message += "; context release failed: " + release_error;
+                code = Code::Backend;
+            }
+            return gl_failure(code, final_message);
+        };
+        try {
+            // Resolve the destination surface independently of the current
+            // render/depth binding. Retired IDs must not alias new resources.
+            const auto released = drain_gl_texture_releases();
+            if (released.status != d3d9_gl::TextureSnapshotStatus::ok)
+                return finish(Code::Backend, "D3D9 GL ColorFill resource release failed");
+            d3d9_gl::RenderTarget *target = gl_frame_device->render_target();
+            if (!backbuffer) {
+                const auto resolved = gl_render_target_cache->resolve(view, {});
+                if (resolved.status != d3d9_gl::RenderTargetCacheStatus::ok || !resolved.target)
+                    return finish(resolved.gl_error ? Code::Backend : Code::Unsupported,
+                                  "D3D9 GL ColorFill target resolution failed (status=" +
+                                      std::to_string(unsigned(resolved.status)) +
+                                      ", GL error=" + std::to_string(resolved.gl_error) + ")");
+                target = resolved.target;
+            }
+            if (!target)
+                return finish(Code::Backend, "D3D9 GL ColorFill target missing");
+            d3d9_gl::ClearRect bounds{};
+            if (rect)
+                bounds = {rect->left, rect->top, rect->right, rect->bottom};
+            const auto result = target->color_fill(color, rect ? &bounds : nullptr);
+            if (result != d3d9_gl::RenderTargetStatus::ok)
+                return finish(result == d3d9_gl::RenderTargetStatus::invalid_request
+                                  ? Code::InvalidArgument
+                                  : Code::Backend,
+                              "D3D9 GL ColorFill failed (status=" +
+                                  std::to_string(unsigned(result)) + ")");
+            return finish(Code::Ok, {});
+        } catch (const std::bad_alloc &) {
+            return finish(Code::OutOfMemory, "D3D9 GL ColorFill allocation failed");
+        } catch (const std::exception &exception) {
+            return finish(Code::Backend, std::string("D3D9 GL ColorFill exception: ") +
+                                             exception.what());
+        }
+#else
+        (void)view;
+        (void)backbuffer;
+        (void)rect;
+        (void)color;
+        return gl_failure(recomp::d3d::StatusCode::Unsupported,
+                          "D3D9 GL ColorFill unavailable on this platform");
+#endif
+    }
+
     recomp::d3d::Status
     gl_stretch_rect(const d3d9_gl::D3d9ColorView &source_view, bool source_backbuffer,
                     const d3d9_gl::D3d9ColorView &destination_view, bool destination_backbuffer,
@@ -1392,6 +1464,8 @@ struct D3d9HostDevice {
                                                uint32_t dst_face, uint32_t dst_level);
     recomp::d3d::Status color_fill(uint32_t dst, rust::Slice<const recomp::d3d::D3d9Rect> rect,
                                    uint32_t color) {
+        if (gl_renderer_enabled())
+            return gl_draw_unsupported("ColorFill without GL surface view");
         return recomp::d3d::d3d9_color_fill(*value, dst, rect, color);
     }
     recomp::d3d::ValueResult create_query(uint32_t kind) {
