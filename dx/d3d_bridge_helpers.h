@@ -1024,13 +1024,23 @@ struct D3d9HostDevice {
             r.message.assign(s.message.data(), s.message.size());
             return r;
         }
+        std::string_view pixel_source(pixel.source.data(), pixel.source.size());
+        bool pixel_uses_vpos = pixel.uses_vpos;
+        if (gl_force_flat_fragment_shaders().contains({vs.value, ps.value})) {
+            static constexpr std::string_view flat_fragment =
+                "#version 430 core\n"
+                "layout(location = 0) out vec4 d9_debug_color;\n"
+                "void main() { d9_debug_color = vec4(1.0, 0.0, 1.0, 1.0); }\n";
+            pixel_source = flat_fragment;
+            pixel_uses_vpos = false;
+        }
         const d3d9_gl::SessionShaders<recomp::d3d::D3d9GlslInput> sources{
             std::string_view(vertex.source.data(), vertex.source.size()),
-            std::string_view(pixel.source.data(), pixel.source.size()),
+            pixel_source,
             vertex.inputs.data(),
             vertex.inputs.size(),
             vertex.uses_viewport_size,
-            pixel.uses_vpos};
+            pixel_uses_vpos};
         return session.draw(*this, lookup, request, sources,
                             [&](d3d9_gl::RenderTarget &target, uint32_t program) {
                                 return prepare_state(target, program, vertex, pixel);
@@ -1203,6 +1213,40 @@ struct D3d9HostDevice {
                     break;
                 list.remove_prefix(comma + 1);
             }
+            return result;
+        }();
+        return shaders;
+    }
+    static const std::set<std::pair<uint32_t, uint32_t>> &gl_force_flat_fragment_shaders() {
+        static const auto shaders = [] {
+            std::set<std::pair<uint32_t, uint32_t>> result;
+            const char *value = os_getenv("RECOMP_D3D9_GL_FORCE_FLAT_FRAGMENT_SHADERS");
+            if (!value)
+                return result;
+            std::string_view list(value);
+            while (!list.empty()) {
+                const size_t comma = list.find(',');
+                const std::string_view pair = list.substr(0, comma);
+                const size_t slash = pair.find('/');
+                if (slash != std::string_view::npos) {
+                    uint32_t vertex = 0;
+                    uint32_t pixel = 0;
+                    const auto vertex_result =
+                        std::from_chars(pair.data(), pair.data() + slash, vertex);
+                    const auto pixel_result =
+                        std::from_chars(pair.data() + slash + 1, pair.data() + pair.size(), pixel);
+                    if (vertex_result.ec == std::errc{} &&
+                        vertex_result.ptr == pair.data() + slash &&
+                        pixel_result.ec == std::errc{} &&
+                        pixel_result.ptr == pair.data() + pair.size())
+                        result.emplace(vertex, pixel);
+                }
+                if (comma == std::string_view::npos)
+                    break;
+                list.remove_prefix(comma + 1);
+            }
+            if (!result.empty())
+                LOGW("[d3d9-gl-diagnostic] flat-fragment shader pairs selected: %s", value);
             return result;
         }();
         return shaders;
