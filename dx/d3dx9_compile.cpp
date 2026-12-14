@@ -198,7 +198,7 @@ void initialize_include_trace(EffectIncludes &include, uint32_t size) {
         include.trace_id = next_id.fetch_add(1, std::memory_order_relaxed);
         std::fprintf(stderr,
                      "[d3dx-include] begin call=%llu raw=%016llx source=%08x bytes=%u "
-                     "caller=%08x object=%08x open=%08x close=%08x\\n",
+                     "caller=%08x object=%08x open=%08x close=%08x\n",
                      (unsigned long long)include.trace_id, (unsigned long long)include.source_id,
                      include.source, size, include.caller, include.object, include.open,
                      include.close);
@@ -209,7 +209,7 @@ void finish_include_trace(const EffectIncludes &include, int result) {
     if (include.trace_id)
         std::fprintf(stderr,
                      "[d3dx-include] end call=%llu raw=%016llx result=%d opens=%u "
-                     "failed_opens=%u\\n",
+                     "failed_opens=%u\n",
                      (unsigned long long)include.trace_id, (unsigned long long)include.source_id,
                      result, include.open_sequence, include.failed_opens);
     // Capture only when the caller opted into the existing bounded
@@ -221,7 +221,7 @@ void finish_include_trace(const EffectIncludes &include, int result) {
             include.source_id, std::string_view(raw, include.source_size));
         if (path)
             std::fprintf(stderr,
-                         "[d3dx-include] raw_failure call=%llu raw=%016llx path=%s\\n",
+                         "[d3dx-include] raw_failure call=%llu raw=%016llx path=%s\n",
                          (unsigned long long)include.trace_id,
                          (unsigned long long)include.source_id, path->c_str());
     }
@@ -290,17 +290,19 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
                                  uint64_t(data) + (size ? size : 1) > scratch;
     const bool valid = data && gm_valid(data, size) && !aliases_scratch;
     const bool succeeded = int32_t(hr) >= 0;
-    const uint64_t content_id = trace && succeeded && valid
+    const bool content_known = trace && succeeded && valid && size <= (16u << 20);
+    const uint64_t content_id = content_known
                                     ? source_fingerprint(gm_ptr(data), size)
                                     : 0;
     heap_free(scratch);
     if (trace)
         std::fprintf(stderr,
                      "[d3dx-include] result call=%llu seq=%u raw=%016llx parent=%08x hr=%08x data=%08x "
-                     "size=%u valid_span=%u aliases_scratch=%u content=%016llx file=\"%.240s\"\n",
+                     "size=%u valid_span=%u aliases_scratch=%u content_known=%u content=%016llx file=\"%.240s\"\n",
                      (unsigned long long)include->trace_id, sequence,
                      (unsigned long long)include->source_id, parent_address, hr, data, size,
-                     unsigned(valid), unsigned(aliases_scratch), (unsigned long long)content_id, filename);
+                     unsigned(valid), unsigned(aliases_scratch), unsigned(content_known),
+                     (unsigned long long)content_id, filename);
     if (!succeeded) {
         ++include->failed_opens;
         LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
