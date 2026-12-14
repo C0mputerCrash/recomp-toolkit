@@ -1217,6 +1217,16 @@ struct D3d9HostDevice {
         }();
         return enabled;
     }
+    static bool gl_force_no_depth_test() {
+        static const bool enabled = [] {
+            const char *value = os_getenv("RECOMP_D3D9_GL_FORCE_NO_DEPTH_TEST");
+            const bool force = value && value[0] == '1' && value[1] == '\0';
+            if (force)
+                LOGW("[d3d9-gl-diagnostic] force-no-depth-test enabled");
+            return force;
+        }();
+        return enabled;
+    }
     void trace_gl_draw_readback(uint32_t vertex_shader, uint32_t pixel_shader) {
 #if defined(_WIN32)
         static std::atomic<uint32_t> captures = 0;
@@ -1419,6 +1429,10 @@ struct D3d9HostDevice {
                 }
                 if (gl_force_no_cull())
                     raster.draw.cull = false;
+                if (gl_force_no_depth_test()) {
+                    raster.draw.depth = false;
+                    raster.draw.depth_write = false;
+                }
                 const auto applied = d3d9_gl::apply_raster(gl_raster_api, target, raster);
                 if (applied.status != d3d9_gl::RasterStatus::ok) {
                     state_error = "D3D9 GL Draw raster application failed (status=" +
