@@ -85,6 +85,31 @@ struct Device {
         return {{}, state[stage][s]};
     }
 };
+struct CapabilityGl {
+    static inline int32_t extension_count = 1;
+    static inline float lod_bias = 4.f;
+    static inline float anisotropy = 16.f;
+    static void get_integer_v(uint32_t name, int32_t *value) {
+        assert(name == 0x821d);
+        *value = extension_count;
+    }
+    static const unsigned char *get_string_i(uint32_t name, uint32_t index) {
+        static constexpr unsigned char extension[] = "GL_EXT_texture_filter_anisotropic";
+        assert(name == 0x1f03 && index == 0);
+        return extension_count ? extension : nullptr;
+    }
+    static void get_float_v(uint32_t name, float *value) {
+        if (name == 0x84fd)
+            *value = lod_bias;
+        else {
+            assert(name == 0x84ff);
+            *value = anisotropy;
+        }
+    }
+    static SamplerCapabilityApi api() {
+        return {get_string_i, get_integer_v, get_float_v};
+    }
+};
 #if defined(_WIN32)
 #define TEST_CALL __stdcall
 #else
@@ -148,6 +173,22 @@ void live_sampler_regression() {
     assert(plan.stages[0].sampler.lod_bias == 0.f && plan.stages[7].sampler.mag == 0x2601);
     r.desc.format = 23;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
+    r.desc.format = 999;
+    const auto rejected_format = capture_live_samplers(d, lookup, shader, caps, plan);
+    assert(rejected_format.status == S::unsupported_texture && rejected_format.state == 7 &&
+           rejected_format.value == 999 &&
+           std::string(live_texture_reject_reason(rejected_format.state)) == "format");
+    r.desc.format = 75;
+    r.desc.pool = 0;
+    r.desc.usage = 2;
+    r.desc.levels = 1;
+    assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
+    r.desc.levels = 2;
+    const auto rejected_depth_mips = capture_live_samplers(d, lookup, shader, caps, plan);
+    assert(rejected_depth_mips.status == S::unsupported_texture && rejected_depth_mips.state == 6);
+    r.desc.usage = 0;
+    r.desc.levels = 4;
+    r.desc.pool = 1;
     r.desc.format = 21;
     d.state[0][13] = 256;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
@@ -222,10 +263,38 @@ void live_sampler_regression() {
                  Gl::deleted);
     assert(stopped.status == S::ok && Gl::deleted == 16);
 }
+void sampler_capability_regression() {
+    SamplerCaps caps{};
+    std::string error;
+    CapabilityGl::extension_count = 1;
+    CapabilityGl::lod_bias = 4.f;
+    CapabilityGl::anisotropy = 16.f;
+    assert(query_sampler_caps(CapabilityGl::api(), caps, error));
+    assert(error.empty() && caps.anisotropy && caps.max_anisotropy == 16.f &&
+           caps.max_lod_bias == 4.f);
+
+    SamplerState sampler;
+    SamplerPlan plan;
+    assert(sampler.set(6, 3) && sampler.set(10, 8));
+    assert(sampler.plan(caps, {4, false}, plan) == SamplerResult::ok);
+    assert(plan.anisotropy == 8.f);
+
+    CapabilityGl::extension_count = 0;
+    assert(query_sampler_caps(CapabilityGl::api(), caps, error));
+    assert(!caps.anisotropy && caps.max_anisotropy == 1.f);
+    assert(sampler.plan(caps, {4, false}, plan) == SamplerResult::unsupported_anisotropy);
+
+    CapabilityGl::extension_count = 1;
+    CapabilityGl::anisotropy = 0.f;
+    assert(!query_sampler_caps(CapabilityGl::api(), caps, error));
+    assert(error == "OpenGL returned an invalid maximum texture anisotropy");
+    CapabilityGl::anisotropy = 16.f;
+}
 } // namespace
 
 int main() {
     live_sampler_regression();
+    sampler_capability_regression();
     const SamplerCaps caps{true, true, 16.f, 4.f}, no_ext{false, false, 1.f, 4.f};
     const SamplerTexture texture{8, true};
     SamplerState s;

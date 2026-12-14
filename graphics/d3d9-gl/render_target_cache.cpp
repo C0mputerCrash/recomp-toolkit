@@ -13,6 +13,9 @@ constexpr RtEnum gl_texture_mag_filter = 0x2800;
 constexpr RtEnum gl_texture_wrap_s = 0x2802;
 constexpr RtEnum gl_texture_wrap_t = 0x2803;
 constexpr RtEnum gl_texture_wrap_r = 0x8072;
+constexpr RtEnum gl_texture_compare_mode = 0x884c;
+constexpr RtEnum gl_texture_base_level = 0x813c;
+constexpr RtEnum gl_texture_max_level = 0x813d;
 constexpr RtInt gl_nearest = 0x2600;
 constexpr RtInt gl_clamp_to_edge = 0x812f;
 constexpr RtInt gl_rgba8 = 0x8058;
@@ -30,6 +33,12 @@ constexpr RtEnum gl_depth_component16 = 0x81a5;
 constexpr RtEnum gl_depth_component24 = 0x81a6;
 constexpr RtEnum gl_depth_component32 = 0x81a7;
 constexpr RtEnum gl_depth24_stencil8 = 0x88f0;
+constexpr RtEnum gl_depth_component = 0x1902;
+constexpr RtEnum gl_depth_stencil = 0x84f9;
+constexpr RtEnum gl_unsigned_short = 0x1403;
+constexpr RtEnum gl_unsigned_int = 0x1405;
+constexpr RtEnum gl_float = 0x1406;
+constexpr RtEnum gl_unsigned_int_24_8 = 0x84fa;
 
 bool depth_format(uint32_t format, RtEnum &internal) {
     switch (format) {
@@ -158,9 +167,56 @@ RenderTargetCacheStatus RenderTargetCache::ensure_depth(const D3d9DepthView &dep
     if (existing != depths_.end()) {
         const auto &record = existing->second;
         if (record.format != depth.format || record.width != depth.width ||
-            record.height != depth.height)
+            record.height != depth.height || record.texture_backed != depth.texture_backed)
             return Status::invalid_view;
         object = record.object;
+        return Status::ok;
+    }
+    if (depth.texture_backed) {
+        if (!api_.gen_textures || !api_.delete_textures || !api_.bind_texture ||
+            !api_.tex_image_2d || !api_.tex_parameter_i || !api_.get_error)
+            return Status::missing_entrypoint;
+        if ((gl_error = api_.get_error()) != 0)
+            return Status::driver_error;
+        DepthRecord record;
+        record.format = depth.format;
+        record.width = depth.width;
+        record.height = depth.height;
+        record.texture_backed = true;
+        api_.gen_textures(1, &record.object);
+        gl_error = api_.get_error();
+        if (gl_error || !record.object) {
+            if (record.object)
+                api_.delete_textures(1, &record.object);
+            return gl_error ? Status::driver_error : Status::object_creation_failed;
+        }
+        const RtEnum external = depth.format == 75 ? gl_depth_stencil : gl_depth_component;
+        const RtEnum type = depth.format == 75   ? gl_unsigned_int_24_8
+                            : depth.format == 80 ? gl_unsigned_short
+                            : depth.format == 71 ? gl_float
+                                                 : gl_unsigned_int;
+        api_.bind_texture(gl_texture_2d, record.object);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_min_filter, gl_nearest);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_mag_filter, gl_nearest);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_wrap_s, gl_clamp_to_edge);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_wrap_t, gl_clamp_to_edge);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_compare_mode, 0);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_base_level, 0);
+        api_.tex_parameter_i(gl_texture_2d, gl_texture_max_level, 0);
+        api_.tex_image_2d(gl_texture_2d, 0, static_cast<RtInt>(internal),
+                          static_cast<RtSize>(depth.width), static_cast<RtSize>(depth.height), 0,
+                          external, type, nullptr);
+        gl_error = api_.get_error();
+        api_.bind_texture(gl_texture_2d, 0);
+        const uint32_t unbind_error = api_.get_error();
+        if (!gl_error)
+            gl_error = unbind_error;
+        if (gl_error) {
+            api_.delete_textures(1, &record.object);
+            return Status::driver_error;
+        }
+        object = record.object;
+        depths_.emplace(depth.resource_id, record);
         return Status::ok;
     }
     if (!api_.gen_renderbuffers || !api_.delete_renderbuffers || !api_.bind_renderbuffer ||
@@ -228,9 +284,9 @@ RenderTargetCacheResult RenderTargetCache::resolve(const D3d9ColorView &color,
     const RtEnum attachment =
         color.resource_type == 5 ? gl_texture_cube_face_first + color.face : gl_texture_2d;
     auto target = std::make_unique<RenderTarget>(api_);
-    const auto created = target->create_view(target_width, target_height, color.format,
-                                             depth.view_id ? depth.format : 0, color_object,
-                                             attachment, color.level, depth_object);
+    const auto created = target->create_view(
+        target_width, target_height, color.format, depth.view_id ? depth.format : 0, color_object,
+        attachment, color.level, depth_object, depth.texture_backed);
     if (created != RenderTargetStatus::ok) {
         const auto status =
             created == RenderTargetStatus::incomplete_framebuffer   ? Status::incomplete_framebuffer
@@ -249,7 +305,10 @@ RenderTargetCacheResult RenderTargetCache::resolve(const D3d9ColorView &color,
 
 RtUInt RenderTargetCache::texture(uint32_t resource_id) const {
     const auto it = textures_.find(resource_id);
-    return it == textures_.end() ? 0 : it->second.object;
+    if (it != textures_.end())
+        return it->second.object;
+    const auto depth = depths_.find(resource_id);
+    return depth != depths_.end() && depth->second.texture_backed ? depth->second.object : 0;
 }
 
 RenderTargetCacheStatus RenderTargetCache::release(uint32_t id, uint32_t &gl_error) {
@@ -275,7 +334,10 @@ RenderTargetCacheStatus RenderTargetCache::release(uint32_t id, uint32_t &gl_err
     }
     const auto depth = depths_.find(id);
     if (depth != depths_.end()) {
-        api_.delete_renderbuffers(1, &depth->second.object);
+        if (depth->second.texture_backed)
+            api_.delete_textures(1, &depth->second.object);
+        else
+            api_.delete_renderbuffers(1, &depth->second.object);
         depths_.erase(depth);
     }
     gl_error = api_.get_error();
@@ -294,7 +356,10 @@ RenderTargetCacheStatus RenderTargetCache::shutdown(uint32_t &gl_error) {
     for (const auto &entry : textures_)
         api_.delete_textures(1, &entry.second.object);
     for (const auto &entry : depths_)
-        api_.delete_renderbuffers(1, &entry.second.object);
+        if (entry.second.texture_backed)
+            api_.delete_textures(1, &entry.second.object);
+        else
+            api_.delete_renderbuffers(1, &entry.second.object);
     textures_.clear();
     depths_.clear();
     gl_error = api_.get_error();

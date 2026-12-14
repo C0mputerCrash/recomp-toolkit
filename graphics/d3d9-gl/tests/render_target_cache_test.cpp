@@ -24,6 +24,7 @@ struct State {
     std::vector<std::tuple<RtEnum, RtInt, RtSize, RtSize, RtInt, RtEnum, RtEnum>> images;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> color_attachments;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt>> depth_attachments;
+    std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> depth_texture_attachments;
     int texture_deletes = 0;
     int framebuffer_deletes = 0;
     int renderbuffer_deletes = 0;
@@ -53,9 +54,11 @@ void TEST_APIENTRY delete_framebuffers(RtSize n, const RtUInt *) {
 void TEST_APIENTRY bind_framebuffer(RtEnum, RtUInt id) {
     state.framebuffer = id;
 }
-void TEST_APIENTRY framebuffer_texture_2d(RtEnum, RtEnum, RtEnum target, RtUInt texture,
+void TEST_APIENTRY framebuffer_texture_2d(RtEnum, RtEnum attachment, RtEnum target, RtUInt texture,
                                           RtInt level) {
     state.color_attachments.emplace_back(state.framebuffer, target, texture, level);
+    if (attachment == 0x821a || attachment == 0x8d00)
+        state.depth_texture_attachments.emplace_back(state.framebuffer, attachment, texture, level);
 }
 RtEnum TEST_APIENTRY check_framebuffer_status(RtEnum) {
     return 0x8cd5;
@@ -176,8 +179,23 @@ int main() {
            std::get<5>(state.images.back()) == 0x1907 &&
            std::get<6>(state.images.back()) == 0x8363);
 
+    D3d9ColorView depth_color{106, 503, 3, 0, 0, 21, 64, 64, 1, 1, 0, false};
+    D3d9DepthView sampled_depth{701, 701, 75, 64, 64, 0, true};
+    const auto depth_texture = cache.resolve(depth_color, sampled_depth);
+    assert(depth_texture.status == RenderTargetCacheStatus::ok && depth_texture.target &&
+           depth_texture.target->depth_texture() &&
+           cache.texture(701) == depth_texture.target->depth_texture());
+    assert(state.depth_texture_attachments.size() == 1 &&
+           std::get<1>(state.depth_texture_attachments.back()) == 0x821a &&
+           std::get<2>(state.depth_texture_attachments.back()) ==
+               depth_texture.target->depth_texture() &&
+           std::get<3>(state.depth_texture_attachments.back()) == 0);
+    assert(std::get<4>(state.images.back()) == 0x88f0 &&
+           std::get<5>(state.images.back()) == 0x84f9 &&
+           std::get<6>(state.images.back()) == 0x84fa);
+
     uint32_t gl_error = 0;
     assert(cache.shutdown(gl_error) == RenderTargetCacheStatus::ok && gl_error == 0);
-    assert(state.texture_deletes == 3 && state.framebuffer_deletes == 5 &&
+    assert(state.texture_deletes == 5 && state.framebuffer_deletes == 6 &&
            state.renderbuffer_deletes == 1);
 }

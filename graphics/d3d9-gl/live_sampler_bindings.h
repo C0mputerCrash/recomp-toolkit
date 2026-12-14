@@ -3,8 +3,68 @@
 #include "sampler_state.h"
 
 #include <string>
+#include <string_view>
 
 namespace d3d9_gl {
+
+struct SamplerCapabilityApi {
+    const unsigned char *(*get_string_i)(uint32_t, uint32_t) = nullptr;
+    void (*get_integer_v)(uint32_t, int32_t *) = nullptr;
+    void (*get_float_v)(uint32_t, float *) = nullptr;
+
+    bool complete() const {
+        return get_string_i && get_integer_v && get_float_v;
+    }
+};
+
+inline bool query_sampler_caps(const SamplerCapabilityApi &api, SamplerCaps &out,
+                               std::string &error) {
+    if (!api.complete()) {
+        error = "OpenGL sampler capability query is missing an entrypoint";
+        return false;
+    }
+
+    constexpr uint32_t gl_extensions = 0x1f03;
+    constexpr uint32_t gl_num_extensions = 0x821d;
+    constexpr uint32_t gl_max_texture_lod_bias = 0x84fd;
+    constexpr uint32_t gl_max_texture_max_anisotropy = 0x84ff;
+    int32_t extension_count = 0;
+    api.get_integer_v(gl_num_extensions, &extension_count);
+    if (extension_count < 0) {
+        error = "OpenGL returned a negative extension count";
+        return false;
+    }
+
+    SamplerCaps caps{};
+    api.get_float_v(gl_max_texture_lod_bias, &caps.max_lod_bias);
+    if (!std::isfinite(caps.max_lod_bias) || caps.max_lod_bias < 0.f) {
+        error = "OpenGL returned an invalid maximum texture LOD bias";
+        return false;
+    }
+
+    bool anisotropy_extension = false;
+    for (int32_t index = 0; index < extension_count; ++index) {
+        const auto *extension = api.get_string_i(gl_extensions, uint32_t(index));
+        if (!extension) {
+            error = "OpenGL returned a null extension name";
+            return false;
+        }
+        const std::string_view name(reinterpret_cast<const char *>(extension));
+        anisotropy_extension |= name == "GL_EXT_texture_filter_anisotropic" ||
+                                name == "GL_ARB_texture_filter_anisotropic";
+    }
+    if (anisotropy_extension) {
+        api.get_float_v(gl_max_texture_max_anisotropy, &caps.max_anisotropy);
+        if (!std::isfinite(caps.max_anisotropy) || caps.max_anisotropy < 1.f) {
+            error = "OpenGL returned an invalid maximum texture anisotropy";
+            return false;
+        }
+        caps.anisotropy = true;
+    }
+    out = caps;
+    error.clear();
+    return true;
+}
 
 enum class LiveSamplerStatus {
     ok,
@@ -18,6 +78,29 @@ enum class LiveSamplerStatus {
     missing_entrypoint,
     driver_error,
 };
+
+inline const char *live_texture_reject_reason(uint32_t state) {
+    switch (state) {
+    case 1:
+        return "resource_type";
+    case 2:
+        return "shader_view_mismatch";
+    case 3:
+        return "depth";
+    case 4:
+        return "missing_mip_levels";
+    case 5:
+        return "unsupported_pool";
+    case 6:
+        return "unsupported_usage";
+    case 7:
+        return "format";
+    case 8:
+        return "shader_requires_volume_or_depth_view";
+    default:
+        return "unknown_texture_constraint";
+    }
+}
 
 struct LiveSamplerResult {
     LiveSamplerStatus status = LiveSamplerStatus::ok;
@@ -59,7 +142,8 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             continue;
         }
         if ((shader.volume_stages | shader.depth_stages) & bit)
-            return {LiveSamplerStatus::unsupported_texture, stage};
+            return {LiveSamplerStatus::unsupported_texture, stage, 8,
+                    uint32_t((shader.volume_stages & bit) != 0 ? 1 : 2)};
         const auto *resource = lookup(bound.value);
         if (!resource)
             return {LiveSamplerStatus::missing_resource, stage};
@@ -70,12 +154,25 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             return {LiveSamplerStatus::getter_failed, stage};
         const auto &d = result.descriptor;
         const bool cube = d.resource_type == 5;
-        if ((d.resource_type != 3 && !cube) || cube != ((shader.cube_stages & bit) != 0) ||
-            d.depth != 1 || !d.levels || d.pool > 1 || (d.usage & 0x402u) ||
-            !(d.format == 21 || d.format == 22 || d.format == 23 || d.format == 111 ||
+        if (d.resource_type != 3 && !cube)
+            return {LiveSamplerStatus::unsupported_texture, stage, 1, d.resource_type};
+        if (cube != ((shader.cube_stages & bit) != 0))
+            return {LiveSamplerStatus::unsupported_texture, stage, 2, uint32_t(cube)};
+        if (d.depth != 1)
+            return {LiveSamplerStatus::unsupported_texture, stage, 3, d.depth};
+        if (!d.levels)
+            return {LiveSamplerStatus::unsupported_texture, stage, 4, d.levels};
+        if (d.pool > 1)
+            return {LiveSamplerStatus::unsupported_texture, stage, 5, d.pool};
+        const bool depth_format =
+            d.format == 71 || d.format == 75 || d.format == 77 || d.format == 80;
+        const bool depth_texture = (d.usage & 2u) && depth_format && d.pool == 0 && d.levels == 1;
+        if ((d.usage & 0x400u) || ((d.usage & 2u) && !depth_texture))
+            return {LiveSamplerStatus::unsupported_texture, stage, 6, d.usage};
+        if (!(d.format == 21 || d.format == 22 || d.format == 23 || d.format == 111 ||
               d.format == 0x31545844 || d.format == 0x33545844 || d.format == 0x35545844 ||
-              d.format == 28))
-            return {LiveSamplerStatus::unsupported_texture, stage, 0, d.resource_type};
+              d.format == 28 || depth_texture))
+            return {LiveSamplerStatus::unsupported_texture, stage, 7, d.format};
         if (lod.value)
             return {LiveSamplerStatus::unsupported_view, stage};
         SamplerState sampler;

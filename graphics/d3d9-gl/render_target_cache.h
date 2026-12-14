@@ -31,6 +31,7 @@ struct D3d9DepthView {
     uint32_t width = 0;
     uint32_t height = 0;
     RtUInt external_renderbuffer = 0;
+    bool texture_backed = false;
 };
 
 enum class RenderTargetCacheStatus {
@@ -97,6 +98,7 @@ class RenderTargetCache {
         uint32_t format = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        bool texture_backed = false;
     };
 
     struct TargetRecord {

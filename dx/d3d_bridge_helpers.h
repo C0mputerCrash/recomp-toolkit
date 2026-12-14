@@ -92,7 +92,7 @@ struct D3d9HostDevice {
     GlTargetBinding gl_color_target_binding;
     GlTargetBinding gl_depth_target_binding;
     d3d9_gl::RasterApi gl_raster_api{};
-    d3d9_gl::SamplerCaps gl_sampler_caps{false, false, 1.f, 2.f};
+    d3d9_gl::SamplerCaps gl_sampler_caps{};
     mutable std::mutex gl_device_mutex;
     std::vector<uint32_t> gl_pending_texture_release;
     bool gl_texture_flush_pending = false;
@@ -175,6 +175,22 @@ struct D3d9HostDevice {
             shutdown_gl_renderer();
             return false;
         }
+        d3d9_gl::SamplerCapabilityApi sampler_capability_api{
+            reinterpret_cast<decltype(d3d9_gl::SamplerCapabilityApi::get_string_i)>(
+                resolve(gl_context.get(), "glGetStringi")),
+            reinterpret_cast<decltype(d3d9_gl::SamplerCapabilityApi::get_integer_v)>(
+                resolve(gl_context.get(), "glGetIntegerv")),
+            reinterpret_cast<decltype(d3d9_gl::SamplerCapabilityApi::get_float_v)>(
+                resolve(gl_context.get(), "glGetFloatv")),
+        };
+        if (!d3d9_gl::query_sampler_caps(sampler_capability_api, gl_sampler_caps, error)) {
+            error = "D3D9 GL sampler capability query failed: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        LOGW("d3d9: GL sampler capabilities anisotropy=%u max=%.2f lod_bias=%.2f",
+             unsigned(gl_sampler_caps.anisotropy), gl_sampler_caps.max_anisotropy,
+             gl_sampler_caps.max_lod_bias);
         try {
             gl_pending_texture_release.reserve(512);
             gl_pending_buffer_release.reserve(512);
@@ -443,6 +459,7 @@ struct D3d9HostDevice {
                     depth_view.format = descriptor.descriptor.format;
                     depth_view.width = descriptor.descriptor.width;
                     depth_view.height = descriptor.descriptor.height;
+                    depth_view.texture_backed = descriptor.descriptor.resource_type == 3;
                 } else {
                     const auto texture = depth_resource->texture_descriptor();
                     if (texture.status.code != recomp::d3d::StatusCode::Ok) {
@@ -458,9 +475,11 @@ struct D3d9HostDevice {
                     depth_view.format = level.descriptor.format;
                     depth_view.width = level.descriptor.width;
                     depth_view.height = level.descriptor.height;
+                    depth_view.texture_backed = texture.descriptor.resource_type == 3;
                 }
                 if (!depth_view.resource_id)
                     depth_view.resource_id = depth.value;
+                depth_view.texture_backed |= depth_view.resource_id != depth.value;
             }
         }
         const auto result = gl_render_target_cache->resolve(color, depth_view);
@@ -1064,13 +1083,19 @@ struct D3d9HostDevice {
             d3d9_gl::LiveSamplerPlan samplers;
             const auto captured =
                 d3d9_gl::capture_live_samplers(*this, lookup, sampling, gl_sampler_caps, samplers);
-            if (captured.status != d3d9_gl::LiveSamplerStatus::ok)
+            if (captured.status != d3d9_gl::LiveSamplerStatus::ok) {
+                const std::string reason =
+                    captured.status == d3d9_gl::LiveSamplerStatus::unsupported_texture
+                        ? ", reason=" +
+                              std::string(d3d9_gl::live_texture_reject_reason(captured.state))
+                        : "";
                 return finish(Code::Unsupported,
                               "D3D9 GL Draw rejected live texture/sampler state (status=" +
                                   std::to_string(unsigned(captured.status)) +
                                   ", stage=" + std::to_string(captured.stage) +
                                   ", state=" + std::to_string(captured.state) +
-                                  ", value=" + std::to_string(captured.value) + ")");
+                                  ", value=" + std::to_string(captured.value) + reason + ")");
+            }
 
             recomp::d3d::D3d9GlslVariant vertex_variant{};
             recomp::d3d::D3d9GlslVariant pixel_variant{};

@@ -246,7 +246,7 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
 RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, uint32_t color_format,
                                              uint32_t depth_format, RtUInt color_texture,
                                              RtEnum color_texture_target, uint32_t color_level,
-                                             RtUInt depth_renderbuffer) {
+                                             RtUInt depth_attachment, bool depth_texture) {
     if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu || !color_texture ||
         (color_format != 21 && color_format != 22 && color_format != 23 && color_format != 111) ||
         (color_texture_target != gl_texture_2d &&
@@ -257,7 +257,7 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
     bool has_stencil = false;
     if (!depth_internal_format(depth_format, depth_internal, has_stencil))
         return RenderTargetStatus::unsupported_depth_format;
-    if (depth_format && !depth_renderbuffer)
+    if (depth_format && !depth_attachment)
         return RenderTargetStatus::invalid_request;
     if (!complete_api())
         return RenderTargetStatus::missing_entrypoint;
@@ -273,9 +273,14 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
     const RtEnum draw_buffer = gl_color_attachment0;
     api_.draw_buffers(1, &draw_buffer);
     if (depth_format) {
-        api_.framebuffer_renderbuffer(
-            gl_framebuffer, has_stencil ? gl_depth_stencil_attachment : gl_depth_attachment,
-            gl_renderbuffer, depth_renderbuffer);
+        const RtEnum depth_attachment_point =
+            has_stencil ? gl_depth_stencil_attachment : gl_depth_attachment;
+        if (depth_texture)
+            api_.framebuffer_texture_2d(gl_framebuffer, depth_attachment_point, gl_texture_2d,
+                                        depth_attachment, 0);
+        else
+            api_.framebuffer_renderbuffer(gl_framebuffer, depth_attachment_point, gl_renderbuffer,
+                                          depth_attachment);
     }
     const bool complete = api_.check_framebuffer_status(gl_framebuffer) == gl_framebuffer_complete;
     api_.bind_framebuffer(gl_framebuffer, 0);
@@ -288,7 +293,8 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
     framebuffer_ = framebuffer;
     color_textures_[0] = color_texture;
     color_attachment_count_ = 1;
-    depth_renderbuffer_ = depth_renderbuffer;
+    depth_renderbuffer_ = depth_texture ? 0 : depth_attachment;
+    depth_texture_ = depth_texture ? depth_attachment : 0;
     owned_depth_renderbuffer_ = owned_renderbuffer;
     width_ = width;
     height_ = height;
@@ -599,7 +605,8 @@ void RenderTarget::release() {
 }
 
 void RenderTarget::forget_context_objects() noexcept {
-    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = owned_depth_renderbuffer_ = 0;
+    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = depth_texture_ =
+        owned_depth_renderbuffer_ = 0;
     color_textures_.fill(0);
     color_attachment_count_ = 0;
     color_formats_.fill(0);

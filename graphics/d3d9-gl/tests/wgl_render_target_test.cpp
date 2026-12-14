@@ -229,14 +229,34 @@ int main() {
     };
     uint32_t cache_gl_error = 0;
     if (!close_to(rgb565_pixel[0], 0x33) || !close_to(rgb565_pixel[1], 0x66) ||
-        !close_to(rgb565_pixel[2], 0x99) || rgb565_pixel[3] != 0xff || get_error() != gl_no_error ||
-        target_cache.shutdown(cache_gl_error) != d3d9_gl::RenderTargetCacheStatus::ok ||
-        cache_gl_error) {
+        !close_to(rgb565_pixel[2], 0x99) || rgb565_pixel[3] != 0xff || get_error() != gl_no_error) {
         std::fprintf(stderr, "OpenGL R5G6B5 target readback/cleanup mismatch: %u,%u,%u,%u\n",
                      rgb565_pixel[0], rgb565_pixel[1], rgb565_pixel[2], rgb565_pixel[3]);
         return 20;
     }
-    std::printf(
-        "PASS WGL D3D9 color/depth target, RGB565 cache target, MRT clear, readback and blit\n");
+    const d3d9_gl::D3d9ColorView depth_color{102, 202, 3, 0, 0, 21, 16, 8, 1, 1, 0, false};
+    const d3d9_gl::D3d9DepthView depth_view{302, 301, 75, 16, 8, 0, true};
+    const auto depth_texture = target_cache.resolve(depth_color, depth_view);
+    float depth_pixel = 0.f;
+    if (depth_texture.status != d3d9_gl::RenderTargetCacheStatus::ok || !depth_texture.target ||
+        !depth_texture.target->depth_texture() ||
+        target_cache.texture(301) != depth_texture.target->depth_texture() ||
+        depth_texture.target->bind() != d3d9_gl::RenderTargetStatus::ok ||
+        depth_texture.target->clear_d3d9(2, 0, 0.375f, 0, {0, 0, 16, 8}, nullptr, 0) !=
+            d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "OpenGL D24S8 sampled depth texture target failed (status=%u)\n",
+                     unsigned(depth_texture.status));
+        return 21;
+    }
+    read_pixels(0, 0, 1, 1, 0x1902, 0x1406, &depth_pixel);
+    if (std::fabs(depth_pixel - 0.375f) > 0.0001f || get_error() != gl_no_error ||
+        target_cache.shutdown(cache_gl_error) != d3d9_gl::RenderTargetCacheStatus::ok ||
+        cache_gl_error) {
+        std::fprintf(stderr, "OpenGL D24S8 depth texture readback/cleanup mismatch: %.6f\n",
+                     depth_pixel);
+        return 22;
+    }
+    std::printf("PASS WGL D3D9 color/depth targets, sampled depth texture, RGB565 cache, MRT, "
+                "readback and blit\n");
     return 0;
 }
