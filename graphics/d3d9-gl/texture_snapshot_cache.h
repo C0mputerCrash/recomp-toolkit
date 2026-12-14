@@ -35,6 +35,7 @@ inline bool load_texture_snapshot_api(TextureSnapshotProcResolver resolve, void 
     D9_TEXTURE_LOAD(textures.upload.bind_texture, "BindTexture")
     D9_TEXTURE_LOAD(textures.upload.tex_image_2d, "TexImage2D")
     D9_TEXTURE_LOAD(textures.upload.tex_parameter_i, "TexParameteri")
+    D9_TEXTURE_LOAD(textures.upload.pixel_store_i, "PixelStorei")
     D9_TEXTURE_LOAD(get_error, "GetError")
 #undef D9_TEXTURE_LOAD
     api.textures.upload.compressed_tex_image_2d =

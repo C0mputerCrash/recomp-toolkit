@@ -38,6 +38,7 @@ static FILE *report;
     X(decltype(&glBindTexture), BindTexture)                                                       \
     X(decltype(&glTexImage2D), TexImage2D)                                                         \
     X(decltype(&glTexParameteri), TexParameteri)                                                   \
+    X(decltype(&glPixelStorei), PixelStorei)                                                       \
     X(decltype(&glViewport), Viewport)                                                             \
     X(decltype(&glClearColor), ClearColor)                                                         \
     X(decltype(&glClear), Clear)                                                                   \

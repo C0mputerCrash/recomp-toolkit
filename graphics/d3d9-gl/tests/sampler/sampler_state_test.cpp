@@ -146,6 +146,9 @@ void live_sampler_regression() {
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
     assert(plan.bound == 0x81 && plan.unbound == 4 && plan.sampled == 0x85);
     assert(plan.stages[0].sampler.lod_bias == 0.f && plan.stages[7].sampler.mag == 0x2601);
+    r.desc.format = 23;
+    assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
+    r.desc.format = 21;
     d.state[0][13] = 256;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
     d.state[0][13] = 0;

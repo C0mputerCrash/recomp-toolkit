@@ -87,6 +87,7 @@ D9GL_PROC(TexImage2D, void,
 D9GL_PROC(CompressedTexImage2D, void,
           (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *));
 D9GL_PROC(TexParameteri, void, (GLenum, GLenum, GLint));
+D9GL_PROC(PixelStorei, void, (GLenum, GLint));
 D9GL_PROC(GetTexParameteriv, void, (GLenum, GLenum, GLint *));
 D9GL_PROC(GetTexImage, void, (GLenum, GLint, GLenum, GLenum, void *));
 D9GL_PROC(DeleteTextures, void, (GLsizei, const GLuint *));
@@ -207,6 +208,7 @@ bool load_functions() {
     D9GL_LOAD(TexImage2D)
     D9GL_LOAD(CompressedTexImage2D)
     D9GL_LOAD(TexParameteri)
+    D9GL_LOAD(PixelStorei)
     D9GL_LOAD(GetTexParameteriv)
     D9GL_LOAD(GetTexImage)
     D9GL_LOAD(DeleteTextures)

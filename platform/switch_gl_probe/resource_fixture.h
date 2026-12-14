@@ -74,7 +74,7 @@ struct DrawGl {
 static bool exercise_resource_fixture() {
     using namespace d3d9_gl;
     const TextureUploadApi texture_api{pBindTexture, pTexImage2D, pCompressedTexImage2D,
-                                       pTexParameteri};
+                                       pTexParameteri, pPixelStorei};
     const TextureStoreApi texture_store_api{pGenTextures, pDeleteTextures, texture_api};
     ResourceFixture r;
     Texture2DStore texture_store(texture_store_api, false);
@@ -309,6 +309,28 @@ void main() {
     bind_both(texture_store.find(1)->object);
     draw(1);
     if (!pixels("x8-bgra-mip-alpha-one", red, green, blue, red))
+        return false;
+
+    std::array<uint8_t, 54> rgb565{};
+    const MipSource rgb565_levels[] = {{0, 12}, {40, 6}, {52, 4}};
+    constexpr unsigned rgb565_widths[] = {5, 2, 1};
+    constexpr unsigned rgb565_heights[] = {3, 1, 1};
+    constexpr uint16_t rgb565_colors[] = {0xf800, 0x07e0, 0x001f};
+    for (unsigned level = 0; level < 3; ++level) {
+        for (unsigned y = 0; y < rgb565_heights[level]; ++y) {
+            for (unsigned x = 0; x < rgb565_widths[level]; ++x) {
+                std::memcpy(rgb565.data() + rgb565_levels[level].offset +
+                                y * rgb565_levels[level].pitch + x * sizeof(uint16_t),
+                            &rgb565_colors[level], sizeof(uint16_t));
+            }
+        }
+    }
+    if (texture_store.create(4, 23, 5, 3, rgb565_levels, 3, rgb565.data(), rgb565.size()) !=
+        TextureStoreStatus::ok)
+        return false;
+    bind_both(texture_store.find(4)->object);
+    draw(1);
+    if (!pixels("rgb565-padded-odd-mips", red, green, blue, red))
         return false;
 
     // Odd BC base dimensions and tiny 3x2/1x1 levels still occupy complete

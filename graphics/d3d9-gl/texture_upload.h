@@ -32,6 +32,13 @@ inline bool describe_texture(uint32_t format, uint32_t width, uint32_t height, s
         plan.opaque_alpha = format == 22;
         unit = 4;
         break;
+    case 23:                           // D3DFMT_R5G6B5
+        plan.internal_format = 0x8d62; // GL_RGB565
+        plan.external_format = 0x1907; // GL_RGB
+        plan.type = 0x8363;            // GL_UNSIGNED_SHORT_5_6_5
+        plan.opaque_alpha = true;
+        unit = 2;
+        break;
     case 28:                           // D3DFMT_A8
         plan.internal_format = 0x8058; // Expanded to GL_RGBA8 with RGB=0.
         plan.external_format = 0x1903; // GL_RED

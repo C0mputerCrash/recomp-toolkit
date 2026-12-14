@@ -72,8 +72,9 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
         const bool cube = d.resource_type == 5;
         if ((d.resource_type != 3 && !cube) || cube != ((shader.cube_stages & bit) != 0) ||
             d.depth != 1 || !d.levels || d.pool > 1 || (d.usage & 0x402u) ||
-            !(d.format == 21 || d.format == 22 || d.format == 111 || d.format == 0x31545844 ||
-              d.format == 0x33545844 || d.format == 0x35545844 || d.format == 28))
+            !(d.format == 21 || d.format == 22 || d.format == 23 || d.format == 111 ||
+              d.format == 0x31545844 || d.format == 0x33545844 || d.format == 0x35545844 ||
+              d.format == 28))
             return {LiveSamplerStatus::unsupported_texture, stage, 0, d.resource_type};
         if (lod.value)
             return {LiveSamplerStatus::unsupported_view, stage};

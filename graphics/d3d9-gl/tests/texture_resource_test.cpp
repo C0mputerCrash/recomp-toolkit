@@ -16,7 +16,7 @@
 namespace {
 
 struct Upload {
-    uint32_t format = 0;
+    uint32_t format = 0, external_format = 0, type = 0;
     int32_t level = 0, width = 0, height = 0;
     bool compressed = false;
     std::vector<uint8_t> bytes;
@@ -26,10 +26,12 @@ struct FakeGl {
     uint32_t bound_texture = 0;
     uint32_t next_texture = 100;
     uint32_t error = 0;
+    uint32_t unpack_alignment = 4;
     int fail_level = -1;
     std::vector<Upload> uploads;
     std::vector<std::array<uint32_t, 3>> parameters;
     std::vector<uint32_t> deleted;
+    std::vector<uint32_t> unpack_history;
 } fake;
 
 void gen_textures(int32_t count, uint32_t *textures) {
@@ -46,13 +48,16 @@ void bind_texture(uint32_t, uint32_t texture) {
 }
 
 void tex_image_2d(uint32_t, int32_t level, int32_t format, int32_t width, int32_t height, int32_t,
-                  uint32_t, uint32_t, const void *pixels) {
+                  uint32_t external_format, uint32_t type, const void *pixels) {
     Upload upload;
     upload.format = static_cast<uint32_t>(format);
+    upload.external_format = external_format;
+    upload.type = type;
     upload.level = level;
     upload.width = width;
     upload.height = height;
-    const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+    const size_t unit = type == 0x8363 ? 2 : 4;
+    const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) * unit;
     const auto *bytes = static_cast<const uint8_t *>(pixels);
     upload.bytes.assign(bytes, bytes + size);
     fake.uploads.push_back(std::move(upload));
@@ -77,8 +82,14 @@ void tex_parameter_i(uint32_t, uint32_t name, int32_t value) {
     fake.parameters.push_back({name, static_cast<uint32_t>(value), 0});
 }
 
+void pixel_store_i(uint32_t name, int32_t value) {
+    assert(name == 0x0cf5);
+    fake.unpack_alignment = static_cast<uint32_t>(value);
+    fake.unpack_history.push_back(fake.unpack_alignment);
+}
+
 const d3d9_gl::TextureUploadApi api{bind_texture, tex_image_2d, compressed_tex_image_2d,
-                                    tex_parameter_i};
+                                    tex_parameter_i, pixel_store_i};
 
 bool check(bool condition, const char *name) {
     if (!condition)
@@ -175,7 +186,8 @@ bool dxt5_upload_paths() {
         return false;
 
     reset();
-    const TextureUploadApi no_compressed{bind_texture, tex_image_2d, nullptr, tex_parameter_i};
+    const TextureUploadApi no_compressed{bind_texture, tex_image_2d, nullptr, tex_parameter_i,
+                                         pixel_store_i};
     return check(upload_texture_2d(no_compressed, 7, 0x35545844, 4, 4, level, 1, source,
                                    sizeof source, true,
                                    scratch) == TextureUploadStatus::missing_entrypoint &&
@@ -199,6 +211,35 @@ bool invalid_requests_do_not_mutate_gl() {
                                    scratch) == TextureUploadStatus::unsupported_format &&
                      fake.bound_texture == 0 && fake.uploads.empty(),
                  "unsupported format rejected explicitly");
+}
+
+bool rgb565_upload_uses_two_byte_unpack_rows() {
+    using namespace d3d9_gl;
+    reset();
+    const uint8_t source[] = {0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0xaa, 0xbb,
+                              0x1f, 0x00, 0xe0, 0x07, 0x00, 0xf8, 0xcc, 0xdd};
+    const MipSource level[] = {{0, 8}};
+    std::vector<uint8_t> scratch;
+    if (!check(upload_texture_2d(api, 7, 23, 3, 2, level, 1, source, sizeof source, false,
+                                 scratch) == TextureUploadStatus::ok,
+               "RGB565 upload status") ||
+        !check(fake.uploads.size() == 1 && fake.uploads[0].format == 0x8d62 &&
+                   fake.uploads[0].external_format == 0x1907 && fake.uploads[0].type == 0x8363,
+               "RGB565 upload format") ||
+        !check(fake.uploads[0].bytes == std::vector<uint8_t>({0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00,
+                                                              0x1f, 0x00, 0xe0, 0x07, 0x00, 0xf8}),
+               "RGB565 padded rows are packed") ||
+        !check(fake.unpack_history == std::vector<uint32_t>({2, 4}) && fake.unpack_alignment == 4,
+               "RGB565 unpack alignment is restored"))
+        return false;
+
+    reset();
+    const TextureUploadApi no_pixel_store{bind_texture, tex_image_2d, compressed_tex_image_2d,
+                                          tex_parameter_i};
+    return check(upload_texture_2d(no_pixel_store, 7, 23, 3, 2, level, 1, source, sizeof source,
+                                   false, scratch) == TextureUploadStatus::missing_entrypoint &&
+                     fake.bound_texture == 0 && fake.uploads.empty(),
+                 "RGB565 upload refuses missing pixel-store entrypoint");
 }
 
 bool texture_store_lifecycle() {
@@ -444,7 +485,8 @@ void cube_a8_snapshot_cache() {
 
 int main() {
     if (!padded_bgra_mips() || !x8_alpha_is_forced_opaque() || !dxt5_upload_paths() ||
-        !invalid_requests_do_not_mutate_gl() || !texture_store_lifecycle())
+        !invalid_requests_do_not_mutate_gl() || !rgb565_upload_uses_two_byte_unpack_rows() ||
+        !texture_store_lifecycle())
         return 1;
     snapshot_cache();
     cube_a8_snapshot_cache();

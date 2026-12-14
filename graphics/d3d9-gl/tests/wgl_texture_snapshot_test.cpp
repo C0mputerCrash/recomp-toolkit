@@ -116,6 +116,7 @@ int main() {
     LOAD(textures.upload.bind_texture, "BindTexture")
     LOAD(textures.upload.tex_image_2d, "TexImage2D")
     LOAD(textures.upload.tex_parameter_i, "TexParameteri")
+    LOAD(textures.upload.pixel_store_i, "PixelStorei")
     LOAD(get_error, "GetError")
 #undef LOAD
     using ReadTexture = void(__stdcall *)(uint32_t, int32_t, uint32_t, uint32_t, void *);
