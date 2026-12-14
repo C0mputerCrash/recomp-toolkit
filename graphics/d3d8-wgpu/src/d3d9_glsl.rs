@@ -39,6 +39,8 @@ pub struct GlslShaderVariant {
     pub raw_inputs: u16,
     pub dynamic_int: bool,
     pub dynamic_bool: bool,
+    pub fog: bool,
+    pub srgb_write: bool,
 }
 
 impl From<GlslShaderVariant> for specialize::Variant {
@@ -132,7 +134,7 @@ fn insert_before_main_returns(source: &mut String, statement: &str) -> Result<()
     Ok(())
 }
 
-fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
+fn fragment_color_output_name(source: &str) -> Result<String, RenderError> {
     let output = source
         .split("layout(location = 0) out vec4 ")
         .nth(1)
@@ -149,6 +151,11 @@ fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
             "invalid fragment color output name",
         ));
     }
+    Ok(output)
+}
+
+fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
+    let output = fragment_color_output_name(source)?;
     insert_after_version(
         source,
         "layout(location = 2) uniform float d9_alpha_test_enable;\nlayout(location = 3) uniform float d9_alpha_test_func;\nlayout(location = 4) uniform float d9_alpha_test_ref;\n",
@@ -163,6 +170,48 @@ fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
     insert_before_main_returns(
         source,
         &format!("if (d9_alpha_test_failed({output}.a)) discard;"),
+    )
+}
+
+fn inject_pixel_fog(source: &mut String) -> Result<(), RenderError> {
+    let output = fragment_color_output_name(source)?;
+    if !source.contains("_vs2fs_location10") || !source.contains("_vs2fs_location11") {
+        return Err(RenderError::invalid_data(
+            "D3D9ToGLSL",
+            "missing fragment fog varyings",
+        ));
+    }
+    insert_after_version(
+        source,
+        "layout(location = 5) uniform vec4 d9_fog_color;\nlayout(location = 6) uniform vec4 d9_fog_params;\n",
+    )?;
+    let main = source
+        .find("void main(")
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main entry point"))?;
+    source.insert_str(
+        main,
+        "vec3 d9_apply_fog(vec3 color, float fog_factor, float fog_z) {\n    float mode = d9_fog_params.x;\n    float f = fog_factor;\n    float z = abs(fog_z);\n    if (mode == 1.0) {\n        f = exp(-d9_fog_params.w * z);\n    } else if (mode == 2.0) {\n        float d = d9_fog_params.w * z;\n        f = exp(-d * d);\n    } else if (mode == 3.0) {\n        float span = d9_fog_params.z - d9_fog_params.y;\n        f = span != 0.0 ? (d9_fog_params.z - z) / span : 0.0;\n    }\n    return mix(d9_fog_color.rgb, color, clamp(f, 0.0, 1.0));\n}\n\n",
+    );
+    insert_before_main_returns(
+        source,
+        &format!(
+            "{output}.rgb = d9_apply_fog({output}.rgb, _vs2fs_location10, _vs2fs_location11);"
+        ),
+    )
+}
+
+fn inject_pixel_srgb_write(source: &mut String) -> Result<(), RenderError> {
+    let output = fragment_color_output_name(source)?;
+    let main = source
+        .find("void main(")
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main entry point"))?;
+    source.insert_str(
+        main,
+        "vec3 d9_linear_to_srgb(vec3 linear_rgb) {\n    vec3 c = clamp(linear_rgb, vec3(0.0), vec3(1.0));\n    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, 12.92 * c, lessThanEqual(c, vec3(0.0031308)));\n}\n\n",
+    );
+    insert_before_main_returns(
+        source,
+        &format!("{output}.rgb = d9_linear_to_srgb({output}.rgb);"),
     )
 }
 
@@ -294,6 +343,12 @@ pub fn translate_variant(
     }
     if pixel {
         inject_pixel_alpha_test(&mut source)?;
+        if variant.fog {
+            inject_pixel_fog(&mut source)?;
+        }
+        if variant.srgb_write {
+            inject_pixel_srgb_write(&mut source)?;
+        }
     }
     let inputs = if pixel {
         Vec::new()
@@ -899,5 +954,88 @@ mod tests {
         assert_eq!(cache.len(), 2);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn pixel_fog_and_srgb_wrappers_are_opt_in_and_ordered_after_alpha_test() {
+        let code = pixel_mov_constant();
+        let base = translate(&code, true).unwrap();
+        assert!(!base.source.contains("d9_apply_fog"));
+        assert!(!base.source.contains("d9_linear_to_srgb"));
+
+        let wrapped = translate_variant(
+            &code,
+            true,
+            GlslShaderVariant {
+                fog: true,
+                srgb_write: true,
+                ..GlslShaderVariant::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            wrapped
+                .source
+                .contains("layout(location = 5) uniform vec4 d9_fog_color;")
+        );
+        assert!(
+            wrapped
+                .source
+                .contains("layout(location = 6) uniform vec4 d9_fog_params;")
+        );
+        let alpha_pos = wrapped
+            .source
+            .find("if (d9_alpha_test_failed(_fs2p_location0.a)) discard;")
+            .expect("alpha test call");
+        let fog_pos = wrapped
+            .source
+            .find("_fs2p_location0.rgb = d9_apply_fog(_fs2p_location0.rgb, _vs2fs_location10, _vs2fs_location11);")
+            .expect("fog call");
+        let srgb_pos = wrapped
+            .source
+            .find("_fs2p_location0.rgb = d9_linear_to_srgb(_fs2p_location0.rgb);")
+            .expect("srgb call");
+        assert!(alpha_pos < fog_pos && fog_pos < srgb_pos);
+
+        let vs = translate_variant(
+            &vertex_constant(0),
+            false,
+            GlslShaderVariant {
+                fog: true,
+                srgb_write: true,
+                ..GlslShaderVariant::default()
+            },
+        )
+        .unwrap();
+        assert!(!vs.source.contains("d9_apply_fog"));
+        assert!(!vs.source.contains("d9_linear_to_srgb"));
+
+        let mut cache = GlslShaderSourceCache::default();
+        let a = cache
+            .get_or_translate(&code, true, GlslShaderVariant::default())
+            .unwrap();
+        let b = cache
+            .get_or_translate(
+                &code,
+                true,
+                GlslShaderVariant {
+                    fog: true,
+                    ..GlslShaderVariant::default()
+                },
+            )
+            .unwrap();
+        let c = cache
+            .get_or_translate(
+                &code,
+                true,
+                GlslShaderVariant {
+                    srgb_write: true,
+                    ..GlslShaderVariant::default()
+                },
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&b, &c));
+        assert_eq!(cache.len(), 3);
     }
 }
