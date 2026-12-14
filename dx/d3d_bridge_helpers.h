@@ -82,6 +82,7 @@ struct D3d9HostDevice {
     bool native_present_available = true;
     bool gl_renderer = false;
 #if defined(_WIN32)
+    uint64_t gl_present_trace_frame = 0;
     struct GlTargetBinding {
         uint32_t view_id = 0;
         uint32_t resource_id = 0;
@@ -611,6 +612,9 @@ struct D3d9HostDevice {
         }
         std::vector<uint8_t> pixels;
         const auto result = gl_frame_device->readback(pixels);
+        const uint64_t present_frame = gl_present_trace_frame;
+        if (result.status == d3d9_gl::FrameDeviceStatus::ok)
+            trace_gl_present_readback(present_frame, pixels);
         const bool released = gl_context->release_current(error);
         if (result.status != d3d9_gl::FrameDeviceStatus::ok || !released) {
             std::string message = "D3D9 GL Present readback failed (status=" +
@@ -634,6 +638,7 @@ struct D3d9HostDevice {
         frame.height = gl_frame_device->height();
         frame.status = gl_failure(recomp::d3d::StatusCode::Ok, {});
         recomp::d3d::d3d9_note_gl_present(*value);
+        ++gl_present_trace_frame;
 #else
         (void)src_rect;
         (void)dst_rect;
@@ -1314,6 +1319,85 @@ struct D3d9HostDevice {
             return force;
         }();
         return enabled;
+    }
+    struct GlPresentTraceWindow {
+        bool enabled = false;
+        uint64_t first = 0;
+        uint64_t last = UINT64_MAX;
+        uint32_t limit = 16;
+    };
+    static uint64_t gl_present_trace_env_u64(const char *name, uint64_t fallback) {
+        const char *value = os_getenv(name);
+        if (!value || !*value)
+            return fallback;
+        uint64_t parsed = 0;
+        const char *end = value;
+        while (*end)
+            ++end;
+        const auto result = std::from_chars(value, end, parsed);
+        if (result.ec != std::errc{} || result.ptr != end) {
+            LOGW("[d3d9-gl-present-readback] ignoring invalid %s value '%s'", name, value);
+            return fallback;
+        }
+        return parsed;
+    }
+    static const GlPresentTraceWindow &gl_present_trace_window() {
+        static const GlPresentTraceWindow window = [] {
+            GlPresentTraceWindow result{};
+            const char *enabled = os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE");
+            result.enabled = enabled && enabled[0] == '1' && enabled[1] == '\0';
+            if (!result.enabled)
+                return result;
+            result.first = gl_present_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_START_FRAME", 0);
+            result.last =
+                gl_present_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_END_FRAME", UINT64_MAX);
+            result.limit = static_cast<uint32_t>(std::min<uint64_t>(
+                gl_present_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", 16), UINT32_MAX));
+            LOGW("[d3d9-gl-present-readback] enabled frames=%llu-%llu limit=%u",
+                 static_cast<unsigned long long>(result.first),
+                 static_cast<unsigned long long>(result.last), result.limit);
+            return result;
+        }();
+        return window;
+    }
+    void trace_gl_present_readback(uint64_t frame, const std::vector<uint8_t> &pixels) {
+#if defined(_WIN32)
+        const auto &window = gl_present_trace_window();
+        static uint32_t captures = 0;
+        if (!window.enabled || frame < window.first || frame > window.last ||
+            captures >= window.limit || !gl_frame_device)
+            return;
+        const uint32_t width = gl_frame_device->width();
+        const uint32_t height = gl_frame_device->height();
+        if (pixels.size() != size_t(width) * height * 4) {
+            LOGW("[d3d9-gl-present-readback] frame=%llu invalid pixel buffer size=%llu "
+                 "expected=%llu",
+                 static_cast<unsigned long long>(frame),
+                 static_cast<unsigned long long>(pixels.size()),
+                 static_cast<unsigned long long>(size_t(width) * height * 4));
+            return;
+        }
+        ++captures;
+        uint64_t non_black = 0;
+        uint64_t hash = 14695981039346656037ull;
+        for (size_t offset = 0; offset < pixels.size(); offset += 4) {
+            if (pixels[offset] || pixels[offset + 1] || pixels[offset + 2])
+                ++non_black;
+            for (size_t channel = 0; channel < 4; ++channel) {
+                hash ^= pixels[offset + channel];
+                hash *= 1099511628211ull;
+            }
+        }
+        const size_t center = (size_t(height / 2) * width + width / 2) * 4;
+        LOGW("[d3d9-gl-present-readback] frame=%llu size=%ux%u non_black=%llu center=%u,%u,%u,%u "
+             "fnv=%016llx",
+             static_cast<unsigned long long>(frame), width, height,
+             static_cast<unsigned long long>(non_black), pixels[center], pixels[center + 1],
+             pixels[center + 2], pixels[center + 3], static_cast<unsigned long long>(hash));
+#else
+        (void)frame;
+        (void)pixels;
+#endif
     }
     void trace_gl_draw_readback(uint32_t vertex_shader, uint32_t pixel_shader) {
 #if defined(_WIN32)
