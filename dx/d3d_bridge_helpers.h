@@ -3,6 +3,7 @@
 #include "d3d_bridge.h"
 #include "../platform/os.h"
 #include "../graphics/d3d9-gl/frame_device.h"
+#include "../graphics/d3d9-gl/gl_context.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/live_sampler_bindings.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
@@ -81,7 +82,7 @@ struct D3d9HostDevice {
     rust::Box<recomp::d3d::D3d9Device> value;
     bool native_present_available = true;
     bool gl_renderer = false;
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
     uint64_t gl_present_trace_frame = 0;
     uint32_t gl_mutation_samples = 0;
     bool gl_mutation_have_previous = false;
@@ -93,7 +94,7 @@ struct D3d9HostDevice {
         uint32_t level = 0;
         bool volume = false;
     };
-    std::unique_ptr<d3d9_gl::WglContext> gl_context;
+    std::unique_ptr<d3d9_gl::GlContext> gl_context;
     std::unique_ptr<d3d9_gl::FrameDevice> gl_frame_device;
     std::unique_ptr<d3d9_gl::ProgrammableSession> gl_session;
     std::unique_ptr<d3d9_gl::TextureSnapshotCache> gl_texture_cache;
@@ -122,7 +123,7 @@ struct D3d9HostDevice {
     }
 
     bool gl_renderer_enabled() const {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
 #endif
         return gl_renderer;
@@ -130,25 +131,27 @@ struct D3d9HostDevice {
 
     bool enable_gl_renderer(uint32_t width, uint32_t height, uint32_t color_format,
                             uint32_t depth_format, std::string &error) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (gl_renderer || gl_context || gl_frame_device || gl_session || gl_texture_cache ||
             gl_sampler_bindings || gl_render_target_cache) {
             error = "D3D9 GL renderer was already initialized";
             return false;
         }
         try {
-            gl_context = std::make_unique<d3d9_gl::WglContext>();
-            if (!gl_context->initialize(error)) {
+            gl_context = d3d9_gl::create_platform_gl_context();
+            if (!gl_context) {
+                error = "D3D9 GL context provider is unavailable on this platform";
+                return false;
+            }
+            if (!gl_context->initialize(width, height, error)) {
                 gl_context.reset();
                 return false;
             }
             gl_frame_device = std::make_unique<d3d9_gl::FrameDevice>(
                 [](void *context, const char *name) -> void * {
-                    return static_cast<d3d9_gl::WglContext *>(context)->proc_address(name);
+                    return static_cast<d3d9_gl::GlContext *>(context)->proc_address(name);
                 },
-                [](void *context) {
-                    return static_cast<d3d9_gl::WglContext *>(context)->current();
-                },
+                [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
                 gl_context.get());
         } catch (const std::bad_alloc &) {
             error = "D3D9 GL renderer allocation failed";
@@ -170,7 +173,7 @@ struct D3d9HostDevice {
             return false;
         }
         const auto resolve = [](void *context, const char *name) -> void * {
-            return static_cast<d3d9_gl::WglContext *>(context)->proc_address(name);
+            return static_cast<d3d9_gl::GlContext *>(context)->proc_address(name);
         };
         d3d9_gl::TextureSnapshotApi texture_api{};
         if (!d3d9_gl::load_texture_snapshot_api(resolve, gl_context.get(), texture_api, error) ||
@@ -206,15 +209,11 @@ struct D3d9HostDevice {
             gl_pending_buffer_release.reserve(512);
             gl_texture_cache = std::make_unique<d3d9_gl::TextureSnapshotCache>(
                 texture_api,
-                [](void *context) {
-                    return static_cast<d3d9_gl::WglContext *>(context)->current();
-                },
+                [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
                 gl_context.get(), false, 512, size_t(256) * 1024u * 1024u);
             gl_sampler_bindings = std::make_unique<d3d9_gl::LiveSamplerBindings>(
                 sampler_api,
-                [](void *context) {
-                    return static_cast<d3d9_gl::WglContext *>(context)->current();
-                },
+                [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
                 gl_context.get());
         } catch (const std::bad_alloc &) {
             error = "D3D9 GL texture/sampler cache allocation failed";
@@ -232,7 +231,7 @@ struct D3d9HostDevice {
         d3d9_gl::SessionApi session_api{};
         if (!d3d9_gl::load_session_api(
                 [](void *context, const char *name) -> void * {
-                    return static_cast<d3d9_gl::WglContext *>(context)->proc_address(name);
+                    return static_cast<d3d9_gl::GlContext *>(context)->proc_address(name);
                 },
                 gl_context.get(), session_api, error)) {
             error = "D3D9 GL session API loading failed: " + error;
@@ -250,9 +249,7 @@ struct D3d9HostDevice {
         try {
             gl_session = std::make_unique<d3d9_gl::ProgrammableSession>(
                 session_api,
-                [](void *context) {
-                    return static_cast<d3d9_gl::WglContext *>(context)->current();
-                },
+                [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
                 gl_context.get(), gl_frame_device->render_target());
         } catch (const std::bad_alloc &) {
             error = "D3D9 GL session allocation failed";
@@ -293,7 +290,7 @@ struct D3d9HostDevice {
     }
 
     void shutdown_gl_renderer() {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         std::string error;
         const bool current = gl_context && gl_context->make_current(error);
@@ -379,7 +376,7 @@ struct D3d9HostDevice {
     template <class Lookup>
     d3d9_gl::RenderTarget *resolve_gl_render_target(Lookup lookup, uint32_t id,
                                                     std::string &error) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (!id)
             return gl_frame_device ? gl_frame_device->render_target() : nullptr;
         if (!gl_render_target_cache) {
@@ -526,7 +523,7 @@ struct D3d9HostDevice {
     template <class Lookup>
     recomp::d3d::Status gl_clear(Lookup lookup, uint32_t flags, uint32_t color, float z,
                                  uint32_t stencil, rust::Slice<const recomp::d3d::D3d9Rect> rects) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device)
             return gl_failure(recomp::d3d::StatusCode::Unsupported,
@@ -595,7 +592,7 @@ struct D3d9HostDevice {
     recomp::d3d::D3d9FrameResult gl_present(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
                                             rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
         recomp::d3d::D3d9FrameResult frame{};
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device) {
             frame.status = gl_failure(recomp::d3d::StatusCode::Unsupported,
@@ -655,7 +652,7 @@ struct D3d9HostDevice {
 
     recomp::d3d::Status gl_color_fill(const d3d9_gl::D3d9ColorView &view, bool backbuffer,
                                       const recomp::d3d::D3d9Rect *rect, uint32_t color) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         using Code = recomp::d3d::StatusCode;
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session ||
@@ -731,7 +728,7 @@ struct D3d9HostDevice {
                     const d3d9_gl::D3d9ColorView &destination_view, bool destination_backbuffer,
                     const recomp::d3d::D3d9Rect *source_rect,
                     const recomp::d3d::D3d9Rect *destination_rect, uint32_t filter) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         using Code = recomp::d3d::StatusCode;
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session ||
@@ -932,11 +929,11 @@ struct D3d9HostDevice {
 
     recomp::d3d::Status register_resource(uint32_t id, const D3d9HostResource &resource);
     void unregister_resource(uint32_t id) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
 #endif
         recomp::d3d::d3d9_unregister_resource(*value, id);
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         queue_gl_texture_release_unlocked(id);
         queue_gl_buffer_release_unlocked(id);
 #endif
@@ -962,7 +959,7 @@ struct D3d9HostDevice {
                                           uint32_t level, bool volume, uint32_t resource_id) {
         const auto result =
             recomp::d3d::d3d9_set_render_target(*value, index, id, face, level, volume);
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (result.code == recomp::d3d::StatusCode::Ok && index == 0)
             gl_color_target_binding = {id, resource_id, face, level, volume};
 #else
@@ -973,7 +970,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status set_depth_stencil(uint32_t id, uint32_t face, uint32_t level, bool volume,
                                           uint32_t resource_id) {
         const auto result = recomp::d3d::d3d9_set_depth_stencil(*value, id, face, level, volume);
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (result.code == recomp::d3d::StatusCode::Ok)
             gl_depth_target_binding = {id, resource_id, face, level, volume};
 #else
@@ -1117,7 +1114,7 @@ struct D3d9HostDevice {
                                    });
     }
     void queue_gl_texture_release_unlocked(uint32_t id) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (!gl_renderer || !gl_texture_cache || gl_texture_flush_pending)
             return;
         if (std::find(gl_pending_texture_release.begin(), gl_pending_texture_release.end(), id) !=
@@ -1134,7 +1131,7 @@ struct D3d9HostDevice {
 #endif
     }
     void queue_gl_buffer_release_unlocked(uint32_t id) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (!gl_renderer || !gl_session || gl_buffer_flush_pending)
             return;
         if (std::find(gl_pending_buffer_release.begin(), gl_pending_buffer_release.end(), id) !=
@@ -1156,7 +1153,7 @@ struct D3d9HostDevice {
 #endif
     }
     d3d9_gl::TextureSnapshotResult drain_gl_texture_releases() {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         using Status = d3d9_gl::TextureSnapshotStatus;
         if (!gl_texture_cache || !gl_render_target_cache)
             return {Status::missing_entrypoint};
@@ -1392,7 +1389,7 @@ struct D3d9HostDevice {
     }
     uint32_t trace_gl_backbuffer_mutation(const char *operation, uint32_t target, uint32_t arg0 = 0,
                                           uint32_t arg1 = 0) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         const auto &trace = gl_mutation_trace();
         if (!trace.enabled || gl_present_trace_frame != trace.frame ||
             gl_mutation_samples >= trace.limit || !gl_frame_device)
@@ -1465,7 +1462,7 @@ struct D3d9HostDevice {
 #endif
     }
     void trace_gl_present_readback(uint64_t frame, const std::vector<uint8_t> &pixels) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         const auto &window = gl_present_trace_window();
         static uint32_t captures = 0;
         if (!window.enabled || frame < window.first || frame > window.last ||
@@ -1504,7 +1501,7 @@ struct D3d9HostDevice {
 #endif
     }
     void trace_gl_draw_readback(uint32_t vertex_shader, uint32_t pixel_shader) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         static std::atomic<uint32_t> captures = 0;
         const uint32_t capture = captures.fetch_add(1, std::memory_order_relaxed);
         if (capture >= 16 || !gl_frame_device)
@@ -1557,7 +1554,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status draw_gl_operation(Lookup lookup, const d3d9_gl::BoundDrawRequest &request,
                                           Submit submit, bool inline_geometry = false,
                                           uint32_t up_stride = 0, uint32_t up_index_format = 0) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         using Code = recomp::d3d::StatusCode;
         if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session || !gl_texture_cache ||
@@ -2437,11 +2434,11 @@ D3d9HostDevice::prepare_resource_reset(uint32_t id, const D3d9HostResource &reso
 }
 
 inline void D3d9HostDevice::commit_resource_reset(uint32_t id, D3d9HostResource &resource) {
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
     std::lock_guard<std::mutex> lock(gl_device_mutex);
 #endif
     recomp::d3d::d3d9_commit_resource_reset(*value, id, *resource.value);
-#if defined(_WIN32)
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
     queue_gl_texture_release_unlocked(id);
 #endif
 }

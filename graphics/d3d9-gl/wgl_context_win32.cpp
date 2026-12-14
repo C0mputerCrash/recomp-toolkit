@@ -8,6 +8,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <memory>
 
 namespace d3d9_gl {
 namespace {
@@ -42,6 +43,10 @@ std::string win32_error(const char *operation) {
 
 } // namespace
 
+std::unique_ptr<GlContext> create_platform_gl_context() {
+    return std::make_unique<WglContext>();
+}
+
 WglContext::~WglContext() {
     std::string error;
     const bool destroyed = destroy(error);
@@ -49,7 +54,9 @@ WglContext::~WglContext() {
     (void)destroyed;
 }
 
-bool WglContext::initialize(std::string &error) {
+bool WglContext::initialize(uint32_t width, uint32_t height, std::string &error) {
+    (void)width;
+    (void)height;
     if (rendering_context_) {
         error = "WGL context is already initialized";
         return false;

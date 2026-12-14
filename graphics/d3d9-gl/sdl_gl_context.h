@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gl_context.h"
+
 #include <cstdint>
 #include <string>
 #include <thread>
@@ -33,7 +35,7 @@ struct SdlGlConfig {
 };
 
 struct SdlGlOps {
-    bool (*init_video)(void *user, std::string &error) = nullptr;
+    bool (*init_video)(void *user, bool &owned, std::string &error) = nullptr;
     void (*quit_video)(void *user) = nullptr;
     bool (*set_gl_attribute)(void *user, SdlGlAttribute attr, int value,
                              std::string &error) = nullptr;
@@ -52,28 +54,29 @@ struct SdlGlOps {
 
 SdlGlOps default_sdl_gl_ops();
 
-class SdlGlContext {
+class SdlGlContext final : public GlContext {
   public:
     SdlGlContext() = default;
-    ~SdlGlContext();
+    ~SdlGlContext() override;
 
     SdlGlContext(const SdlGlContext &) = delete;
     SdlGlContext &operator=(const SdlGlContext &) = delete;
     SdlGlContext(SdlGlContext &&) = delete;
     SdlGlContext &operator=(SdlGlContext &&) = delete;
 
+    bool initialize(uint32_t width, uint32_t height, std::string &error) override;
     bool initialize(const SdlGlConfig &config, std::string &error);
     bool initialize(const SdlGlConfig &config, const SdlGlOps &ops, std::string &error);
     bool shutdown(std::string &error);
 
-    bool make_current(std::string &error);
-    bool release_current(std::string &error);
+    bool make_current(std::string &error) override;
+    bool release_current(std::string &error) override;
     bool swap_buffers(std::string &error);
     bool set_swap_interval(int interval, std::string &error);
     bool drawable_size(int &width, int &height, std::string &error) const;
-    bool version(int &major, int &minor, std::string &error) const;
-    void *proc_address(const char *name) const;
-    bool current() const;
+    bool version(int &major, int &minor, std::string &error) const override;
+    void *proc_address(const char *name) const override;
+    bool current() const override;
     bool initialized() const {
         return context_ != nullptr;
     }

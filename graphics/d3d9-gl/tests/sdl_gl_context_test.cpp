@@ -52,13 +52,14 @@ struct FakeSdlState {
 d3d9_gl::SdlGlOps make_fake_ops(FakeSdlState &state) {
     d3d9_gl::SdlGlOps ops{};
     ops.user = &state;
-    ops.init_video = [](void *u, std::string &err) -> bool {
+    ops.init_video = [](void *u, bool &owned, std::string &err) -> bool {
         auto &s = *static_cast<FakeSdlState *>(u);
         ++s.video_init_calls;
         if (s.fail_init_video) {
             err = "fake init_video failed";
             return false;
         }
+        owned = !s.video_initialized;
         s.video_initialized = true;
         return true;
     };
@@ -209,6 +210,17 @@ int main() {
         CHECK(state.context_destroys == 1);
         CHECK(state.window_destroys == 1);
         CHECK(state.video_quit_calls == 1);
+    }
+
+    {
+        FakeSdlState state;
+        state.video_initialized = true;
+        d3d9_gl::SdlGlContext ctx;
+        std::string err;
+        CHECK(ctx.initialize(d3d9_gl::SdlGlConfig{}, make_fake_ops(state), err));
+        CHECK(ctx.shutdown(err));
+        CHECK(state.video_quit_calls == 0);
+        CHECK(state.video_initialized);
     }
 
     {

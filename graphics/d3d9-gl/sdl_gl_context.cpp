@@ -2,6 +2,8 @@
 
 #include <cassert>
 #include <cstdint>
+#include <limits>
+#include <memory>
 
 #if defined(__SWITCH__) || defined(RECOMP_D3D9_GL_WITH_SDL2)
 #include <SDL2/SDL.h>
@@ -53,13 +55,15 @@ std::string sdl_error(const char *operation) {
     return std::string(operation) + " failed: " + (msg && *msg ? msg : "unknown SDL error");
 }
 
-bool sdl_init_video(void *, std::string &error) {
+bool sdl_init_video(void *, bool &owned, std::string &error) {
+    owned = false;
     if ((SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) != 0)
         return true;
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
         error = sdl_error("SDL_InitSubSystem(SDL_INIT_VIDEO)");
         return false;
     }
+    owned = true;
     return true;
 }
 
@@ -185,6 +189,12 @@ void *sdl_proc_address(void *, const char *name) {
 
 } // namespace
 
+#if defined(RECOMP_D3D9_GL_SDL2_CONTEXT)
+std::unique_ptr<GlContext> create_platform_gl_context() {
+    return std::make_unique<SdlGlContext>();
+}
+#endif
+
 SdlGlOps default_sdl_gl_ops() {
     SdlGlOps ops{};
 #if defined(__SWITCH__) || defined(RECOMP_D3D9_GL_WITH_SDL2)
@@ -210,6 +220,21 @@ SdlGlContext::~SdlGlContext() {
     const bool closed = shutdown(error);
     assert(closed && "SDL GL context must be destroyed on its owner thread");
     (void)closed;
+}
+
+bool SdlGlContext::initialize(uint32_t width, uint32_t height, std::string &error) {
+    if (!width || !height || width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+        height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        error = "SDL GL context dimensions must be positive and fit SDL's integer range";
+        return false;
+    }
+    SdlGlConfig config{};
+    config.title = "Recomp D3D9 GL";
+    config.width = static_cast<int>(width);
+    config.height = static_cast<int>(height);
+    config.hidden = true;
+    config.double_buffer = false;
+    return initialize(config, error);
 }
 
 bool SdlGlContext::check_owner_thread(std::string &error) const {
@@ -260,11 +285,12 @@ bool SdlGlContext::initialize(const SdlGlConfig &config, const SdlGlOps &ops, st
     ops_ = ops;
     owner_thread_ = std::this_thread::get_id();
 
-    if (!ops_.init_video(ops_.user, error)) {
+    bool owns_video = false;
+    if (!ops_.init_video(ops_.user, owns_video, error)) {
         rollback_init();
         return false;
     }
-    owns_video_ = true;
+    owns_video_ = owns_video;
 
     const struct {
         SdlGlAttribute attr;
@@ -430,13 +456,13 @@ bool SdlGlContext::version(int &major, int &minor, std::string &error) const {
 }
 
 void *SdlGlContext::proc_address(const char *name) const {
-    if (!context_ || !name || !*name || !ops_.proc_address)
+    if (!current() || !name || !*name || !ops_.proc_address)
         return nullptr;
     return ops_.proc_address(ops_.user, name);
 }
 
 bool SdlGlContext::current() const {
-    if (!context_ || !ops_.current_context)
+    if (!context_ || owner_thread_ != std::this_thread::get_id() || !ops_.current_context)
         return false;
     return ops_.current_context(ops_.user) == context_;
 }
