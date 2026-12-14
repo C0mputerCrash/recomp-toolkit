@@ -555,6 +555,16 @@ RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float
     return ok && restored ? RenderTargetStatus::ok : RenderTargetStatus::driver_error;
 }
 
+RenderTargetStatus RenderTarget::color_fill(uint32_t argb, const ClearRect *rect) {
+    if (!framebuffer_ || !color_texture() || color_attachment_count_ != 1)
+        return RenderTargetStatus::invalid_request;
+    if (rect && (rect->right < rect->left || rect->bottom < rect->top))
+        return RenderTargetStatus::invalid_request;
+    // ColorFill ignores the device viewport, but uses the same clipping,
+    // format-specific color conversion and mask/scissor restore as Clear.
+    return clear_d3d9(1, argb, 0.f, 0, {0, 0, width_, height_}, rect, rect ? 1 : 0);
+}
+
 RenderTargetStatus RenderTarget::blit_to(RenderTarget &destination, const ClearRect *source_rect,
                                          const ClearRect *destination_rect, bool linear_filter) {
     if (!framebuffer_ || !destination.framebuffer_ || !color_attachment_count_ ||
