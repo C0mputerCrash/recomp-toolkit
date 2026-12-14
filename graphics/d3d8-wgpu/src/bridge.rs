@@ -1047,6 +1047,7 @@ pub mod ffi {
         fn d3d9_note_binding_refresh(unchanged: bool, effect_pass: bool);
         fn d3d9_note_gl_present(device: &mut D3d9Device);
         fn d3d9_record_gl_draw(device: &D3d9Device, trace: &D3d9GlDrawTrace);
+        fn d3d9_gl_draw_readback_requested(device: &D3d9Device) -> bool;
         fn guest_status_hresult(status: &Status) -> u32;
         fn new_guest_texture() -> Box<GuestTexture>;
         unsafe fn guest_texture_prepare_create(
@@ -2075,22 +2076,23 @@ use crate::d3d9::{
     d3d9_get_shader, d3d9_get_shader_constants_b, d3d9_get_shader_constants_f,
     d3d9_get_shader_constants_i, d3d9_get_stream_freq, d3d9_get_stream_source, d3d9_get_texture,
     d3d9_get_texture_stage_state, d3d9_get_transform, d3d9_get_vertex_declaration,
-    d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
-    d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh,
-    d3d9_note_gl_present, d3d9_number_of_swap_chains, d3d9_preload, d3d9_prepare_resource_reset,
-    d3d9_present, d3d9_present_deferred, d3d9_present_handoff, d3d9_present_readback,
-    d3d9_priority, d3d9_readback_level, d3d9_readback_level_if_stale, d3d9_record_gl_draw,
-    d3d9_register_resource, d3d9_registered_resource_ids, d3d9_reset, d3d9_reset_ready,
-    d3d9_resource_type, d3d9_set_autogen_filter, d3d9_set_clip_plane, d3d9_set_fvf_binding,
-    d3d9_set_indices, d3d9_set_light, d3d9_set_light_enable, d3d9_set_lod, d3d9_set_material,
-    d3d9_set_priority, d3d9_set_private_data, d3d9_set_render_state, d3d9_set_sampler_state,
-    d3d9_set_scissor, d3d9_set_shader, d3d9_set_shader_constants_b, d3d9_set_shader_constants_f,
-    d3d9_set_shader_constants_i, d3d9_set_stream_freq, d3d9_set_stream_source, d3d9_set_texture,
-    d3d9_set_texture_stage_state, d3d9_set_transform, d3d9_set_vertex_declaration,
-    d3d9_set_viewport, d3d9_shader_function, d3d9_shader_size, d3d9_state_block_bindings,
-    d3d9_surface_descriptor, d3d9_test_cooperative_level, d3d9_texture_descriptor,
-    d3d9_texture_level_descriptor, d3d9_texture_volume_descriptor, d3d9_unregister_resource,
-    d3d9_upload_buffer, d3d9_upload_level, new_d3d9_device, new_d3d9_resource,
+    d3d9_get_viewport, d3d9_gl_draw_readback_requested, d3d9_level_bytes, d3d9_level_lock_commit,
+    d3d9_level_lock_prepare, d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform,
+    d3d9_note_binding_refresh, d3d9_note_gl_present, d3d9_number_of_swap_chains, d3d9_preload,
+    d3d9_prepare_resource_reset, d3d9_present, d3d9_present_deferred, d3d9_present_handoff,
+    d3d9_present_readback, d3d9_priority, d3d9_readback_level, d3d9_readback_level_if_stale,
+    d3d9_record_gl_draw, d3d9_register_resource, d3d9_registered_resource_ids, d3d9_reset,
+    d3d9_reset_ready, d3d9_resource_type, d3d9_set_autogen_filter, d3d9_set_clip_plane,
+    d3d9_set_fvf_binding, d3d9_set_indices, d3d9_set_light, d3d9_set_light_enable, d3d9_set_lod,
+    d3d9_set_material, d3d9_set_priority, d3d9_set_private_data, d3d9_set_render_state,
+    d3d9_set_sampler_state, d3d9_set_scissor, d3d9_set_shader, d3d9_set_shader_constants_b,
+    d3d9_set_shader_constants_f, d3d9_set_shader_constants_i, d3d9_set_stream_freq,
+    d3d9_set_stream_source, d3d9_set_texture, d3d9_set_texture_stage_state, d3d9_set_transform,
+    d3d9_set_vertex_declaration, d3d9_set_viewport, d3d9_shader_function, d3d9_shader_size,
+    d3d9_state_block_bindings, d3d9_surface_descriptor, d3d9_test_cooperative_level,
+    d3d9_texture_descriptor, d3d9_texture_level_descriptor, d3d9_texture_volume_descriptor,
+    d3d9_unregister_resource, d3d9_upload_buffer, d3d9_upload_level, new_d3d9_device,
+    new_d3d9_resource,
 };
 use crate::d3d9::{
     D3dxConstantTable, d3dx_constant_table_apply, d3dx_constant_table_constant,

@@ -91,6 +91,17 @@ fn effect_filter() -> Option<&'static [String]> {
         .as_deref()
 }
 
+fn gl_draw_readback_effect_filter() -> Option<&'static [String]> {
+    static FILTER: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    FILTER
+        .get_or_init(|| {
+            let filters = std::env::var("RECOMP_D3D9_GL_DRAW_READBACK_EFFECTS").ok()?;
+            let filters = parse_effect_filter(&filters);
+            (!filters.is_empty()).then_some(filters)
+        })
+        .as_deref()
+}
+
 fn parse_effect_filter(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -121,6 +132,13 @@ fn effect_limit() -> Option<u32> {
 
 fn active_effect_pass() -> Option<EffectPass> {
     ACTIVE_EFFECT_PASS.with(|active| active.borrow().clone())
+}
+
+fn effect_requests_readback(pass: Option<&EffectPass>, filters: Option<&[String]>) -> bool {
+    pass.is_some_and(|pass| {
+        pass.succeeded
+            && filters.is_some_and(|filters| effect_filter_matches(filters, &pass.technique))
+    })
 }
 
 fn effect_pass_for_filters(
@@ -155,21 +173,40 @@ pub(super) fn begin_effect_pass(
     frame: u64,
     succeeded: bool,
 ) {
-    let context = if std::env::var("RECOMP_D3D9_DRAW_CORRELATION").is_ok_and(|v| v == "1") {
-        effect_pass_for_filters(
-            effect_filter(),
-            effect_id,
-            source_hash,
-            technique,
-            pass,
-            pass_name,
-            frame,
-            succeeded,
-        )
-    } else {
-        None
-    };
+    let correlation_context =
+        if std::env::var("RECOMP_D3D9_DRAW_CORRELATION").is_ok_and(|v| v == "1") {
+            effect_pass_for_filters(
+                effect_filter(),
+                effect_id,
+                source_hash,
+                technique,
+                pass,
+                pass_name,
+                frame,
+                succeeded,
+            )
+        } else {
+            None
+        };
+    let readback_context = effect_pass_for_filters(
+        gl_draw_readback_effect_filter(),
+        effect_id,
+        source_hash,
+        technique,
+        pass,
+        pass_name,
+        frame,
+        succeeded,
+    );
+    let context = correlation_context.or(readback_context);
     ACTIVE_EFFECT_PASS.with(|active| *active.borrow_mut() = context);
+}
+
+pub(super) fn gl_draw_readback_requested() -> bool {
+    effect_requests_readback(
+        active_effect_pass().as_ref(),
+        gl_draw_readback_effect_filter(),
+    )
 }
 
 pub(super) fn end_effect_pass(effect_id: u32) {
@@ -486,5 +523,24 @@ mod tests {
         );
         end_effect_pass(7);
         assert!(active_effect_pass().is_none());
+    }
+
+    #[test]
+    fn effect_readback_requires_a_matching_successful_pass() {
+        let filters = parse_effect_filter("Water");
+        let pass =
+            effect_pass_for_filters(Some(&filters), 4, 0x5678, "Water", 0, "p0", 99, true).unwrap();
+        assert!(effect_requests_readback(Some(&pass), Some(&filters)));
+        assert!(!effect_requests_readback(Some(&pass), None));
+
+        let failed_pass = EffectPass {
+            succeeded: false,
+            ..pass.clone()
+        };
+        assert!(!effect_requests_readback(
+            Some(&failed_pass),
+            Some(&filters)
+        ));
+        assert!(!effect_requests_readback(None, Some(&filters)));
     }
 }

@@ -4773,6 +4773,10 @@ pub fn d3d9_record_gl_draw(device: &D3d9Device, trace: &crate::bridge::D3d9GlDra
     draw_correlation::record_gl(device, trace);
 }
 
+pub fn d3d9_gl_draw_readback_requested(_device: &D3d9Device) -> bool {
+    draw_correlation::gl_draw_readback_requested()
+}
+
 pub fn d3d9_note_binding_refresh(unchanged: bool, effect_pass: bool) {
     stats::record(|s| {
         s.binding_refreshes += 1;

@@ -1810,7 +1810,8 @@ struct D3d9HostDevice {
             trace.gl_error = result.gl_error ? result.gl_error : result.geometry.gl_error;
             if (result) {
                 if (!active_target.value) {
-                    if (gl_draw_readback_shaders().contains({vs.value, ps.value}))
+                    if (gl_draw_readback_shaders().contains({vs.value, ps.value}) ||
+                        recomp::d3d::d3d9_gl_draw_readback_requested(*value))
                         trace_gl_draw_readback(vs.value, ps.value);
                     trace.mutation_sample = trace_gl_backbuffer_mutation(
                         "draw", active_target.value, vs.value, ps.value);
