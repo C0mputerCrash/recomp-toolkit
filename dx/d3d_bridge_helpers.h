@@ -83,6 +83,9 @@ struct D3d9HostDevice {
     bool gl_renderer = false;
 #if defined(_WIN32)
     uint64_t gl_present_trace_frame = 0;
+    uint32_t gl_mutation_samples = 0;
+    bool gl_mutation_have_previous = false;
+    uint64_t gl_mutation_previous_hash = 0;
     struct GlTargetBinding {
         uint32_t view_id = 0;
         uint32_t resource_id = 0;
@@ -1387,34 +1390,36 @@ struct D3d9HostDevice {
         }();
         return trace;
     }
-    void trace_gl_backbuffer_mutation(const char *operation, uint32_t target, uint32_t arg0 = 0,
-                                      uint32_t arg1 = 0) {
+    uint32_t trace_gl_backbuffer_mutation(const char *operation, uint32_t target, uint32_t arg0 = 0,
+                                          uint32_t arg1 = 0) {
 #if defined(_WIN32)
         const auto &trace = gl_mutation_trace();
-        static uint32_t samples = 0;
-        static bool have_previous = false;
-        static uint64_t previous_hash = 0;
-        if (!trace.enabled || gl_present_trace_frame != trace.frame || samples >= trace.limit ||
-            !gl_frame_device)
-            return;
-        ++samples;
+        if (!trace.enabled || gl_present_trace_frame != trace.frame ||
+            gl_mutation_samples >= trace.limit || !gl_frame_device)
+            return 0;
+        ++gl_mutation_samples;
+        if (gl_mutation_samples == trace.limit)
+            LOGW("[d3d9-gl-mutation-trace] frame=%llu limit=%u reached",
+                 static_cast<unsigned long long>(gl_present_trace_frame), trace.limit);
         std::vector<uint8_t> pixels;
         const auto result = gl_frame_device->readback(pixels);
         if (result.status != d3d9_gl::FrameDeviceStatus::ok) {
             LOGW("[d3d9-gl-mutation-trace] frame=%llu sample=%u op=%s target=%u readback_status=%u "
                  "gl_error=0x%x",
-                 static_cast<unsigned long long>(gl_present_trace_frame), samples, operation,
-                 target, unsigned(result.status), result.gl_error);
-            return;
+                 static_cast<unsigned long long>(gl_present_trace_frame), gl_mutation_samples,
+                 operation, target, unsigned(result.status), result.gl_error);
+            gl_mutation_have_previous = false;
+            return gl_mutation_samples;
         }
         const uint32_t width = gl_frame_device->width();
         const uint32_t height = gl_frame_device->height();
         if (pixels.size() != size_t(width) * height * 4) {
             LOGW("[d3d9-gl-mutation-trace] frame=%llu sample=%u op=%s invalid pixel buffer "
                  "size=%llu",
-                 static_cast<unsigned long long>(gl_present_trace_frame), samples, operation,
-                 static_cast<unsigned long long>(pixels.size()));
-            return;
+                 static_cast<unsigned long long>(gl_present_trace_frame), gl_mutation_samples,
+                 operation, static_cast<unsigned long long>(pixels.size()));
+            gl_mutation_have_previous = false;
+            return gl_mutation_samples;
         }
         uint64_t non_black = 0;
         uint64_t hash = 14695981039346656037ull;
@@ -1438,22 +1443,25 @@ struct D3d9HostDevice {
                     ++roi_non_black;
             }
         }
-        if (!have_previous || hash != previous_hash) {
+        if (!gl_mutation_have_previous || hash != gl_mutation_previous_hash) {
             const size_t center = (size_t(height / 2) * width + width / 2) * 4;
             LOGW("[d3d9-gl-mutation-trace] frame=%llu sample=%u op=%s target=%u arg0=%u arg1=%u "
                  "size=%ux%u non_black=%llu roi_non_black=%llu center=%u,%u,%u,%u fnv=%016llx",
-                 static_cast<unsigned long long>(gl_present_trace_frame), samples, operation,
-                 target, arg0, arg1, width, height, static_cast<unsigned long long>(non_black),
+                 static_cast<unsigned long long>(gl_present_trace_frame), gl_mutation_samples,
+                 operation, target, arg0, arg1, width, height,
+                 static_cast<unsigned long long>(non_black),
                  static_cast<unsigned long long>(roi_non_black), pixels[center], pixels[center + 1],
                  pixels[center + 2], pixels[center + 3], static_cast<unsigned long long>(hash));
-            previous_hash = hash;
-            have_previous = true;
+            gl_mutation_previous_hash = hash;
+            gl_mutation_have_previous = true;
         }
+        return gl_mutation_samples;
 #else
         (void)operation;
         (void)target;
         (void)arg0;
         (void)arg1;
+        return 0;
 #endif
     }
     void trace_gl_present_readback(uint64_t frame, const std::vector<uint8_t> &pixels) {
@@ -1547,7 +1555,8 @@ struct D3d9HostDevice {
     }
     template <class Lookup, class Submit>
     recomp::d3d::Status draw_gl_operation(Lookup lookup, const d3d9_gl::BoundDrawRequest &request,
-                                          Submit submit, bool inline_geometry = false) {
+                                          Submit submit, bool inline_geometry = false,
+                                          uint32_t up_stride = 0, uint32_t up_index_format = 0) {
 #if defined(_WIN32)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         using Code = recomp::d3d::StatusCode;
@@ -1564,6 +1573,12 @@ struct D3d9HostDevice {
         trace.primitives = request.primitive_count;
         trace.indexed = request.indexed;
         trace.inline_geometry = inline_geometry;
+        trace.start = request.start;
+        trace.base_vertex = request.base_vertex;
+        trace.min_vertex = request.min_vertex;
+        trace.num_vertices = request.num_vertices;
+        trace.up_stride = up_stride;
+        trace.up_index_format = up_index_format;
         // Sentinel distinguishes no session invocation from SessionStatus::ok.
         trace.session = trace.geometry = UINT32_MAX;
         const auto active_target = render_target();
@@ -1710,6 +1725,25 @@ struct D3d9HostDevice {
                                   ", GL error=" + std::to_string(applied.gl_error) + ")";
                     return false;
                 }
+                // Record the successfully applied plan, including diagnostic
+                // overrides. No GL query or GPU readback is needed here.
+                trace.raster_applied = true;
+                const auto &draw = raster.draw;
+                trace.gl_blend_enabled = draw.blend;
+                trace.gl_blend_factors = {draw.src_rgb, draw.dst_rgb, draw.src_alpha,
+                                          draw.dst_alpha};
+                trace.gl_blend_ops = {draw.rgb_op, draw.alpha_op};
+                trace.gl_blend_color = draw.blend_color;
+                trace.gl_color_masks = draw.color_mask;
+                trace.gl_depth_enabled = draw.depth && target.depth_format() != 0;
+                trace.gl_depth_write = draw.depth_write && target.depth_format() != 0;
+                trace.gl_depth_func = draw.depth_func;
+                trace.gl_cull_enabled = draw.cull;
+                trace.gl_front_face = draw.front_face;
+                trace.gl_cull_face = draw.cull_face;
+                trace.gl_scissor_enabled = draw.scissor;
+                trace.gl_scissor_rect = {raster.left, raster.top, raster.right, raster.bottom};
+                trace.gl_stencil_enabled = draw.stencil && target.depth_format() == 75;
                 d3d9_gl::TextureSnapshotResult texture_error;
                 const auto remember_texture = [&](uint32_t id, uint32_t object) {
                     for (size_t stage = 0; stage < samplers.stages.size(); ++stage)
@@ -1781,7 +1815,8 @@ struct D3d9HostDevice {
                 if (!active_target.value) {
                     if (gl_draw_readback_shaders().contains({vs.value, ps.value}))
                         trace_gl_draw_readback(vs.value, ps.value);
-                    trace_gl_backbuffer_mutation("draw", active_target.value, vs.value, ps.value);
+                    trace.mutation_sample = trace_gl_backbuffer_mutation(
+                        "draw", active_target.value, vs.value, ps.value);
                 }
                 return finish(Code::Ok, {});
             }
@@ -1813,6 +1848,8 @@ struct D3d9HostDevice {
         (void)request;
         (void)submit;
         (void)inline_geometry;
+        (void)up_stride;
+        (void)up_index_format;
         return gl_failure(recomp::d3d::StatusCode::Unsupported,
                           "D3D9 GL Draw is unavailable on this platform");
 #endif
@@ -1841,7 +1878,7 @@ struct D3d9HostDevice {
                 return draw_gl_session_inline(*gl_session, request, vertices, indices,
                                               vertex_variant, pixel_variant, prepare_state);
             },
-            true);
+            true, request.stride, request.index_format);
     }
     recomp::d3d::Status draw_primitive(uint32_t primitive, uint32_t start_vertex,
                                        uint32_t primitive_count) {
