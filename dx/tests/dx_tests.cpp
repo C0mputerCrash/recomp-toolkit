@@ -14007,7 +14007,7 @@ static void test_effect_include_callbacks() {
     wr32(sc(0x120), imports_alloc_trampoline("TEST", "FxIncludeOpen", fixture_fx_include_open, 6));
     wr32(sc(0x124),
          imports_alloc_trampoline("TEST", "FxIncludeClose", fixture_fx_include_close, 2));
-    const char *source = "#include \"outer.fxh\"\n";
+    const char *source = "#include \"outer.fxh\"\nfloat4 root_color;\n";
     gm_put_str(sc(0x200), source, 256);
     for (unsigned failure : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u}) {
         fx_include_failure = failure;
