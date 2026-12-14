@@ -13,6 +13,8 @@
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
 #include "../graphics/d3d9-gl/shader_pair_tracker.h"
 #include "../graphics/d3d9-gl/wgl_context.h"
+#include <filesystem>
+#include <fstream>
 #endif
 
 #include <array>
@@ -1217,6 +1219,48 @@ struct D3d9HostDevice {
         }();
         return shaders;
     }
+    static void dump_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
+                                       std::string_view vertex_source,
+                                       std::string_view pixel_source) {
+        static std::mutex mutex;
+        static std::set<std::pair<uint32_t, uint32_t>> dumped;
+        const auto pair = std::pair{vertex_shader, pixel_shader};
+        if (!gl_draw_readback_shaders().contains(pair))
+            return;
+        std::lock_guard lock(mutex);
+        if (dumped.contains(pair))
+            return;
+        const char *profile_dir = os_getenv("RECOMP_PROFILE_DIR");
+        if (!profile_dir || !profile_dir[0]) {
+            LOGW("[d3d9-gl-shader-dump] RECOMP_PROFILE_DIR is not set");
+            return;
+        }
+        std::error_code error;
+        const auto directory = std::filesystem::path(profile_dir) / "d3d9-gl-shaders";
+        std::filesystem::create_directories(directory, error);
+        if (error) {
+            LOGW("[d3d9-gl-shader-dump] could not create shader dump directory: %s",
+                 error.message().c_str());
+            return;
+        }
+        const auto write_source = [&](const char *stage, std::string_view source) {
+            const auto path = directory / (std::to_string(vertex_shader) + "-" +
+                                           std::to_string(pixel_shader) + "." + stage + ".glsl");
+            std::ofstream file(path, std::ios::binary | std::ios::trunc);
+            if (!file)
+                return false;
+            file.write(source.data(), static_cast<std::streamsize>(source.size()));
+            return file.good();
+        };
+        if (!write_source("vert", vertex_source) || !write_source("frag", pixel_source)) {
+            LOGW("[d3d9-gl-shader-dump] could not write sources for VS/PS %u/%u", vertex_shader,
+                 pixel_shader);
+            return;
+        }
+        dumped.insert(pair);
+        LOGW("[d3d9-gl-shader-dump] wrote sources for VS/PS %u/%u to %s", vertex_shader,
+             pixel_shader, directory.string().c_str());
+    }
     static const std::set<std::pair<uint32_t, uint32_t>> &gl_force_flat_fragment_shaders() {
         static const auto shaders = [] {
             std::set<std::pair<uint32_t, uint32_t>> result;
@@ -1412,7 +1456,6 @@ struct D3d9HostDevice {
             if (vertex_probe.status.code != Code::Ok || pixel_probe.status.code != Code::Ok)
                 return finish(Code::Unsupported,
                               "D3D9 GL Draw could not translate the bound shaders");
-
             struct SamplingMetadata {
                 uint16_t sampled_stages = 0;
                 uint16_t bound_stages = 0;
@@ -1453,6 +1496,9 @@ struct D3d9HostDevice {
             const auto prepare_state = [&](d3d9_gl::RenderTarget &target, uint32_t program,
                                            const auto &vertex, const auto &pixel) {
                 trace.program = program;
+                dump_gl_shader_sources(vs.value, ps.value,
+                                       std::string_view(vertex.source.data(), vertex.source.size()),
+                                       std::string_view(pixel.source.data(), pixel.source.size()));
                 if (!program || (vertex.bound_stages | pixel.bound_stages) != samplers.bound) {
                     state_error = "translated shader sampler mask does not match live bindings";
                     state_unsupported = true;
