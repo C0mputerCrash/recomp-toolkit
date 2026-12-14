@@ -797,6 +797,28 @@ pub mod ffi {
         usage_index: u8,
     }
 
+    struct D3d9GlDrawTrace {
+        primitive: u32,
+        primitives: u32,
+        indexed: bool,
+        inline_geometry: bool,
+        framebuffer: u32,
+        color_object: u32,
+        depth_object: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+        sampled: u16,
+        bound: u16,
+        unbound: u16,
+        program: u32,
+        result: StatusCode,
+        session: u32,
+        geometry: u32,
+        may_have_submitted: bool,
+        gl_error: u32,
+    }
+
     struct D3d9Bindings {
         textures: [u32; 16],
         streams: [u32; 16],
@@ -996,6 +1018,8 @@ pub mod ffi {
         fn d3d9_state_block_bindings(device: &D3d9Device, handle: u32) -> D3d9BlockBindingsResult;
         fn d3d9_current_bindings(device: &D3d9Device) -> D3d9BindingSnapshot;
         fn d3d9_note_binding_refresh(unchanged: bool, effect_pass: bool);
+        fn d3d9_note_gl_present(device: &mut D3d9Device);
+        fn d3d9_record_gl_draw(device: &D3d9Device, trace: &D3d9GlDrawTrace);
         fn guest_status_hresult(status: &Status) -> u32;
         fn new_guest_texture() -> Box<GuestTexture>;
         unsafe fn guest_texture_prepare_create(
@@ -2025,7 +2049,7 @@ use crate::d3d9::{
     d3d9_get_shader_constants_i, d3d9_get_stream_freq, d3d9_get_stream_source, d3d9_get_texture,
     d3d9_get_texture_stage_state, d3d9_get_transform, d3d9_get_vertex_declaration,
     d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
-    d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh,
+    d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh, d3d9_note_gl_present, d3d9_record_gl_draw,
     d3d9_number_of_swap_chains, d3d9_preload, d3d9_prepare_resource_reset, d3d9_present,
     d3d9_present_deferred, d3d9_present_handoff, d3d9_present_readback, d3d9_priority,
     d3d9_readback_level, d3d9_readback_level_if_stale, d3d9_register_resource,
