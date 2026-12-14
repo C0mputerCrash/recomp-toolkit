@@ -910,8 +910,8 @@ void D9_CreateDevice(X86 *c) {
             return;
         }
         LOGW("d3d9: selected experimental OpenGL backend (%ux%u, format=%u, depth=%u); "
-             "bound-buffer DrawPrimitive paths are enabled; UP draws and non-backbuffer targets "
-             "remain unsupported",
+             "bound-buffer and UP draw paths are enabled; render-target/effect coverage remains "
+             "partial",
              result.present.width, result.present.height, result.present.format, depth_format);
     }
     uint32_t view = com_view(dev, IF_D3DDEVICE9);
