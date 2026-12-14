@@ -168,8 +168,16 @@ int main() {
            std::get<5>(state.images.back()) == 0x1903 &&
            std::get<6>(state.images.back()) == 0x140b);
 
+    D3d9ColorView rgb565_view{105, 502, 3, 0, 0, 23, 384, 384, 1, 1, 0, false};
+    const auto rgb565 = cache.resolve(rgb565_view, {});
+    assert(rgb565.status == RenderTargetCacheStatus::ok && rgb565.target && rgb565.texture);
+    assert(std::get<2>(state.images.back()) == 384 && std::get<3>(state.images.back()) == 384 &&
+           std::get<4>(state.images.back()) == 0x8d62 &&
+           std::get<5>(state.images.back()) == 0x1907 &&
+           std::get<6>(state.images.back()) == 0x8363);
+
     uint32_t gl_error = 0;
     assert(cache.shutdown(gl_error) == RenderTargetCacheStatus::ok && gl_error == 0);
-    assert(state.texture_deletes == 2 && state.framebuffer_deletes == 4 &&
+    assert(state.texture_deletes == 3 && state.framebuffer_deletes == 5 &&
            state.renderbuffer_deletes == 1);
 }

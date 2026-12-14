@@ -16,8 +16,11 @@ constexpr RtEnum gl_texture_wrap_t = 0x2803;
 constexpr RtInt gl_nearest = 0x2600;
 constexpr RtInt gl_clamp_to_edge = 0x812f;
 constexpr RtInt gl_rgba8 = 0x8058;
+constexpr RtInt gl_rgb565 = 0x8d62;
 constexpr RtEnum gl_rgba = 0x1908;
+constexpr RtEnum gl_rgb = 0x1907;
 constexpr RtEnum gl_unsigned_byte = 0x1401;
+constexpr RtEnum gl_unsigned_short_5_6_5 = 0x8363;
 constexpr RtEnum gl_framebuffer = 0x8d40;
 constexpr RtEnum gl_read_framebuffer = 0x8ca8;
 constexpr RtEnum gl_draw_framebuffer = 0x8ca9;
@@ -174,7 +177,7 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
                                         uint32_t depth_format) {
     if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu)
         return RenderTargetStatus::invalid_request;
-    if (color_format != 21 && color_format != 22)
+    if (color_format != 21 && color_format != 22 && color_format != 23)
         return RenderTargetStatus::unsupported_color_format;
     RtEnum depth_internal = 0;
     bool has_stencil = false;
@@ -200,8 +203,11 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
     api_.tex_parameter_i(gl_texture_2d, gl_texture_mag_filter, gl_nearest);
     api_.tex_parameter_i(gl_texture_2d, gl_texture_wrap_s, gl_clamp_to_edge);
     api_.tex_parameter_i(gl_texture_2d, gl_texture_wrap_t, gl_clamp_to_edge);
-    api_.tex_image_2d(gl_texture_2d, 0, gl_rgba8, static_cast<RtSize>(width),
-                      static_cast<RtSize>(height), 0, gl_rgba, gl_unsigned_byte, nullptr);
+    const RtInt internal_format = color_format == 23 ? gl_rgb565 : gl_rgba8;
+    const RtEnum external_format = color_format == 23 ? gl_rgb : gl_rgba;
+    const RtEnum pixel_type = color_format == 23 ? gl_unsigned_short_5_6_5 : gl_unsigned_byte;
+    api_.tex_image_2d(gl_texture_2d, 0, internal_format, static_cast<RtSize>(width),
+                      static_cast<RtSize>(height), 0, external_format, pixel_type, nullptr);
     api_.bind_framebuffer(gl_framebuffer, framebuffer);
     api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0, gl_texture_2d, texture, 0);
     const RtEnum draw_buffer = gl_color_attachment0;
@@ -242,7 +248,7 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
                                              RtEnum color_texture_target, uint32_t color_level,
                                              RtUInt depth_renderbuffer) {
     if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu || !color_texture ||
-        (color_format != 21 && color_format != 22 && color_format != 111) ||
+        (color_format != 21 && color_format != 22 && color_format != 23 && color_format != 111) ||
         (color_texture_target != gl_texture_2d &&
          (color_texture_target < gl_cube_face_first || color_texture_target > gl_cube_face_last)) ||
         color_level > 31)
@@ -304,7 +310,7 @@ RenderTargetStatus RenderTarget::attach_color(uint32_t index, RtUInt texture, ui
                                               uint32_t height, uint32_t color_format) {
     if (!framebuffer_ || index >= color_textures_.size() || (index == 0 && !texture) ||
         width != width_ || height != height_ ||
-        (color_format != 21 && color_format != 22 && color_format != 111))
+        (color_format != 21 && color_format != 22 && color_format != 23 && color_format != 111))
         return RenderTargetStatus::invalid_request;
     if (!api_.bind_framebuffer || !api_.framebuffer_texture_2d || !api_.draw_buffers ||
         !api_.check_framebuffer_status)
@@ -507,7 +513,10 @@ RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float
                     float((argb >> 16) & 0xff) / 255.f,
                     float((argb >> 8) & 0xff) / 255.f,
                     float(argb & 0xff) / 255.f,
-                    color_formats_[slot] == 22 ? 1.f : float((argb >> 24) & 0xff) / 255.f,
+                    color_formats_[slot] == 22 || color_formats_[slot] == 23 ||
+                            color_formats_[slot] == 111
+                        ? 1.f
+                        : float((argb >> 24) & 0xff) / 255.f,
                 };
                 api_.clear_buffer_fv(gl_color, static_cast<RtInt>(slot), rgba);
                 ok = api_.get_error() == 0;

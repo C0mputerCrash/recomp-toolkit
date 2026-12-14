@@ -17,10 +17,13 @@ constexpr RtInt gl_nearest = 0x2600;
 constexpr RtInt gl_clamp_to_edge = 0x812f;
 constexpr RtInt gl_rgba8 = 0x8058;
 constexpr RtInt gl_rgb8 = 0x8051;
+constexpr RtInt gl_rgb565 = 0x8d62;
 constexpr RtInt gl_r16f = 0x822d;
 constexpr RtEnum gl_rgba = 0x1908;
+constexpr RtEnum gl_rgb = 0x1907;
 constexpr RtEnum gl_red = 0x1903;
 constexpr RtEnum gl_unsigned_byte = 0x1401;
+constexpr RtEnum gl_unsigned_short_5_6_5 = 0x8363;
 constexpr RtEnum gl_half_float = 0x140b;
 constexpr RtEnum gl_renderbuffer = 0x8d41;
 constexpr RtEnum gl_depth_component16 = 0x81a5;
@@ -61,7 +64,7 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
     if (!color.view_id || !color.resource_id || !color.width || !color.height || !color.levels ||
         color.level >= color.levels || color.volume || !(color.usage & 1u) || color.multisample)
         return {Status::invalid_view};
-    if (color.format != 21 && color.format != 22 && color.format != 111)
+    if (color.format != 21 && color.format != 22 && color.format != 23 && color.format != 111)
         return {Status::unsupported_color};
     const bool cube = color.resource_type == 5;
     if ((color.resource_type != 1 && color.resource_type != 3 && !cube) ||
@@ -106,9 +109,14 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
     api_.tex_parameter_i(target, gl_texture_wrap_t, gl_clamp_to_edge);
     if (cube)
         api_.tex_parameter_i(target, gl_texture_wrap_r, gl_clamp_to_edge);
-    const RtInt internal = color.format == 22 ? gl_rgb8 : color.format == 111 ? gl_r16f : gl_rgba8;
-    const RtEnum external = color.format == 111 ? gl_red : gl_rgba;
-    const RtEnum type = color.format == 111 ? gl_half_float : gl_unsigned_byte;
+    const RtInt internal = color.format == 22    ? gl_rgb8
+                           : color.format == 23  ? gl_rgb565
+                           : color.format == 111 ? gl_r16f
+                                                 : gl_rgba8;
+    const RtEnum external = color.format == 111 ? gl_red : color.format == 23 ? gl_rgb : gl_rgba;
+    const RtEnum type = color.format == 111  ? gl_half_float
+                        : color.format == 23 ? gl_unsigned_short_5_6_5
+                                             : gl_unsigned_byte;
     for (uint32_t level = 0; level < color.levels; ++level) {
         const RtSize width = static_cast<RtSize>(mip_extent(color.width, level));
         const RtSize height = static_cast<RtSize>(mip_extent(color.height, level));

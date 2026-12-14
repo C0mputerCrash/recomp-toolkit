@@ -1,4 +1,5 @@
 #include "../live_raster.h"
+#include "../render_target_cache.h"
 #include "../wgl_context.h"
 
 #include <cmath>
@@ -209,6 +210,33 @@ int main() {
         api.is_enabled(0x0b71) || api.is_enabled(0x0b90))
         return 18;
     color_only.release();
-    std::printf("PASS WGL D3D9 color/depth target, MRT clear, readback and blit\n");
+
+    d3d9_gl::RenderTargetCache target_cache(api);
+    const d3d9_gl::D3d9ColorView rgb565_view{101, 201, 3, 0, 0, 23, 16, 8, 1, 1, 0, false};
+    const auto rgb565 = target_cache.resolve(rgb565_view, {});
+    if (rgb565.status != d3d9_gl::RenderTargetCacheStatus::ok || !rgb565.target ||
+        rgb565.target->bind() != d3d9_gl::RenderTargetStatus::ok ||
+        rgb565.target->clear_d3d9(1, 0xff336699, 0, 0, {0, 0, 16, 8}, nullptr, 0) !=
+            d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "OpenGL R5G6B5 target creation or clear failed (status=%u)\n",
+                     unsigned(rgb565.status));
+        return 19;
+    }
+    unsigned char rgb565_pixel[4]{};
+    read_pixels(0, 0, 1, 1, gl_rgba, gl_unsigned_byte, rgb565_pixel);
+    const auto close_to = [](unsigned char value, int expected) {
+        return std::abs(int(value) - expected) <= 5;
+    };
+    uint32_t cache_gl_error = 0;
+    if (!close_to(rgb565_pixel[0], 0x33) || !close_to(rgb565_pixel[1], 0x66) ||
+        !close_to(rgb565_pixel[2], 0x99) || rgb565_pixel[3] != 0xff || get_error() != gl_no_error ||
+        target_cache.shutdown(cache_gl_error) != d3d9_gl::RenderTargetCacheStatus::ok ||
+        cache_gl_error) {
+        std::fprintf(stderr, "OpenGL R5G6B5 target readback/cleanup mismatch: %u,%u,%u,%u\n",
+                     rgb565_pixel[0], rgb565_pixel[1], rgb565_pixel[2], rgb565_pixel[3]);
+        return 20;
+    }
+    std::printf(
+        "PASS WGL D3D9 color/depth target, RGB565 cache target, MRT clear, readback and blit\n");
     return 0;
 }

@@ -22,6 +22,9 @@ struct Calls {
     RtUInt next = 1;
     RtUInt framebuffer = 0;
     RtEnum depth_internal = 0;
+    RtInt color_internal = 0;
+    RtEnum color_external = 0;
+    RtEnum color_type = 0;
     RtEnum attachment = 0;
     RtEnum framebuffer_status = 0x8cd5;
     RtBitfield clear_mask = 0;
@@ -61,8 +64,12 @@ void TEST_APIENTRY delete_textures(RtSize n, const RtUInt *) {
     calls.deleted += n;
 }
 void TEST_APIENTRY bind_texture(RtEnum, RtUInt) {}
-void TEST_APIENTRY tex_image_2d(RtEnum, RtInt, RtInt, RtSize, RtSize, RtInt, RtEnum, RtEnum,
-                                const void *) {}
+void TEST_APIENTRY tex_image_2d(RtEnum, RtInt, RtInt internal, RtSize, RtSize, RtInt,
+                                RtEnum external, RtEnum type, const void *) {
+    calls.color_internal = internal;
+    calls.color_external = external;
+    calls.color_type = type;
+}
 void TEST_APIENTRY tex_parameter_i(RtEnum, RtEnum, RtInt) {}
 void TEST_APIENTRY gen_framebuffers(RtSize n, RtUInt *ids) {
     for (RtSize i = 0; i < n; ++i)
@@ -365,7 +372,12 @@ int main() {
     assert(target.framebuffer() == old_framebuffer && target.width() == 1280);
     calls.framebuffer_status = 0x8cd5;
     assert(target.create(64, 64, 21, 73) == RenderTargetStatus::unsupported_depth_format);
-    assert(target.create(64, 64, 23, 0) == RenderTargetStatus::unsupported_color_format);
+    assert(target.create(64, 64, 23, 0) == RenderTargetStatus::ok);
+    assert(calls.color_internal == 0x8d62 && calls.color_external == 0x1907 &&
+           calls.color_type == 0x8363);
+    assert(target.clear_d3d9(1, 0x00112233, 0, 0, {0, 0, 64, 64}, nullptr, 0) ==
+           RenderTargetStatus::ok);
+    assert(calls.color_clears.back().alpha == 1.f);
     assert(target.create(32, 16, 22, 0) == RenderTargetStatus::ok);
     assert(target.clear_d3d9(1, 0x00112233, 0, 0, {0, 0, 32, 16}, nullptr, 0) ==
            RenderTargetStatus::ok);
