@@ -5,7 +5,11 @@
 #include "../../runtime/loader.h"
 #include "../../runtime/memory.h"
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdlib.h>
+#include <string>
 
 namespace {
 PopModApi g_api;
@@ -31,15 +35,40 @@ MOD_TEST_SUITE(symbols_verify_the_image) {
     // A symbols file whose digest does not match the mapped image is refused:
     // every address in it means something only for that build.
     const std::string recomp = mods_test_build_path("recomp");
-    system(("mkdir -p " + recomp +
-            "/symbols-test && "
-            "sed 's/\"exe_sha256\": \"[0-9a-f]\\{8\\}/\"exe_sha256\": \"deadbeef/' " +
-            recomp +
-            "/symbols.json "
-            "> " +
-            recomp + "/symbols-test/wrong.json")
-               .c_str());
-    MOD_CHECK(!mods_symbols_load(mods_test_build_path("recomp/symbols-test/wrong.json").c_str()));
+    const std::filesystem::path wrong_dir = std::filesystem::path(recomp) / "symbols-test";
+    std::error_code ec;
+    std::filesystem::create_directories(wrong_dir, ec);
+    MOD_CHECK(!ec);
+    if (ec)
+        return;
+
+    std::ifstream input(std::filesystem::path(recomp) / "symbols.json", std::ios::binary);
+    MOD_CHECK(input.is_open());
+    if (!input)
+        return;
+    std::string json(std::istreambuf_iterator<char>(input), {});
+    const std::string digest_key = "\"exe_sha256\": \"";
+    size_t digest_start = json.find(digest_key);
+    MOD_CHECK(digest_start != std::string::npos);
+    if (digest_start == std::string::npos)
+        return;
+    digest_start += digest_key.size();
+    const size_t digest_end = json.find('"', digest_start);
+    MOD_CHECK(digest_end != std::string::npos);
+    if (digest_end == std::string::npos)
+        return;
+    json.replace(digest_start, digest_end - digest_start, "deadbeef");
+
+    const std::filesystem::path wrong_path = wrong_dir / "wrong.json";
+    std::ofstream output(wrong_path, std::ios::binary | std::ios::trunc);
+    MOD_CHECK(output.is_open());
+    if (!output)
+        return;
+    output.write(json.data(), static_cast<std::streamsize>(json.size()));
+    MOD_CHECK(output.good());
+    if (!output.good())
+        return;
+    MOD_CHECK(!mods_symbols_load(wrong_path.string().c_str()));
     MOD_CHECK(strstr(mods_symbols_error(), "does not match") != nullptr);
     MOD_CHECK(mods_symbols_load(nullptr)); // and the good one reloads
 }

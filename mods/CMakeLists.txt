@@ -121,7 +121,7 @@ if(TARGET recomp_gen AND NOT IOS AND NOT ANDROID)
     add_dependencies(mods_tests core_mods)
   endif()
   if(MINGW)
-    target_link_libraries(mods_tests PRIVATE pthread) # the run-record test's small-stack thread
+    target_link_libraries(mods_tests PRIVATE pthread) # std::thread runtime on MinGW
   endif()
   add_test(NAME mods_tests COMMAND mods_tests WORKING_DIRECTORY ${RECOMP_ROOT})
   set_tests_properties(mods_tests PROPERTIES LABELS mods ENVIRONMENT RECOMP_BUILD_ROOT=${RECOMP_BUILD_ROOT})

@@ -25,6 +25,7 @@ extern "C" int mods_test_guards_in_flight(void);
 #include <string>
 #include <thread>
 #include <vector>
+#include <filesystem>
 
 // Defined in loader.cpp. Not in mods_internal.h, which is another task's file.
 extern "C" PopModStatus mods_record_status(const char *id);
@@ -66,9 +67,10 @@ uint32_t hookable_entry() {
 }
 
 void mkdirs(const std::string &path) {
-    std::string cmd = "mkdir -p '" + path + "'";
-    if (system(cmd.c_str()) != 0)
-        fprintf(stderr, "mkdirs failed: %s\n", path.c_str());
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    if (ec)
+        fprintf(stderr, "mkdirs failed: %s: %s\n", path.c_str(), ec.message().c_str());
 }
 
 void write_file(const std::string &path, const std::string &text) {
@@ -135,9 +137,12 @@ void install(const char *dir, const std::string &toml, const char *dylib = nullp
     mkdirs(d);
     write_file(d + "/mod.toml", toml);
     if (dylib) {
-        std::string cmd = "cp '" + g_fixtures + "/" + dylib + "' '" + d + "/" + dylib + "'";
-        if (system(cmd.c_str()) != 0)
-            fprintf(stderr, "cannot copy %s\n", dylib);
+        std::error_code ec;
+        std::filesystem::copy_file(std::filesystem::path(g_fixtures) / dylib,
+                                   std::filesystem::path(d) / dylib,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec)
+            fprintf(stderr, "cannot copy %s: %s\n", dylib, ec.message().c_str());
     }
 }
 

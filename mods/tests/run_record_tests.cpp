@@ -16,7 +16,6 @@
 #include "../mods_internal.h"
 
 #include <condition_variable>
-#include <pthread.h>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -171,21 +170,15 @@ MOD_TEST_SUITE(run_record_capture) {
             os_mkdir(p.c_str());
         }
         write_file(p + "/leaf", "x");
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 512 * 1024);
-        static std::string s_dir;
-        s_dir = d;
-        pthread_t th;
-        MOD_CHECK(pthread_create(
-                      &th, &attr,
-                      [](void *) -> void * {
-                          mods_run_record_capture_payload(s_dir.c_str());
-                          return nullptr;
-                      },
-                      nullptr) == 0);
-        pthread_join(th, nullptr);
-        pthread_attr_destroy(&attr);
+        OsThread *th = os_thread_create(
+            [](void *arg) -> void * {
+                const auto &dir = *static_cast<const std::string *>(arg);
+                mods_run_record_capture_payload(dir.c_str());
+                return nullptr;
+            },
+            &d, 512 * 1024);
+        MOD_CHECK(th != nullptr);
+        os_thread_join(th);
         mod_test_pass();
     }
 }

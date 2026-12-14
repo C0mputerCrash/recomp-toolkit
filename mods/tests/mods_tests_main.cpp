@@ -6,6 +6,7 @@
 #include <string.h>
 #include <map>
 #include <string>
+#include <filesystem>
 #include "../../platform/os.h"
 
 namespace {
@@ -53,23 +54,29 @@ const char *mod_test_dir(const char *suite) {
     static std::map<std::string, std::string> kept;
     std::string &path = kept[suite];
     const char *root = recomp_env("TEST_DIR");
-    path = std::string(root && *root ? root : mods_test_build_path("recomp/mods-test").c_str()) +
-           "/" + suite;
-    std::string cmd = "rm -rf '" + path + "' && mkdir -p '" + path + "'";
-    if (system(cmd.c_str()) != 0)
-        fprintf(stderr, "mod_test_dir: cannot prepare %s\n", path.c_str());
+    std::filesystem::path test_path =
+        std::filesystem::path(root && *root ? root : mods_test_build_path("recomp/mods-test")) /
+        suite;
+    path = test_path.string();
+    std::error_code ec;
+    std::filesystem::remove_all(test_path, ec);
+    if (ec) {
+        fprintf(stderr, "mod_test_dir: cannot remove %s: %s\n", path.c_str(), ec.message().c_str());
+        return path.c_str();
+    }
+    std::filesystem::create_directories(test_path, ec);
+    if (ec)
+        fprintf(stderr, "mod_test_dir: cannot create %s: %s\n", path.c_str(), ec.message().c_str());
     return path.c_str();
 }
 
 int main() {
     // Settings apply now persists immediately. Even suites which only exercise
     // the UI/API must have a scratch profile rather than the player's profile.
-    os_setenv("RECOMP_PROFILE_DIR", mod_test_dir("default-profile"));
-    // Line buffered, always. Redirected to a file or a pipe, stdout is block
-    // buffered, and a suite that crashes takes every earlier suite's result
-    // down with it - the run then looks as though nothing ran at all, which
-    // is the opposite of what a crashing test run should tell you.
-    setvbuf(stdout, nullptr, _IOLBF, 0);
+    const char *profile_dir = mod_test_dir("default-profile");
+    os_setenv("RECOMP_PROFILE_DIR", profile_dir);
+    // Flush each suite's status explicitly. Changing stdout's buffering mode
+    // after CRT startup is unreliable on the Windows host runtime.
     // RECOMP_MOD_TEST_ONLY=a,b runs only the suites whose name contains one
     // of the comma-separated parts, in the usual order.
     const char *only = recomp_env("MOD_TEST_ONLY");
@@ -94,9 +101,11 @@ int main() {
         int before = g_failures;
         s->fn();
         printf("%-34s %s\n", s->name, g_failures == before ? "ok" : "FAILED");
+        fflush(stdout);
     }
     printf("\n%d checks, %d failures\n", g_checks, g_failures);
     if (!g_failures)
         printf("all mod tests passed\n");
+    fflush(stdout);
     return g_failures ? 1 : 0;
 }
