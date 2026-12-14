@@ -14088,8 +14088,8 @@ static void test_d3dx9_transform_abi() {
             src += 4;
         }
     };
-    const uint32_t out = sc(0x100), center = sc(0x200), quat = sc(0x220),
-                   translation = sc(0x240), scale = sc(0x260), matrix = sc(0x300);
+    const uint32_t out = sc(0x100), center = sc(0x200), quat = sc(0x220), translation = sc(0x240),
+                   scale = sc(0x260), matrix = sc(0x300);
     wr32(out - 4, 0x12345678);
     wr32(out + 64, 0x87654321);
     for (float s : {0.0f, 1.0f, -2.0f}) {
@@ -14100,15 +14100,15 @@ static void test_d3dx9_transform_abi() {
     put(center, {1, 2, 3});
     put(quat, {0.5f, 0.5f, 0.5f, 0.5f});
     put(translation, {4, 5, 6});
-    CHECK_EQ(call("D3DXMatrixAffineTransformation",
-                  {out, float_word(2), center, quat, translation}), out);
+    CHECK_EQ(
+        call("D3DXMatrixAffineTransformation", {out, float_word(2), center, quat, translation}),
+        out);
     expect(out, {0, 2, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 2, 6, 7, 1});
     CHECK_EQ(rd32(out - 4), 0x12345678u);
     CHECK_EQ(rd32(out + 64), 0x87654321u);
 
     put(scale, {2, 3, 4});
-    CHECK_EQ(call("D3DXMatrixTransformation", {out, center, quat, scale, 0, 0, translation}),
-             out);
+    CHECK_EQ(call("D3DXMatrixTransformation", {out, center, quat, scale, 0, 0, translation}), out);
     expect(out, {4, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 1, 3, 0, 1});
 
     CHECK_EQ(call("D3DXMatrixRotationQuaternion", {out, quat}), out);

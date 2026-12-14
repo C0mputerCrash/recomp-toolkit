@@ -217,11 +217,10 @@ void finish_include_trace(const EffectIncludes &include, int result) {
     if (result < 0 && include.failed_opens && effect_failure_capture().enabled() &&
         include.source && gm_valid(include.source, include.source_size)) {
         const auto *raw = reinterpret_cast<const char *>(gm_ptr(include.source));
-        auto path = effect_failure_capture().save(
-            include.source_id, std::string_view(raw, include.source_size));
+        auto path = effect_failure_capture().save(include.source_id,
+                                                  std::string_view(raw, include.source_size));
         if (path)
-            std::fprintf(stderr,
-                         "[d3dx-include] raw_failure call=%llu raw=%016llx path=%s\n",
+            std::fprintf(stderr, "[d3dx-include] raw_failure call=%llu raw=%016llx path=%s\n",
                          (unsigned long long)include.trace_id,
                          (unsigned long long)include.source_id, path->c_str());
     }
@@ -237,9 +236,11 @@ bool trace_include(EffectIncludes &include) {
 int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
                         vkd3d_shader_code *out) {
     auto *include = static_cast<EffectIncludes *>(opaque);
-    if (out) *out = {};
+    if (out)
+        *out = {};
     if (!include || !include->open || !out) {
-        if (include) ++include->failed_opens;
+        if (include)
+            ++include->failed_opens;
         LOGW("D3DX include: no guest include handler for %s", filename);
         return VKD3D_ERROR_INVALID_ARGUMENT;
     }
@@ -276,7 +277,8 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
     const bool trace = trace_include(*include);
     if (trace)
         std::fprintf(stderr,
-                     "[d3dx-include] open call=%llu seq=%u raw=%016llx source=%08x object=%08x callback=%08x "
+                     "[d3dx-include] open call=%llu seq=%u raw=%016llx source=%08x object=%08x "
+                     "callback=%08x "
                      "parent=%08x type=%u file=\"%.240s\"\n",
                      (unsigned long long)include->trace_id, sequence,
                      (unsigned long long)include->source_id, include->source, include->object,
@@ -286,23 +288,22 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
     // The returned data may be empty (a valid non-null span of length 0),
     // but must not point into our temporary filename/output allocation.
     const uint64_t scratch_end = uint64_t(scratch) + 9 + length;
-    const bool aliases_scratch = data && uint64_t(data) < scratch_end &&
-                                 uint64_t(data) + (size ? size : 1) > scratch;
+    const bool aliases_scratch =
+        data && uint64_t(data) < scratch_end && uint64_t(data) + (size ? size : 1) > scratch;
     const bool valid = data && gm_valid(data, size) && !aliases_scratch;
     const bool succeeded = int32_t(hr) >= 0;
     const bool content_known = trace && succeeded && valid && size <= (16u << 20);
-    const uint64_t content_id = content_known
-                                    ? source_fingerprint(gm_ptr(data), size)
-                                    : 0;
+    const uint64_t content_id = content_known ? source_fingerprint(gm_ptr(data), size) : 0;
     heap_free(scratch);
     if (trace)
-        std::fprintf(stderr,
-                     "[d3dx-include] result call=%llu seq=%u raw=%016llx parent=%08x hr=%08x data=%08x "
-                     "size=%u valid_span=%u aliases_scratch=%u content_known=%u content=%016llx file=\"%.240s\"\n",
-                     (unsigned long long)include->trace_id, sequence,
-                     (unsigned long long)include->source_id, parent_address, hr, data, size,
-                     unsigned(valid), unsigned(aliases_scratch), unsigned(content_known),
-                     (unsigned long long)content_id, filename);
+        std::fprintf(
+            stderr,
+            "[d3dx-include] result call=%llu seq=%u raw=%016llx parent=%08x hr=%08x data=%08x "
+            "size=%u valid_span=%u aliases_scratch=%u content_known=%u content=%016llx "
+            "file=\"%.240s\"\n",
+            (unsigned long long)include->trace_id, sequence, (unsigned long long)include->source_id,
+            parent_address, hr, data, size, unsigned(valid), unsigned(aliases_scratch),
+            unsigned(content_known), (unsigned long long)content_id, filename);
     if (!succeeded) {
         ++include->failed_opens;
         LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
@@ -319,7 +320,8 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
         // into the guest callback. A non-null malformed guest span still
         // follows the existing ownership rule: Close its returned pointer.
         if (data && !aliases_scratch) {
-            const uint32_t close_hr = guest_call(include->cpu, include->close, include->object, data);
+            const uint32_t close_hr =
+                guest_call(include->cpu, include->close, include->object, data);
             if (trace_include(*include))
                 std::fprintf(stderr,
                              "[d3dx-include] close call=%llu raw=%016llx data=%08x size=%u hr=%08x "
@@ -327,8 +329,7 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
                              (unsigned long long)include->trace_id,
                              (unsigned long long)include->source_id, data, size, close_hr);
         } else if (trace) {
-            std::fprintf(stderr,
-                         "[d3dx-include] close_skipped call=%llu seq=%u reason=%s\n",
+            std::fprintf(stderr, "[d3dx-include] close_skipped call=%llu seq=%u reason=%s\n",
                          (unsigned long long)include->trace_id, sequence,
                          aliases_scratch ? "scratch_alias" : "null_data");
         }
@@ -344,9 +345,10 @@ void effect_include_close(const vkd3d_shader_code *code, void *opaque) {
     uint32_t data = uint32_t(static_cast<const uint8_t *>(code->code) - g_mem);
     const uint32_t result = guest_call(include->cpu, include->close, include->object, data);
     if (trace_include(*include))
-        std::fprintf(stderr, "[d3dx-include] close call=%llu raw=%016llx data=%08x size=%zu hr=%08x\n",
-                     (unsigned long long)include->trace_id,
-                     (unsigned long long)include->source_id, data, code->size, result);
+        std::fprintf(stderr,
+                     "[d3dx-include] close call=%llu raw=%016llx data=%08x size=%zu hr=%08x\n",
+                     (unsigned long long)include->trace_id, (unsigned long long)include->source_id,
+                     data, code->size, result);
 }
 
 struct ShaderOutput {
@@ -656,9 +658,9 @@ void X_D3DXCompileShader(X86 *c) {
              "D3DXCompileShader: invalid entry point or profile string");
         return;
     }
-    const uint64_t shader_id =
-        (trace_shader_sources() || effect_failure_capture().enabled())
-            ? source_fingerprint(gm_ptr(source), source_size) : 0;
+    const uint64_t shader_id = (trace_shader_sources() || effect_failure_capture().enabled())
+                                   ? source_fingerprint(gm_ptr(source), source_size)
+                                   : 0;
     if (trace_shader_sources())
         std::fprintf(
             stderr,
