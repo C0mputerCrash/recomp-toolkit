@@ -2099,7 +2099,7 @@ use std::collections::BTreeMap;
 pub use ffi::{
     AdapterInfo, AdapterInfoResult, ApplyStateBlockResult, BindingResult, ConstantRead,
     D3d7RenderStateTranslation, D3d7TextureStageTranslation, D3d7TransformTranslation,
-    D3d7TranslationKind, D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings,
+    D3d7TranslationKind, D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings, D3d9GlDrawTrace,
     D3d9BindingsResult, D3d9BlockBindingsResult, D3d9BufferDescriptor, D3d9BufferDescriptorResult,
     D3d9BufferKind, D3d9BufferRequest, D3d9BufferUnlockResult, D3d9CapsResult,
     D3d9CheckDepthStencilRequest, D3d9CheckDeviceFormatRequest, D3d9CheckDeviceTypeRequest,
