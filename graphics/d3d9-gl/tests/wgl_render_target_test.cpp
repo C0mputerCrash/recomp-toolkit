@@ -264,6 +264,37 @@ int main() {
                      rgb565_pixel[0], rgb565_pixel[1], rgb565_pixel[2], rgb565_pixel[3]);
         return 20;
     }
+    // ColorFill must work on an unbound destination surface, ignoring the
+    // last viewport and draw-time masks/scissor, without touching its siblings.
+    const d3d9_gl::D3d9ColorView fill_view{103, 203, 3, 0, 0, 22, 16, 8, 1, 1, 0, false};
+    const auto fill = target_cache.resolve(fill_view, {});
+    if (fill.status != d3d9_gl::RenderTargetCacheStatus::ok || !fill.target ||
+        fill.target->color_fill(0x00112233, nullptr) != d3d9_gl::RenderTargetStatus::ok ||
+        fill.target->set_viewport(10, 4, 2, 2, 0, 1) != d3d9_gl::RenderTargetStatus::ok)
+        return 23;
+    api.color_mask_i(0, 0, 1, 0, 0);
+    api.scissor(10, 4, 1, 1);
+    api.enable(0x0c11);
+    const d3d9_gl::ClearRect fill_rect{-3, 1, 4, 3};
+    if (fill.target->color_fill(0x004080c0, &fill_rect) != d3d9_gl::RenderTargetStatus::ok)
+        return 24;
+    unsigned char inside[4]{}, outside[4]{};
+    read_pixels(0, 6, 1, 1, gl_rgba, gl_unsigned_byte, inside);
+    read_pixels(4, 6, 1, 1, gl_rgba, gl_unsigned_byte, outside);
+    api.get_boolean_i_v(0x0c23, 0, color_mask);
+    api.get_integer_v(0x0c10, box);
+    if (inside[0] != 0x40 || inside[1] != 0x80 || inside[2] != 0xc0 || inside[3] != 0xff ||
+        outside[0] != 0x11 || outside[1] != 0x22 || outside[2] != 0x33 || outside[3] != 0xff ||
+        color_mask[0] || !color_mask[1] || color_mask[2] || color_mask[3] ||
+        !api.is_enabled(0x0c11) || box[0] != 10 || box[1] != 4 || box[2] != 1 || box[3] != 1 ||
+        get_error() != gl_no_error)
+        return 25;
+    if (rgb565.target->bind() != d3d9_gl::RenderTargetStatus::ok)
+        return 26;
+    read_pixels(0, 0, 1, 1, gl_rgba, gl_unsigned_byte, rgb565_pixel);
+    if (!close_to(rgb565_pixel[0], 0x33) || !close_to(rgb565_pixel[1], 0x66) ||
+        !close_to(rgb565_pixel[2], 0x99) || get_error() != gl_no_error)
+        return 27;
     const d3d9_gl::D3d9ColorView depth_color{102, 202, 3, 0, 0, 21, 16, 8, 1, 1, 0, false};
     const d3d9_gl::D3d9DepthView depth_view{302, 301, 75, 16, 8, 0, true};
     const auto depth_texture = target_cache.resolve(depth_color, depth_view);

@@ -4994,6 +4994,19 @@ void Dev_ColorFill(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+    if (dev->d3d9_device->gl_renderer_enabled()) {
+        const bool backbuffer = s->d3d9_implicit && !s->d3d9_target_depth;
+        d3d9_gl::D3d9ColorView view;
+        std::string error;
+        if (!backbuffer && !d3d9_gl_color_view(s, view, error)) {
+            com_ret(c, bridge_result(c, recomp::d3d::Status{recomp::d3d::StatusCode::Unsupported,
+                                                            rust::String(error.c_str())}));
+            return;
+        }
+        com_ret(c, bridge_result(c, dev->d3d9_device->gl_color_fill(
+                                        view, backbuffer, have ? &r : nullptr, arg(c, 3))));
+        return;
+    }
     rust::Slice<const recomp::d3d::D3d9Rect> slice(have ? &r : nullptr, have ? 1 : 0);
     com_ret(c, bridge_result(c, dev->d3d9_device->color_fill(d3d9_target_id(s), slice, arg(c, 3))));
 }

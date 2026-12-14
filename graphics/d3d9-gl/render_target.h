@@ -123,6 +123,9 @@ class RenderTarget {
     RenderTargetStatus clear_d3d9(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
                                   const ClearViewport &viewport, const ClearRect *rects,
                                   size_t count);
+    // ColorFill addresses a single surface, independent of the current
+    // viewport and draw state. Reject MRT views to avoid filling siblings.
+    RenderTargetStatus color_fill(uint32_t argb, const ClearRect *rect);
     RenderTargetStatus blit_to(RenderTarget &destination, const ClearRect *source_rect,
                                const ClearRect *destination_rect, bool linear_filter);
     RenderTargetStatus blit_to_default(uint32_t width, uint32_t height);

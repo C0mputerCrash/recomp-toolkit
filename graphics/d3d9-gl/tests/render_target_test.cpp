@@ -41,6 +41,7 @@ struct Calls {
         float alpha;
     };
     std::vector<ColorClear> color_clears;
+    std::vector<std::array<RtInt, 4>> color_clear_regions;
     bool check_full_masks = false, fail_clear = false;
     RtEnum error = 0;
     RtInt blit_source_width = 0;
@@ -217,6 +218,7 @@ void TEST_APIENTRY clear_buffer_fv(RtEnum buffer, RtInt slot, const float *rgba)
     assert(calls.scissor_enabled);
     assert((calls.masks[slot] == std::array<RtBoolean, 4>{1, 1, 1, 1}));
     calls.color_clears.push_back({slot, rgba[3]});
+    calls.color_clear_regions.push_back(calls.scissor_values);
     for (size_t i = 0; i < 4; ++i)
         calls.clear_rgba[i] = rgba[i];
 }
@@ -414,6 +416,28 @@ int main() {
     assert(calls.clear_rgba[3] == 1.f);
     assert(target.clear_d3d9(2, 0, 1, 0, {0, 0, 32, 16}, nullptr, 0) ==
            RenderTargetStatus::unsupported_depth_format);
+    // ColorFill is independent of the last device viewport and preserves
+    // masks/scissor. It rejects inverted rectangles and MRT views.
+    assert(target.set_viewport(10, 5, 2, 2, 0.f, 1.f) == RenderTargetStatus::ok);
+    calls.masks[0] = {0, 1, 0, 0};
+    const auto fill_mask = calls.masks[0];
+    calls.scissor_enabled = true;
+    const auto fills_before = calls.color_clears.size();
+    const ClearRect fill_rect{-3, 1, 4, 6};
+    assert(target.color_fill(0x00112233, &fill_rect) == RenderTargetStatus::ok);
+    assert(calls.color_clears.size() == fills_before + 1);
+    assert((calls.color_clear_regions.back() == std::array<RtInt, 4>{0, 10, 4, 5}));
+    assert(calls.color_clears.back().alpha == 1.f);
+    assert(calls.masks[0] == fill_mask && calls.scissor_enabled);
+    const ClearRect inverted{4, 4, 3, 5}, outside{33, 0, 40, 4};
+    assert(target.color_fill(0, &inverted) == RenderTargetStatus::invalid_request);
+    assert(target.color_fill(0, &outside) == RenderTargetStatus::ok);
+    assert(calls.color_clears.size() == fills_before + 1);
+    assert(target.color_fill(0, nullptr) == RenderTargetStatus::ok);
+    assert((calls.color_clear_regions.back() == std::array<RtInt, 4>{0, 0, 32, 16}));
+    assert(target.attach_color(1, 901, 32, 16, 21) == RenderTargetStatus::ok);
+    assert(target.color_fill(0, nullptr) == RenderTargetStatus::invalid_request);
+    assert(calls.color_clears.size() == fills_before + 2);
     target.release();
     assert(target.framebuffer() == 0 && target.width() == 0);
 }
