@@ -148,6 +148,36 @@ int main() {
         std::fprintf(stderr, "Blit did not restore MRT read-buffer selection\n");
         return 10;
     }
+    d3d9_gl::RenderTarget destination(api);
+    const d3d9_gl::ClearViewport source_viewport{0, 0, 16, 8};
+    const d3d9_gl::ClearViewport destination_viewport{0, 0, 32, 16};
+    if (destination.create(32, 16, 21, 0) != d3d9_gl::RenderTargetStatus::ok ||
+        target.bind() != d3d9_gl::RenderTargetStatus::ok ||
+        target.clear_d3d9(1, 0xff336699, 1.f, 0, source_viewport, nullptr, 0) !=
+            d3d9_gl::RenderTargetStatus::ok ||
+        destination.bind() != d3d9_gl::RenderTargetStatus::ok ||
+        destination.clear_d3d9(1, 0xff000000, 1.f, 0, destination_viewport, nullptr, 0) !=
+            d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "D3D9 StretchRect source/destination setup failed\n");
+        return 12;
+    }
+    const d3d9_gl::ClearRect source_rect{4, 2, 12, 6};
+    const d3d9_gl::ClearRect destination_rect{8, 4, 24, 12};
+    if (target.blit_to(destination, &source_rect, &destination_rect, true) !=
+            d3d9_gl::RenderTargetStatus::ok ||
+        !api.is_enabled(0x0c11) || destination.bind() != d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "D3D9 StretchRect GL blit or scissor restoration failed\n");
+        return 13;
+    }
+    unsigned char blit_pixel[4]{}, untouched_pixel[4]{};
+    read_pixels(16, 8, 1, 1, gl_rgba, gl_unsigned_byte, blit_pixel);
+    read_pixels(2, 2, 1, 1, gl_rgba, gl_unsigned_byte, untouched_pixel);
+    if (blit_pixel[0] != 0x33 || blit_pixel[1] != 0x66 || blit_pixel[2] != 0x99 ||
+        blit_pixel[3] != 0xff || untouched_pixel[0] || untouched_pixel[1] || untouched_pixel[2] ||
+        untouched_pixel[3] != 0xff || get_error() != gl_no_error) {
+        std::fprintf(stderr, "D3D9 StretchRect scaled rectangle pixels mismatch\n");
+        return 14;
+    }
     d3d9_gl::RasterApi raster_api;
     if (!d3d9_gl::load_raster_api(resolve, &context, raster_api, error)) {
         std::fprintf(stderr, "Raster resolver failed: %s\n", error.c_str());

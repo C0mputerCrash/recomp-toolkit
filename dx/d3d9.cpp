@@ -315,6 +315,58 @@ static uint32_t d3d9_target_id(ComObj *s) {
     return s->id;
 }
 
+static bool d3d9_gl_color_view(ComObj *surface, d3d9_gl::D3d9ColorView &view, std::string &error) {
+    if (!surface || surface->d3d9_implicit) {
+        error = "D3D9 GL StretchRect surface is not an explicit color view";
+        return false;
+    }
+    const uint32_t resource_id = surface->d3d9_parent ? surface->d3d9_parent : surface->id;
+    const ComObj *owner = com_get(resource_id);
+    if (!owner || !owner->d3d9_resource) {
+        error = "D3D9 GL StretchRect surface has no owner resource";
+        return false;
+    }
+    d3d9_gl::D3d9ColorView result;
+    result.view_id = surface->id;
+    result.resource_id = resource_id;
+    result.face = surface->d3d9_face;
+    result.level = surface->d3d9_level;
+    result.volume = surface->d3d9_volume;
+    const auto texture = owner->d3d9_resource->texture_descriptor();
+    if (texture.status.code == recomp::d3d::StatusCode::Ok) {
+        const auto level =
+            owner->d3d9_resource->texture_level_descriptor(result.face, result.level);
+        if (level.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "D3D9 GL StretchRect texture level descriptor is unavailable";
+            return false;
+        }
+        result.resource_type = texture.descriptor.resource_type;
+        result.format = level.descriptor.format;
+        result.width = texture.descriptor.width;
+        result.height = texture.descriptor.height;
+        result.usage = texture.descriptor.usage;
+        result.levels = texture.descriptor.levels;
+    } else {
+        const auto descriptor = surface->d3d9_resource
+                                    ? surface->d3d9_resource->surface_descriptor()
+                                    : recomp::d3d::D3d9SurfaceDescriptorResult{};
+        if (descriptor.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "D3D9 GL StretchRect surface descriptor is unavailable";
+            return false;
+        }
+        result.resource_type = descriptor.descriptor.resource_type;
+        result.format = descriptor.descriptor.format;
+        result.width = descriptor.descriptor.width;
+        result.height = descriptor.descriptor.height;
+        result.usage = descriptor.descriptor.usage;
+        result.levels = 1;
+        result.multisample = descriptor.descriptor.multisample_type;
+    }
+    view = result;
+    error.clear();
+    return true;
+}
+
 static void return_surface_handle(X86 *c, ComObj *s, uint32_t out) {
     if (!s) {
         com_ret(c, D3DERR_NOTFOUND);
@@ -4807,6 +4859,61 @@ void Dev_StretchRect(X86 *c) {
     if ((have_src && !read_guest_rect(arg(c, 2), &sr)) ||
         (have_dst && !read_guest_rect(arg(c, 4), &dr))) {
         com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    if (dev->d3d9_device->gl_renderer_enabled()) {
+        const bool source_backbuffer = src->d3d9_implicit && !src->d3d9_target_depth;
+        const bool destination_backbuffer = dst->d3d9_implicit && !dst->d3d9_target_depth;
+        d3d9_gl::D3d9ColorView source_view, destination_view;
+        std::string error;
+        if ((!source_backbuffer && !d3d9_gl_color_view(src, source_view, error)) ||
+            (!destination_backbuffer && !d3d9_gl_color_view(dst, destination_view, error))) {
+            com_ret(c, bridge_result(c, recomp::d3d::Status{recomp::d3d::StatusCode::Unsupported,
+                                                            rust::String(error.c_str())}));
+            return;
+        }
+        const auto status = dev->d3d9_device->gl_stretch_rect(
+            source_view, source_backbuffer, destination_view, destination_backbuffer,
+            have_src ? &sr : nullptr, have_dst ? &dr : nullptr, arg(c, 5));
+        struct StretchTraceWindow {
+            uint32_t first;
+            uint32_t count;
+        };
+        static const StretchTraceWindow trace_window = [] {
+            const auto read_setting = [](const char *name, uint32_t fallback) {
+                const char *value = os_getenv(name);
+                if (!value || !*value)
+                    return fallback;
+                char *end = nullptr;
+                const unsigned long parsed = std::strtoul(value, &end, 10);
+                if (*end != '\0' || parsed > 1'000'000ul)
+                    return fallback;
+                return static_cast<uint32_t>(parsed);
+            };
+            const char *value = os_getenv("RECOMP_D3D9_GL_TRACE_TARGETS");
+            if (!value || strcmp(value, "1") != 0)
+                return StretchTraceWindow{0, 0};
+            return StretchTraceWindow{
+                read_setting("RECOMP_D3D9_GL_STRETCH_RECT_TRACE_START", 0),
+                read_setting("RECOMP_D3D9_GL_STRETCH_RECT_TRACE_LIMIT", 128),
+            };
+        }();
+        static std::atomic<uint32_t> traced{0};
+        const uint32_t trace_sequence = traced.fetch_add(1, std::memory_order_relaxed);
+        if (trace_sequence >= trace_window.first &&
+            trace_sequence - trace_window.first < trace_window.count)
+            LOGW("d3d9: GL StretchRect trace seq=%u src=%08x %ux%u dst=%08x %ux%u "
+                 "src_rect=%d,%d,%d,%d dst_rect=%d,%d,%d,%d filter=%u status=%u",
+                 trace_sequence, source_backbuffer ? 0u : source_view.view_id,
+                 source_backbuffer ? 0u : source_view.width,
+                 source_backbuffer ? 0u : source_view.height,
+                 destination_backbuffer ? 0u : destination_view.view_id,
+                 destination_backbuffer ? 0u : destination_view.width,
+                 destination_backbuffer ? 0u : destination_view.height, have_src ? sr.left : -1,
+                 have_src ? sr.top : -1, have_src ? sr.right : -1, have_src ? sr.bottom : -1,
+                 have_dst ? dr.left : -1, have_dst ? dr.top : -1, have_dst ? dr.right : -1,
+                 have_dst ? dr.bottom : -1, arg(c, 5), unsigned(status.code));
+        com_ret(c, bridge_result(c, status));
         return;
     }
     rust::Slice<const recomp::d3d::D3d9Rect> srs(have_src ? &sr : nullptr, have_src ? 1 : 0);

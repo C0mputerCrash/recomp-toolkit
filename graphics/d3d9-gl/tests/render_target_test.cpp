@@ -45,6 +45,9 @@ struct Calls {
     RtEnum error = 0;
     RtInt blit_source_width = 0;
     RtInt blit_destination_width = 0;
+    std::array<RtInt, 8> blit_rect{};
+    RtEnum blit_filter = 0;
+    RtUInt read_framebuffer = 0, draw_framebuffer = 0;
     RtSize draw_buffer_count = 0;
     RtEnum draw_buffer_values[8]{};
     RtInt viewport_values[4]{};
@@ -79,8 +82,12 @@ void TEST_APIENTRY gen_framebuffers(RtSize n, RtUInt *ids) {
 void TEST_APIENTRY delete_framebuffers(RtSize n, const RtUInt *) {
     calls.deleted += n;
 }
-void TEST_APIENTRY bind_framebuffer(RtEnum, RtUInt id) {
+void TEST_APIENTRY bind_framebuffer(RtEnum target, RtUInt id) {
     calls.framebuffer = id;
+    if (target == 0x8ca8 || target == 0x8d40)
+        calls.read_framebuffer = id;
+    if (target == 0x8ca9 || target == 0x8d40)
+        calls.draw_framebuffer = id;
 }
 void TEST_APIENTRY framebuffer_texture_2d(RtEnum, RtEnum, RtEnum, RtUInt, RtInt) {}
 RtEnum TEST_APIENTRY check_framebuffer_status(RtEnum) {
@@ -166,11 +173,13 @@ void TEST_APIENTRY clear(RtBitfield mask) {
     if (calls.fail_clear)
         calls.error = 0x0502;
 }
-void TEST_APIENTRY blit_framebuffer(RtInt, RtInt, RtInt x1, RtInt, RtInt, RtInt, RtInt x2, RtInt,
-                                    RtBitfield, RtEnum) {
+void TEST_APIENTRY blit_framebuffer(RtInt sx0, RtInt sy0, RtInt sx1, RtInt sy1, RtInt dx0,
+                                    RtInt dy0, RtInt dx1, RtInt dy1, RtBitfield, RtEnum filter) {
     assert(!calls.scissor_enabled && calls.read_buffer_value == 0x8ce0);
-    calls.blit_source_width = x1;
-    calls.blit_destination_width = x2;
+    calls.blit_source_width = sx1;
+    calls.blit_destination_width = dx1;
+    calls.blit_rect = {sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1};
+    calls.blit_filter = filter;
 }
 
 void TEST_APIENTRY get_boolean_v(RtEnum name, RtBoolean *out) {
@@ -366,6 +375,27 @@ int main() {
     assert(calls.read_buffer_value == 0x8ce2);
     assert(calls.scissor_enabled && calls.scissor_values == old_scissor);
     assert(calls.blit_source_width == 1280 && calls.blit_destination_width == 1920);
+
+    RenderTarget destination(api());
+    assert(destination.create(200, 300, 21, 0) == RenderTargetStatus::ok);
+    calls.scissor_enabled = true;
+    calls.read_buffer_value = 0x8ce2;
+    const ClearRect source_rect{2, 3, 14, 12};
+    const ClearRect destination_rect{10, 20, 110, 220};
+    assert(target.blit_to(destination, &source_rect, &destination_rect, true) ==
+           RenderTargetStatus::ok);
+    assert((calls.blit_rect == std::array<RtInt, 8>{2, 708, 14, 717, 10, 80, 110, 280}));
+    assert(calls.blit_filter == 0x2601 && calls.read_framebuffer == destination.framebuffer() &&
+           calls.draw_framebuffer == destination.framebuffer());
+    assert(calls.read_buffer_value == 0x8ce2 && calls.scissor_enabled);
+    const ClearRect invalid_source{-1, 0, 4, 4};
+    assert(target.blit_to(destination, &invalid_source, nullptr, false) ==
+           RenderTargetStatus::invalid_request);
+    const ClearRect overlapping_source{0, 0, 8, 8};
+    const ClearRect overlapping_destination{4, 4, 12, 12};
+    assert(target.blit_to(target, &overlapping_source, &overlapping_destination, false) ==
+           RenderTargetStatus::invalid_request);
+    assert(target.blit_to(target, &source_rect, &source_rect, false) == RenderTargetStatus::ok);
 
     calls.framebuffer_status = 0x8cd6;
     assert(target.create(64, 64, 22, 0) == RenderTargetStatus::incomplete_framebuffer);

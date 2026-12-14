@@ -636,6 +636,106 @@ struct D3d9HostDevice {
         return frame;
     }
 
+    recomp::d3d::Status
+    gl_stretch_rect(const d3d9_gl::D3d9ColorView &source_view, bool source_backbuffer,
+                    const d3d9_gl::D3d9ColorView &destination_view, bool destination_backbuffer,
+                    const recomp::d3d::D3d9Rect *source_rect,
+                    const recomp::d3d::D3d9Rect *destination_rect, uint32_t filter) {
+#if defined(_WIN32)
+        using Code = recomp::d3d::StatusCode;
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+        if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session ||
+            !gl_render_target_cache)
+            return gl_failure(Code::Unsupported,
+                              "D3D9 GL StretchRect requested without a complete GL device");
+        if (filter > 2)
+            return gl_failure(Code::Unsupported, "D3D9 GL StretchRect filter is unsupported: " +
+                                                     std::to_string(filter));
+        std::string error;
+        if (!gl_context->make_current(error))
+            return gl_failure(Code::Backend,
+                              "D3D9 GL StretchRect could not make its context current: " + error);
+        const auto finish = [&](Code code, const std::string &message) {
+            const auto selected = gl_session->select_target(nullptr);
+            std::string final_message = message;
+            if (!selected) {
+                final_message += "; could not restore the frame target (session=" +
+                                 std::to_string(unsigned(selected.status)) + ")";
+                code = Code::Backend;
+            }
+            std::string release_error;
+            if (!gl_context->release_current(release_error)) {
+                final_message += "; context release failed: " + release_error;
+                code = Code::Backend;
+            }
+            return gl_failure(code, final_message);
+        };
+
+        try {
+            const auto resolve = [&](bool backbuffer, const d3d9_gl::D3d9ColorView &view,
+                                     const char *role) -> d3d9_gl::RenderTarget * {
+                if (backbuffer)
+                    return gl_frame_device->render_target();
+                const auto resolved = gl_render_target_cache->resolve(view, {});
+                if (resolved.status != d3d9_gl::RenderTargetCacheStatus::ok || !resolved.target) {
+                    error = std::string("D3D9 GL StretchRect ") + role +
+                            " target resolution failed (status=" +
+                            std::to_string(unsigned(resolved.status)) +
+                            ", GL error=" + std::to_string(resolved.gl_error) + ")";
+                    return nullptr;
+                }
+                return resolved.target;
+            };
+            auto *source = resolve(source_backbuffer, source_view, "source");
+            auto *destination = resolve(destination_backbuffer, destination_view, "destination");
+            if (!source || !destination)
+                return finish(Code::Unsupported, error);
+
+            d3d9_gl::ClearRect source_bounds{};
+            d3d9_gl::ClearRect destination_bounds{};
+            const d3d9_gl::ClearRect *source_bounds_ptr = nullptr;
+            const d3d9_gl::ClearRect *destination_bounds_ptr = nullptr;
+            if (source_rect) {
+                source_bounds = {source_rect->left, source_rect->top, source_rect->right,
+                                 source_rect->bottom};
+                source_bounds_ptr = &source_bounds;
+            }
+            if (destination_rect) {
+                destination_bounds = {destination_rect->left, destination_rect->top,
+                                      destination_rect->right, destination_rect->bottom};
+                destination_bounds_ptr = &destination_bounds;
+            }
+            const auto result = source->blit_to(*destination, source_bounds_ptr,
+                                                destination_bounds_ptr, filter == 2);
+            if (result != d3d9_gl::RenderTargetStatus::ok) {
+                const Code code = result == d3d9_gl::RenderTargetStatus::invalid_request
+                                      ? Code::InvalidArgument
+                                  : result == d3d9_gl::RenderTargetStatus::unsupported_color_format
+                                      ? Code::Unsupported
+                                      : Code::Backend;
+                return finish(code, "D3D9 GL StretchRect blit failed (status=" +
+                                        std::to_string(unsigned(result)) + ")");
+            }
+            return finish(Code::Ok, {});
+        } catch (const std::bad_alloc &) {
+            return finish(Code::OutOfMemory, "D3D9 GL StretchRect allocation failed");
+        } catch (const std::exception &exception) {
+            return finish(Code::Backend,
+                          std::string("D3D9 GL StretchRect exception: ") + exception.what());
+        }
+#else
+        (void)source_view;
+        (void)source_backbuffer;
+        (void)destination_view;
+        (void)destination_backbuffer;
+        (void)source_rect;
+        (void)destination_rect;
+        (void)filter;
+        return gl_failure(recomp::d3d::StatusCode::Unsupported,
+                          "D3D9 GL StretchRect is unavailable on this platform");
+#endif
+    }
+
 #if defined(_WIN32)
     std::string validate_gl_shader(bool pixel, rust::Slice<const uint32_t> code) {
         std::lock_guard lock(gl_shader_diagnostics_mutex);

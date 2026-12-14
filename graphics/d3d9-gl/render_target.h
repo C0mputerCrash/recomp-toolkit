@@ -123,6 +123,8 @@ class RenderTarget {
     RenderTargetStatus clear_d3d9(uint32_t flags, uint32_t argb, float depth, uint32_t stencil,
                                   const ClearViewport &viewport, const ClearRect *rects,
                                   size_t count);
+    RenderTargetStatus blit_to(RenderTarget &destination, const ClearRect *source_rect,
+                               const ClearRect *destination_rect, bool linear_filter);
     RenderTargetStatus blit_to_default(uint32_t width, uint32_t height);
     void release();
     // Drop host-side names only after the owning GL context has irreversibly

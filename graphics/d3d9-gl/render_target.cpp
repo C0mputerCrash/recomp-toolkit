@@ -42,6 +42,7 @@ constexpr RtBitfield gl_color_buffer_bit = 0x00004000;
 constexpr RtBitfield gl_depth_buffer_bit = 0x00000100;
 constexpr RtBitfield gl_stencil_buffer_bit = 0x00000400;
 constexpr RtEnum gl_nearest_blit = 0x2600;
+constexpr RtEnum gl_linear_blit = 0x2601;
 constexpr RtEnum gl_scissor_test = 0x0c11;
 constexpr RtEnum gl_color = 0x1800;
 constexpr RtEnum gl_read_buffer = 0x0c02;
@@ -550,6 +551,95 @@ RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float
     api_.scissor(old_scissor[0], old_scissor[1], old_scissor[2], old_scissor[3]);
     if (!scissor_enabled)
         api_.disable(gl_scissor_test);
+    const bool restored = api_.get_error() == 0;
+    return ok && restored ? RenderTargetStatus::ok : RenderTargetStatus::driver_error;
+}
+
+RenderTargetStatus RenderTarget::blit_to(RenderTarget &destination, const ClearRect *source_rect,
+                                         const ClearRect *destination_rect, bool linear_filter) {
+    if (!framebuffer_ || !destination.framebuffer_ || !color_attachment_count_ ||
+        !destination.color_attachment_count_ || width_ > 0x7fffffffu || height_ > 0x7fffffffu ||
+        destination.width_ > 0x7fffffffu || destination.height_ > 0x7fffffffu)
+        return RenderTargetStatus::invalid_request;
+    if (!api_.bind_framebuffer || !api_.blit_framebuffer || !api_.draw_buffers ||
+        !api_.get_integer_v || !api_.read_buffer || !api_.is_enabled || !api_.enable ||
+        !api_.disable || !api_.get_error)
+        return RenderTargetStatus::missing_entrypoint;
+    const ClearRect source_full{0, 0, static_cast<int32_t>(width_), static_cast<int32_t>(height_)};
+    const ClearRect destination_full{0, 0, static_cast<int32_t>(destination.width_),
+                                     static_cast<int32_t>(destination.height_)};
+    const ClearRect &src = source_rect ? *source_rect : source_full;
+    const ClearRect &dst = destination_rect ? *destination_rect : destination_full;
+    const auto valid_rect = [](const ClearRect &rect, uint32_t width, uint32_t height) {
+        return rect.left >= 0 && rect.top >= 0 && rect.right > rect.left &&
+               rect.bottom > rect.top && uint32_t(rect.right) <= width &&
+               uint32_t(rect.bottom) <= height;
+    };
+    if (!valid_rect(src, width_, height_) ||
+        !valid_rect(dst, destination.width_, destination.height_))
+        return RenderTargetStatus::invalid_request;
+
+    const bool aliases = framebuffer_ == destination.framebuffer_ ||
+                         (color_texture() && color_texture() == destination.color_texture());
+    if (aliases) {
+        const bool same_rect = src.left == dst.left && src.top == dst.top &&
+                               src.right == dst.right && src.bottom == dst.bottom;
+        if (same_rect)
+            return RenderTargetStatus::ok;
+        const bool overlap = src.left < dst.right && dst.left < src.right && src.top < dst.bottom &&
+                             dst.top < src.bottom;
+        if (overlap)
+            return RenderTargetStatus::invalid_request;
+    }
+    if (api_.get_error())
+        return RenderTargetStatus::driver_error;
+
+    const RtBoolean scissor_enabled = api_.is_enabled(gl_scissor_test);
+    bool ok = api_.get_error() == 0;
+    bool read_known = false;
+    bool draw_changed = false;
+    RtInt old_read = 0;
+    if (ok && scissor_enabled)
+        api_.disable(gl_scissor_test);
+    ok = ok && api_.get_error() == 0;
+    if (ok) {
+        api_.bind_framebuffer(gl_read_framebuffer, framebuffer_);
+        ok = api_.get_error() == 0;
+    }
+    if (ok) {
+        api_.get_integer_v(gl_read_buffer, &old_read);
+        read_known = ok = api_.get_error() == 0;
+    }
+    if (ok) {
+        api_.read_buffer(gl_color_attachment0);
+        api_.bind_framebuffer(gl_draw_framebuffer, destination.framebuffer_);
+        api_.draw_buffers(1, &gl_color_attachment0);
+        draw_changed = true;
+        ok = api_.get_error() == 0;
+    }
+    if (ok) {
+        api_.blit_framebuffer(src.left, static_cast<RtInt>(height_) - src.bottom, src.right,
+                              static_cast<RtInt>(height_) - src.top, dst.left,
+                              static_cast<RtInt>(destination.height_) - dst.bottom, dst.right,
+                              static_cast<RtInt>(destination.height_) - dst.top,
+                              gl_color_buffer_bit,
+                              linear_filter ? gl_linear_blit : gl_nearest_blit);
+        ok = api_.get_error() == 0;
+    }
+    if (draw_changed) {
+        std::array<RtEnum, 8> draw_buffers{};
+        draw_buffers.fill(gl_none);
+        for (uint32_t i = 0; i < destination.color_attachment_count_; ++i)
+            if (destination.color_textures_[i])
+                draw_buffers[i] = gl_color_attachment0 + i;
+        api_.draw_buffers(static_cast<RtSize>(destination.color_attachment_count_),
+                          draw_buffers.data());
+    }
+    if (read_known)
+        api_.read_buffer(static_cast<RtEnum>(old_read));
+    if (scissor_enabled)
+        api_.enable(gl_scissor_test);
+    api_.bind_framebuffer(gl_framebuffer, destination.framebuffer_);
     const bool restored = api_.get_error() == 0;
     return ok && restored ? RenderTargetStatus::ok : RenderTargetStatus::driver_error;
 }
