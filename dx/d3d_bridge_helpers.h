@@ -467,7 +467,22 @@ struct D3d9HostDevice {
         if (result.status != d3d9_gl::RenderTargetCacheStatus::ok || !result.target) {
             error = "D3D9 GL render-target resolution failed (status=" +
                     std::to_string(unsigned(result.status)) +
-                    ", GL error=" + std::to_string(result.gl_error) + ")";
+                    ", GL error=" + std::to_string(result.gl_error) +
+                    ", color view=" + std::to_string(color.view_id) +
+                    ", resource=" + std::to_string(color.resource_id) +
+                    ", type=" + std::to_string(color.resource_type) +
+                    ", format=" + std::to_string(color.format) +
+                    ", size=" + std::to_string(color.width) + "x" + std::to_string(color.height) +
+                    ", levels=" + std::to_string(color.levels) +
+                    ", usage=" + std::to_string(color.usage) +
+                    ", face=" + std::to_string(color.face) +
+                    ", level=" + std::to_string(color.level) +
+                    ", volume=" + std::to_string(color.volume) +
+                    ", msaa=" + std::to_string(color.multisample) +
+                    ", depth view=" + std::to_string(depth_view.view_id) +
+                    ", depth format=" + std::to_string(depth_view.format) +
+                    ", depth size=" + std::to_string(depth_view.width) + "x" +
+                    std::to_string(depth_view.height) + ")";
             return nullptr;
         }
         return result.target;
