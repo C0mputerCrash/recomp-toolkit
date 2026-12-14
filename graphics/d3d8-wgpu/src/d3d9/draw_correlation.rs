@@ -64,6 +64,17 @@ fn reserve(window: &Window, frame: u64, primitive_count: u32, count: &AtomicU32)
         .ok()
 }
 
+// D3DSAMP states 1..=13, in numerical order, only for sampled slots.
+// Preserve missing/invalid state as None rather than fabricating zero.
+fn sampled_sampler_states(device: &D3d9Device, sampled: u16) -> Vec<(u32, [Option<u32>; 13])> {
+    (0..16u32)
+        .filter(|&stage| sampled & (1u16 << stage) != 0)
+        .map(|stage| {
+            (stage, std::array::from_fn(|i| device.state.sampler_state(stage, i as u32 + 1).ok()))
+        })
+        .collect()
+}
+
 pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTrace) {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let Some(window) = window() else { return };
@@ -82,7 +93,7 @@ pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTr
     };
     let state = |id| device.state.render_state(id).unwrap_or(0);
     eprintln!(
-        "[d3d9-gl-draw-correlation] frame={} thread={:?} seq={} vs={} ps={} vs_hash={:016x?} ps_hash={:016x?} textures={:?} rt={} depth={} fbo={} color_object={} depth_object={} color_resource={} color_face={} color_level={} depth_format={} resolved_textures={:?} target_format={} target_size={}x{} primitive={} primitives={} indexed={} inline={} viewport={:?} z_enable={} z_write={} z_func={} blend={} src_blend={} dst_blend={} cull={} color_write={} alpha_enable={} alpha_func={} alpha_ref={} sampled=0x{:04x} bound=0x{:04x} unbound=0x{:04x} program={} result={:?} session={} geometry={} may_have_submitted={} gl_error=0x{:x}",
+        "[d3d9-gl-draw-correlation] frame={} thread={:?} seq={} vs={} ps={} vs_hash={:016x?} ps_hash={:016x?} textures={:?} rt={} depth={} fbo={} color_object={} depth_object={} color_resource={} color_face={} color_level={} depth_format={} resolved_textures={:?} target_format={} target_size={}x{} primitive={} primitives={} indexed={} inline={} start={} base_vertex={} min_vertex={} num_vertices={} up_stride={} up_index_format={} mutation_sample={} streams={:?} indices={} declaration={} viewport={:?} z_enable={} z_write={} z_func={} blend={} src_blend={} dst_blend={} cull={} color_write={} alpha_enable={} alpha_func={} alpha_ref={} blend_op={} separate_alpha={} src_alpha={} dst_alpha={} alpha_op={} blend_factor={} scissor={} stencil={} sampled=0x{:04x} bound=0x{:04x} unbound=0x{:04x} sampler_states_1_to_13={:?} raster_applied={} gl_blend={} gl_blend_factors={:?} gl_blend_ops={:?} gl_blend_color={:?} gl_color_masks={:?} gl_depth={} gl_depth_write={} gl_depth_func={} gl_cull={} gl_front_face={} gl_cull_face={} gl_scissor={} gl_scissor_rect={:?} gl_stencil={} program={} result={:?} session={} geometry={} may_have_submitted={} gl_error=0x{:x}",
         frame,
         std::thread::current().id(),
         seq,
@@ -108,6 +119,9 @@ pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTr
         trace.primitives,
         trace.indexed,
         trace.inline_geometry,
+        trace.start, trace.base_vertex, trace.min_vertex, trace.num_vertices,
+        trace.up_stride, trace.up_index_format, trace.mutation_sample,
+        bindings.streams, bindings.indices, bindings.declaration,
         device.state.viewport(),
         state(7),
         state(14),
@@ -120,9 +134,17 @@ pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTr
         state(15),
         state(25),
         state(24),
+        state(171), state(206), state(207), state(208), state(209), state(193),
+        state(174), state(52),
         trace.sampled,
         trace.bound,
         trace.unbound,
+        sampled_sampler_states(device, trace.sampled),
+        trace.raster_applied, trace.gl_blend_enabled, trace.gl_blend_factors,
+        trace.gl_blend_ops, trace.gl_blend_color, trace.gl_color_masks,
+        trace.gl_depth_enabled, trace.gl_depth_write, trace.gl_depth_func,
+        trace.gl_cull_enabled, trace.gl_front_face, trace.gl_cull_face,
+        trace.gl_scissor_enabled, trace.gl_scissor_rect, trace.gl_stencil_enabled,
         trace.program,
         trace.result,
         trace.session,
@@ -226,6 +248,17 @@ mod tests {
         d3d9_note_gl_present(&mut device);
         assert_eq!(reserve(&w, device.draw.trace_frame(), 1, &count), None);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn sampler_trace_keeps_sparse_stage_and_numeric_state_order() {
+        let mut device = new_d3d9_device();
+        device.state.set_sampler_state(7, 5, 2).unwrap();
+        let states = sampled_sampler_states(&device, 1 << 7);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].0, 7);
+        assert_eq!(states[0].1[4], Some(2));
+        assert!(sampled_sampler_states(&device, 0).is_empty());
     }
 
     #[test]
