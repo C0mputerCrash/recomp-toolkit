@@ -1157,6 +1157,12 @@ struct D3d9HostDevice {
         trace.color_object = target->color_texture();
         trace.depth_object = target->depth_texture() ? target->depth_texture()
                                                       : target->depth_renderbuffer();
+        if (active_target.value) {
+            trace.color_resource = gl_color_target_binding.resource_id;
+            trace.color_face = gl_color_target_binding.face;
+            trace.color_level = gl_color_target_binding.level;
+        }
+        trace.depth_format = target->depth_format();
         trace.format = target->color_format();
         trace.width = target->width();
         trace.height = target->height();
@@ -1252,13 +1258,19 @@ struct D3d9HostDevice {
                     return false;
                 }
                 d3d9_gl::TextureSnapshotResult texture_error;
+                const auto remember_texture = [&](uint32_t id, uint32_t object) {
+                    for (size_t stage = 0; stage < samplers.stages.size(); ++stage)
+                        if ((samplers.bound & (1u << stage)) && samplers.stages[stage].id == id)
+                            trace.resolved_textures[stage] = object;
+                    return object;
+                };
                 const auto bound = gl_sampler_bindings->bind(
                     samplers, samplers.bound, [&](uint32_t id) -> uint32_t {
                         if (gl_render_target_cache) {
                             const auto object = gl_render_target_cache->texture(id);
                             if (object) {
                                 texture_error = {d3d9_gl::TextureSnapshotStatus::ok, object};
-                                return object;
+                                return remember_texture(id, object);
                             }
                         }
                         auto *resource = lookup(id);
@@ -1268,7 +1280,7 @@ struct D3d9HostDevice {
                         }
                         texture_error = resource->resolve_gl_texture(*gl_texture_cache, id);
                         return texture_error.status == d3d9_gl::TextureSnapshotStatus::ok
-                                   ? texture_error.object
+                                   ? remember_texture(id, texture_error.object)
                                    : 0;
                     });
                 if (bound.status != d3d9_gl::LiveSamplerStatus::ok) {
