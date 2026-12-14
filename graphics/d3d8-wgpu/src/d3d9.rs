@@ -4765,6 +4765,14 @@ pub fn d3d9_current_bindings(device: &D3d9Device) -> D3d9BindingSnapshot {
     }
 }
 
+pub fn d3d9_note_gl_present(device: &mut D3d9Device) {
+    device.draw.note_external_present();
+}
+
+pub fn d3d9_record_gl_draw(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTrace) {
+    draw_correlation::record_gl(device, trace);
+}
+
 pub fn d3d9_note_binding_refresh(unchanged: bool, effect_pass: bool) {
     stats::record(|s| {
         s.binding_refreshes += 1;
