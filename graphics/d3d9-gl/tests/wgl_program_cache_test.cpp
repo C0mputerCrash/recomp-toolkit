@@ -190,6 +190,19 @@ int main() {
         "#version 430 core\nout vec4 color; void main(){color=vec4(1.0,0.0,0.0,1.0);}\n";
     constexpr char fragment_green[] =
         "#version 430 core\nout vec4 color; void main(){color=vec4(0.0,1.0,0.0,1.0);}\n";
+    constexpr char fragment_srgb[] = R"glsl(#version 430 core
+out vec4 color;
+vec3 d9_linear_to_srgb(vec3 linear_rgb) {
+    vec3 c = clamp(linear_rgb, vec3(0.0), vec3(1.0));
+    vec3 low = 12.92 * c;
+    vec3 high = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return vec3(
+        c.r <= 0.0031308 ? low.r : high.r,
+        c.g <= 0.0031308 ? low.g : high.g,
+        c.b <= 0.0031308 ? low.b : high.b);
+}
+void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
+)glsl";
 
     int result = 0;
     {
@@ -227,6 +240,12 @@ int main() {
             !second || second.cache_hit || cache.size() != 2) {
             std::fprintf(stderr, "OpenGL program cache failed: %s\n", first.error.c_str());
             result = 5;
+        }
+        const auto srgb = cache.get_or_create(vertex, fragment_srgb);
+        if (!srgb) {
+            std::fprintf(stderr, "GLSL 4.30 sRGB wrapper failed to compile: %s\n",
+                         srgb.error.c_str());
+            result = 11;
         }
         cache.clear();
     }
