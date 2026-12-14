@@ -169,15 +169,37 @@ class GeometryDevice {
         }
         GeometryDeviceResult result;
         BoundGeometry plan;
-        result.preparation =
-            prepare_bound_geometry(device, lookup, request, inputs, count, cache_.get(), plan);
-        if (result.preparation.status != BoundGeometryStatus::ok) {
-            result.status = Status::prepare_failed;
-            result.gl_error = result.preparation.arena.gl_error;
-            // Pending fences and retained capacity are retryable, but a GL
-            // error warrants an explicit reset rather than guessing state.
-            faulted_ = result.gl_error != 0;
-            return result;
+        uint32_t capacity_retries = 0;
+        for (;;) {
+            result.preparation =
+                prepare_bound_geometry(device, lookup, request, inputs, count, cache_.get(), plan);
+            if (result.preparation.status == BoundGeometryStatus::ok)
+                break;
+            const auto arena_status = result.preparation.arena.status;
+            const bool capacity_pressure =
+                result.preparation.status == BoundGeometryStatus::upload_failed &&
+                (arena_status == BufferArenaStatus::retained_capacity ||
+                 arena_status == BufferArenaStatus::pending_gpu_use);
+            if (!capacity_pressure || capacity_retries >= 4) {
+                result.status = Status::prepare_failed;
+                result.gl_error = result.preparation.arena.gl_error;
+                // A GL error warrants an explicit reset rather than guessing state.
+                faulted_ = result.gl_error != 0;
+                return result;
+            }
+            // Preparation has not submitted a draw, so retiring the cache is
+            // safe: retry the entire plan to avoid evicting an input already
+            // resolved by this same draw. The arena preserves in-flight slices
+            // behind its fences and waits again on the next attempt if needed.
+            const auto cleared = cache_->clear();
+            if (cleared.status != BufferArenaStatus::ok) {
+                result.status = Status::arena_failed;
+                result.draw.arena = cleared;
+                result.gl_error = cleared.gl_error;
+                faulted_ = result.gl_error != 0;
+                return result;
+            }
+            ++capacity_retries;
         }
         result.draw = submit_bound_geometry(api_, *arena_, plan, vao_, draw_state_);
         result.gl_error = api_.buffer.get_error();
@@ -272,6 +294,22 @@ class GeometryDevice {
         if (!is_current() || !cache_ || !id)
             return {BufferArenaStatus::invalid_request};
         return cache_->contains(id) ? cache_->release(id) : BufferArenaResult{};
+    }
+
+    GeometryDeviceResult clear_resources() {
+        using Status = GeometryDeviceStatus;
+        if (!is_current())
+            return {Status::wrong_context};
+        if (!cache_)
+            return {Status::not_ready};
+        GeometryDeviceResult result;
+        const auto cleared = cache_->clear();
+        if (cleared.status != BufferArenaStatus::ok) {
+            result.status = Status::arena_failed;
+            result.draw.arena = cleared;
+            result.gl_error = cleared.gl_error;
+        }
+        return result;
     }
 
     BufferArenaResult evict_resource(uint32_t id) {

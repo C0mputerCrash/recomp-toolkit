@@ -1,24 +1,24 @@
 mod preshader;
 
+use crate::RenderError;
 use crate::bridge::{
-    status, D3d9BindingsResult, D3dxBytesResult, D3dxEffectCommand, D3dxEffectCommandKind,
+    D3d9BindingsResult, D3dxBytesResult, D3dxEffectCommand, D3dxEffectCommandKind,
     D3dxEffectCreateResult, D3dxEffectDesc, D3dxEffectDescResult, D3dxEffectParamDesc,
     D3dxEffectParamDescResult, D3dxEffectPassDesc, D3dxEffectPassDescResult, D3dxEffectRunResult,
     D3dxEffectShadersResult, D3dxEffectTechniqueDesc, D3dxEffectTechniqueDescResult,
-    D3dxEffectTextureSetResult, D3dxTextureRefCounts, Status, StatusCode, ValueResult,
+    D3dxEffectTextureSetResult, D3dxTextureRefCounts, Status, StatusCode, ValueResult, status,
 };
+use crate::d3d9::D3d9Device;
 use crate::d3d9::d3dx_shader;
 use crate::d3d9::resource::D3DPOOL_DEFAULT;
 use crate::d3d9::state::{EffectKeys, EffectSnapshot};
 use crate::d3d9::stats;
-use crate::d3d9::D3d9Device;
 use crate::fast_map::FastMap;
-use crate::RenderError;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const FX_TAG: u32 = 0xFEFF_0901;
@@ -191,11 +191,7 @@ impl EfxType {
         self.class == FXC_OBJECT && texture_type(self.type_)
     }
     fn count(&self) -> u32 {
-        if self.elements == 0 {
-            1
-        } else {
-            self.elements
-        }
+        if self.elements == 0 { 1 } else { self.elements }
     }
 }
 
@@ -4327,11 +4323,28 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
     let thread = std::thread::current().id();
     let pass = &technique.passes[index as usize];
     let bindings = device.state.bindings();
-    eprintln!("effect-pass: fx={:016x} instance={} technique={:?} pass={} name={:?} status={} manager={} vs={} ps={} textures={:?} rt={} depth={} frame={} thread={:?} seq={}",
-        effect.source_hash, effect.id, name, index, String::from_utf8_lossy(&pass.name),
-        if result.status.code == StatusCode::Ok { "ok" } else { "failed" },
-        effect.manager_mode, bindings.vertex_shader, bindings.pixel_shader, bindings.textures,
-        device.render_target_id, device.depth_target_id, frame, thread, sequence);
+    eprintln!(
+        "effect-pass: fx={:016x} instance={} technique={:?} pass={} name={:?} status={} manager={} vs={} ps={} textures={:?} rt={} depth={} frame={} thread={:?} seq={}",
+        effect.source_hash,
+        effect.id,
+        name,
+        index,
+        String::from_utf8_lossy(&pass.name),
+        if result.status.code == StatusCode::Ok {
+            "ok"
+        } else {
+            "failed"
+        },
+        effect.manager_mode,
+        bindings.vertex_shader,
+        bindings.pixel_shader,
+        bindings.textures,
+        device.render_target_id,
+        device.depth_target_id,
+        frame,
+        thread,
+        sequence
+    );
     // A state manager's commands have not been executed yet; the binding
     // snapshot in that case is PRE-application, not proof of draw bindings.
     for state in pass
@@ -4350,9 +4363,20 @@ fn trace_pass(effect: &D3dxEffect, device: &D3d9Device, index: u32, result: &D3d
         };
         for id in ids {
             if let Some(object) = effect.objects.get(&id) {
-                eprintln!("effect-pass-shader: fx={:016x} instance={} technique={:?} pass={} op={} object={} handle={} hash={:016x} frame={} thread={:?} seq={}",
-                    effect.source_hash, effect.id, name, index, state.op, id,
-                    effect.shaders.get(&id).map_or(0, |entry| entry.1), effect_fingerprint(&object.data), frame, thread, sequence);
+                eprintln!(
+                    "effect-pass-shader: fx={:016x} instance={} technique={:?} pass={} op={} object={} handle={} hash={:016x} frame={} thread={:?} seq={}",
+                    effect.source_hash,
+                    effect.id,
+                    name,
+                    index,
+                    state.op,
+                    id,
+                    effect.shaders.get(&id).map_or(0, |entry| entry.1),
+                    effect_fingerprint(&object.data),
+                    frame,
+                    thread,
+                    sequence
+                );
             }
         }
     }

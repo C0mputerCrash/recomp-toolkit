@@ -175,7 +175,8 @@ def build_gl_probe(output, cmake, jobs):
                           for name in ("main.cpp", "CMakeLists.txt", "resource_fixture.h")},
         "render_target_sha256": {
             name: hashlib.sha256((ROOT / "graphics/d3d9-gl" / name).read_bytes()).hexdigest()
-            for name in ("render_target.h", "render_target.cpp")
+            for name in ("render_target.h", "render_target.cpp", "render_target_cache.h",
+                         "render_target_cache.cpp")
         },
         "texture_upload_sha256": hashlib.sha256(
             (ROOT / "graphics/d3d9-gl/texture_upload.h").read_bytes()).hexdigest(),

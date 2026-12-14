@@ -101,6 +101,10 @@ class RenderTarget {
 
     RenderTargetStatus create(uint32_t width, uint32_t height, uint32_t color_format,
                               uint32_t depth_format);
+    RenderTargetStatus create_view(uint32_t width, uint32_t height, uint32_t color_format,
+                                   uint32_t depth_format, RtUInt color_texture,
+                                   RtEnum color_texture_target, uint32_t color_level,
+                                   RtUInt depth_renderbuffer);
     RenderTargetStatus bind();
     RenderTargetStatus attach_color(uint32_t index, RtUInt texture, uint32_t width, uint32_t height,
                                     uint32_t color_format);
@@ -160,6 +164,7 @@ class RenderTarget {
     std::array<uint32_t, 8> color_formats_{};
     uint32_t color_attachment_count_ = 0;
     RtUInt depth_renderbuffer_ = 0;
+    RtUInt owned_depth_renderbuffer_ = 0;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t depth_format_ = 0;

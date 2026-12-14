@@ -45,6 +45,15 @@ target_compile_features(recomp_switch_d3d9_gl_frame PRIVATE cxx_std_17)
 target_compile_options(recomp_switch_d3d9_gl_frame PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
 add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_frame)
 
+# Compile the framebuffer-view cache with devkitA64 as well. It is not linked
+# into the standalone probe, but remains part of the portable renderer slice.
+add_library(recomp_switch_d3d9_gl_targets OBJECT
+  ../../graphics/d3d9-gl/render_target_cache.cpp)
+target_include_directories(recomp_switch_d3d9_gl_targets PRIVATE ../../graphics/d3d9-gl)
+target_compile_features(recomp_switch_d3d9_gl_targets PRIVATE cxx_std_17)
+target_compile_options(recomp_switch_d3d9_gl_targets PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
+add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_targets)
+
 # Compile the live sampler and programmable session headers with devkitA64;
 # they remain separate from the probe NRO until the game host owns a GL device.
 add_library(recomp_switch_d3d9_gl_headers OBJECT renderer_header_compile.cpp)

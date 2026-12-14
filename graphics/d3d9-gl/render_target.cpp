@@ -7,6 +7,8 @@ namespace d3d9_gl {
 namespace {
 
 constexpr RtEnum gl_texture_2d = 0x0de1;
+constexpr RtEnum gl_cube_face_first = 0x8515;
+constexpr RtEnum gl_cube_face_last = 0x851a;
 constexpr RtEnum gl_texture_min_filter = 0x2801;
 constexpr RtEnum gl_texture_mag_filter = 0x2800;
 constexpr RtEnum gl_texture_wrap_s = 0x2802;
@@ -227,6 +229,61 @@ RenderTargetStatus RenderTarget::create(uint32_t width, uint32_t height, uint32_
     color_textures_[0] = texture;
     color_attachment_count_ = 1;
     depth_renderbuffer_ = renderbuffer;
+    owned_depth_renderbuffer_ = renderbuffer;
+    width_ = width;
+    height_ = height;
+    color_formats_[0] = color_format;
+    depth_format_ = depth_format;
+    return RenderTargetStatus::ok;
+}
+
+RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, uint32_t color_format,
+                                             uint32_t depth_format, RtUInt color_texture,
+                                             RtEnum color_texture_target, uint32_t color_level,
+                                             RtUInt depth_renderbuffer) {
+    if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu || !color_texture ||
+        (color_format != 21 && color_format != 22 && color_format != 111) ||
+        (color_texture_target != gl_texture_2d &&
+         (color_texture_target < gl_cube_face_first || color_texture_target > gl_cube_face_last)) ||
+        color_level > 31)
+        return RenderTargetStatus::invalid_request;
+    RtEnum depth_internal = 0;
+    bool has_stencil = false;
+    if (!depth_internal_format(depth_format, depth_internal, has_stencil))
+        return RenderTargetStatus::unsupported_depth_format;
+    if (depth_format && !depth_renderbuffer)
+        return RenderTargetStatus::invalid_request;
+    if (!complete_api())
+        return RenderTargetStatus::missing_entrypoint;
+
+    RtUInt framebuffer = 0;
+    RtUInt owned_renderbuffer = 0;
+    api_.gen_framebuffers(1, &framebuffer);
+    if (!framebuffer)
+        return RenderTargetStatus::object_creation_failed;
+    api_.bind_framebuffer(gl_framebuffer, framebuffer);
+    api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0, color_texture_target,
+                                color_texture, static_cast<RtInt>(color_level));
+    const RtEnum draw_buffer = gl_color_attachment0;
+    api_.draw_buffers(1, &draw_buffer);
+    if (depth_format) {
+        api_.framebuffer_renderbuffer(
+            gl_framebuffer, has_stencil ? gl_depth_stencil_attachment : gl_depth_attachment,
+            gl_renderbuffer, depth_renderbuffer);
+    }
+    const bool complete = api_.check_framebuffer_status(gl_framebuffer) == gl_framebuffer_complete;
+    api_.bind_framebuffer(gl_framebuffer, 0);
+    if (!complete) {
+        destroy_objects(framebuffer, 0, owned_renderbuffer);
+        return RenderTargetStatus::incomplete_framebuffer;
+    }
+
+    release();
+    framebuffer_ = framebuffer;
+    color_textures_[0] = color_texture;
+    color_attachment_count_ = 1;
+    depth_renderbuffer_ = depth_renderbuffer;
+    owned_depth_renderbuffer_ = owned_renderbuffer;
     width_ = width;
     height_ = height;
     color_formats_[0] = color_format;
@@ -246,7 +303,8 @@ RenderTargetStatus RenderTarget::bind() {
 RenderTargetStatus RenderTarget::attach_color(uint32_t index, RtUInt texture, uint32_t width,
                                               uint32_t height, uint32_t color_format) {
     if (!framebuffer_ || index >= color_textures_.size() || (index == 0 && !texture) ||
-        width != width_ || height != height_ || (color_format != 21 && color_format != 22))
+        width != width_ || height != height_ ||
+        (color_format != 21 && color_format != 22 && color_format != 111))
         return RenderTargetStatus::invalid_request;
     if (!api_.bind_framebuffer || !api_.framebuffer_texture_2d || !api_.draw_buffers ||
         !api_.check_framebuffer_status)
@@ -526,13 +584,13 @@ RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height
 }
 
 void RenderTarget::release() {
-    if (framebuffer_ || owned_color_texture_ || depth_renderbuffer_)
-        destroy_objects(framebuffer_, owned_color_texture_, depth_renderbuffer_);
+    if (framebuffer_ || owned_color_texture_ || owned_depth_renderbuffer_)
+        destroy_objects(framebuffer_, owned_color_texture_, owned_depth_renderbuffer_);
     forget_context_objects();
 }
 
 void RenderTarget::forget_context_objects() noexcept {
-    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = 0;
+    framebuffer_ = owned_color_texture_ = depth_renderbuffer_ = owned_depth_renderbuffer_ = 0;
     color_textures_.fill(0);
     color_attachment_count_ = 0;
     color_formats_.fill(0);

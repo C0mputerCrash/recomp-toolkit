@@ -1,7 +1,7 @@
 use super::cache::LruCache;
 use super::interface::{InterfaceKey, VertexLayouts};
-use crate::shader::recipe::{ShaderRecipe, ShaderRecipeKey};
 use crate::RenderError;
+use crate::shader::recipe::{ShaderRecipe, ShaderRecipeKey};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 

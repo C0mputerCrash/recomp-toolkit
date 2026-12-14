@@ -105,8 +105,9 @@ struct StencilFace {
 // shader-based alpha test/fog, and any clear-time mask overrides.
 struct DrawState {
     bool depth = false, depth_write = true, blend = false, stencil = false, scissor = false;
-    bool cull = true;
+    bool cull = true, alpha_test = false;
     uint32_t depth_func = draw_detail::lequal;
+    uint32_t alpha_func = 8, alpha_ref = 0;
     uint32_t front_face = draw_detail::cw, cull_face = draw_detail::back;
     uint32_t src_rgb = 1, dst_rgb = 0, src_alpha = 1, dst_alpha = 0;
     uint32_t rgb_op = draw_detail::add, alpha_op = draw_detail::add;
@@ -137,8 +138,17 @@ class RenderState {
         switch (state) {
         case 7:
             return boolean(v, state_.depth); // ZENABLE: no W-buffer
+        case 15:
+            return boolean(v, state_.alpha_test);
         case 14:
             return boolean(v, state_.depth_write);
+        case 24:
+            if (v > 255)
+                return false;
+            state_.alpha_ref = v;
+            return true;
+        case 25:
+            return comparison(v, state_.alpha_func);
         case 19:
             return blend_factor(v, true, state_.src_rgb);
         case 20:

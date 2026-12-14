@@ -430,11 +430,7 @@ fn eval_op(op: u32, args: &[f64; MAX_INPUTS]) -> Result<f64, RenderError> {
         0x105 => 2f64.powf(args[0]),
         0x106 => {
             let v = args[0].abs();
-            if v == 0.0 {
-                0.0
-            } else {
-                v.log2()
-            }
+            if v == 0.0 { 0.0 } else { v.log2() }
         }
         0x107 => {
             let v = args[0].abs();

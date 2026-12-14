@@ -39,6 +39,15 @@ static void enums() {
     assert(!state.set(171, 0) && !state.set(209, 6));
     assert(state.plan(true).rgb_op == 0x8008 && state.plan(true).alpha_op == 0x8008);
 
+    for (uint32_t v = 1; v <= 8; ++v) {
+        assert(state.set(25, v));
+        assert(state.plan(true).alpha_func == 0x0200 + v - 1);
+    }
+    assert(!state.set(25, 0) && !state.set(25, 9));
+    assert(state.set(15, 1) && state.set(24, 128));
+    assert(state.plan(true).alpha_test && state.plan(true).alpha_ref == 128);
+    assert(!state.set(15, 2) && !state.set(24, 256));
+
     const uint32_t stencil[] = {0x1e00, 0, 0x1e01, 0x1e02, 0x1e03, 0x150a, 0x8507, 0x8508};
     for (uint32_t v = 1; v <= 8; ++v) {
         for (uint32_t rs : {53u, 54u, 55u, 186u, 187u, 188u})
@@ -57,7 +66,6 @@ static void enums() {
     }
     assert(state.plan(true).depth && state.plan(true).depth_write && state.plan(true).blend &&
            state.plan(true).stencil && state.plan(true).scissor);
-    assert(!state.set(15, 1));  // alpha test needs shader implementation
     assert(!state.set(195, 1)); // depth bias not implemented
     assert(!state.set(0xffffffffu, 0));
 }
@@ -275,7 +283,7 @@ struct LiveDevice {
     VP vp{{}, {4, 3, 10, 5, 0.1f, 0.9f}};
     Scissor rect{{}, -5, 2, 20, 20};
     LiveDevice() {
-        for (auto id : {14, 16, 20, 53, 54, 55, 136, 171, 186, 187, 188, 208, 209})
+        for (auto id : {14, 16, 20, 25, 53, 54, 55, 136, 171, 186, 187, 188, 208, 209})
             state[id] = 1;
         state[19] = state[9] = state[207] = 2;
         state[8] = state[22] = 3;
@@ -323,7 +331,12 @@ void live_capture() {
     dev.failed = 53;
     assert(capture_raster(dev, 4, true, 16, 12, p).state == 53);
     dev.failed = UINT32_MAX;
-    for (auto id : {15u, 28u, 152u, 175u, 194u, 195u, 205u}) {
+    dev.state[15] = 1;
+    dev.state[24] = 73;
+    dev.state[25] = 7;
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
+    assert(p.draw.alpha_test && p.draw.alpha_ref == 73 && p.draw.alpha_func == 0x0206);
+    for (auto id : {28u, 152u, 175u, 194u, 195u, 205u}) {
         dev.state[id] = 1;
         r = capture_raster(dev, 4, true, 16, 12, p);
         assert(r.status == RasterStatus::unsupported_state && r.state == id);

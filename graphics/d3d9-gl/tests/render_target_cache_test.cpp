@@ -1,0 +1,175 @@
+#include "../render_target_cache.h"
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <tuple>
+#include <vector>
+
+namespace {
+
+using namespace d3d9_gl;
+
+#if defined(_WIN32)
+#define TEST_APIENTRY __stdcall
+#else
+#define TEST_APIENTRY
+#endif
+
+struct State {
+    RtUInt next = 1;
+    RtUInt framebuffer = 0;
+    RtUInt renderbuffer = 0;
+    std::vector<std::tuple<RtEnum, RtInt, RtSize, RtSize, RtInt, RtEnum, RtEnum>> images;
+    std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> color_attachments;
+    std::vector<std::tuple<RtUInt, RtEnum, RtUInt>> depth_attachments;
+    int texture_deletes = 0;
+    int framebuffer_deletes = 0;
+    int renderbuffer_deletes = 0;
+    int depth_allocations = 0;
+} state;
+
+void TEST_APIENTRY gen_textures(RtSize n, RtUInt *out) {
+    while (n--)
+        *out++ = state.next++;
+}
+void TEST_APIENTRY delete_textures(RtSize n, const RtUInt *) {
+    state.texture_deletes += n;
+}
+void TEST_APIENTRY bind_texture(RtEnum, RtUInt) {}
+void TEST_APIENTRY tex_image_2d(RtEnum target, RtInt level, RtInt internal, RtSize width,
+                                RtSize height, RtInt, RtEnum external, RtEnum type, const void *) {
+    state.images.emplace_back(target, level, width, height, internal, external, type);
+}
+void TEST_APIENTRY tex_parameter_i(RtEnum, RtEnum, RtInt) {}
+void TEST_APIENTRY gen_framebuffers(RtSize n, RtUInt *out) {
+    while (n--)
+        *out++ = state.next++;
+}
+void TEST_APIENTRY delete_framebuffers(RtSize n, const RtUInt *) {
+    state.framebuffer_deletes += n;
+}
+void TEST_APIENTRY bind_framebuffer(RtEnum, RtUInt id) {
+    state.framebuffer = id;
+}
+void TEST_APIENTRY framebuffer_texture_2d(RtEnum, RtEnum, RtEnum target, RtUInt texture,
+                                          RtInt level) {
+    state.color_attachments.emplace_back(state.framebuffer, target, texture, level);
+}
+RtEnum TEST_APIENTRY check_framebuffer_status(RtEnum) {
+    return 0x8cd5;
+}
+void TEST_APIENTRY gen_renderbuffers(RtSize n, RtUInt *out) {
+    while (n--)
+        *out++ = state.next++;
+}
+void TEST_APIENTRY delete_renderbuffers(RtSize n, const RtUInt *) {
+    state.renderbuffer_deletes += n;
+}
+void TEST_APIENTRY bind_renderbuffer(RtEnum, RtUInt id) {
+    state.renderbuffer = id;
+}
+void TEST_APIENTRY renderbuffer_storage(RtEnum, RtEnum, RtSize, RtSize) {
+    ++state.depth_allocations;
+}
+void TEST_APIENTRY framebuffer_renderbuffer(RtEnum, RtEnum attachment, RtEnum, RtUInt object) {
+    state.depth_attachments.emplace_back(state.framebuffer, attachment, object);
+}
+void TEST_APIENTRY draw_buffers(RtSize, const RtEnum *) {}
+void TEST_APIENTRY viewport(RtInt, RtInt, RtSize, RtSize) {}
+void TEST_APIENTRY depth_range(double, double) {}
+void TEST_APIENTRY scissor(RtInt, RtInt, RtSize, RtSize) {}
+void TEST_APIENTRY enable(RtEnum) {}
+void TEST_APIENTRY disable(RtEnum) {}
+void TEST_APIENTRY clear_color(float, float, float, float) {}
+void TEST_APIENTRY clear_depth(double) {}
+void TEST_APIENTRY clear_stencil(RtInt) {}
+void TEST_APIENTRY color_mask(RtBoolean, RtBoolean, RtBoolean, RtBoolean) {}
+void TEST_APIENTRY depth_mask(RtBoolean) {}
+void TEST_APIENTRY stencil_mask_separate(RtEnum, RtUInt) {}
+void TEST_APIENTRY clear(RtBitfield) {}
+void TEST_APIENTRY blit_framebuffer(RtInt, RtInt, RtInt, RtInt, RtInt, RtInt, RtInt, RtInt,
+                                    RtBitfield, RtEnum) {}
+RtEnum TEST_APIENTRY get_error() {
+    return 0;
+}
+
+RenderTargetApi make_api() {
+    RenderTargetApi api{};
+    api.gen_textures = gen_textures;
+    api.delete_textures = delete_textures;
+    api.bind_texture = bind_texture;
+    api.tex_image_2d = tex_image_2d;
+    api.tex_parameter_i = tex_parameter_i;
+    api.gen_framebuffers = gen_framebuffers;
+    api.delete_framebuffers = delete_framebuffers;
+    api.bind_framebuffer = bind_framebuffer;
+    api.framebuffer_texture_2d = framebuffer_texture_2d;
+    api.check_framebuffer_status = check_framebuffer_status;
+    api.gen_renderbuffers = gen_renderbuffers;
+    api.delete_renderbuffers = delete_renderbuffers;
+    api.bind_renderbuffer = bind_renderbuffer;
+    api.renderbuffer_storage = renderbuffer_storage;
+    api.framebuffer_renderbuffer = framebuffer_renderbuffer;
+    api.draw_buffers = draw_buffers;
+    api.viewport = viewport;
+    api.depth_range = depth_range;
+    api.scissor = scissor;
+    api.enable = enable;
+    api.disable = disable;
+    api.clear_color = clear_color;
+    api.clear_depth = clear_depth;
+    api.clear_stencil = clear_stencil;
+    api.color_mask = color_mask;
+    api.depth_mask = depth_mask;
+    api.stencil_mask_separate = stencil_mask_separate;
+    api.clear = clear;
+    api.blit_framebuffer = blit_framebuffer;
+    api.get_error = get_error;
+    return api;
+}
+
+D3d9ColorView cube_view(uint32_t view, uint32_t face, uint32_t level) {
+    return {view, 500, 5, face, level, 21, 32, 32, 1, 3, 0, false};
+}
+
+} // namespace
+
+int main() {
+    RenderTargetCache cache(make_api());
+    const auto face0 = cache.resolve(cube_view(101, 0, 0), {});
+    const auto face1 = cache.resolve(cube_view(102, 1, 0), {});
+    assert(face0.status == RenderTargetCacheStatus::ok && face0.target && face0.texture);
+    assert(face1.status == RenderTargetCacheStatus::ok && face1.target && face1.texture);
+    assert(face0.texture == face1.texture && cache.texture(500) == face0.texture);
+    assert(state.images.size() == 18);
+    assert(std::get<0>(state.images.front()) == 0x8515 && std::get<2>(state.images.back()) == 8 &&
+           std::get<3>(state.images.back()) == 8);
+    assert(state.color_attachments.size() == 2);
+    assert(std::get<1>(state.color_attachments[0]) == 0x8515 &&
+           std::get<1>(state.color_attachments[1]) == 0x8516);
+
+    const auto mip_view = cube_view(103, 2, 1);
+    D3d9DepthView depth{700, 700, 75, 16, 16, 0};
+    const auto mip = cache.resolve(mip_view, depth);
+    assert(mip.status == RenderTargetCacheStatus::ok && mip.target);
+    const auto repeated = cache.resolve(mip_view, depth);
+    assert(repeated.target == mip.target && state.depth_allocations == 1);
+    assert(std::get<1>(state.color_attachments.back()) == 0x8517 &&
+           std::get<3>(state.color_attachments.back()) == 1);
+    assert(state.depth_attachments.size() == 1 &&
+           std::get<1>(state.depth_attachments.front()) == 0x821a);
+
+    D3d9ColorView hdr_view{104, 501, 3, 0, 0, 111, 2048, 2048, 1, 1, 0, false};
+    const auto hdr = cache.resolve(hdr_view, {});
+    assert(hdr.status == RenderTargetCacheStatus::ok && hdr.target && hdr.texture);
+    assert(std::get<4>(state.images.back()) == 0x822d &&
+           std::get<5>(state.images.back()) == 0x1903 &&
+           std::get<6>(state.images.back()) == 0x140b);
+
+    uint32_t gl_error = 0;
+    assert(cache.shutdown(gl_error) == RenderTargetCacheStatus::ok && gl_error == 0);
+    assert(state.texture_deletes == 2 && state.framebuffer_deletes == 4 &&
+           state.renderbuffer_deletes == 1);
+}

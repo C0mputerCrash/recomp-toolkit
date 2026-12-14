@@ -199,6 +199,16 @@ int main() {
         return 16;
     target.release();
     api.delete_textures(1, &second_color);
+    d3d9_gl::RenderTarget color_only(api);
+    if (color_only.create(16, 8, 21, 0) != d3d9_gl::RenderTargetStatus::ok)
+        return 17;
+    raster.draw.depth = true;
+    raster.draw.depth_write = true;
+    raster.draw.stencil = true;
+    if (d3d9_gl::apply_raster(raster_api, color_only, raster).status != d3d9_gl::RasterStatus::ok ||
+        api.is_enabled(0x0b71) || api.is_enabled(0x0b90))
+        return 18;
+    color_only.release();
     std::printf("PASS WGL D3D9 color/depth target, MRT clear, readback and blit\n");
     return 0;
 }

@@ -10,7 +10,7 @@ namespace d3d9_gl {
 
 struct TextureUpload {
     uint32_t internal_format = 0, external_format = 0, type = 0;
-    bool compressed = false, opaque_alpha = false;
+    bool compressed = false, opaque_alpha = false, alpha_only = false;
     size_t row_bytes = 0, rows = 0, tight_bytes = 0, source_bytes = 0;
 };
 
@@ -31,6 +31,13 @@ inline bool describe_texture(uint32_t format, uint32_t width, uint32_t height, s
         plan.type = 0x1401;            // GL_UNSIGNED_BYTE
         plan.opaque_alpha = format == 22;
         unit = 4;
+        break;
+    case 28:                           // D3DFMT_A8
+        plan.internal_format = 0x8058; // Expanded to GL_RGBA8 with RGB=0.
+        plan.external_format = 0x1903; // GL_RED
+        plan.type = 0x1401;            // GL_UNSIGNED_BYTE
+        plan.alpha_only = true;
+        unit = 1;
         break;
     case 0x31545844:                   // DXT1
         plan.internal_format = 0x83f1; // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT

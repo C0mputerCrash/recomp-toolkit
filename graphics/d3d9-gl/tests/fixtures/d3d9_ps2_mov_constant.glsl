@@ -1,4 +1,7 @@
 #version 430 core
+layout(location = 2) uniform float d9_alpha_test_enable;
+layout(location = 3) uniform float d9_alpha_test_func;
+layout(location = 4) uniform float d9_alpha_test_ref;
 struct VSP {
     vec4 halfpix;
     vec4 ascale[16];
@@ -92,6 +95,20 @@ vec4 d9_nrm(vec4 a_1) {
     return vec4(0.0);
 }
 
+bool d9_alpha_test_failed(float alpha) {
+    if (d9_alpha_test_enable <= 0.5) return false;
+    float a = floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);
+    float r = d9_alpha_test_ref;
+    if (d9_alpha_test_func == 1.0) return true;
+    if (d9_alpha_test_func == 2.0) return a >= r;
+    if (d9_alpha_test_func == 3.0) return a != r;
+    if (d9_alpha_test_func == 4.0) return a > r;
+    if (d9_alpha_test_func == 5.0) return a <= r;
+    if (d9_alpha_test_func == 6.0) return a == r;
+    if (d9_alpha_test_func == 7.0) return a < r;
+    return false;
+}
+
 void main() {
     V2F vin = V2F(gl_FragCoord, _vs2fs_location0, _vs2fs_location1, _vs2fs_location2, _vs2fs_location3, _vs2fs_location4, _vs2fs_location5, _vs2fs_location6, _vs2fs_location7, _vs2fs_location8, _vs2fs_location9, _vs2fs_location10, _vs2fs_location11);
     vec4 r[32] = vec4[32](vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
@@ -110,5 +127,6 @@ void main() {
     col = _e24;
     vec4 _e26 = col;
     _fs2p_location0 = _e26;
+    if (d9_alpha_test_failed(_fs2p_location0.a)) discard;
     return;
 }

@@ -6,6 +6,7 @@
 #include "../graphics/d3d9-gl/live_sampler_bindings.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "../graphics/d3d9-gl/programmable_session.h"
+#include "../graphics/d3d9-gl/render_target_cache.h"
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
@@ -75,16 +76,28 @@ struct D3d9HostDevice {
     bool native_present_available = true;
     bool gl_renderer = false;
 #if defined(_WIN32)
+    struct GlTargetBinding {
+        uint32_t view_id = 0;
+        uint32_t resource_id = 0;
+        uint32_t face = 0;
+        uint32_t level = 0;
+        bool volume = false;
+    };
     std::unique_ptr<d3d9_gl::WglContext> gl_context;
     std::unique_ptr<d3d9_gl::FrameDevice> gl_frame_device;
     std::unique_ptr<d3d9_gl::ProgrammableSession> gl_session;
     std::unique_ptr<d3d9_gl::TextureSnapshotCache> gl_texture_cache;
     std::unique_ptr<d3d9_gl::LiveSamplerBindings> gl_sampler_bindings;
+    std::unique_ptr<d3d9_gl::RenderTargetCache> gl_render_target_cache;
+    GlTargetBinding gl_color_target_binding;
+    GlTargetBinding gl_depth_target_binding;
     d3d9_gl::RasterApi gl_raster_api{};
     d3d9_gl::SamplerCaps gl_sampler_caps{false, false, 1.f, 2.f};
     mutable std::mutex gl_device_mutex;
     std::vector<uint32_t> gl_pending_texture_release;
     bool gl_texture_flush_pending = false;
+    std::vector<uint32_t> gl_pending_buffer_release;
+    bool gl_buffer_flush_pending = false;
 #endif
 #if defined(_WIN32)
     std::unique_ptr<d3d9_gl::ShaderDiagnostics> gl_shader_diagnostics;
@@ -109,7 +122,7 @@ struct D3d9HostDevice {
                             uint32_t depth_format, std::string &error) {
 #if defined(_WIN32)
         if (gl_renderer || gl_context || gl_frame_device || gl_session || gl_texture_cache ||
-            gl_sampler_bindings) {
+            gl_sampler_bindings || gl_render_target_cache) {
             error = "D3D9 GL renderer was already initialized";
             return false;
         }
@@ -164,6 +177,7 @@ struct D3d9HostDevice {
         }
         try {
             gl_pending_texture_release.reserve(512);
+            gl_pending_buffer_release.reserve(512);
             gl_texture_cache = std::make_unique<d3d9_gl::TextureSnapshotCache>(
                 texture_api,
                 [](void *context) {
@@ -196,6 +210,14 @@ struct D3d9HostDevice {
                 },
                 gl_context.get(), session_api, error)) {
             error = "D3D9 GL session API loading failed: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
+        try {
+            gl_render_target_cache =
+                std::make_unique<d3d9_gl::RenderTargetCache>(session_api.targets);
+        } catch (const std::bad_alloc &) {
+            error = "D3D9 GL render-target cache allocation failed";
             shutdown_gl_renderer();
             return false;
         }
@@ -285,6 +307,18 @@ struct D3d9HostDevice {
             }
             gl_session.reset();
         }
+        if (gl_render_target_cache) {
+            if (current) {
+                uint32_t gl_error = 0;
+                const auto result = gl_render_target_cache->shutdown(gl_error);
+                if (result != d3d9_gl::RenderTargetCacheStatus::ok)
+                    LOGW("d3d9: GL render-target cache shutdown failed (status=%u, GL error=0x%x)",
+                         unsigned(result), gl_error);
+            } else {
+                gl_render_target_cache->abandon_context();
+            }
+            gl_render_target_cache.reset();
+        }
         if (gl_frame_device) {
             if (current) {
                 const auto result = gl_frame_device->shutdown();
@@ -299,6 +333,10 @@ struct D3d9HostDevice {
         gl_raster_api = {};
         gl_pending_texture_release.clear();
         gl_texture_flush_pending = false;
+        gl_pending_buffer_release.clear();
+        gl_buffer_flush_pending = false;
+        gl_color_target_binding = {};
+        gl_depth_target_binding = {};
         if (current && !gl_context->release_current(error))
             LOGW("d3d9: GL renderer context release failed during shutdown: %s", error.c_str());
         gl_renderer = false;
@@ -312,17 +350,147 @@ struct D3d9HostDevice {
         return {code, rust::String(message.c_str())};
     }
 
-    recomp::d3d::Status gl_clear(uint32_t flags, uint32_t color, float z, uint32_t stencil,
-                                 rust::Slice<const recomp::d3d::D3d9Rect> rects) {
+    template <class Lookup>
+    d3d9_gl::RenderTarget *resolve_gl_render_target(Lookup lookup, uint32_t id,
+                                                    std::string &error) {
+#if defined(_WIN32)
+        if (!id)
+            return gl_frame_device ? gl_frame_device->render_target() : nullptr;
+        if (!gl_render_target_cache) {
+            error = "D3D9 GL render-target cache is not initialized";
+            return nullptr;
+        }
+        if (gl_color_target_binding.view_id != id) {
+            error = "D3D9 GL render-target view does not match the live D3D9 binding";
+            return nullptr;
+        }
+        const auto *resource = lookup(id);
+        if (!resource) {
+            error = "D3D9 GL render target has no owner-checked resource";
+            return nullptr;
+        }
+        d3d9_gl::D3d9ColorView color;
+        color.view_id = id;
+        color.resource_id = gl_color_target_binding.resource_id;
+        color.face = gl_color_target_binding.face;
+        color.level = gl_color_target_binding.level;
+        color.volume = gl_color_target_binding.volume;
+        const auto surface = resource->surface_descriptor();
+        if (surface.status.code == recomp::d3d::StatusCode::Ok) {
+            color.resource_type = surface.descriptor.resource_type;
+            color.format = surface.descriptor.format;
+            color.width = surface.descriptor.width;
+            color.height = surface.descriptor.height;
+            color.usage = surface.descriptor.usage;
+            color.levels = 1;
+            color.multisample = surface.descriptor.multisample_type;
+            if (!color.resource_id)
+                color.resource_id = id;
+        } else {
+            const auto texture = resource->texture_descriptor();
+            if (texture.status.code != recomp::d3d::StatusCode::Ok) {
+                error = "D3D9 GL render target is neither a surface nor a texture view";
+                return nullptr;
+            }
+            const auto level = resource->texture_level_descriptor(color.face, color.level);
+            if (level.status.code != recomp::d3d::StatusCode::Ok) {
+                error = "D3D9 GL render-target texture level is unavailable";
+                return nullptr;
+            }
+            color.resource_type = texture.descriptor.resource_type;
+            color.format = level.descriptor.format;
+            color.width = texture.descriptor.width;
+            color.height = texture.descriptor.height;
+            color.usage = texture.descriptor.usage;
+            color.levels = texture.descriptor.levels;
+            if (!color.resource_id)
+                color.resource_id = id;
+        }
+        const auto depth = depth_stencil();
+        if (depth.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "D3D9 GL could not read the active depth-stencil binding";
+            return nullptr;
+        }
+        d3d9_gl::D3d9DepthView depth_view;
+        if (depth.value) {
+            depth_view.view_id = depth.value;
+            depth_view.resource_id = gl_depth_target_binding.resource_id;
+            if (depth.value == UINT32_MAX) {
+                const auto descriptor = depthbuffer_descriptor();
+                if (descriptor.status.code != recomp::d3d::StatusCode::Ok || !gl_frame_device ||
+                    !gl_frame_device->render_target()) {
+                    error = "D3D9 GL implicit depth-stencil surface is unavailable";
+                    return nullptr;
+                }
+                depth_view.resource_id = UINT32_MAX;
+                depth_view.format = descriptor.descriptor.format;
+                depth_view.width = descriptor.descriptor.width;
+                depth_view.height = descriptor.descriptor.height;
+                depth_view.external_renderbuffer =
+                    gl_frame_device->render_target()->depth_renderbuffer();
+            } else {
+                if (gl_depth_target_binding.view_id != depth.value) {
+                    error = "D3D9 GL depth-stencil view does not match the live binding";
+                    return nullptr;
+                }
+                const auto *depth_resource = lookup(depth.value);
+                if (!depth_resource) {
+                    error = "D3D9 GL depth-stencil has no owner-checked resource";
+                    return nullptr;
+                }
+                const auto descriptor = depth_resource->surface_descriptor();
+                if (descriptor.status.code == recomp::d3d::StatusCode::Ok) {
+                    depth_view.format = descriptor.descriptor.format;
+                    depth_view.width = descriptor.descriptor.width;
+                    depth_view.height = descriptor.descriptor.height;
+                } else {
+                    const auto texture = depth_resource->texture_descriptor();
+                    if (texture.status.code != recomp::d3d::StatusCode::Ok) {
+                        error = "D3D9 GL depth-stencil is neither a surface nor a texture view";
+                        return nullptr;
+                    }
+                    const auto level = depth_resource->texture_level_descriptor(
+                        gl_depth_target_binding.face, gl_depth_target_binding.level);
+                    if (level.status.code != recomp::d3d::StatusCode::Ok) {
+                        error = "D3D9 GL depth-stencil texture level is unavailable";
+                        return nullptr;
+                    }
+                    depth_view.format = level.descriptor.format;
+                    depth_view.width = level.descriptor.width;
+                    depth_view.height = level.descriptor.height;
+                }
+                if (!depth_view.resource_id)
+                    depth_view.resource_id = depth.value;
+            }
+        }
+        const auto result = gl_render_target_cache->resolve(color, depth_view);
+        if (result.status != d3d9_gl::RenderTargetCacheStatus::ok || !result.target) {
+            error = "D3D9 GL render-target resolution failed (status=" +
+                    std::to_string(unsigned(result.status)) +
+                    ", GL error=" + std::to_string(result.gl_error) + ")";
+            return nullptr;
+        }
+        return result.target;
+#else
+        (void)lookup;
+        (void)id;
+        error = "D3D9 GL offscreen targets are unavailable on this platform";
+        return nullptr;
+#endif
+    }
+
+    template <class Lookup>
+    recomp::d3d::Status gl_clear(Lookup lookup, uint32_t flags, uint32_t color, float z,
+                                 uint32_t stencil, rust::Slice<const recomp::d3d::D3d9Rect> rects) {
 #if defined(_WIN32)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
         if (!gl_renderer || !gl_context || !gl_frame_device)
             return gl_failure(recomp::d3d::StatusCode::Unsupported,
                               "D3D9 GL Clear requested without an initialized GL device");
-        const auto target = render_target();
-        if (target.status.code != recomp::d3d::StatusCode::Ok || target.value != 0)
-            return gl_failure(recomp::d3d::StatusCode::Unsupported,
-                              "D3D9 GL Clear currently supports only the implicit backbuffer");
+        const auto active_target = render_target();
+        if (active_target.status.code != recomp::d3d::StatusCode::Ok)
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL Clear could not read the render target");
         const auto viewport_state = viewport();
         if (viewport_state.status.code != recomp::d3d::StatusCode::Ok)
             return gl_failure(recomp::d3d::StatusCode::Backend,
@@ -340,17 +508,28 @@ struct D3d9HostDevice {
         if (!gl_context->make_current(error))
             return gl_failure(recomp::d3d::StatusCode::Backend,
                               "D3D9 GL Clear could not make its context current: " + error);
+        const auto released_targets = drain_gl_texture_releases();
+        if (released_targets.status != d3d9_gl::TextureSnapshotStatus::ok) {
+            gl_context->release_current(error);
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL Clear could not release retired targets or textures");
+        }
+        d3d9_gl::RenderTarget *target =
+            resolve_gl_render_target(lookup, active_target.value, error);
+        if (!target) {
+            gl_context->release_current(error);
+            return gl_failure(recomp::d3d::StatusCode::Unsupported, error);
+        }
         const d3d9_gl::ClearViewport vp{viewport_state.viewport.x, viewport_state.viewport.y,
                                         viewport_state.viewport.width,
                                         viewport_state.viewport.height};
-        const auto result = gl_frame_device->clear(
-            flags, color, z, stencil, vp, clear_rects.empty() ? nullptr : clear_rects.data(),
-            clear_rects.size());
+        const auto result = target->clear_d3d9(flags, color, z, stencil, vp,
+                                               clear_rects.empty() ? nullptr : clear_rects.data(),
+                                               clear_rects.size());
         const bool released = gl_context->release_current(error);
-        if (result.status != d3d9_gl::FrameDeviceStatus::ok || !released) {
+        if (result != d3d9_gl::RenderTargetStatus::ok || !released) {
             std::string message =
-                "D3D9 GL Clear failed (status=" + std::to_string(unsigned(result.status)) +
-                ", GL error=" + std::to_string(result.gl_error) + ")";
+                "D3D9 GL Clear failed (status=" + std::to_string(unsigned(result)) + ")";
             if (!released)
                 message += ": context release failed: " + error;
             return gl_failure(recomp::d3d::StatusCode::Backend, message);
@@ -532,6 +711,7 @@ struct D3d9HostDevice {
         recomp::d3d::d3d9_unregister_resource(*value, id);
 #if defined(_WIN32)
         queue_gl_texture_release_unlocked(id);
+        queue_gl_buffer_release_unlocked(id);
 #endif
     }
     recomp::d3d::Status register_resource_view(uint32_t id, const D3d9HostResource &resource,
@@ -552,11 +732,27 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_flush(*value);
     }
     recomp::d3d::Status set_render_target(uint32_t index, uint32_t id, uint32_t face,
-                                          uint32_t level, bool volume) {
-        return recomp::d3d::d3d9_set_render_target(*value, index, id, face, level, volume);
+                                          uint32_t level, bool volume, uint32_t resource_id) {
+        const auto result =
+            recomp::d3d::d3d9_set_render_target(*value, index, id, face, level, volume);
+#if defined(_WIN32)
+        if (result.code == recomp::d3d::StatusCode::Ok && index == 0)
+            gl_color_target_binding = {id, resource_id, face, level, volume};
+#else
+        (void)resource_id;
+#endif
+        return result;
     }
-    recomp::d3d::Status set_depth_stencil(uint32_t id, uint32_t face, uint32_t level, bool volume) {
-        return recomp::d3d::d3d9_set_depth_stencil(*value, id, face, level, volume);
+    recomp::d3d::Status set_depth_stencil(uint32_t id, uint32_t face, uint32_t level, bool volume,
+                                          uint32_t resource_id) {
+        const auto result = recomp::d3d::d3d9_set_depth_stencil(*value, id, face, level, volume);
+#if defined(_WIN32)
+        if (result.code == recomp::d3d::StatusCode::Ok)
+            gl_depth_target_binding = {id, resource_id, face, level, volume};
+#else
+        (void)resource_id;
+#endif
+        return result;
     }
     recomp::d3d::ValueResult render_target() const {
         return recomp::d3d::d3d9_get_render_target(*value);
@@ -564,10 +760,11 @@ struct D3d9HostDevice {
     recomp::d3d::ValueResult depth_stencil() const {
         return recomp::d3d::d3d9_get_depth_stencil(*value);
     }
-    recomp::d3d::Status clear(uint32_t flags, uint32_t color, float z, uint32_t stencil,
-                              rust::Slice<const recomp::d3d::D3d9Rect> rects) {
+    template <class Lookup>
+    recomp::d3d::Status clear(Lookup lookup, uint32_t flags, uint32_t color, float z,
+                              uint32_t stencil, rust::Slice<const recomp::d3d::D3d9Rect> rects) {
         if (gl_renderer_enabled())
-            return gl_clear(flags, color, z, stencil, rects);
+            return gl_clear(lookup, flags, color, z, stencil, rects);
         return recomp::d3d::d3d9_clear(*value, flags, color, z, stencil, rects);
     }
     recomp::d3d::Status gl_draw_unsupported(const char *operation) const {
@@ -699,23 +896,68 @@ struct D3d9HostDevice {
         (void)id;
 #endif
     }
+    void queue_gl_buffer_release_unlocked(uint32_t id) {
+#if defined(_WIN32)
+        if (!gl_renderer || !gl_session || gl_buffer_flush_pending)
+            return;
+        if (std::find(gl_pending_buffer_release.begin(), gl_pending_buffer_release.end(), id) !=
+            gl_pending_buffer_release.end())
+            return;
+        if (gl_pending_buffer_release.size() == gl_pending_buffer_release.capacity()) {
+            gl_buffer_flush_pending = true;
+            gl_pending_buffer_release.clear();
+            return;
+        }
+        try {
+            gl_pending_buffer_release.push_back(id);
+        } catch (const std::bad_alloc &) {
+            gl_buffer_flush_pending = true;
+            gl_pending_buffer_release.clear();
+        }
+#else
+        (void)id;
+#endif
+    }
     d3d9_gl::TextureSnapshotResult drain_gl_texture_releases() {
 #if defined(_WIN32)
         using Status = d3d9_gl::TextureSnapshotStatus;
-        if (!gl_texture_cache)
+        if (!gl_texture_cache || !gl_render_target_cache)
             return {Status::missing_entrypoint};
         if (gl_texture_flush_pending) {
             const auto result = gl_texture_cache->shutdown();
-            if (result.status == Status::ok) {
-                gl_texture_flush_pending = false;
-                gl_pending_texture_release.clear();
-            }
-            return result;
-        }
-        while (!gl_pending_texture_release.empty()) {
-            const auto result = gl_texture_cache->release(gl_pending_texture_release.front());
             if (result.status != Status::ok)
                 return result;
+            uint32_t gl_error = 0;
+            const auto target_result = gl_render_target_cache->shutdown(gl_error);
+            if (target_result != d3d9_gl::RenderTargetCacheStatus::ok)
+                return {Status::driver_error, 0, gl_error};
+            gl_texture_flush_pending = false;
+            gl_pending_texture_release.clear();
+            return {};
+        }
+        if (gl_buffer_flush_pending) {
+            const auto result = gl_session->clear_buffers();
+            if (result.status != d3d9_gl::SessionStatus::ok)
+                return {Status::driver_error, 0, result.gl_error};
+            gl_buffer_flush_pending = false;
+            gl_pending_buffer_release.clear();
+        }
+        while (!gl_pending_buffer_release.empty()) {
+            const uint32_t id = gl_pending_buffer_release.front();
+            const auto result = gl_session->release_buffer(id);
+            if (result.status != d3d9_gl::SessionStatus::ok)
+                return {Status::driver_error, 0, result.gl_error};
+            gl_pending_buffer_release.erase(gl_pending_buffer_release.begin());
+        }
+        while (!gl_pending_texture_release.empty()) {
+            const uint32_t id = gl_pending_texture_release.front();
+            const auto result = gl_texture_cache->release(id);
+            if (result.status != Status::ok)
+                return result;
+            uint32_t gl_error = 0;
+            const auto target_result = gl_render_target_cache->release(id, gl_error);
+            if (target_result != d3d9_gl::RenderTargetCacheStatus::ok)
+                return {Status::driver_error, 0, gl_error};
             gl_pending_texture_release.erase(gl_pending_texture_release.begin());
         }
         return {};
@@ -740,15 +982,14 @@ struct D3d9HostDevice {
         const auto active_target = render_target();
         if (active_target.status.code != Code::Ok)
             return gl_failure(Code::Backend, "D3D9 GL Draw could not read the render target");
-        if (active_target.value != 0)
-            return gl_failure(Code::Unsupported,
-                              "D3D9 GL Draw currently supports only the implicit backbuffer");
 
         std::string error;
         if (!gl_context->make_current(error))
             return gl_failure(Code::Backend,
                               "D3D9 GL Draw could not make its context current: " + error);
         const auto finish = [&](Code code, const std::string &message) {
+            if (gl_session)
+                gl_session->select_target(nullptr);
             std::string release_error;
             if (!gl_context->release_current(release_error))
                 return gl_failure(Code::Backend,
@@ -762,6 +1003,16 @@ struct D3d9HostDevice {
                           "D3D9 GL Draw could not release retired texture snapshots (status=" +
                               std::to_string(unsigned(released.status)) +
                               ", GL error=" + std::to_string(released.gl_error) + ")");
+
+        d3d9_gl::RenderTarget *target =
+            resolve_gl_render_target(lookup, active_target.value, error);
+        if (!target)
+            return finish(Code::Unsupported, error);
+        const auto selected_target = gl_session->select_target(target);
+        if (!selected_target)
+            return finish(Code::Backend, "D3D9 GL Draw could not select its framebuffer (session=" +
+                                             std::to_string(unsigned(selected_target.status)) +
+                                             ")");
 
         try {
             const auto vs = shader(false);
@@ -839,7 +1090,14 @@ struct D3d9HostDevice {
                 d3d9_gl::TextureSnapshotResult texture_error;
                 const auto bound = gl_sampler_bindings->bind(
                     samplers, samplers.bound, [&](uint32_t id) -> uint32_t {
-                        const auto *resource = lookup(id);
+                        if (gl_render_target_cache) {
+                            const auto object = gl_render_target_cache->texture(id);
+                            if (object) {
+                                texture_error = {d3d9_gl::TextureSnapshotStatus::ok, object};
+                                return object;
+                            }
+                        }
+                        auto *resource = lookup(id);
                         if (!resource) {
                             texture_error.status = d3d9_gl::TextureSnapshotStatus::invalid_resource;
                             return 0;
@@ -850,11 +1108,30 @@ struct D3d9HostDevice {
                                    : 0;
                     });
                 if (bound.status != d3d9_gl::LiveSamplerStatus::ok) {
+                    const uint32_t texture_id =
+                        bound.stage < samplers.stages.size() ? samplers.stages[bound.stage].id : 0;
                     state_error = "D3D9 GL Draw texture/sampler bind failed (status=" +
                                   std::to_string(unsigned(bound.status)) +
                                   ", stage=" + std::to_string(bound.stage) + ", texture status=" +
                                   std::to_string(unsigned(texture_error.status)) +
+                                  ", texture id=" + std::to_string(texture_id) +
+                                  ", texture level=" + std::to_string(texture_error.level) +
                                   ", GL error=" + std::to_string(bound.gl_error) + ")";
+                    if (const auto *resource = texture_id ? lookup(texture_id) : nullptr) {
+                        const auto descriptor = resource->texture_descriptor();
+                        state_error += " texture descriptor status=" +
+                                       std::to_string(unsigned(descriptor.status.code));
+                        if (descriptor.status.code == recomp::d3d::StatusCode::Ok) {
+                            state_error +=
+                                " type=" + std::to_string(descriptor.descriptor.resource_type) +
+                                " format=" + std::to_string(descriptor.descriptor.format) +
+                                " usage=" + std::to_string(descriptor.descriptor.usage) +
+                                " pool=" + std::to_string(descriptor.descriptor.pool) +
+                                " size=" + std::to_string(descriptor.descriptor.width) + "x" +
+                                std::to_string(descriptor.descriptor.height) +
+                                " levels=" + std::to_string(descriptor.descriptor.levels);
+                        }
+                    }
                     state_unsupported =
                         bound.gl_error == 0 &&
                         texture_error.status != d3d9_gl::TextureSnapshotStatus::driver_error;
@@ -872,6 +1149,10 @@ struct D3d9HostDevice {
             std::string message =
                 "D3D9 GL Draw failed (session=" + std::to_string(unsigned(result.status)) +
                 ", geometry=" + std::to_string(unsigned(result.geometry.status)) +
+                ", preparation=" + std::to_string(unsigned(result.geometry.preparation.status)) +
+                ", preparation arena=" +
+                std::to_string(unsigned(result.geometry.preparation.arena.status)) +
+                ", draw arena=" + std::to_string(unsigned(result.geometry.draw.arena.status)) +
                 ", GL error=" + std::to_string(result.gl_error) + ")";
             if (!state_error.empty())
                 message += ": " + state_error;
@@ -1371,12 +1652,35 @@ struct D3d9HostResource {
     }
 
     d3d9_gl::TextureSnapshotResult resolve_gl_texture(d3d9_gl::TextureSnapshotCache &cache,
-                                                      uint32_t id) const {
+                                                      uint32_t id) {
+        using SnapshotStatus = d3d9_gl::TextureSnapshotStatus;
+        const auto texture = texture_descriptor();
+        if (texture.status.code != recomp::d3d::StatusCode::Ok)
+            return {SnapshotStatus::invalid_resource};
+        const auto &descriptor = texture.descriptor;
+        const uint32_t faces = descriptor.resource_type == 5 ? 6u : 1u;
+        if ((descriptor.resource_type == 3 || descriptor.resource_type == 5) &&
+            descriptor.levels > 0) {
+            for (uint32_t face = 0; face < faces; ++face) {
+                for (uint32_t level = 0; level < descriptor.levels; ++level) {
+                    const auto status =
+                        recomp::d3d::d3d9_readback_level_if_stale(*value, face, level);
+                    if (status.code != recomp::d3d::StatusCode::Ok)
+                        return {SnapshotStatus::readback_failed, 0,
+                                static_cast<uint32_t>(status.code), level};
+                }
+            }
+        }
         return cache.resolve(id, *this);
     }
 
     recomp::d3d::D3d9CpuTextureLevelResult cpu_texture_snapshot_level(uint32_t level) const {
         return recomp::d3d::d3d9_cpu_texture_snapshot_level(*value, level);
+    }
+
+    recomp::d3d::D3d9CpuTextureLevelResult cpu_texture_snapshot_face_level(uint32_t face,
+                                                                           uint32_t level) const {
+        return recomp::d3d::d3d9_cpu_texture_snapshot_face_level(*value, face, level);
     }
 
     rust::Slice<const uint8_t> level_bytes(uint32_t face, uint32_t level) const {

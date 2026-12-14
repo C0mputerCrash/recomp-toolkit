@@ -2032,18 +2032,21 @@ pub fn readback_level(
     face: u32,
     level: u32,
 ) -> Result<(), RenderError> {
-    let gpu_newer = match resource.state.as_ref() {
+    if !texture_level_gpu_newer(resource, face, level) {
+        return Ok(());
+    }
+    readback_level_explicit(gpu, resource, face, level)
+}
+
+pub fn texture_level_gpu_newer(resource: &D3d9Resource, face: u32, level: u32) -> bool {
+    match resource.state.as_ref() {
         Some(ResourceState::Surface(s)) => s.level.gpu_newer.load(Ordering::Acquire),
         Some(ResourceState::Texture(t)) => texture_index(t.kind, face, level, t.levels)
             .and_then(|index| t.subresources.get(index))
             .map(|l| l.gpu_newer.load(Ordering::Acquire))
             .unwrap_or(false),
         _ => false,
-    };
-    if !gpu_newer {
-        return Ok(());
     }
-    readback_level_explicit(gpu, resource, face, level)
 }
 
 // A renderer may borrow the CPU shadow only while it is authoritative and
@@ -2053,20 +2056,33 @@ pub fn cpu_texture_snapshot_level(
     resource: &D3d9Resource,
     level: u32,
 ) -> Result<(u32, u32, u64), RenderError> {
+    cpu_texture_snapshot_face_level(resource, 0, level)
+}
+
+pub fn cpu_texture_snapshot_face_level(
+    resource: &D3d9Resource,
+    face: u32,
+    level: u32,
+) -> Result<(u32, u32, u64), RenderError> {
     let Some(ResourceState::Texture(t)) = resource.state.as_ref() else {
         return Err(invalid("GLTextureSnapshot", "resource is not a texture"));
     };
-    if t.kind != TextureKind::Texture2D
+    let valid_face = match t.kind {
+        TextureKind::Texture2D => face == 0,
+        TextureKind::Cube => face < 6,
+        TextureKind::Volume => false,
+    };
+    if !valid_face
         || t.autogen
         || t.gpu_levels != t.levels
-        || t.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_AUTOGENMIPMAP) != 0
+        || t.usage & (D3DUSAGE_DEPTHSTENCIL | D3DUSAGE_AUTOGENMIPMAP) != 0
     {
         return Err(unsupported(
             "GLTextureSnapshot",
             "texture requires GPU-side storage or views",
         ));
     }
-    let l = resource.level(0, level)?;
+    let l = resource.level(face, level)?;
     if l.lock_count.load(Ordering::Acquire) != 0 {
         return Err(invalid("GLTextureSnapshot", "texture level is locked"));
     }
@@ -3338,6 +3354,7 @@ mod cpu_texture_snapshot_tests {
     #[test]
     fn cpu_texture_snapshot_checks_layout_generation_and_freshness() {
         let mut r = texture();
+        assert!(!texture_level_gpu_newer(&r, 0, 0));
         assert_eq!(cpu_texture_snapshot_level(&r, 0).unwrap(), (16, 32, 0));
         assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 0));
         assert!(cpu_texture_snapshot_level(&r, 2).is_err());
@@ -3357,17 +3374,19 @@ mod cpu_texture_snapshot_tests {
             .unwrap()
             .gpu_newer
             .store(true, Ordering::Release);
+        assert!(texture_level_gpu_newer(&r, 0, 1));
         assert!(cpu_texture_snapshot_level(&r, 1).is_err());
         assert!(cpu_texture_snapshot_level(&r, 0).is_ok());
         r.level(0, 1)
             .unwrap()
             .gpu_newer
             .store(false, Ordering::Release);
+        assert!(!texture_level_gpu_newer(&r, 0, 1));
         let Some(ResourceState::Texture(t)) = r.state.as_mut() else {
             panic!("texture");
         };
         t.usage = D3DUSAGE_RENDERTARGET;
-        assert!(cpu_texture_snapshot_level(&r, 0).is_err());
+        assert!(cpu_texture_snapshot_level(&r, 0).is_ok());
         let Some(ResourceState::Texture(t)) = r.state.as_mut() else {
             panic!("texture");
         };
@@ -3386,5 +3405,36 @@ mod cpu_texture_snapshot_tests {
         };
         t.subresources[1].dirty = true;
         assert_eq!(cpu_texture_snapshot_level(&r, 1).unwrap(), (8, 8, 1));
+    }
+
+    #[test]
+    fn cpu_texture_snapshot_reads_each_cube_face() {
+        let mut r = D3d9Resource::default();
+        r.state = Some(ResourceState::Texture(TextureState {
+            kind: TextureKind::Cube,
+            format: format::D3DFMT_A8,
+            width: 2,
+            height: 2,
+            depth: 1,
+            levels: 1,
+            gpu_levels: 1,
+            usage: 0,
+            pool: D3DPOOL_SYSTEMMEM,
+            lockable: true,
+            autogen: false,
+            autogen_filter: AUTOGEN_FILTER_LINEAR,
+            subresources: (0..6)
+                .map(|face| LevelState::new(vec![face as u8; 4], 2, 2, 1))
+                .collect(),
+            gpu: None,
+        }));
+
+        assert_eq!(
+            cpu_texture_snapshot_face_level(&r, 4, 0).unwrap(),
+            (2, 4, 0)
+        );
+        assert_eq!(level_bytes(&r, 4, 0).unwrap(), &[4; 4]);
+        assert!(cpu_texture_snapshot_face_level(&r, 6, 0).is_err());
+        assert!(cpu_texture_snapshot_face_level(&r, 0, 1).is_err());
     }
 }

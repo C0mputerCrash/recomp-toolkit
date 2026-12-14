@@ -291,9 +291,57 @@ struct SnapshotResource {
                 uint32_t(data[level].size()),
                 generations[level]};
     }
+    Snapshot cpu_texture_snapshot_face_level(uint32_t face, uint32_t level) const {
+        assert(face == 0);
+        return cpu_texture_snapshot_level(level);
+    }
     const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
         assert(face == 0);
         return data.at(level);
+    }
+};
+
+struct CubeSnapshotResource {
+    using Snapshot = SnapshotResource::Snapshot;
+    struct Descriptor {
+        uint32_t format, resource_type, usage, pool, width, height, depth, levels;
+    };
+    struct DescResult {
+        SnapshotStatus status{};
+        Descriptor descriptor;
+    };
+    struct LevelDesc {
+        uint32_t format, width, height, depth, levels;
+    };
+    struct LevelResult {
+        SnapshotStatus status{};
+        LevelDesc descriptor;
+    };
+
+    std::array<std::array<std::vector<uint8_t>, 2>, 6> data;
+    std::array<std::array<uint64_t, 2>, 6> generations{};
+
+    CubeSnapshotResource() {
+        for (uint32_t face = 0; face < 6; ++face) {
+            data[face][0] = {uint8_t(face * 10 + 1), uint8_t(face * 10 + 2), uint8_t(face * 10 + 3),
+                             uint8_t(face * 10 + 4)};
+            data[face][1] = {uint8_t(face * 10 + 5)};
+        }
+    }
+    DescResult texture_descriptor() const {
+        return {{}, {28, 5, 0, 1, 2, 2, 1, 2}};
+    }
+    LevelResult texture_level_descriptor(uint32_t face, uint32_t level) const {
+        assert(face < 6 && level < 2);
+        const uint32_t extent = 2u >> level;
+        return {{}, {28, extent, extent, 1, 2}};
+    }
+    Snapshot cpu_texture_snapshot_face_level(uint32_t face, uint32_t level) const {
+        assert(face < 6 && level < 2);
+        return {{}, 2u >> level, uint32_t(data[face][level].size()), generations[face][level]};
+    }
+    const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
+        return data.at(face).at(level);
     }
 };
 uint32_t snapshot_error() {
@@ -344,7 +392,7 @@ void snapshot_cache() {
     assert(cache.resolve(1, resource).status == S::invalid_resource);
     resource.generations[1] = 1;
     resource.desc.usage = 1;
-    assert(cache.resolve(1, resource).status == S::unsupported_resource);
+    assert(cache.resolve(1, resource).status == S::ok);
     resource.desc.usage = 0;
     resource.data[1].pop_back();
     assert(cache.resolve(1, resource).status == S::invalid_layout);
@@ -366,6 +414,32 @@ void snapshot_cache() {
     assert(cache.shutdown().status == S::ok);
 }
 
+void cube_a8_snapshot_cache() {
+    using namespace d3d9_gl;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = true;
+    TextureSnapshotCache cache(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 1, 120);
+    CubeSnapshotResource resource;
+    const auto result = cache.resolve(77, resource);
+    if (result.status != TextureSnapshotStatus::ok)
+        std::fprintf(stderr, "cube A8 snapshot status=%u gl=%u level=%u\n", unsigned(result.status),
+                     result.gl_error, result.level);
+    assert(result.status == TextureSnapshotStatus::ok && result.object == 101);
+    assert(cache.logical_bytes() == 120 && fake.uploads.size() == 12);
+    for (uint32_t face = 0; face < 6; ++face) {
+        const auto &base = fake.uploads[face * 2];
+        const auto &mip = fake.uploads[face * 2 + 1];
+        assert(base.width == 2 && base.height == 2 && base.bytes.size() == 16);
+        assert(base.bytes[0] == 0 && base.bytes[1] == 0 && base.bytes[2] == 0 &&
+               base.bytes[3] == uint8_t(face * 10 + 1));
+        assert(mip.width == 1 && mip.height == 1 && mip.bytes.size() == 4 && mip.bytes[0] == 0 &&
+               mip.bytes[1] == 0 && mip.bytes[2] == 0 && mip.bytes[3] == uint8_t(face * 10 + 5));
+    }
+    assert(cache.shutdown().status == TextureSnapshotStatus::ok);
+}
+
 } // namespace
 
 int main() {
@@ -373,6 +447,7 @@ int main() {
         !invalid_requests_do_not_mutate_gl() || !texture_store_lifecycle())
         return 1;
     snapshot_cache();
+    cube_a8_snapshot_cache();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;
 }

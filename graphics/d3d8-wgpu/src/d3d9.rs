@@ -3,18 +3,18 @@ use crate::backend::{DepthAttachment, GpuContext, OffscreenTarget};
 use crate::bridge::{
     D3d9AdapterIdentifierResult, D3d9BindingSnapshot, D3d9Bindings as BridgeBindings,
     D3d9BlockBindingsResult, D3d9BufferDescriptor, D3d9BufferDescriptorResult, D3d9BufferKind,
-    D3d9BufferRequest, D3d9BufferUnlockResult,
-    D3d9CapsResult, D3d9CheckDepthStencilRequest, D3d9CheckDeviceFormatRequest,
-    D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest, D3d9CheckMultiSampleRequest,
-    D3d9CreateResult, D3d9CreationParameters, D3d9CreationParametersResult, D3d9DeclarationResult,
-    D3d9DeviceRequest, D3d9DisplayMode, D3d9DisplayModeRequest, D3d9DisplayModeResult,
-    D3d9FrameResult, D3d9CpuTextureLevelResult, D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest,
-    D3d9LevelLockResult, D3d9LightResult, D3d9PresentParams, D3d9PrivateDataResult,
-    D3d9ResetRequest, D3d9ResetResult, D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor,
-    D3d9SurfaceDescriptorResult, D3d9SurfaceRequest, D3d9TextureCreateResult,
-    D3d9TextureDescriptor, D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest,
-    D3d9VertexElement, FloatValuesResult, Status, StatusCode, ValueResult, ValuesResult, Viewport,
-    ViewportResult, status,
+    D3d9BufferRequest, D3d9BufferUnlockResult, D3d9CapsResult, D3d9CheckDepthStencilRequest,
+    D3d9CheckDeviceFormatRequest, D3d9CheckDeviceTypeRequest, D3d9CheckFormatConversionRequest,
+    D3d9CheckMultiSampleRequest, D3d9CpuTextureLevelResult, D3d9CreateResult,
+    D3d9CreationParameters, D3d9CreationParametersResult, D3d9DeclarationResult, D3d9DeviceRequest,
+    D3d9DisplayMode, D3d9DisplayModeRequest, D3d9DisplayModeResult, D3d9FrameResult,
+    D3d9LevelDescriptor, D3d9LevelDescriptorResult, D3d9LevelLockRequest, D3d9LevelLockResult,
+    D3d9LightResult, D3d9PresentParams, D3d9PrivateDataResult, D3d9ResetRequest, D3d9ResetResult,
+    D3d9ScissorResult, D3d9StreamResult, D3d9SurfaceDescriptor, D3d9SurfaceDescriptorResult,
+    D3d9SurfaceRequest, D3d9TextureCreateResult, D3d9TextureDescriptor,
+    D3d9TextureDescriptorResult, D3d9TextureKind, D3d9TextureRequest, D3d9VertexElement,
+    FloatValuesResult, Status, StatusCode, ValueResult, ValuesResult, Viewport, ViewportResult,
+    status,
 };
 use crate::d3d9::gpu::{D3d9Gpu, D3d9Loss};
 pub use crate::d3d9::resource::D3d9Resource;
@@ -1129,14 +1129,26 @@ pub fn d3d9_cpu_texture_snapshot_level(
     resource: &D3d9Resource,
     level: u32,
 ) -> D3d9CpuTextureLevelResult {
-    match resource::cpu_texture_snapshot_level(resource, level) {
+    d3d9_cpu_texture_snapshot_face_level(resource, 0, level)
+}
+
+pub fn d3d9_cpu_texture_snapshot_face_level(
+    resource: &D3d9Resource,
+    face: u32,
+    level: u32,
+) -> D3d9CpuTextureLevelResult {
+    match resource::cpu_texture_snapshot_face_level(resource, face, level) {
         Ok((pitch, size, generation)) => D3d9CpuTextureLevelResult {
             status: status(StatusCode::Ok, ""),
-            pitch, size, generation,
+            pitch,
+            size,
+            generation,
         },
         Err(error) => D3d9CpuTextureLevelResult {
             status: bridge_error(error),
-            pitch: 0, size: 0, generation: 0,
+            pitch: 0,
+            size: 0,
+            generation: 0,
         },
     }
 }
@@ -1346,6 +1358,17 @@ pub fn d3d9_readback_level(resource: &mut D3d9Resource, face: u32, level: u32) -
         &gpu,
         resource::readback_level_explicit(&gpu, resource, face, level),
     )
+}
+
+pub fn d3d9_readback_level_if_stale(resource: &mut D3d9Resource, face: u32, level: u32) -> Status {
+    if !resource::texture_level_gpu_newer(resource, face, level) {
+        return status(StatusCode::Ok, "");
+    }
+    let gpu = match live_gpu(resource) {
+        Ok(gpu) => gpu,
+        Err(status) => return status,
+    };
+    bridge_gpu_ok(&gpu, resource::readback_level(&gpu, resource, face, level))
 }
 
 pub fn d3d9_preload(resource: &mut D3d9Resource) -> Status {

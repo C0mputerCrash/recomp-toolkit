@@ -41,8 +41,8 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
                                 bool guest_cw_is_gl_cw, DrawState &out) {
     RenderState state(false);
     constexpr uint32_t supported[] = {
-        7,   14,  19,  20,  22,  23,  27,  52,  53,  54,  55,  56,  57,  58,  59,  168,
-        171, 174, 185, 186, 187, 188, 189, 190, 191, 192, 193, 206, 207, 208, 209,
+        7,  14,  15,  19,  20,  22,  23,  24,  25,  27,  52,  53,  54,  55,  56,  57,  58,
+        59, 168, 171, 174, 185, 186, 187, 188, 189, 190, 191, 192, 193, 206, 207, 208, 209,
     };
     for (uint32_t id : supported) {
         const auto v = device.render_state(id);
@@ -51,7 +51,7 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
         uint32_t value = v.value;
         // D3D BOOL accepts any nonzero value. ZENABLE is an enum, so do not
         // normalize it (2 is W-buffering and must be rejected).
-        if (id == 14 || id == 27 || id == 52 || id == 174 || id == 185 || id == 206)
+        if (id == 14 || id == 15 || id == 27 || id == 52 || id == 174 || id == 185 || id == 206)
             value = value != 0;
         if (!state.set(id, value))
             return {RasterStatus::unsupported_state, id, v.value};
@@ -65,11 +65,14 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
         uint32_t id, value;
     };
     constexpr Required required[] = {
-        {8, 3},           {9, 2},           {15, 0},  {16, 1},  {26, 0},
-        {28, 0},          {48, 0},          {136, 1}, {152, 0}, {162, 0xffffffffu},
-        {163, 0},         {167, 0},         {170, 0}, {175, 0}, {176, 0},
-        {178, one_float}, {179, one_float}, {180, 0}, {181, 0}, {183, 0},
-        {184, 0},         {194, 0},         {195, 0},
+        {8, 3},           {9, 2},   {16, 1},
+        {26, 0},          {28, 0},  {48, 0},
+        {136, 1},         {152, 0}, {162, 0xffffffffu},
+        {163, 0},         {167, 0}, {170, 0},
+        {175, 0},         {176, 0}, {178, one_float},
+        {179, one_float}, {180, 0}, {181, 0},
+        {183, 0},         {184, 0}, {194, 0},
+        {195, 0},
     };
     for (const auto &r : required) {
         const auto v = device.render_state(r.id);
@@ -234,9 +237,7 @@ inline RasterResult apply_raster(RasterApi &gl, RenderTarget &target, const Rast
     if (!gl.complete())
         return {RasterStatus::missing_entrypoint};
     if (!target.framebuffer() || target.width() != p.target_width ||
-        target.height() != p.target_height || target.color_attachment_count() > 4 ||
-        ((p.draw.depth || p.draw.stencil) && !target.depth_format()) ||
-        (p.draw.stencil && target.depth_format() != 75))
+        target.height() != p.target_height || target.color_attachment_count() > 4)
         return {RasterStatus::incompatible_target};
     if (auto e = gl.GetError())
         return {RasterStatus::driver_error, 0, 0, e};
@@ -254,7 +255,18 @@ inline RasterResult apply_raster(RasterApi &gl, RenderTarget &target, const Rast
     for (uint32_t cap : {0x8642u, 0x8f9du, 0x8d69u, 0x8db9u, 0x8037u, 0x2a01u, 0x2a02u, 0x8c89u,
                          0x809eu, 0x809fu, 0x80a0u, 0x8e51u, 0x0b20u, 0x0b41u})
         gl.Disable(cap); // program point size, restart, sRGB, offsets, discard, sample overrides
-    apply_draw_state(gl, p.draw);
+    // D3D9 surfaces without matching depth or stencil storage pass those tests
+    // without writing depth. Mirror that explicitly for FBOs with color only,
+    // or depth formats that do not include stencil.
+    DrawState draw = p.draw;
+    if (!target.depth_format()) {
+        draw.depth = false;
+        draw.depth_write = false;
+        draw.stencil = false;
+    } else if (target.depth_format() != 75) {
+        draw.stencil = false;
+    }
+    apply_draw_state(gl, draw);
     if (auto e = gl.GetError())
         return {RasterStatus::driver_error, 0, 0, e};
     return {};

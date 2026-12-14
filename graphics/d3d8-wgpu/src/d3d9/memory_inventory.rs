@@ -118,12 +118,22 @@ pub(super) fn report_if_due(device: &D3d9Device) {
         .sum::<u64>();
     eprintln!(
         "[d3d9-memory] schema=1 frame={} thread={:?} registered_resources={} registry_entries={} unique_textures={} known_texture_payload_bytes={} unknown_textures={} uploaded_cpu_buffers={} uploaded_cpu_bytes={} uploaded_cpu_capacity={}",
-        frame, std::thread::current().id(), device.resources.len(), device.registry.len(),
-        inventory.seen.len(), known_bytes, unknown_textures, buffer_ids.len(), buffer_bytes, buffer_capacity,
+        frame,
+        std::thread::current().id(),
+        device.resources.len(),
+        device.registry.len(),
+        inventory.seen.len(),
+        known_bytes,
+        unknown_textures,
+        buffer_ids.len(),
+        buffer_bytes,
+        buffer_capacity,
     );
     for (format, row) in &inventory.formats {
-        eprintln!("[d3d9-memory-format] frame={} format={} textures={} known_payload_bytes={} unknown_textures={}",
-            frame, format, row.textures, row.known_bytes, row.unknown_textures);
+        eprintln!(
+            "[d3d9-memory-format] frame={} format={} textures={} known_payload_bytes={} unknown_textures={}",
+            frame, format, row.textures, row.known_bytes, row.unknown_textures
+        );
     }
     device.draw.report_memory_inventory();
 }

@@ -1,9 +1,9 @@
-use crate::shader::{program::Program, specialize};
 use crate::RenderError;
+use crate::shader::{program::Program, specialize};
+use naga::ShaderStage;
 use naga::back::glsl;
 use naga::proc::BoundsCheckPolicies;
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
-use naga::ShaderStage;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -132,6 +132,40 @@ fn insert_before_main_returns(source: &mut String, statement: &str) -> Result<()
     Ok(())
 }
 
+fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
+    let output = source
+        .split("layout(location = 0) out vec4 ")
+        .nth(1)
+        .and_then(|tail| tail.split(';').next())
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing fragment color output"))?;
+    let output = output.trim().to_owned();
+    if output.is_empty()
+        || output
+            .bytes()
+            .any(|byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
+    {
+        return Err(RenderError::invalid_data(
+            "D3D9ToGLSL",
+            "invalid fragment color output name",
+        ));
+    }
+    insert_after_version(
+        source,
+        "layout(location = 2) uniform float d9_alpha_test_enable;\nlayout(location = 3) uniform float d9_alpha_test_func;\nlayout(location = 4) uniform float d9_alpha_test_ref;\n",
+    )?;
+    let main = source
+        .find("void main(")
+        .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main entry point"))?;
+    source.insert_str(
+        main,
+        "bool d9_alpha_test_failed(float alpha) {\n    if (d9_alpha_test_enable <= 0.5) return false;\n    float a = floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);\n    float r = d9_alpha_test_ref;\n    if (d9_alpha_test_func == 1.0) return true;\n    if (d9_alpha_test_func == 2.0) return a >= r;\n    if (d9_alpha_test_func == 3.0) return a != r;\n    if (d9_alpha_test_func == 4.0) return a > r;\n    if (d9_alpha_test_func == 5.0) return a <= r;\n    if (d9_alpha_test_func == 6.0) return a == r;\n    if (d9_alpha_test_func == 7.0) return a < r;\n    return false;\n}\n\n",
+    );
+    insert_before_main_returns(
+        source,
+        &format!("if (d9_alpha_test_failed({output}.a)) discard;"),
+    )
+}
+
 pub fn translate(bytecode: &[u32], pixel: bool) -> Result<GlslShaderSource, RenderError> {
     translate_variant(bytecode, pixel, GlslShaderVariant::default())
 }
@@ -144,7 +178,10 @@ pub fn translate_variant(
     let program = Program::decode(bytecode, pixel)?;
     let (wgsl, samplers) = specialize::translate_with_sampler_usage(&program, &variant.into())?;
     if !pixel && samplers.sampled != 0 {
-        return Err(RenderError::invalid_data("D3D9ToGLSL", "vertex texture sampling is not implemented"));
+        return Err(RenderError::invalid_data(
+            "D3D9ToGLSL",
+            "vertex texture sampling is not implemented",
+        ));
     }
     let module = naga::front::wgsl::parse_str(&wgsl).map_err(|error| {
         RenderError::invalid_data(
@@ -228,6 +265,9 @@ pub fn translate_variant(
             &mut source,
             "layout(location = 0) uniform float d9_viewport_height;\n",
         )?;
+    }
+    if pixel {
+        inject_pixel_alpha_test(&mut source)?;
     }
     let inputs = if pixel {
         Vec::new()
@@ -445,6 +485,16 @@ mod tests {
         assert!(result.source.starts_with("#version 430"));
         assert!(result.source.contains("void main()"));
         assert!(result.source.contains("uniform"));
+        assert!(
+            result
+                .source
+                .contains("layout(location = 2) uniform float d9_alpha_test_enable;")
+        );
+        assert!(
+            result
+                .source
+                .contains("if (d9_alpha_test_failed(_fs2p_location0.a)) discard;")
+        );
     }
 
     #[test]
@@ -468,9 +518,11 @@ mod tests {
         assert!(result.uses_viewport_size);
         assert!(result.source.starts_with("#version 430"));
         assert!(result.source.contains("gl_Position"));
-        assert!(result
-            .source
-            .contains("gl_Position.z * 2.0 - gl_Position.w"));
+        assert!(
+            result
+                .source
+                .contains("gl_Position.z * 2.0 - gl_Position.w")
+        );
         let clip_z = result
             .source
             .find("gl_Position.z * 2.0 - gl_Position.w")
@@ -480,9 +532,11 @@ mod tests {
         let main = result.source.find("void main(").unwrap();
         let main_return = main + result.source[main..].find("return;").unwrap();
         assert!(half_pixel < main_return, "{}", result.source);
-        assert!(result
-            .source
-            .contains("layout(location = 1) uniform vec2 d9_viewport_size;"));
+        assert!(
+            result
+                .source
+                .contains("layout(location = 1) uniform vec2 d9_viewport_size;")
+        );
         assert!(result.source.contains("-1.0 / d9_viewport_size.x"));
         assert!(result.source.contains("1.0 / d9_viewport_size.y"));
     }
@@ -493,9 +547,8 @@ mod tests {
         let vertex_sm3 = translate(&vertex_position_passthrough(), false).unwrap();
         let pixel_sm2 = translate(&pixel_mov_constant(), true).unwrap();
         let pixel_sm3 = translate(&pixel_mov_constant_sm3(), true).unwrap();
-        let matches_fixture = |actual: &str, expected: &str| {
-            actual.trim() == expected.replace("\r\n", "\n").trim()
-        };
+        let matches_fixture =
+            |actual: &str, expected: &str| actual.trim() == expected.replace("\r\n", "\n").trim();
         assert!(
             matches_fixture(
                 &vertex_sm2.source,
@@ -600,9 +653,11 @@ mod tests {
         ];
         let result = translate(&code, false).unwrap();
         assert!(result.source.contains("[256]"), "{}", result.source);
-        assert!(result
-            .source
-            .contains("gl_Position.z * 2.0 - gl_Position.w"));
+        assert!(
+            result
+                .source
+                .contains("gl_Position.z * 2.0 - gl_Position.w")
+        );
     }
 
     #[test]
@@ -611,9 +666,11 @@ mod tests {
         assert!(result.uses_vpos);
         assert!(!result.uses_viewport_size);
         assert!(result.source.contains("d9_viewport_height"));
-        assert!(result
-            .source
-            .contains("d9_viewport_height - gl_FragCoord.y"));
+        assert!(
+            result
+                .source
+                .contains("d9_viewport_height - gl_FragCoord.y")
+        );
         assert!(result.source.contains("gl_FragCoord.x"));
     }
 
@@ -681,9 +738,11 @@ mod tests {
     #[test]
     fn assigns_texture_and_sampler_to_the_d3d9_stage_unit() {
         let result = translate(&pixel_sample_2d(), true).unwrap();
-        assert!(result
-            .source
-            .contains("layout(binding = 0) uniform sampler2D"));
+        assert!(
+            result
+                .source
+                .contains("layout(binding = 0) uniform sampler2D")
+        );
         assert!(result.source.contains("texture("));
     }
 
@@ -693,9 +752,15 @@ mod tests {
         let base = translate(&code, true).unwrap();
         assert_eq!((base.sampled_stages, base.bound_stages), (1, 1));
         assert_eq!(base.cube_stages | base.volume_stages | base.depth_stages, 0);
-        let unbound = translate_variant(&code, true, GlslShaderVariant {
-            unbound: 1, ..GlslShaderVariant::default()
-        }).unwrap();
+        let unbound = translate_variant(
+            &code,
+            true,
+            GlslShaderVariant {
+                unbound: 1,
+                ..GlslShaderVariant::default()
+            },
+        )
+        .unwrap();
         assert_eq!((unbound.sampled_stages, unbound.bound_stages), (1, 0));
         assert!(!unbound.source.contains("uniform sampler2D"));
         let mut unused = pixel_mov_constant();
@@ -707,7 +772,11 @@ mod tests {
         sparse[7] = src(10, 7);
         let sparse = translate(&sparse, true).unwrap();
         assert_eq!(sparse.bound_stages, 1 << 7);
-        assert!(sparse.source.contains("layout(binding = 7) uniform sampler2D"));
+        assert!(
+            sparse
+                .source
+                .contains("layout(binding = 7) uniform sampler2D")
+        );
     }
 
     #[test]

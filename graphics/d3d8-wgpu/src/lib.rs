@@ -12,10 +12,10 @@ pub(crate) mod bridge_translate;
 pub mod d3d8;
 pub mod d3d9;
 pub mod d3d9_glsl;
+pub(crate) mod fast_map;
 pub mod guest;
 pub(crate) mod host_gpu;
 pub(crate) mod kit;
-pub(crate) mod fast_map;
 #[cfg(feature = "probe")]
 pub mod probe;
 pub(crate) mod render;

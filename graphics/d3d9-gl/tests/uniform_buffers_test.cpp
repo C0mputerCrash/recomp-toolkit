@@ -90,6 +90,7 @@ struct Gl {
     static inline unsigned allocations = 0, uploads = 0, binds = 0, deleted = 0;
     static inline uint32_t fail_on = 0;
     static inline float width = 0, height = 0, target_height = 0;
+    static inline float alpha_enable = 0, alpha_func = 0, alpha_ref = 0;
     static void TEST_CALL gen(int32_t n, uint32_t *p) {
         for (int32_t i = 0; i < n; ++i)
             p[i] = next++;
@@ -123,8 +124,23 @@ struct Gl {
         ++binds;
     }
     static void TEST_CALL one(uint32_t program, int32_t location, float v) {
-        assert(program == 9 && location == 0);
-        target_height = v;
+        assert(program == 9);
+        switch (location) {
+        case 0:
+            target_height = v;
+            break;
+        case 2:
+            alpha_enable = v;
+            break;
+        case 3:
+            alpha_func = v;
+            break;
+        case 4:
+            alpha_ref = v;
+            break;
+        default:
+            assert(false);
+        }
     }
     static void TEST_CALL two(uint32_t program, int32_t location, float x, float y) {
         assert(program == 9 && location == 1);
@@ -150,6 +166,7 @@ int main() {
     assert(s.vs_float.back() == 3.f && s.ps_float.back() == 2.f);
     assert(s.vs_int[0] == 7 && s.ps_int.back() == 0xffffffffu);
     assert(s.vs_bool.back() == 0 && s.ps_bool.back() == 1);
+    assert(s.alpha_test_enable == 1 && s.alpha_test_func == 5 && s.alpha_test_ref == 128);
     for (size_t i = 0; i < 68; ++i)
         assert(s.vs_params[i] == (i < 4 ? 0.f : 1.f));
     assert(s.ps_params[0] == float_word(128.f / 255.f) && s.ps_params[1] == 5);
@@ -164,26 +181,28 @@ int main() {
     UniformBuffers ubo(Gl::api());
     assert(ubo.bind(9, s, true, true).status == UniformStatus::invalid_request);
     assert(ubo.initialize().status == UniformStatus::ok && Gl::allocations == 8);
-    assert(ubo.bind(9, s, true, true).status == UniformStatus::ok);
+    assert(ubo.bind(9, s, true, true, true).status == UniformStatus::ok);
     assert(Gl::uploads == 8 && Gl::binds == 8);
     assert(Gl::width == 64 && Gl::height == 32 && Gl::target_height == 80);
+    assert(Gl::alpha_enable == 1 && Gl::alpha_func == 5 && Gl::alpha_ref == 128);
     for (size_t i = 0; i < 8; ++i) {
         assert(Gl::bindings[i] == i + 1);
         assert(Gl::storage[i + 1].size() == s.banks()[i].bytes);
         assert(!std::memcmp(Gl::storage[i + 1].data(), s.banks()[i].data, s.banks()[i].bytes));
     }
-    assert(ubo.bind(9, s, true, true).status == UniformStatus::ok);
+    assert(ubo.bind(9, s, true, true, true).status == UniformStatus::ok);
     assert(Gl::uploads == 8 && Gl::binds == 16);
     s.ps_float[0] = .25f;
-    assert(ubo.bind(9, s, false, false).status == UniformStatus::ok && Gl::uploads == 9);
+    assert(ubo.bind(9, s, false, false, true).status == UniformStatus::ok && Gl::uploads == 9);
     s.vs_float[0] = 4;
     s.ps_float[0] = .5f;
     Gl::fail_on = 5;
-    assert(ubo.bind(9, s, true, true).status == UniformStatus::driver_error);
+    assert(ubo.bind(9, s, true, true, true).status == UniformStatus::driver_error);
     // Previous committed snapshot must not become a cache hit on retry.
     Gl::fail_on = 0;
     const auto uploads = Gl::uploads;
-    assert(ubo.bind(9, s, true, true).status == UniformStatus::ok && Gl::uploads == uploads + 2);
+    assert(ubo.bind(9, s, true, true, true).status == UniformStatus::ok &&
+           Gl::uploads == uploads + 2);
     assert(Gl::allocations == 8);
     assert(ubo.shutdown().status == UniformStatus::ok && Gl::deleted == 8);
     assert(ubo.shutdown().status == UniformStatus::ok && Gl::deleted == 8);

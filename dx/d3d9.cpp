@@ -151,11 +151,42 @@ static void d3d9_validate_gl_program(ComObj *dev) {
                     d3d9_gl::LiveSamplerPlan plan;
                     const auto sampled = d3d9_gl::capture_live_samplers(
                         device, lookup, shader, {false, false, 1.f, 2.f}, plan);
-                    LOGW("d3d9: GL sampler eligibility status=%u stage=%u state=%u value=%u "
-                         "sampled=0x%x bound=0x%x unbound=0x%x",
-                         unsigned(sampled.status), sampled.stage, sampled.state, sampled.value,
-                         unsigned(shader.sampled_stages), unsigned(plan.bound),
-                         unsigned(plan.unbound));
+                    if (sampled.status != d3d9_gl::LiveSamplerStatus::ok) {
+                        uint32_t texture_id = 0, descriptor_status = UINT32_MAX;
+                        uint32_t resource_type = 0, format = 0, usage = 0, pool = 0;
+                        uint32_t width = 0, height = 0, depth = 0, levels = 0;
+                        if (sampled.stage < 16) {
+                            const auto bound = device.texture(sampled.stage);
+                            texture_id = bound.value;
+                            if (bound.status.code == recomp::d3d::StatusCode::Ok && bound.value) {
+                                const auto *resource = lookup(bound.value);
+                                if (resource) {
+                                    const auto descriptor = resource->texture_descriptor();
+                                    descriptor_status = unsigned(descriptor.status.code);
+                                    if (descriptor.status.code == recomp::d3d::StatusCode::Ok) {
+                                        resource_type = descriptor.descriptor.resource_type;
+                                        format = descriptor.descriptor.format;
+                                        usage = descriptor.descriptor.usage;
+                                        pool = descriptor.descriptor.pool;
+                                        width = descriptor.descriptor.width;
+                                        height = descriptor.descriptor.height;
+                                        depth = descriptor.descriptor.depth;
+                                        levels = descriptor.descriptor.levels;
+                                    }
+                                }
+                            }
+                        }
+                        LOGW("d3d9: GL sampler eligibility status=%u stage=%u state=%u value=%u "
+                             "sampled=0x%x bound=0x%x unbound=0x%x cube=0x%x volume=0x%x "
+                             "depth=0x%x texture=%08x descriptor_status=%u type=%u format=%u "
+                             "usage=%08x pool=%u size=%ux%ux%u levels=%u",
+                             unsigned(sampled.status), sampled.stage, sampled.state, sampled.value,
+                             unsigned(shader.sampled_stages), unsigned(plan.bound),
+                             unsigned(plan.unbound), unsigned(shader.cube_stages),
+                             unsigned(shader.volume_stages), unsigned(shader.depth_stages),
+                             texture_id, descriptor_status, resource_type, format, usage, pool,
+                             width, height, depth, levels);
+                    }
                 }
             }
         }
@@ -1282,7 +1313,14 @@ void Dev_Clear(X86 *c) {
     memcpy(&z, &zbits, 4);
     rust::Slice<const recomp::d3d::D3d9Rect> rect_slice(list.empty() ? nullptr : list.data(),
                                                         list.size());
-    com_ret(c, bridge_result(c, dev->d3d9_device->clear(flags, color, z, arg(c, 6), rect_slice)));
+    const auto lookup = [dev](uint32_t id) -> D3d9HostResource * {
+        ComObj *resource = com_get(id);
+        if (!resource || resource->dev_d3d != dev->id)
+            return nullptr;
+        return resource->d3d9_resource.get();
+    };
+    com_ret(c, bridge_result(
+                   c, dev->d3d9_device->clear(lookup, flags, color, z, arg(c, 6), rect_slice)));
 }
 
 // (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion). The back
@@ -4661,6 +4699,65 @@ void Dev_CreateOffscreenPlainSurface(X86 *c) {
     create_surface_method(c, 5, 3, 0);
 }
 
+static void d3d9_trace_gl_target(ComObj *dev, const char *role, uint32_t index, ComObj *surface) {
+    static const bool enabled = [] {
+        const char *value = os_getenv("RECOMP_D3D9_GL_TRACE_TARGETS");
+        return value && strcmp(value, "1") == 0;
+    }();
+    static std::atomic<uint32_t> records{0};
+    if (!enabled || !dev || !dev->d3d9_device)
+        return;
+    const uint32_t record = records.fetch_add(1, std::memory_order_relaxed);
+    if (record >= 128)
+        return;
+    if (!surface) {
+        LOGW("d3d9: GL target trace role=%s index=%u id=0", role, index);
+        return;
+    }
+    if (surface->d3d9_implicit) {
+        const auto desc = surface->d3d9_target_depth ? dev->d3d9_device->depthbuffer_descriptor()
+                                                     : dev->d3d9_device->backbuffer_descriptor();
+        LOGW("d3d9: GL target trace role=%s index=%u id=%08x implicit=1 depth=%u status=%u "
+             "format=%u type=%u usage=%08x pool=%u size=%ux%u msaa=%u/%u",
+             role, index, surface->id, unsigned(surface->d3d9_target_depth),
+             unsigned(desc.status.code), desc.descriptor.format, desc.descriptor.resource_type,
+             desc.descriptor.usage, desc.descriptor.pool, desc.descriptor.width,
+             desc.descriptor.height, desc.descriptor.multisample_type,
+             desc.descriptor.multisample_quality);
+        return;
+    }
+    if (surface->d3d9_parent) {
+        const ComObj *parent = com_get(surface->d3d9_parent);
+        if (parent && parent->d3d9_resource) {
+            const auto texture = parent->d3d9_resource->texture_descriptor();
+            const auto level = parent->d3d9_resource->texture_level_descriptor(surface->d3d9_face,
+                                                                               surface->d3d9_level);
+            LOGW("d3d9: GL target trace role=%s index=%u id=%08x parent=%08x face=%u level=%u "
+                 "volume=%u texture_status=%u format=%u type=%u usage=%08x pool=%u size=%ux%u "
+                 "levels=%u level_status=%u level_format=%u level_size=%ux%u",
+                 role, index, surface->id, parent->id, surface->d3d9_face, surface->d3d9_level,
+                 unsigned(surface->d3d9_volume), unsigned(texture.status.code),
+                 texture.descriptor.format, texture.descriptor.resource_type,
+                 texture.descriptor.usage, texture.descriptor.pool, texture.descriptor.width,
+                 texture.descriptor.height, texture.descriptor.levels, unsigned(level.status.code),
+                 level.descriptor.format, level.descriptor.width, level.descriptor.height);
+            return;
+        }
+    }
+    if (surface->d3d9_resource) {
+        const auto desc = surface->d3d9_resource->surface_descriptor();
+        LOGW("d3d9: GL target trace role=%s index=%u id=%08x status=%u format=%u type=%u "
+             "usage=%08x pool=%u size=%ux%u msaa=%u/%u",
+             role, index, surface->id, unsigned(desc.status.code), desc.descriptor.format,
+             desc.descriptor.resource_type, desc.descriptor.usage, desc.descriptor.pool,
+             desc.descriptor.width, desc.descriptor.height, desc.descriptor.multisample_type,
+             desc.descriptor.multisample_quality);
+        return;
+    }
+    LOGW("d3d9: GL target trace role=%s index=%u id=%08x has no host resource", role, index,
+         surface->id);
+}
+
 // The device's own back buffer and depth buffer, made on first ask and kept.
 // The back buffer lives in its own field. It used to share render_target,
 // which SetRenderTarget overwrites, so after the game switched targets the
@@ -4917,15 +5014,18 @@ void Dev_SetRenderTarget(X86 *c) {
     }
     uint32_t face = 0, level = 0;
     bool volume = false;
-    uint32_t id = 0;
+    uint32_t id = 0, resource_id = 0;
     if (s) {
         id = d3d9_target_id(s);
+        resource_id = s->d3d9_parent ? s->d3d9_parent : s->id;
         face = s->d3d9_face;
         level = s->d3d9_level;
         volume = s->d3d9_volume;
     }
+    if (dev->d3d9_device->gl_renderer_enabled())
+        d3d9_trace_gl_target(dev, "color", index, s);
     recomp::d3d::Status status =
-        dev->d3d9_device->set_render_target(index, id, face, level, volume);
+        dev->d3d9_device->set_render_target(index, id, face, level, volume, resource_id);
     if (d3d_bridge_ok(status))
         d3d9_refresh_bindings(dev);
     com_ret(c, bridge_result(c, status));
@@ -4941,8 +5041,9 @@ void Dev_SetDepthStencilSurface(X86 *c) {
     }
     uint32_t face = 0, level = 0;
     bool volume = false;
-    uint32_t id = 0;
+    uint32_t id = 0, resource_id = 0;
     if (s) {
+        resource_id = s->d3d9_parent ? s->d3d9_parent : s->id;
         if (s->d3d9_implicit && s->d3d9_target_depth) {
             id = 0xffffffffu;
         } else {
@@ -4952,7 +5053,10 @@ void Dev_SetDepthStencilSurface(X86 *c) {
             volume = s->d3d9_volume;
         }
     }
-    recomp::d3d::Status status = dev->d3d9_device->set_depth_stencil(id, face, level, volume);
+    if (dev->d3d9_device->gl_renderer_enabled())
+        d3d9_trace_gl_target(dev, "depth", 0, s);
+    recomp::d3d::Status status =
+        dev->d3d9_device->set_depth_stencil(id, face, level, volume, resource_id);
     if (d3d_bridge_ok(status))
         d3d9_refresh_bindings(dev);
     com_ret(c, bridge_result(c, status));
@@ -5293,8 +5397,8 @@ void Dev_DrawPrimitive(X86 *c) {
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
-    const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
-        const ComObj *resource = com_get(id);
+    const auto lookup = [dev](uint32_t id) -> D3d9HostResource * {
+        ComObj *resource = com_get(id);
         if (!resource || resource->dev_d3d != dev->id)
             return nullptr;
         return resource->d3d9_resource.get();
@@ -5331,8 +5435,8 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
 #endif
-    const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
-        const ComObj *resource = com_get(id);
+    const auto lookup = [dev](uint32_t id) -> D3d9HostResource * {
+        ComObj *resource = com_get(id);
         if (!resource || resource->dev_d3d != dev->id)
             return nullptr;
         return resource->d3d9_resource.get();
@@ -5375,8 +5479,8 @@ void Dev_DrawPrimitiveUP(X86 *c) {
     const rust::Slice<const uint8_t> vertex_bytes(gm_ptr(arg(c, 3)), bytes);
     recomp::d3d::Status status;
     if (dev->d3d9_device->gl_renderer_enabled()) {
-        const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
-            const ComObj *resource = com_get(id);
+        const auto lookup = [dev](uint32_t id) -> D3d9HostResource * {
+            ComObj *resource = com_get(id);
             if (!resource || resource->dev_d3d != dev->id)
                 return nullptr;
             return resource->d3d9_resource.get();
@@ -5431,8 +5535,8 @@ void Dev_DrawIndexedPrimitiveUP(X86 *c) {
     const rust::Slice<const uint8_t> vertex_bytes(gm_ptr(arg(c, 7)), vbytes);
     recomp::d3d::Status status;
     if (dev->d3d9_device->gl_renderer_enabled()) {
-        const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
-            const ComObj *resource = com_get(id);
+        const auto lookup = [dev](uint32_t id) -> D3d9HostResource * {
+            ComObj *resource = com_get(id);
             if (!resource || resource->dev_d3d != dev->id)
                 return nullptr;
             return resource->d3d9_resource.get();

@@ -34,19 +34,21 @@ enum class TextureUploadStatus {
 };
 
 inline bool supported_texture_format(uint32_t format) {
-    return format == 21 || format == 22 || format == 0x31545844 || format == 0x33545844 ||
-           format == 0x35545844;
+    return format == 21 || format == 22 || format == 28 || format == 0x31545844 ||
+           format == 0x33545844 || format == 0x35545844;
 }
 
 // Uploads a validated, contiguous D3D9 2D mip chain into a caller-owned GL
 // texture. Call with the owning context current. native_dxt must describe the
 // actual format-specific GL capability. scratch belongs to the caller so the
 // renderer can reuse its allocation between resource uploads.
-inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, TextureGlUInt texture,
-                                             uint32_t format, uint32_t width, uint32_t height,
-                                             const MipSource *levels, size_t level_count,
-                                             const uint8_t *source, size_t source_bytes,
-                                             bool native_dxt, std::vector<uint8_t> &scratch) {
+inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, TextureGlUInt texture,
+                                                 TextureGlEnum texture_target,
+                                                 TextureGlEnum image_target, uint32_t format,
+                                                 uint32_t width, uint32_t height,
+                                                 const MipSource *levels, size_t level_count,
+                                                 const uint8_t *source, size_t source_bytes,
+                                                 bool native_dxt, std::vector<uint8_t> &scratch) {
     if (!supported_texture_format(format))
         return TextureUploadStatus::unsupported_format;
     if (!texture || !source || !levels || !level_count || level_count > 32)
@@ -67,6 +69,10 @@ inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, Textur
                 return TextureUploadStatus::invalid_request;
             if (mip.source_pitch != mip.upload.row_bytes)
                 required = mip.upload.tight_bytes;
+        } else if (mip.upload.alpha_only) {
+            if (mip.height && mip.width > std::numeric_limits<size_t>::max() / 4 / mip.height)
+                return TextureUploadStatus::invalid_request;
+            required = size_t(mip.width) * mip.height * 4;
         } else if (mip.upload.compressed) {
             DxtDecode decoded;
             if (!describe_dxt_decode(format, mip.width, mip.height, mip.source_pitch, decoded) ||
@@ -87,7 +93,6 @@ inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, Textur
     if (scratch.capacity() < scratch_bytes)
         scratch.reserve(scratch_bytes);
 
-    constexpr TextureGlEnum texture_2d = 0x0de1;
     constexpr TextureGlEnum rgba8 = 0x8058;
     constexpr TextureGlEnum rgba = 0x1908;
     constexpr TextureGlEnum unsigned_byte = 0x1401;
@@ -96,7 +101,7 @@ inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, Textur
     constexpr TextureGlEnum texture_max_level = 0x813d;
     constexpr TextureGlInt one = 1;
     constexpr TextureGlInt alpha = 0x1906;
-    api.bind_texture(texture_2d, texture);
+    api.bind_texture(texture_target, texture);
     for (size_t i = 0; i < chain.count; ++i) {
         const MipLevel &mip = chain.levels[i];
         const uint8_t *bytes = source + mip.source_offset;
@@ -109,7 +114,7 @@ inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, Textur
                 bytes = scratch.data();
             }
             api.compressed_tex_image_2d(
-                texture_2d, static_cast<TextureGlInt>(i), mip.upload.internal_format,
+                image_target, static_cast<TextureGlInt>(i), mip.upload.internal_format,
                 static_cast<TextureGlSize>(mip.width), static_cast<TextureGlSize>(mip.height), 0,
                 static_cast<TextureGlSize>(mip.upload.tight_bytes), bytes);
             continue;
@@ -128,6 +133,21 @@ inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, Textur
             internal_format = static_cast<TextureGlInt>(rgba8);
             external_format = rgba;
             type = unsigned_byte;
+        } else if (mip.upload.alpha_only) {
+            const size_t rgba_bytes = size_t(mip.width) * mip.height * 4;
+            scratch.resize(rgba_bytes);
+            for (size_t y = 0; y < mip.height; ++y) {
+                const uint8_t *row = bytes + y * mip.source_pitch;
+                for (size_t x = 0; x < mip.width; ++x) {
+                    uint8_t *pixel = scratch.data() + (y * mip.width + x) * 4;
+                    pixel[0] = pixel[1] = pixel[2] = 0;
+                    pixel[3] = row[x];
+                }
+            }
+            bytes = scratch.data();
+            internal_format = static_cast<TextureGlInt>(rgba8);
+            external_format = rgba;
+            type = unsigned_byte;
         } else if (mip.source_pitch != mip.upload.row_bytes) {
             scratch.resize(mip.upload.tight_bytes);
             for (size_t row = 0; row < mip.upload.rows; ++row)
@@ -135,14 +155,45 @@ inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, Textur
                             bytes + row * mip.source_pitch, mip.upload.row_bytes);
             bytes = scratch.data();
         }
-        api.tex_image_2d(texture_2d, static_cast<TextureGlInt>(i), internal_format,
+        api.tex_image_2d(image_target, static_cast<TextureGlInt>(i), internal_format,
                          static_cast<TextureGlSize>(mip.width),
                          static_cast<TextureGlSize>(mip.height), 0, external_format, type, bytes);
     }
 
-    api.tex_parameter_i(texture_2d, texture_base_level, 0);
-    api.tex_parameter_i(texture_2d, texture_max_level, static_cast<TextureGlInt>(chain.count - 1));
-    api.tex_parameter_i(texture_2d, texture_swizzle_a, format == 22 ? one : alpha);
+    api.tex_parameter_i(texture_target, texture_base_level, 0);
+    api.tex_parameter_i(texture_target, texture_max_level,
+                        static_cast<TextureGlInt>(chain.count - 1));
+    api.tex_parameter_i(texture_target, texture_swizzle_a, format == 22 ? one : alpha);
+    return TextureUploadStatus::ok;
+}
+
+inline TextureUploadStatus upload_texture_2d(const TextureUploadApi &api, TextureGlUInt texture,
+                                             uint32_t format, uint32_t width, uint32_t height,
+                                             const MipSource *levels, size_t level_count,
+                                             const uint8_t *source, size_t source_bytes,
+                                             bool native_dxt, std::vector<uint8_t> &scratch) {
+    constexpr TextureGlEnum texture_2d = 0x0de1;
+    return upload_texture_target(api, texture, texture_2d, texture_2d, format, width, height,
+                                 levels, level_count, source, source_bytes, native_dxt, scratch);
+}
+
+inline TextureUploadStatus upload_texture_cube(const TextureUploadApi &api, TextureGlUInt texture,
+                                               uint32_t format, uint32_t width, uint32_t height,
+                                               const MipSource *const levels[6],
+                                               const uint8_t *const sources[6],
+                                               const size_t source_bytes[6], size_t level_count,
+                                               bool native_dxt, std::vector<uint8_t> &scratch) {
+    constexpr TextureGlEnum texture_cube_map = 0x8513;
+    constexpr TextureGlEnum texture_cube_face_first = 0x8515;
+    if (!levels || !sources || !source_bytes)
+        return TextureUploadStatus::invalid_request;
+    for (uint32_t face = 0; face < 6; ++face) {
+        const auto result = upload_texture_target(
+            api, texture, texture_cube_map, texture_cube_face_first + face, format, width, height,
+            levels[face], level_count, sources[face], source_bytes[face], native_dxt, scratch);
+        if (result != TextureUploadStatus::ok)
+            return result;
+    }
     return TextureUploadStatus::ok;
 }
 

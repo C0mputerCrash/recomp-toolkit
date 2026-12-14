@@ -34,8 +34,8 @@ pub(crate) mod native_completion;
 pub(crate) mod native_present;
 mod postprocess;
 
-use crate::d3d8::format;
 use crate::RenderError;
+use crate::d3d8::format;
 
 /// A created offscreen render target.
 ///

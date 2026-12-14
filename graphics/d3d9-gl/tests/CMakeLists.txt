@@ -120,6 +120,12 @@ target_include_directories(render_target_test PRIVATE ..)
 set_target_properties(render_target_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME render_target_test COMMAND render_target_test)
 
+add_executable(render_target_cache_test render_target_cache_test.cpp ../render_target.cpp
+               ../render_target_cache.cpp)
+target_include_directories(render_target_cache_test PRIVATE ..)
+target_compile_features(render_target_cache_test PRIVATE cxx_std_17)
+add_test(NAME render_target_cache_test COMMAND render_target_cache_test)
+
 add_executable(shader_vertex_edge_test shader_vertex_edge_test.cpp)
 target_compile_features(shader_vertex_edge_test PRIVATE cxx_std_17)
 add_test(NAME shader_vertex_edge_test COMMAND shader_vertex_edge_test)

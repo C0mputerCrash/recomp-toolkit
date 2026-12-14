@@ -21,6 +21,7 @@ struct UniformSnapshot {
     std::array<uint32_t, 64> ps_int{};
     std::array<uint32_t, 16> ps_bool{};
     uint32_t viewport_width = 0, viewport_height = 0, target_height = 0;
+    uint32_t alpha_test_enable = 0, alpha_test_func = 8, alpha_test_ref = 0;
 
     struct Bank {
         const void *data;
@@ -49,8 +50,7 @@ namespace uniform_detail {
 template <class Result> bool ok(const Result &r) {
     return r.status.code == decltype(r.status.code)::Ok;
 }
-template <class Result, class T, size_t N>
-bool copy(const Result &r, std::array<T, N> &out) {
+template <class Result, class T, size_t N> bool copy(const Result &r, std::array<T, N> &out) {
     if (!ok(r) || r.values.size() != N)
         return false;
     for (size_t i = 0; i < N; ++i)
@@ -69,8 +69,8 @@ template <class Device>
 bool capture_uniforms(const Device &device, uint32_t target_height, UniformSnapshot &out) {
     UniformSnapshot s;
     const auto vp = device.viewport();
-    if (!uniform_detail::ok(vp) || !vp.viewport.width || !vp.viewport.height ||
-        !target_height || uint64_t(vp.viewport.y) + vp.viewport.height > target_height)
+    if (!uniform_detail::ok(vp) || !vp.viewport.width || !vp.viewport.height || !target_height ||
+        uint64_t(vp.viewport.y) + vp.viewport.height > target_height)
         return false;
     s.viewport_width = vp.viewport.width;
     s.viewport_height = vp.viewport.height;
@@ -96,6 +96,9 @@ bool capture_uniforms(const Device &device, uint32_t target_height, UniformSnaps
     }
     s.ps_params[0] = float_word(float(values[0] > 255 ? 255 : values[0]) / 255.f);
     s.ps_params[1] = values[1] ? values[2] : 8;
+    s.alpha_test_enable = values[1] != 0;
+    s.alpha_test_func = values[2];
+    s.alpha_test_ref = values[0] > 255 ? 255 : values[0];
     s.ps_params[2] = values[3];
     s.ps_params[3] = values[4];
     constexpr uint32_t shifts[] = {16, 8, 0, 24};
@@ -133,16 +136,19 @@ struct UniformApi {
 };
 #undef D9_UNIFORM_CALL
 
-inline bool load_uniform_api(void *(*resolve)(void *, const char *), void *context,
-                             UniformApi &out, std::string &error) {
+inline bool load_uniform_api(void *(*resolve)(void *, const char *), void *context, UniformApi &out,
+                             std::string &error) {
     UniformApi api;
     if (!resolve) {
         error = "null GL uniform resolver";
         return false;
     }
-#define D9_LOAD(field, symbol) \
-    api.field = reinterpret_cast<decltype(api.field)>(resolve(context, "gl" symbol)); \
-    if (!api.field) { error = "missing gl" symbol; return false; }
+#define D9_LOAD(field, symbol)                                                                     \
+    api.field = reinterpret_cast<decltype(api.field)>(resolve(context, "gl" symbol));              \
+    if (!api.field) {                                                                              \
+        error = "missing gl" symbol;                                                               \
+        return false;                                                                              \
+    }
     D9_LOAD(gen_buffers, "GenBuffers")
     D9_LOAD(delete_buffers, "DeleteBuffers")
     D9_LOAD(bind_buffer, "BindBuffer")
@@ -177,9 +183,9 @@ class UniformBuffers {
     UniformResult initialize() {
         if (ready_)
             return {UniformStatus::invalid_request};
-        if (!api_.gen_buffers || !api_.delete_buffers || !api_.bind_buffer ||
-            !api_.buffer_data || !api_.buffer_sub_data || !api_.bind_buffer_base ||
-            !api_.program_uniform_1f || !api_.program_uniform_2f || !api_.get_error)
+        if (!api_.gen_buffers || !api_.delete_buffers || !api_.bind_buffer || !api_.buffer_data ||
+            !api_.buffer_sub_data || !api_.bind_buffer_base || !api_.program_uniform_1f ||
+            !api_.program_uniform_2f || !api_.get_error)
             return {UniformStatus::missing_entrypoint};
         if (auto e = api_.get_error())
             return {UniformStatus::driver_error, e};
@@ -213,8 +219,8 @@ class UniformBuffers {
     // from D3d9GlslSourceResult; explicit locations 0/1 are translator ABI.
     // Rebind all slots every draw, even when their contents have not changed.
     // Failure forbids drawing; retry reuploads any uncommitted bank.
-    UniformResult bind(uint32_t program, const UniformSnapshot &s,
-                       bool uses_viewport_size, bool uses_vpos) {
+    UniformResult bind(uint32_t program, const UniformSnapshot &s, bool uses_viewport_size,
+                       bool uses_vpos, bool uses_alpha_test = false) {
         if (!ready_ || !program || !s.viewport_width || !s.viewport_height || !s.target_height)
             return {UniformStatus::invalid_request};
         if (auto e = api_.get_error())
@@ -241,6 +247,11 @@ class UniformBuffers {
             api_.program_uniform_2f(program, 1, float(s.viewport_width), float(s.viewport_height));
         if (uses_vpos)
             api_.program_uniform_1f(program, 0, float(s.target_height));
+        if (uses_alpha_test) {
+            api_.program_uniform_1f(program, 2, float(s.alpha_test_enable));
+            api_.program_uniform_1f(program, 3, float(s.alpha_test_func));
+            api_.program_uniform_1f(program, 4, float(s.alpha_test_ref));
+        }
         if (auto e = api_.get_error())
             return {UniformStatus::driver_error, e};
         return {};

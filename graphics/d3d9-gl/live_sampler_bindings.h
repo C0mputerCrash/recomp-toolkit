@@ -28,6 +28,7 @@ struct LiveSamplerStage {
     uint32_t id = 0;
     uint32_t levels = 0;
     SamplerPlan sampler;
+    uint32_t target = 0x0de1; // GL_TEXTURE_2D
 };
 struct LiveSamplerPlan {
     uint16_t sampled = 0, bound = 0, unbound = 0;
@@ -37,7 +38,8 @@ struct LiveSamplerPlan {
 // Lookup must return an owner-checked D3d9HostResource (or equivalent).
 // Default translation metadata includes sampled stages before unbound
 // specialization. Do not query unused slots or invent a dummy texture.
-// The current execution subset only supports ordinary linear 2D views.
+// Current snapshots cover CPU-authoritative 2D and cube views. Volume and
+// depth sampling remain explicit unsupported cases.
 template <class Device, class Lookup, class Shader>
 LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, const Shader &shader,
                                         const SamplerCaps &caps, LiveSamplerPlan &out) {
@@ -56,7 +58,7 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             p.unbound |= bit;
             continue;
         }
-        if ((shader.cube_stages | shader.volume_stages | shader.depth_stages) & bit)
+        if ((shader.volume_stages | shader.depth_stages) & bit)
             return {LiveSamplerStatus::unsupported_texture, stage};
         const auto *resource = lookup(bound.value);
         if (!resource)
@@ -67,10 +69,12 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             lod.status.code != decltype(lod.status.code)::Ok)
             return {LiveSamplerStatus::getter_failed, stage};
         const auto &d = result.descriptor;
-        if (d.resource_type != 3 || d.depth != 1 || !d.levels || d.pool > 1 || (d.usage & 0x403u) ||
-            !(d.format == 21 || d.format == 22 || d.format == 0x31545844 ||
-              d.format == 0x33545844 || d.format == 0x35545844))
-            return {LiveSamplerStatus::unsupported_texture, stage};
+        const bool cube = d.resource_type == 5;
+        if ((d.resource_type != 3 && !cube) || cube != ((shader.cube_stages & bit) != 0) ||
+            d.depth != 1 || !d.levels || d.pool > 1 || (d.usage & 0x402u) ||
+            !(d.format == 21 || d.format == 22 || d.format == 111 || d.format == 0x31545844 ||
+              d.format == 0x33545844 || d.format == 0x35545844 || d.format == 28))
+            return {LiveSamplerStatus::unsupported_texture, stage, 0, d.resource_type};
         if (lod.value)
             return {LiveSamplerStatus::unsupported_view, stage};
         SamplerState sampler;
@@ -78,12 +82,16 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             const auto v = device.sampler_state(stage, state);
             if (v.status.code != decltype(v.status.code)::Ok)
                 return {LiveSamplerStatus::getter_failed, stage, state};
-            // ELEMENTINDEX and DMAPOFFSET are not supported by this path.
-            if (state >= 12) {
+            // ELEMENTINDEX selects a multi-element texture, which this path
+            // does not expose. DMAPOFFSET applies only to D3DDMAPSAMPLER,
+            // not the ordinary 0..15 texture samplers captured here.
+            if (state == 12) {
                 if (v.value)
                     return {LiveSamplerStatus::unsupported_state, stage, state, v.value};
                 continue;
             }
+            if (state == 13)
+                continue;
             if (!sampler.set(state, state == 11 ? uint32_t(v.value != 0) : v.value))
                 return {LiveSamplerStatus::unsupported_state, stage, state, v.value};
         }
@@ -94,7 +102,7 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
         // specialize.rs emits PSP.lod_bias in textureSampleBias. GL adds
         // sampler LOD bias to shader bias; applying both doubles guest bias.
         s.lod_bias = 0.f;
-        p.stages[stage] = {bound.value, d.levels, s};
+        p.stages[stage] = {bound.value, d.levels, s, cube ? 0x8513u : 0x0de1u};
         p.bound |= bit;
     }
     out = p;
@@ -204,7 +212,7 @@ class LiveSamplerBindings {
                 continue;
             const auto &s = p.stages[stage];
             if (!s.id || !s.levels || s.sampler.first_level || s.sampler.srgb ||
-                s.sampler.lod_bias != 0.f)
+                s.sampler.lod_bias != 0.f || (s.target != 0x0de1 && s.target != 0x8513))
                 return {LiveSamplerStatus::invalid_plan, stage};
             for (uint32_t prior = 0; prior < stage; ++prior)
                 if (p.stages[prior].id == s.id && objects[prior]) {
@@ -218,7 +226,7 @@ class LiveSamplerBindings {
         }
         for (uint32_t stage = 0; stage < 16; ++stage) {
             api_.ActiveTexture(0x84c0 + stage);
-            api_.BindTexture(0x0de1, objects[stage]);
+            api_.BindTexture(p.stages[stage].target, objects[stage]);
             if (objects[stage])
                 apply_sampler_state(api_, ids_[stage], p.stages[stage].sampler);
             api_.BindSampler(stage, objects[stage] ? ids_[stage] : 0);

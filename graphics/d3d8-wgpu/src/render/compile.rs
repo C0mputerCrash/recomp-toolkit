@@ -1,8 +1,8 @@
 use super::pipeline::{CompilationCache, CompiledPipeline, PipelineRecipe, PipelineRecipeKey};
-use crate::fast_map::FastMap;
 use crate::RenderError;
+use crate::fast_map::FastMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const FAILURE_BYTES: usize = 4096;

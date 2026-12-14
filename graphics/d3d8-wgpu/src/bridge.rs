@@ -1322,6 +1322,11 @@ pub mod ffi {
             resource: &D3d9Resource,
             level: u32,
         ) -> D3d9CpuTextureLevelResult;
+        fn d3d9_cpu_texture_snapshot_face_level(
+            resource: &D3d9Resource,
+            face: u32,
+            level: u32,
+        ) -> D3d9CpuTextureLevelResult;
         fn d3d9_level_unlock(
             resource: &mut D3d9Resource,
             face: u32,
@@ -1367,6 +1372,11 @@ pub mod ffi {
         fn d3d9_upload_buffer(resource: &mut D3d9Resource) -> Status;
         fn d3d9_upload_level(resource: &mut D3d9Resource, face: u32, level: u32) -> Status;
         fn d3d9_readback_level(resource: &mut D3d9Resource, face: u32, level: u32) -> Status;
+        fn d3d9_readback_level_if_stale(
+            resource: &mut D3d9Resource,
+            face: u32,
+            level: u32,
+        ) -> Status;
         fn d3d9_register_resource_view(
             device: &mut D3d9Device,
             id: u32,
@@ -1999,25 +2009,26 @@ use crate::d3d9::{
     d3d9_begin_state_block, d3d9_buffer_bytes, d3d9_buffer_descriptor, d3d9_capture_state_block,
     d3d9_check_depth_stencil_match, d3d9_check_device_format, d3d9_check_device_format_conversion,
     d3d9_check_device_multisample_type, d3d9_check_device_type, d3d9_commit_present,
-    d3d9_commit_resource_reset, d3d9_cpu_texture_snapshot_level, d3d9_create_buffer,
-    d3d9_create_device, d3d9_create_fvf_declaration, d3d9_create_shader, d3d9_create_state_block,
-    d3d9_create_surface, d3d9_create_texture, d3d9_create_vertex_declaration,
-    d3d9_creation_parameters, d3d9_current_bindings, d3d9_d3dx_create_texture,
-    d3d9_d3dx_image_info, d3d9_d3dx_save_surface, d3d9_d3dx_save_texture, d3d9_d3dx_surface_read,
-    d3d9_d3dx_surface_store, d3d9_declaration_elements, d3d9_depthbuffer_descriptor,
-    d3d9_destroy_declaration, d3d9_destroy_shader, d3d9_destroy_state_block, d3d9_device_caps,
-    d3d9_display_mode, d3d9_effective_present, d3d9_end_state_block, d3d9_finish_reset,
-    d3d9_format_autogen_capable, d3d9_free_private_data, d3d9_generate_mips,
-    d3d9_get_autogen_filter, d3d9_get_clip_plane, d3d9_get_fvf, d3d9_get_indices, d3d9_get_light,
-    d3d9_get_light_enable, d3d9_get_material, d3d9_get_private_data, d3d9_get_render_state,
-    d3d9_get_sampler_state, d3d9_get_scissor, d3d9_get_shader, d3d9_get_shader_constants_b,
-    d3d9_get_shader_constants_f, d3d9_get_shader_constants_i, d3d9_get_stream_freq,
-    d3d9_get_stream_source, d3d9_get_texture, d3d9_get_texture_stage_state, d3d9_get_transform,
-    d3d9_get_vertex_declaration, d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit,
-    d3d9_level_lock_prepare, d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform,
-    d3d9_note_binding_refresh, d3d9_number_of_swap_chains, d3d9_preload,
-    d3d9_prepare_resource_reset, d3d9_present, d3d9_present_deferred, d3d9_present_handoff,
-    d3d9_present_readback, d3d9_priority, d3d9_readback_level, d3d9_register_resource,
+    d3d9_commit_resource_reset, d3d9_cpu_texture_snapshot_face_level,
+    d3d9_cpu_texture_snapshot_level, d3d9_create_buffer, d3d9_create_device,
+    d3d9_create_fvf_declaration, d3d9_create_shader, d3d9_create_state_block, d3d9_create_surface,
+    d3d9_create_texture, d3d9_create_vertex_declaration, d3d9_creation_parameters,
+    d3d9_current_bindings, d3d9_d3dx_create_texture, d3d9_d3dx_image_info, d3d9_d3dx_save_surface,
+    d3d9_d3dx_save_texture, d3d9_d3dx_surface_read, d3d9_d3dx_surface_store,
+    d3d9_declaration_elements, d3d9_depthbuffer_descriptor, d3d9_destroy_declaration,
+    d3d9_destroy_shader, d3d9_destroy_state_block, d3d9_device_caps, d3d9_display_mode,
+    d3d9_effective_present, d3d9_end_state_block, d3d9_finish_reset, d3d9_format_autogen_capable,
+    d3d9_free_private_data, d3d9_generate_mips, d3d9_get_autogen_filter, d3d9_get_clip_plane,
+    d3d9_get_fvf, d3d9_get_indices, d3d9_get_light, d3d9_get_light_enable, d3d9_get_material,
+    d3d9_get_private_data, d3d9_get_render_state, d3d9_get_sampler_state, d3d9_get_scissor,
+    d3d9_get_shader, d3d9_get_shader_constants_b, d3d9_get_shader_constants_f,
+    d3d9_get_shader_constants_i, d3d9_get_stream_freq, d3d9_get_stream_source, d3d9_get_texture,
+    d3d9_get_texture_stage_state, d3d9_get_transform, d3d9_get_vertex_declaration,
+    d3d9_get_viewport, d3d9_level_bytes, d3d9_level_lock_commit, d3d9_level_lock_prepare,
+    d3d9_level_unlock, d3d9_lod, d3d9_multiply_transform, d3d9_note_binding_refresh,
+    d3d9_number_of_swap_chains, d3d9_preload, d3d9_prepare_resource_reset, d3d9_present,
+    d3d9_present_deferred, d3d9_present_handoff, d3d9_present_readback, d3d9_priority,
+    d3d9_readback_level, d3d9_readback_level_if_stale, d3d9_register_resource,
     d3d9_registered_resource_ids, d3d9_reset, d3d9_reset_ready, d3d9_resource_type,
     d3d9_set_autogen_filter, d3d9_set_clip_plane, d3d9_set_fvf_binding, d3d9_set_indices,
     d3d9_set_light, d3d9_set_light_enable, d3d9_set_lod, d3d9_set_material, d3d9_set_priority,
@@ -2041,11 +2052,11 @@ use crate::d3d9::{
 use crate::d3d9::{
     d3d9_begin_scene, d3d9_clear, d3d9_color_fill, d3d9_create_query, d3d9_destroy_query,
     d3d9_draw_indexed_primitive, d3d9_draw_indexed_primitive_up, d3d9_draw_primitive,
-    d3d9_draw_primitive_up, d3d9_end_scene, d3d9_flush, d3d9_get_depth_stencil, d3d9_in_scene,
-    d3d9_get_render_target, d3d9_get_render_target_data, d3d9_query_data_size, d3d9_query_get_data,
-    d3d9_query_issue, d3d9_query_type, d3d9_register_implicit_targets, d3d9_register_resource_view,
-    d3d9_set_depth_stencil, d3d9_set_render_target, d3d9_stretch_rect, d3d9_update_surface,
-    d3d9_update_texture,
+    d3d9_draw_primitive_up, d3d9_end_scene, d3d9_flush, d3d9_get_depth_stencil,
+    d3d9_get_render_target, d3d9_get_render_target_data, d3d9_in_scene, d3d9_query_data_size,
+    d3d9_query_get_data, d3d9_query_issue, d3d9_query_type, d3d9_register_implicit_targets,
+    d3d9_register_resource_view, d3d9_set_depth_stencil, d3d9_set_render_target, d3d9_stretch_rect,
+    d3d9_update_surface, d3d9_update_texture,
 };
 use crate::guest::buffer::{
     GuestBuffer, GuestBufferBudget, guest_buffer_descriptor, guest_buffer_lock,

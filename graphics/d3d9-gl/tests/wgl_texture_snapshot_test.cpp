@@ -1,6 +1,7 @@
 #include "../texture_snapshot_cache.h"
 #include "../wgl_context.h"
 
+#include <cassert>
 #include <cstdio>
 #include <string>
 
@@ -44,8 +45,55 @@ struct Resource {
     Snapshot cpu_texture_snapshot_level(uint32_t level) const {
         return {{}, 8u >> level, uint32_t(data[level].size()), level ? generation : 0};
     }
+    Snapshot cpu_texture_snapshot_face_level(uint32_t face, uint32_t level) const {
+        assert(face == 0);
+        return cpu_texture_snapshot_level(level);
+    }
     const std::vector<uint8_t> &level_bytes(uint32_t, uint32_t level) const {
         return data.at(level);
+    }
+};
+
+struct CubeA8Resource {
+    struct Descriptor {
+        uint32_t format, resource_type, usage, pool, width, height, depth, levels;
+    };
+    struct DescResult {
+        Status status{};
+        Descriptor descriptor;
+    };
+    struct LevelDesc {
+        uint32_t format, width, height, depth, levels;
+    };
+    struct LevelResult {
+        Status status{};
+        LevelDesc descriptor;
+    };
+    struct Snapshot {
+        Status status{};
+        uint32_t pitch, size;
+        uint64_t generation;
+    };
+    std::array<std::vector<uint8_t>, 6> faces;
+
+    CubeA8Resource() {
+        for (uint32_t face = 0; face < 6; ++face)
+            faces[face] = {uint8_t(face * 17 + 3), uint8_t(face * 17 + 7), uint8_t(face * 17 + 11),
+                           uint8_t(face * 17 + 19)};
+    }
+    DescResult texture_descriptor() const {
+        return {{}, {28, 5, 0, 1, 2, 2, 1, 1}};
+    }
+    LevelResult texture_level_descriptor(uint32_t face, uint32_t level) const {
+        assert(face < 6 && level == 0);
+        return {{}, {28, 2, 2, 1, 1}};
+    }
+    Snapshot cpu_texture_snapshot_face_level(uint32_t face, uint32_t level) const {
+        assert(level == 0);
+        return {{}, 2, uint32_t(faces.at(face).size()), 0};
+    }
+    const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
+        return faces.at(face);
     }
 };
 } // namespace
@@ -78,7 +126,7 @@ int main() {
         return 1;
     TextureSnapshotCache cache(
         api, [](void *p) { return static_cast<WglContext *>(p)->current(); }, &context, false, 2,
-        40);
+        120);
     Resource resource;
     const auto matches = [&](uint32_t object, int level, const std::array<uint8_t, 4> &rgba) {
         api.textures.upload.bind_texture(0x0de1, object);
@@ -105,9 +153,26 @@ int main() {
          second.object != first.object && !is_texture(first.object) &&
          matches(second.object, 0, {30, 20, 10, 40}) &&
          matches(second.object, 1, {110, 100, 90, 120});
+    CubeA8Resource cube_resource;
+    const auto cube = cache.resolve(8, cube_resource);
+    if (cube.status != TextureSnapshotStatus::ok)
+        std::fprintf(stderr, "WGL cube A8 snapshot status=%u gl=%u level=%u\n",
+                     unsigned(cube.status), cube.gl_error, cube.level);
+    ok = ok && cube.status == TextureSnapshotStatus::ok && cube.object;
+    if (cube.status == TextureSnapshotStatus::ok) {
+        for (uint32_t face = 0; face < 6; ++face) {
+            api.textures.upload.bind_texture(0x8513, cube.object);
+            std::array<uint8_t, 16> pixels{};
+            read(0x8515 + face, 0, 0x1908, 0x1401, pixels.data());
+            const auto &source = cube_resource.faces[face];
+            for (size_t pixel = 0; pixel < 4; ++pixel)
+                ok = ok && pixels[pixel * 4] == 0 && pixels[pixel * 4 + 1] == 0 &&
+                     pixels[pixel * 4 + 2] == 0 && pixels[pixel * 4 + 3] == source[pixel];
+        }
+    }
     const auto stopped = cache.shutdown();
     ok = ok && stopped.status == TextureSnapshotStatus::ok && !is_texture(second.object) &&
-         api.get_error() == 0;
+         !is_texture(cube.object) && api.get_error() == 0;
     if (!ok) {
         std::fprintf(stderr, "WGL live texture snapshot replacement/readback failed\n");
         return 2;

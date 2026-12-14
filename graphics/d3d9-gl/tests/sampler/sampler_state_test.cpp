@@ -93,6 +93,7 @@ struct Device {
 struct Gl {
     static inline uint32_t active = 0, error = 0, calls = 0, deleted = 0;
     static inline std::array<uint32_t, 16> textures{}, samplers{}, mags{};
+    static inline std::array<uint32_t, 16> targets{};
     static void TEST_CALL gen(int32_t n, uint32_t *p) {
         assert(n == 16);
         for (int32_t i = 0; i < n; ++i)
@@ -109,8 +110,8 @@ struct Gl {
         ++calls;
     }
     static void TEST_CALL texture(uint32_t target, uint32_t id) {
-        assert(target == 0x0de1);
         textures[active] = id;
+        targets[active] = target;
     }
     static void TEST_CALL sampler(uint32_t stage, uint32_t id) {
         samplers[stage] = id;
@@ -145,6 +146,12 @@ void live_sampler_regression() {
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
     assert(plan.bound == 0x81 && plan.unbound == 4 && plan.sampled == 0x85);
     assert(plan.stages[0].sampler.lod_bias == 0.f && plan.stages[7].sampler.mag == 0x2601);
+    d.state[0][13] = 256;
+    assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
+    d.state[0][13] = 0;
+    d.state[0][12] = 1;
+    assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::unsupported_state);
+    d.state[0][12] = 0;
     d.state[7][9] = 1;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::unsupported_view);
     assert(plan.bound == 0x81 && plan.stages[7].sampler.first_level == 0);
@@ -157,10 +164,20 @@ void live_sampler_regression() {
     d.failed = 99;
     shader.cube_stages = 1;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::unsupported_texture);
+    r.desc.resource_type = 5;
+    r.desc.format = 28;
+    Shader cube_resource_shader;
+    cube_resource_shader.sampled_stages = cube_resource_shader.bound_stages = 1;
+    cube_resource_shader.cube_stages = 1;
+    assert(capture_live_samplers(d, lookup, cube_resource_shader, caps, plan).status == S::ok);
+    assert(plan.stages[0].target == 0x8513);
+    r.desc.resource_type = 3;
+    r.desc.format = 21;
     shader.cube_stages = 0;
     r.level = 1;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::unsupported_view);
     r.level = 0;
+    assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
     bool current = false;
     LiveSamplerBindings owner(Gl::api(), [](void *p) { return *static_cast<bool *>(p); }, &current);
     assert(owner.initialize().status == S::wrong_context);
@@ -175,6 +192,7 @@ void live_sampler_regression() {
     assert(owner.bind(plan, 0x85, resolve).status == S::invalid_plan && !resolves);
     assert(owner.bind(plan, plan.bound, resolve).status == S::ok && resolves == 1);
     assert(Gl::textures[0] == 73 && Gl::textures[7] == 73 && Gl::textures[2] == 0);
+    assert(Gl::targets[0] == 0x0de1 && Gl::targets[7] == 0x0de1);
     assert(Gl::samplers[0] == 100 && Gl::samplers[7] == 107 && !Gl::samplers[2]);
     assert(Gl::mags[0] == 0x2600 && Gl::mags[7] == 0x2601 && !Gl::active);
     const auto calls = Gl::calls;
@@ -184,6 +202,15 @@ void live_sampler_regression() {
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
     assert(owner.bind(plan, plan.bound, resolve).status == S::ok && resolves == 2);
     assert(!Gl::textures[7] && !Gl::samplers[7] && Gl::textures[0] == 73);
+    Shader cube_shader;
+    cube_shader.sampled_stages = cube_shader.bound_stages = 1;
+    cube_shader.cube_stages = 1;
+    r.desc.resource_type = 5;
+    r.desc.format = 28;
+    LiveSamplerPlan cube_plan;
+    assert(capture_live_samplers(d, lookup, cube_shader, caps, cube_plan).status == S::ok);
+    assert(owner.bind(cube_plan, cube_plan.bound, resolve).status == S::ok);
+    assert(Gl::textures[0] == 73 && Gl::targets[0] == 0x8513);
     current = false;
     assert(owner.shutdown().status == S::wrong_context && !Gl::deleted);
     current = true;

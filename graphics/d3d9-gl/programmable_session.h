@@ -6,6 +6,7 @@
 #include "uniform_buffers.h"
 
 #include <stdexcept>
+#include <string_view>
 
 namespace d3d9_gl {
 
@@ -238,8 +239,9 @@ class ProgrammableSession {
         api_.use_program(linked.program);
         if (auto e = api_.get_error())
             return driver_error(e);
-        r.uniforms = uniforms_->bind(linked.program, snapshot, shaders.uses_viewport_size,
-                                     shaders.uses_vpos);
+        r.uniforms =
+            uniforms_->bind(linked.program, snapshot, shaders.uses_viewport_size, shaders.uses_vpos,
+                            shaders.pixel.find("d9_alpha_test_enable") != std::string_view::npos);
         if (r.uniforms.status != UniformStatus::ok) {
             r.status = S::uniforms_failed;
             faulted_ = r.uniforms.gl_error != 0;
@@ -252,6 +254,17 @@ class ProgrammableSession {
             faulted_ = r.geometry.gl_error != 0 || !geometry_->ready();
         }
         return r;
+    }
+
+    SessionResult select_target(RenderTarget *target) {
+        if (!is_current())
+            return session_result(SessionStatus::wrong_context);
+        if (!ready_)
+            return session_result(SessionStatus::not_ready);
+        if (target && !target->framebuffer())
+            return session_result(SessionStatus::target_failed);
+        target_override_ = target;
+        return {};
     }
 
     template <class Device, class Input, class PrepareState>
@@ -309,8 +322,9 @@ class ProgrammableSession {
         api_.use_program(linked.program);
         if (auto e = api_.get_error())
             return driver_error(e);
-        r.uniforms = uniforms_->bind(linked.program, snapshot, shaders.uses_viewport_size,
-                                     shaders.uses_vpos);
+        r.uniforms =
+            uniforms_->bind(linked.program, snapshot, shaders.uses_viewport_size, shaders.uses_vpos,
+                            shaders.pixel.find("d9_alpha_test_enable") != std::string_view::npos);
         if (r.uniforms.status != UniformStatus::ok) {
             r.status = S::uniforms_failed;
             faulted_ = r.uniforms.gl_error != 0;
@@ -353,6 +367,18 @@ class ProgrammableSession {
         if (r.geometry.draw.arena.status != BufferArenaStatus::ok) {
             r.status = SessionStatus::geometry_failed;
             faulted_ = r.geometry.draw.arena.gl_error != 0;
+        }
+        return r;
+    }
+
+    SessionResult clear_buffers() {
+        auto r = check();
+        if (!r)
+            return r;
+        r.geometry = geometry_->clear_resources();
+        if (r.geometry.status != GeometryDeviceStatus::ok) {
+            r.status = SessionStatus::geometry_failed;
+            faulted_ = r.geometry.gl_error != 0;
         }
         return r;
     }
@@ -406,6 +432,7 @@ class ProgrammableSession {
         uniforms_.reset();
         programs_.reset();
         owned_target_.reset();
+        target_override_ = nullptr;
         borrowed_target_ = nullptr;
         ready_ = faulted_ = false;
     }
@@ -428,6 +455,8 @@ class ProgrammableSession {
 
   private:
     RenderTarget *active_target() const {
+        if (target_override_)
+            return target_override_;
         return owned_target_ ? owned_target_.get() : borrowed_target_;
     }
     bool is_current() const {
@@ -463,6 +492,7 @@ class ProgrammableSession {
     void *context_;
     std::unique_ptr<RenderTarget> owned_target_;
     RenderTarget *borrowed_target_ = nullptr;
+    RenderTarget *target_override_ = nullptr;
     std::unique_ptr<ProgramCache> programs_;
     std::unique_ptr<UniformBuffers> uniforms_;
     std::unique_ptr<GeometryDevice> geometry_;

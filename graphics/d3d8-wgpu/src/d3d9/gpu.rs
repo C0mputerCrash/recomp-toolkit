@@ -1,8 +1,8 @@
 use super::format;
-use crate::backend::GpuContext;
 use crate::RenderError;
+use crate::backend::GpuContext;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 pub const COPY_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 const STAGING_CHUNK: u64 = 1 << 20;
@@ -877,9 +877,12 @@ impl D3d9Gpu {
     pub(crate) fn record_batch(
         &self,
         folds: impl FnOnce(&PendingClear) -> bool,
-        record: impl FnOnce(&mut wgpu::CommandEncoder, &mut wgpu::util::StagingBelt, Option<PendingClear>)
-            + Send
-            + 'static,
+        record: impl FnOnce(
+            &mut wgpu::CommandEncoder,
+            &mut wgpu::util::StagingBelt,
+            Option<PendingClear>,
+        ) + Send
+        + 'static,
     ) {
         let mut pending = self.pending.lock().unwrap();
         let fold = pending.clear.take_if(|clear| folds(clear));
@@ -1773,18 +1776,24 @@ mod mipgen_cache_tests {
             .get(&gpu, wgpu::TextureFormat::Rg8Unorm, false)
             .expect("evict oldest key");
         assert_eq!(state.cached.len(), MipGenState::CAPACITY);
-        assert!(state
-            .cached
-            .iter()
-            .any(|c| c.format == formats[0] && !c.linear));
-        assert!(!state
-            .cached
-            .iter()
-            .any(|c| c.format == formats[0] && c.linear));
+        assert!(
+            state
+                .cached
+                .iter()
+                .any(|c| c.format == formats[0] && !c.linear)
+        );
+        assert!(
+            !state
+                .cached
+                .iter()
+                .any(|c| c.format == formats[0] && c.linear)
+        );
         let before: Vec<_> = state.cached.iter().map(|c| (c.format, c.linear)).collect();
-        assert!(state
-            .get(&gpu, wgpu::TextureFormat::Depth32Float, false)
-            .is_err());
+        assert!(
+            state
+                .get(&gpu, wgpu::TextureFormat::Depth32Float, false)
+                .is_err()
+        );
         let after: Vec<_> = state.cached.iter().map(|c| (c.format, c.linear)).collect();
         assert_eq!(before, after);
     }
@@ -1986,8 +1995,8 @@ mod volume_readback_tests {
         .expect("read all slices");
         assert_eq!(&out[..bytes.len()], bytes.as_slice());
         assert_eq!(&out[bytes.len()..], &[0xa5; 8]);
-        assert!(gpu
-            .read_texture(
+        assert!(
+            gpu.read_texture(
                 &texture,
                 format::D3DFMT_A8R8G8B8,
                 0,
@@ -1998,6 +2007,7 @@ mod volume_readback_tests {
                 true,
                 &mut out[..119]
             )
-            .is_err());
+            .is_err()
+        );
     }
 }

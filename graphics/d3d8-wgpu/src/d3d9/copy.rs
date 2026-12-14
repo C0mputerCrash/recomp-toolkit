@@ -989,18 +989,20 @@ mod gpu_copy_tests {
         )
         .expect("empty readback");
         assert!(copy_to_cpu(&gpu, &source, None, &mut [0; 23]).is_err());
-        assert!(copy_to_cpu(
-            &gpu,
-            &source,
-            Some(TargetRect {
-                left: 2,
-                top: 0,
-                right: 1,
-                bottom: 1
-            }),
-            &mut [0; 4],
-        )
-        .is_err());
+        assert!(
+            copy_to_cpu(
+                &gpu,
+                &source,
+                Some(TargetRect {
+                    left: 2,
+                    top: 0,
+                    right: 1,
+                    bottom: 1
+                }),
+                &mut [0; 4],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1052,8 +1054,8 @@ mod gpu_copy_tests {
         copy_to_cpu(&gpu, &source, None, &mut full).expect("direct full readback");
         assert_eq!(&full[..pixels.len()], pixels.as_slice());
         assert_eq!(&full[pixels.len()..], &[0xa5; 8]);
-        assert!(gpu
-            .read_texture_region(
+        assert!(
+            gpu.read_texture_region(
                 &source.texture,
                 source.format,
                 0,
@@ -1062,7 +1064,8 @@ mod gpu_copy_tests {
                 (2, 1),
                 &mut out
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
@@ -1107,8 +1110,8 @@ mod gpu_copy_tests {
         )
         .expect("read selected face/mip");
         assert_eq!(out.as_slice(), pixel.repeat(2).as_slice());
-        assert!(gpu
-            .read_texture_region(
+        assert!(
+            gpu.read_texture_region(
                 &texture,
                 format::D3DFMT_A8R8G8B8,
                 2,
@@ -1117,7 +1120,8 @@ mod gpu_copy_tests {
                 (1, 1),
                 &mut out
             )
-            .is_err());
+            .is_err()
+        );
     }
 
     #[test]
