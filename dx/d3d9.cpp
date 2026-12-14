@@ -4704,7 +4704,7 @@ static void d3d9_trace_gl_target(ComObj *dev, const char *role, uint32_t index, 
         const char *value = os_getenv("RECOMP_D3D9_GL_TRACE_TARGETS");
         return value && strcmp(value, "1") == 0;
     }();
-    static constexpr uint32_t max_records = 8192;
+    static constexpr uint32_t max_records = 65536;
     static std::atomic<uint32_t> records{0};
     if (!enabled || !dev || !dev->d3d9_device)
         return;
