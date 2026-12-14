@@ -146,3 +146,8 @@ add_executable(sdl_gl_context_test sdl_gl_context_test.cpp ../sdl_gl_context.cpp
 target_include_directories(sdl_gl_context_test PRIVATE ..)
 target_compile_features(sdl_gl_context_test PRIVATE cxx_std_17)
 add_test(NAME sdl_gl_context_test COMMAND sdl_gl_context_test)
+
+add_executable(up_draw_stager_test up_draw_stager_test.cpp)
+target_include_directories(up_draw_stager_test PRIVATE ..)
+target_compile_features(up_draw_stager_test PRIVATE cxx_std_17)
+add_test(NAME up_draw_stager_test COMMAND up_draw_stager_test)
