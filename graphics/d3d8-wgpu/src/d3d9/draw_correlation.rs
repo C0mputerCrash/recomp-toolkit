@@ -53,16 +53,46 @@ fn window() -> Option<&'static Window> {
         .as_ref()
 }
 
+fn reserve(window: &Window, frame: u64, primitive_count: u32, count: &AtomicU32) -> Option<u32> {
+    if !window.includes(frame) || primitive_count == 0 {
+        return None;
+    }
+    count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < window.limit).then_some(n + 1)
+    }).ok()
+}
+
+pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTrace) {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let Some(window) = window() else { return };
+    let frame = device.draw.trace_frame();
+    let Some(seq) = reserve(window, frame, trace.primitives, &COUNT) else { return };
+    let bindings = device.state.bindings();
+    let hash = |pixel| {
+        let id = device.state.shader(pixel);
+        device.objects.shader(pixel, id).ok().map(|shader| shader_hash(&shader.code))
+    };
+    let state = |id| device.state.render_state(id).unwrap_or(0);
+    eprintln!(
+        "[d3d9-gl-draw-correlation] frame={} thread={:?} seq={} vs={} ps={} vs_hash={:016x?} ps_hash={:016x?} textures={:?} rt={} depth={} fbo={} color_object={} depth_object={} target_format={} target_size={}x{} primitive={} primitives={} indexed={} inline={} viewport={:?} z_enable={} z_write={} z_func={} blend={} src_blend={} dst_blend={} cull={} color_write={} alpha_enable={} alpha_func={} alpha_ref={} sampled=0x{:04x} bound=0x{:04x} unbound=0x{:04x} program={} result={:?} session={} geometry={} may_have_submitted={} gl_error=0x{:x}",
+        frame, std::thread::current().id(), seq, bindings.vertex_shader, bindings.pixel_shader,
+        hash(false), hash(true), bindings.textures, device.render_target_id, device.depth_target_id,
+        trace.framebuffer, trace.color_object, trace.depth_object, trace.format, trace.width, trace.height,
+        trace.primitive, trace.primitives, trace.indexed, trace.inline_geometry, device.state.viewport(),
+        state(7), state(14), state(23), state(27), state(19), state(20), state(22), state(168),
+        state(15), state(25), state(24), trace.sampled, trace.bound, trace.unbound, trace.program,
+        trace.result, trace.session, trace.geometry, trace.may_have_submitted, trace.gl_error,
+    );
+    if seq + 1 == window.limit {
+        eprintln!("[d3d9-gl-draw-correlation] limit={}", window.limit);
+    }
+}
+
 pub(super) fn record(device: &D3d9Device, snapshot: &draw::DrawSnapshot) {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let Some(window) = window() else { return };
     let frame = device.draw.trace_frame();
-    if !window.includes(frame) || snapshot.command.primitive_count == 0 {
-        return;
-    }
-    let Ok(seq) = COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-        (count < window.limit).then_some(count + 1)
-    }) else {
+    let Some(seq) = reserve(window, frame, snapshot.command.primitive_count, &COUNT) else {
         return;
     };
     let bindings = device.state.bindings();
@@ -128,6 +158,27 @@ mod tests {
         ] {
             assert!(Window::parse(start, end, Some(limit)).is_none());
         }
+    }
+
+    #[test]
+    fn external_present_clock_and_bounded_draw_reservation() {
+        let mut device = new_d3d9_device();
+        let w = Window::parse("2", "3", Some("2")).unwrap();
+        let count = AtomicU32::new(0);
+        assert_eq!(device.draw.trace_frame(), 0);
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 1, &count), None);
+        d3d9_note_gl_present(&mut device);
+        assert_eq!(device.draw.trace_frame(), 1);
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 1, &count), None);
+        d3d9_note_gl_present(&mut device);
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 0, &count), None);
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 3, &count), Some(0));
+        d3d9_note_gl_present(&mut device);
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 1, &count), Some(1));
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 1, &count), None);
+        d3d9_note_gl_present(&mut device);
+        assert_eq!(reserve(&w, device.draw.trace_frame(), 1, &count), None);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
     }
 
     #[test]
