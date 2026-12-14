@@ -154,7 +154,7 @@ void main() {
     _vs2fs_location9 = _e80.t7_;
     _vs2fs_location10 = _e80.fog;
     _vs2fs_location11 = _e80.fogz;
-    gl_Position.yz = vec2(-gl_Position.y, gl_Position.z * 2.0 - gl_Position.w);
+    gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;
     gl_Position.xy += vec2(-1.0 / d9_viewport_size.x, 1.0 / d9_viewport_size.y) * gl_Position.w;
     return;
 }

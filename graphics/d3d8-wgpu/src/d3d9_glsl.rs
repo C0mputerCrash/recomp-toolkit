@@ -192,7 +192,12 @@ pub fn translate_variant(
     let module_info = validate_module(&module)?;
     let mut options = glsl::Options::default();
     options.version = glsl::Version::Desktop(430);
-    options.writer_flags |= glsl::WriterFlags::ADJUST_COORDINATE_SPACE;
+    // The source WGSL retains D3D9 clip-space coordinates. GLSL's generic
+    // WebGPU-to-OpenGL adjustment flips Y, but the D3D9 viewport/readback path
+    // already uses matching top-left screen coordinates. Convert only Z here.
+    options
+        .writer_flags
+        .remove(glsl::WriterFlags::ADJUST_COORDINATE_SPACE);
     let uniform_bindings = if pixel {
         [(2, 4), (3, 5), (4, 6), (5, 7)]
     } else {
@@ -240,6 +245,10 @@ pub fn translate_variant(
         .map_err(|error| RenderError::new("D3D9ToGLSL", format!("GLSL emission: {error}")))?;
     let uses_viewport_size = !pixel;
     if uses_viewport_size {
+        insert_before_main_returns(
+            &mut source,
+            "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;",
+        )?;
         insert_after_version(
             &mut source,
             "layout(location = 1) uniform vec2 d9_viewport_size;\n",
@@ -521,7 +530,12 @@ mod tests {
         assert!(
             result
                 .source
-                .contains("gl_Position.z * 2.0 - gl_Position.w")
+                .contains("gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;")
+        );
+        assert!(
+            !result
+                .source
+                .contains("gl_Position.yz = vec2(-gl_Position.y")
         );
         let clip_z = result
             .source
@@ -656,7 +670,7 @@ mod tests {
         assert!(
             result
                 .source
-                .contains("gl_Position.z * 2.0 - gl_Position.w")
+                .contains("gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;")
         );
     }
 

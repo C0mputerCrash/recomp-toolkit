@@ -1070,6 +1070,8 @@ struct D3d9HostDevice {
                     return false;
                 }
                 d3d9_gl::RasterPlan raster;
+                // The GLSL translator preserves D3D9 clip-space Y, so D3D
+                // clockwise faces remain clockwise in GL window space.
                 const auto raster_state = d3d9_gl::capture_raster(
                     *this, request.type, true, target.width(), target.height(), raster);
                 if (raster_state.status != d3d9_gl::RasterStatus::ok) {
