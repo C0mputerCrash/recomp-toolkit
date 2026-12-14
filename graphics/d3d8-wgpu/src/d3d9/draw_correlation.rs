@@ -1,5 +1,21 @@
 use super::*;
+use std::cell::RefCell;
 use std::sync::OnceLock;
+
+#[derive(Clone, Debug)]
+struct EffectPass {
+    effect_id: u32,
+    source_hash: u64,
+    technique: String,
+    pass: u32,
+    pass_name: String,
+    frame: u64,
+    succeeded: bool,
+}
+
+thread_local! {
+    static ACTIVE_EFFECT_PASS: RefCell<Option<EffectPass>> = RefCell::new(None);
+}
 
 struct Window {
     first: u64,
@@ -64,6 +80,110 @@ fn reserve(window: &Window, frame: u64, primitive_count: u32, count: &AtomicU32)
         .ok()
 }
 
+fn effect_filter() -> Option<&'static [String]> {
+    static FILTER: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    FILTER
+        .get_or_init(|| {
+            let filters = std::env::var("RECOMP_D3D9_DRAW_CORRELATION_EFFECTS").ok()?;
+            let filters = parse_effect_filter(&filters);
+            (!filters.is_empty()).then_some(filters)
+        })
+        .as_deref()
+}
+
+fn parse_effect_filter(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn effect_filter_matches(filters: &[String], technique: &str) -> bool {
+    let technique = technique.to_ascii_lowercase();
+    filters
+        .iter()
+        .any(|filter| filter == "*" || technique.contains(filter))
+}
+
+fn effect_limit() -> Option<u32> {
+    static LIMIT: OnceLock<Option<u32>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = match std::env::var("RECOMP_D3D9_DRAW_CORRELATION_LIMIT") {
+            Ok(value) => value.parse().ok()?,
+            Err(std::env::VarError::NotPresent) => 8192,
+            Err(_) => return None,
+        };
+        (1..=1_000_000).contains(&limit).then_some(limit)
+    })
+}
+
+fn active_effect_pass() -> Option<EffectPass> {
+    ACTIVE_EFFECT_PASS.with(|active| active.borrow().clone())
+}
+
+fn effect_pass_for_filters(
+    filters: Option<&[String]>,
+    effect_id: u32,
+    source_hash: u64,
+    technique: &str,
+    pass: u32,
+    pass_name: &str,
+    frame: u64,
+    succeeded: bool,
+) -> Option<EffectPass> {
+    filters
+        .filter(|filters| effect_filter_matches(filters, technique))
+        .map(|_| EffectPass {
+            effect_id,
+            source_hash,
+            technique: technique.to_owned(),
+            pass,
+            pass_name: pass_name.to_owned(),
+            frame,
+            succeeded,
+        })
+}
+
+pub(super) fn begin_effect_pass(
+    effect_id: u32,
+    source_hash: u64,
+    technique: &str,
+    pass: u32,
+    pass_name: &str,
+    frame: u64,
+    succeeded: bool,
+) {
+    let context = if std::env::var("RECOMP_D3D9_DRAW_CORRELATION").is_ok_and(|v| v == "1") {
+        effect_pass_for_filters(
+            effect_filter(),
+            effect_id,
+            source_hash,
+            technique,
+            pass,
+            pass_name,
+            frame,
+            succeeded,
+        )
+    } else {
+        None
+    };
+    ACTIVE_EFFECT_PASS.with(|active| *active.borrow_mut() = context);
+}
+
+pub(super) fn end_effect_pass(effect_id: u32) {
+    ACTIVE_EFFECT_PASS.with(|active| {
+        let matches = active
+            .borrow()
+            .as_ref()
+            .is_some_and(|pass| pass.effect_id == effect_id);
+        if matches {
+            *active.borrow_mut() = None;
+        }
+    });
+}
+
 // D3DSAMP states 1..=13, in numerical order, only for sampled slots.
 // Preserve missing/invalid state as None rather than fabricating zero.
 fn sampled_sampler_states(device: &D3d9Device, sampled: u16) -> Vec<(u32, [Option<u32>; 13])> {
@@ -80,10 +200,30 @@ fn sampled_sampler_states(device: &D3d9Device, sampled: u16) -> Vec<(u32, [Optio
 
 pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTrace) {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let Some(window) = window() else { return };
-    let frame = device.draw.trace_frame();
-    let Some(seq) = reserve(window, frame, trace.primitives, &COUNT) else {
+    if trace.primitives == 0 {
         return;
+    }
+    let frame = device.draw.trace_frame();
+    let (effect, seq, limit) = if effect_filter().is_some()
+        && std::env::var("RECOMP_D3D9_DRAW_CORRELATION").is_ok_and(|v| v == "1")
+    {
+        static EFFECT_COUNT: AtomicU32 = AtomicU32::new(0);
+        let Some(pass) = active_effect_pass() else {
+            return;
+        };
+        let Some(limit) = effect_limit() else { return };
+        let Ok(seq) = EFFECT_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < limit).then_some(count + 1)
+        }) else {
+            return;
+        };
+        (Some(pass), seq, limit)
+    } else {
+        let Some(window) = window() else { return };
+        let Some(seq) = reserve(window, frame, trace.primitives, &COUNT) else {
+            return;
+        };
+        (None, seq, window.limit)
     };
     let bindings = device.state.bindings();
     let hash = |pixel| {
@@ -95,8 +235,20 @@ pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTr
             .map(|shader| shader_hash(&shader.code))
     };
     let state = |id| device.state.render_state(id).unwrap_or(0);
+    let effect_fields = effect.as_ref().map_or_else(String::new, |pass| {
+        format!(
+            " effect_fx={:016x} effect_instance={} technique={:?} pass={} pass_name={:?} pass_frame={} pass_succeeded={}",
+            pass.source_hash,
+            pass.effect_id,
+            pass.technique,
+            pass.pass,
+            pass.pass_name,
+            pass.frame,
+            pass.succeeded,
+        )
+    });
     eprintln!(
-        "[d3d9-gl-draw-correlation] frame={} thread={:?} seq={} vs={} ps={} vs_hash={:016x?} ps_hash={:016x?} textures={:?} rt={} depth={} fbo={} color_object={} depth_object={} color_resource={} color_face={} color_level={} depth_format={} resolved_textures={:?} target_format={} target_size={}x{} primitive={} primitives={} indexed={} inline={} start={} base_vertex={} min_vertex={} num_vertices={} up_stride={} up_index_format={} mutation_sample={} streams={:?} indices={} declaration={} viewport={:?} z_enable={} z_write={} z_func={} blend={} src_blend={} dst_blend={} cull={} color_write={} alpha_enable={} alpha_func={} alpha_ref={} blend_op={} separate_alpha={} src_alpha={} dst_alpha={} alpha_op={} blend_factor={} scissor={} stencil={} sampled=0x{:04x} bound=0x{:04x} unbound=0x{:04x} sampler_states_1_to_13={:?} raster_applied={} gl_blend={} gl_blend_factors={:?} gl_blend_ops={:?} gl_blend_color={:?} gl_color_masks={:?} gl_depth={} gl_depth_write={} gl_depth_func={} gl_cull={} gl_front_face={} gl_cull_face={} gl_scissor={} gl_scissor_rect={:?} gl_stencil={} program={} result={:?} session={} geometry={} may_have_submitted={} gl_error=0x{:x}",
+        "[d3d9-gl-draw-correlation]{effect_fields} frame={} thread={:?} seq={} vs={} ps={} vs_hash={:016x?} ps_hash={:016x?} textures={:?} rt={} depth={} fbo={} color_object={} depth_object={} color_resource={} color_face={} color_level={} depth_format={} resolved_textures={:?} target_format={} target_size={}x{} primitive={} primitives={} indexed={} inline={} start={} base_vertex={} min_vertex={} num_vertices={} up_stride={} up_index_format={} mutation_sample={} streams={:?} indices={} declaration={} viewport={:?} z_enable={} z_write={} z_func={} blend={} src_blend={} dst_blend={} cull={} color_write={} alpha_enable={} alpha_func={} alpha_ref={} blend_op={} separate_alpha={} src_alpha={} dst_alpha={} alpha_op={} blend_factor={} scissor={} stencil={} sampled=0x{:04x} bound=0x{:04x} unbound=0x{:04x} sampler_states_1_to_13={:?} raster_applied={} gl_blend={} gl_blend_factors={:?} gl_blend_ops={:?} gl_blend_color={:?} gl_color_masks={:?} gl_depth={} gl_depth_write={} gl_depth_func={} gl_cull={} gl_front_face={} gl_cull_face={} gl_scissor={} gl_scissor_rect={:?} gl_stencil={} program={} result={:?} session={} geometry={} may_have_submitted={} gl_error=0x{:x}",
         frame,
         std::thread::current().id(),
         seq,
@@ -178,8 +330,8 @@ pub(super) fn record_gl(device: &D3d9Device, trace: &crate::bridge::D3d9GlDrawTr
         trace.may_have_submitted,
         trace.gl_error,
     );
-    if seq + 1 == window.limit {
-        eprintln!("[d3d9-gl-draw-correlation] limit={}", window.limit);
+    if seq + 1 == limit {
+        eprintln!("[d3d9-gl-draw-correlation] limit={}", limit);
     }
 }
 
@@ -291,5 +443,48 @@ mod tests {
     fn shader_hash_is_fnv1a_of_little_endian_bytes() {
         assert_eq!(shader_hash(&[]), 0xcbf29ce484222325);
         assert_eq!(shader_hash(&[0x64636261]), 0xfc179f83ee0724dd);
+    }
+
+    #[test]
+    fn effect_filter_matches_technique_substrings_case_insensitively() {
+        let filters = parse_effect_filter(" water, Minimap, , ");
+        assert_eq!(filters, ["water", "minimap"]);
+        assert!(effect_filter_matches(&filters, "Water"));
+        assert!(effect_filter_matches(&filters, "MinimapUnmasked"));
+        assert!(!effect_filter_matches(&filters, "StandardShadow"));
+        assert!(effect_filter_matches(
+            &parse_effect_filter("*"),
+            "AnyTechnique"
+        ));
+    }
+
+    #[test]
+    fn effect_pass_context_is_scoped_to_the_matching_effect() {
+        let filters = parse_effect_filter("water");
+        let context =
+            effect_pass_for_filters(Some(&filters), 7, 0x1234, "Water", 2, "WaterPass", 81, true);
+        assert_eq!(context.as_ref().map(|pass| pass.effect_id), Some(7));
+        assert!(
+            effect_pass_for_filters(
+                Some(&filters),
+                7,
+                0x1234,
+                "Minimap",
+                2,
+                "MinimapPass",
+                81,
+                true,
+            )
+            .is_none()
+        );
+
+        ACTIVE_EFFECT_PASS.with(|active| *active.borrow_mut() = context);
+        end_effect_pass(8);
+        assert_eq!(
+            active_effect_pass().as_ref().map(|pass| pass.effect_id),
+            Some(7)
+        );
+        end_effect_pass(7);
+        assert!(active_effect_pass().is_none());
     }
 }

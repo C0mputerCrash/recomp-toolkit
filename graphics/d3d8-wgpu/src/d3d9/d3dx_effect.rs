@@ -4516,8 +4516,21 @@ pub fn d3dx_effect_begin_pass(
         return run_result(invalid_call("ID3DXEffect::BeginPass"));
     };
     let states = pass.states.clone();
+    let technique_name = String::from_utf8_lossy(&technique.name).into_owned();
+    let pass_name = String::from_utf8_lossy(&pass.name).into_owned();
+    let effect_id = effect.id;
+    let source_hash = effect.source_hash;
     let result = prepare_pass(effect, device, &states, index, false);
     trace_pass(effect, device, index, &result);
+    crate::d3d9::draw_correlation::begin_effect_pass(
+        effect_id,
+        source_hash,
+        &technique_name,
+        index,
+        &pass_name,
+        device.draw.trace_frame(),
+        result.status.code == StatusCode::Ok,
+    );
     result
 }
 
@@ -4670,6 +4683,7 @@ pub fn d3dx_effect_end_pass(effect: &mut D3dxEffect) -> Status {
     if !effect.started || effect.pass < 0 {
         return invalid_call("ID3DXEffect::EndPass");
     }
+    crate::d3d9::draw_correlation::end_effect_pass(effect.id);
     effect.pass = -1;
     ok()
 }
@@ -4681,6 +4695,7 @@ pub fn d3dx_effect_end(effect: &mut D3dxEffect, device: &mut D3d9Device) -> Stat
     if !effect.started {
         return ok();
     }
+    crate::d3d9::draw_correlation::end_effect_pass(effect.id);
     if !effect.manager_mode && effect.begin_flags & 1 == 0 {
         if let Some(snapshot) = &effect.saved {
             snapshot.restore(&mut device.state);
