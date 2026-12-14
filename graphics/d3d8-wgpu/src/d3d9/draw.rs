@@ -2126,6 +2126,13 @@ pub(crate) struct D3d9DrawState {
     feedback_copies: FastMap<FeedbackShape, (wgpu::Texture, wgpu::TextureView)>,
 }
 impl D3d9DrawState {
+    // GL presents do not execute the WGPU end_frame path. Advance only
+    // the shared diagnostic clock, without touching WGPU caches or queues.
+    pub(crate) fn note_external_present(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+        self.trace_frame_draw = 0;
+    }
+
     pub(crate) fn trace_frame(&self) -> u64 {
         self.frame
     }
