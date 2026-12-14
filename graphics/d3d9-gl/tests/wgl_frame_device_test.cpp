@@ -69,6 +69,68 @@ int main() {
         return 5;
     }
 
+    // Backbuffer sampling must not change the current draw/read FBO or
+    // target-specific read selection, and must ignore/restore pixel-pack state.
+    d3d9_gl::RenderTargetApi api{};
+    if (!d3d9_gl::load_render_target_api(resolve, &context, api, error))
+        return 7;
+    using BindBuffer = void(__stdcall *)(uint32_t, uint32_t);
+    using BufferNames = void(__stdcall *)(int32_t, uint32_t *);
+    using DeleteBuffers = void(__stdcall *)(int32_t, const uint32_t *);
+    using PixelStore = void(__stdcall *)(uint32_t, int32_t);
+    const auto bind_buffer = reinterpret_cast<BindBuffer>(resolve(&context, "glBindBuffer"));
+    const auto gen_buffers = reinterpret_cast<BufferNames>(resolve(&context, "glGenBuffers"));
+    const auto delete_buffers = reinterpret_cast<DeleteBuffers>(resolve(&context, "glDeleteBuffers"));
+    const auto pixel_store = reinterpret_cast<PixelStore>(resolve(&context, "glPixelStorei"));
+    if (!bind_buffer || !gen_buffers || !delete_buffers || !pixel_store)
+        return 7;
+    const auto baseline = pixels;
+    if (device.render_target()->bind() != d3d9_gl::RenderTargetStatus::ok)
+        return 8;
+    api.read_buffer(0); // GL_NONE, must be restored on the backbuffer itself
+    d3d9_gl::RenderTarget offscreen(api);
+    if (offscreen.create(8, 4, 21, 0) != d3d9_gl::RenderTargetStatus::ok ||
+        offscreen.bind() != d3d9_gl::RenderTargetStatus::ok)
+        return 8;
+    uint32_t pbo = 0;
+    gen_buffers(1, &pbo);
+    if (!pbo)
+        return 8;
+    bind_buffer(0x88eb, pbo); // GL_PIXEL_PACK_BUFFER, no storage needed
+    pixel_store(0x0d05, 8);
+    pixel_store(0x0d02, 12);
+    pixel_store(0x0d03, 2);
+    pixel_store(0x0d04, 1);
+    const auto query = [&](uint32_t pname) {
+        int32_t value = -1;
+        api.get_integer_v(pname, &value);
+        return value;
+    };
+    if (device.readback(pixels).status != d3d9_gl::FrameDeviceStatus::ok ||
+        pixels != baseline ||
+        uint32_t(query(0x8caa)) != offscreen.framebuffer() ||
+        uint32_t(query(0x8ca6)) != offscreen.framebuffer() ||
+        query(0x0c02) != 0x8ce0 || uint32_t(query(0x88ed)) != pbo ||
+        query(0x0d05) != 8 || query(0x0d02) != 12 || query(0x0d03) != 2 ||
+        query(0x0d04) != 1 || api.get_error())
+        return 9;
+    api.bind_framebuffer(0x8ca8, device.render_target()->framebuffer());
+    if (query(0x0c02) != 0 || uint32_t(query(0x8ca6)) != offscreen.framebuffer())
+        return 10;
+    api.read_buffer(0x8ce0);
+    bind_buffer(0x88eb, 0);
+    delete_buffers(1, &pbo);
+    pixel_store(0x0d05, 4);
+    pixel_store(0x0d02, 0);
+    pixel_store(0x0d03, 0);
+    pixel_store(0x0d04, 0);
+    // Offscreen writes cannot change the measured backbuffer.
+    if (offscreen.color_fill(0xff00ff00, nullptr) != d3d9_gl::RenderTargetStatus::ok ||
+        device.readback(pixels).status != d3d9_gl::FrameDeviceStatus::ok ||
+        pixels != baseline)
+        return 11;
+    offscreen.release();
+
     const auto stopped = device.shutdown();
     if (stopped.status != d3d9_gl::FrameDeviceStatus::ok) {
         std::fprintf(stderr, "D3D9 GL frame-device shutdown failed (%u, GL 0x%x)\n",
