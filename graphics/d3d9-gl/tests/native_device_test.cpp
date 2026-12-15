@@ -530,6 +530,35 @@ void native_device_state_feeds_uniform_capture() {
     assert(snapshot.ps_params[12 + 3] == 0x3f800000u);
 }
 
+void native_resource_descriptors_follow_d3d9_create_requests() {
+    const auto buffer =
+        make_native_buffer_descriptor(NativeResourceKind::index_buffer, 4096, 101, 0x200u, 1);
+    assert(buffer.kind == NativeResourceKind::index_buffer && buffer.byte_size == 4096 &&
+           buffer.format == 101 && buffer.usage == 0x200u && buffer.pool == 1);
+
+    const auto full_chain =
+        make_native_texture_descriptor(NativeResourceKind::texture_2d, 8, 4, 1, 0, 21, 0, 0);
+    assert(full_chain.kind == NativeResourceKind::texture_2d && full_chain.width == 8 &&
+           full_chain.height == 4 && full_chain.depth == 1 && full_chain.levels == 4);
+    const auto explicit_chain =
+        make_native_texture_descriptor(NativeResourceKind::cube, 8, 8, 1, 2, 21, 0, 0);
+    assert(explicit_chain.kind == NativeResourceKind::cube && explicit_chain.levels == 2);
+    const auto autogen = make_native_texture_descriptor(NativeResourceKind::texture_2d, 64, 32, 1,
+                                                        0, 21, native_usage_autogen_mipmaps, 0);
+    assert(autogen.levels == 1);
+    const auto depth_stencil = make_native_texture_descriptor(
+        NativeResourceKind::texture_2d, 64, 32, 1, 0, 75, native_usage_depth_stencil, 0);
+    assert(depth_stencil.levels == 1);
+    const auto volume =
+        make_native_texture_descriptor(NativeResourceKind::volume, 8, 4, 2, 0, 21, 0, 0);
+    assert(volume.depth == 2 && volume.levels == 4);
+
+    const auto surface = make_native_surface_descriptor(640, 480, 21, 1, 0, 4);
+    assert(surface.kind == NativeResourceKind::surface && surface.width == 640 &&
+           surface.height == 480 && surface.depth == 1 && surface.levels == 1 &&
+           surface.multisample_type == 4);
+}
+
 int main() {
     buffer_snapshots_are_immutable_and_bounded();
     texture_subresources_keep_versions_and_validate_layouts();
@@ -540,5 +569,6 @@ int main() {
     native_render_target_bindings_make_backend_views();
     native_device_views_feed_live_sampler_planner();
     native_device_state_feeds_uniform_capture();
+    native_resource_descriptors_follow_d3d9_create_requests();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }

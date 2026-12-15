@@ -2754,6 +2754,7 @@ struct D3d9HostResource {
     std::map<uint64_t, D3d9Staging> staging;
     std::optional<rust::Box<recomp::d3d::GuestBuffer>> guest_buffer;
     std::optional<rust::Box<recomp::d3d::GuestTexture>> guest_texture;
+    std::optional<d3d9_gl::NativeResourceDescriptor> native_descriptor;
     mutable d3d9_gl::CpuShadowResources *native_shadow_resources = nullptr;
     mutable std::map<uint32_t, NativeShadowEntry> native_shadow_entries;
 
@@ -2762,25 +2763,57 @@ struct D3d9HostResource {
     recomp::d3d::Status create_buffer(const D3d9HostDevice &device,
                                       const recomp::d3d::D3d9BufferRequest &request) {
         auto status = recomp::d3d::d3d9_create_buffer(*device.value, *value, request);
-        if (status.code == recomp::d3d::StatusCode::Ok)
+        if (status.code == recomp::d3d::StatusCode::Ok) {
             guest_buffer.emplace(recomp::d3d::new_guest_buffer());
+            native_descriptor = d3d9_gl::make_native_buffer_descriptor(
+                request.kind == recomp::d3d::D3d9BufferKind::Index
+                    ? d3d9_gl::NativeResourceKind::index_buffer
+                    : d3d9_gl::NativeResourceKind::vertex_buffer,
+                request.size, request.format, request.usage, request.pool);
+        }
         return status;
     }
 
     recomp::d3d::D3d9TextureCreateResult
     create_texture(const D3d9HostDevice &device, const recomp::d3d::D3d9TextureRequest &request) {
-        return recomp::d3d::d3d9_create_texture(*device.value, *value, request);
+        auto result = recomp::d3d::d3d9_create_texture(*device.value, *value, request);
+        if (result.status.code == recomp::d3d::StatusCode::Ok) {
+            d3d9_gl::NativeResourceKind native_kind = d3d9_gl::NativeResourceKind::texture_2d;
+            switch (request.kind) {
+            case recomp::d3d::D3d9TextureKind::Texture2D:
+                break;
+            case recomp::d3d::D3d9TextureKind::Cube:
+                native_kind = d3d9_gl::NativeResourceKind::cube;
+                break;
+            case recomp::d3d::D3d9TextureKind::Volume:
+                native_kind = d3d9_gl::NativeResourceKind::volume;
+                break;
+            }
+            native_descriptor = d3d9_gl::make_native_texture_descriptor(
+                native_kind, request.width, request.height, request.depth, request.levels,
+                request.format, request.usage, request.pool);
+        }
+        return result;
     }
 
     recomp::d3d::D3dxCreateResult create_d3dx_texture(const D3d9HostDevice &device,
                                                       const recomp::d3d::D3dxCreateRequest &request,
                                                       rust::Slice<const uint8_t> bytes) {
+        // D3DX result.info describes the decoded source image, which can differ
+        // from the created resource after request size/format/mip conversion.
+        // Keep descriptor lookup as a fallback for this uncommon creation path.
         return recomp::d3d::d3d9_d3dx_create_texture(*device.value, *value, request, bytes);
     }
 
     recomp::d3d::Status create_surface(const D3d9HostDevice &device,
                                        const recomp::d3d::D3d9SurfaceRequest &request) {
-        return recomp::d3d::d3d9_create_surface(*device.value, *value, request);
+        const auto result = recomp::d3d::d3d9_create_surface(*device.value, *value, request);
+        if (result.code == recomp::d3d::StatusCode::Ok) {
+            native_descriptor = d3d9_gl::make_native_surface_descriptor(
+                request.width, request.height, request.format, request.usage, request.pool,
+                request.multisample_type);
+        }
+        return result;
     }
 
     recomp::d3d::ValueResult resource_type() const {
@@ -2792,52 +2825,56 @@ struct D3d9HostResource {
     }
 
     bool initialize_native_shadow(d3d9_gl::CpuShadowResources &resources, uint32_t id) const {
-        const auto buffer = buffer_descriptor();
         d3d9_gl::NativeResourceDescriptor native{};
-        if (buffer.status.code == recomp::d3d::StatusCode::Ok) {
-            native.kind = buffer.descriptor.kind == recomp::d3d::D3d9BufferKind::Index
-                              ? d3d9_gl::NativeResourceKind::index_buffer
-                              : d3d9_gl::NativeResourceKind::vertex_buffer;
-            native.byte_size = buffer.descriptor.size;
-            native.format = buffer.descriptor.format;
-            native.usage = buffer.descriptor.usage;
-            native.pool = buffer.descriptor.pool;
+        if (native_descriptor) {
+            native = *native_descriptor;
         } else {
-            const auto texture = texture_descriptor();
-            if (texture.status.code == recomp::d3d::StatusCode::Ok) {
-                switch (texture.descriptor.resource_type) {
-                case 3:
-                    native.kind = d3d9_gl::NativeResourceKind::texture_2d;
-                    break;
-                case 4:
-                    native.kind = d3d9_gl::NativeResourceKind::volume;
-                    break;
-                case 5:
-                    native.kind = d3d9_gl::NativeResourceKind::cube;
-                    break;
-                default:
-                    return true;
-                }
-                native.width = texture.descriptor.width;
-                native.height = texture.descriptor.height;
-                native.depth = texture.descriptor.depth;
-                native.levels = texture.descriptor.levels;
-                native.format = texture.descriptor.format;
-                native.usage = texture.descriptor.usage;
-                native.pool = texture.descriptor.pool;
+            const auto buffer = buffer_descriptor();
+            if (buffer.status.code == recomp::d3d::StatusCode::Ok) {
+                native.kind = buffer.descriptor.kind == recomp::d3d::D3d9BufferKind::Index
+                                  ? d3d9_gl::NativeResourceKind::index_buffer
+                                  : d3d9_gl::NativeResourceKind::vertex_buffer;
+                native.byte_size = buffer.descriptor.size;
+                native.format = buffer.descriptor.format;
+                native.usage = buffer.descriptor.usage;
+                native.pool = buffer.descriptor.pool;
             } else {
-                const auto surface = surface_descriptor();
-                if (surface.status.code != recomp::d3d::StatusCode::Ok)
-                    return true;
-                native.kind = d3d9_gl::NativeResourceKind::surface;
-                native.width = surface.descriptor.width;
-                native.height = surface.descriptor.height;
-                native.depth = 1;
-                native.levels = 1;
-                native.format = surface.descriptor.format;
-                native.usage = surface.descriptor.usage;
-                native.pool = surface.descriptor.pool;
-                native.multisample_type = surface.descriptor.multisample_type;
+                const auto texture = texture_descriptor();
+                if (texture.status.code == recomp::d3d::StatusCode::Ok) {
+                    switch (texture.descriptor.resource_type) {
+                    case 3:
+                        native.kind = d3d9_gl::NativeResourceKind::texture_2d;
+                        break;
+                    case 4:
+                        native.kind = d3d9_gl::NativeResourceKind::volume;
+                        break;
+                    case 5:
+                        native.kind = d3d9_gl::NativeResourceKind::cube;
+                        break;
+                    default:
+                        return true;
+                    }
+                    native.width = texture.descriptor.width;
+                    native.height = texture.descriptor.height;
+                    native.depth = texture.descriptor.depth;
+                    native.levels = texture.descriptor.levels;
+                    native.format = texture.descriptor.format;
+                    native.usage = texture.descriptor.usage;
+                    native.pool = texture.descriptor.pool;
+                } else {
+                    const auto surface = surface_descriptor();
+                    if (surface.status.code != recomp::d3d::StatusCode::Ok)
+                        return true;
+                    native.kind = d3d9_gl::NativeResourceKind::surface;
+                    native.width = surface.descriptor.width;
+                    native.height = surface.descriptor.height;
+                    native.depth = 1;
+                    native.levels = 1;
+                    native.format = surface.descriptor.format;
+                    native.usage = surface.descriptor.usage;
+                    native.pool = surface.descriptor.pool;
+                    native.multisample_type = surface.descriptor.multisample_type;
+                }
             }
         }
         if (!id || (resources.contains(id) && !resources.erase(id)) ||
@@ -2850,10 +2887,16 @@ struct D3d9HostResource {
         if (native.kind == d3d9_gl::NativeResourceKind::texture_2d ||
             native.kind == d3d9_gl::NativeResourceKind::cube ||
             native.kind == d3d9_gl::NativeResourceKind::volume) {
-            const auto current_lod = recomp::d3d::d3d9_lod(*value);
+            uint32_t lod = 0;
+            bool lod_valid = true;
+            if (!native_descriptor) {
+                const auto current_lod = recomp::d3d::d3d9_lod(*value);
+                lod_valid = current_lod.status.code == recomp::d3d::StatusCode::Ok;
+                if (lod_valid)
+                    lod = current_lod.value;
+            }
             uint32_t previous = 0;
-            if (current_lod.status.code != recomp::d3d::StatusCode::Ok ||
-                !resources.set_texture_lod(id, current_lod.value, previous)) {
+            if (!lod_valid || !resources.set_texture_lod(id, lod, previous)) {
                 entry.lod_valid = false;
                 LOGW("d3d9: could not initialize native texture LOD shadow for resource %u", id);
             }

@@ -1,5 +1,6 @@
 #include "native_device.h"
 
+#include "mip_chain.h"
 #include "shader_ir.h"
 #include "texture_upload.h"
 
@@ -10,6 +11,58 @@
 #include <new>
 
 namespace d3d9_gl {
+
+NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
+                                                       std::size_t byte_size, std::uint32_t format,
+                                                       std::uint32_t usage, std::uint32_t pool) {
+    NativeResourceDescriptor descriptor{};
+    descriptor.kind = kind;
+    descriptor.byte_size = byte_size;
+    descriptor.format = format;
+    descriptor.usage = usage;
+    descriptor.pool = pool;
+    return descriptor;
+}
+
+NativeResourceDescriptor
+make_native_texture_descriptor(NativeResourceKind kind, std::uint32_t width, std::uint32_t height,
+                               std::uint32_t depth, std::uint32_t requested_levels,
+                               std::uint32_t format, std::uint32_t usage, std::uint32_t pool) {
+    NativeResourceDescriptor descriptor{};
+    descriptor.kind = kind;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.depth = depth;
+    descriptor.levels =
+        usage & (native_usage_depth_stencil | native_usage_autogen_mipmaps)
+            ? 1u
+            : (requested_levels
+                   ? requested_levels
+                   : static_cast<std::uint32_t>(full_mip_count(
+                         width, height, kind == NativeResourceKind::volume ? depth : 1u)));
+    descriptor.format = format;
+    descriptor.usage = usage;
+    descriptor.pool = pool;
+    return descriptor;
+}
+
+NativeResourceDescriptor make_native_surface_descriptor(std::uint32_t width, std::uint32_t height,
+                                                        std::uint32_t format, std::uint32_t usage,
+                                                        std::uint32_t pool,
+                                                        std::uint32_t multisample_type) {
+    NativeResourceDescriptor descriptor{};
+    descriptor.kind = NativeResourceKind::surface;
+    descriptor.width = width;
+    descriptor.height = height;
+    descriptor.depth = 1;
+    descriptor.levels = 1;
+    descriptor.format = format;
+    descriptor.usage = usage;
+    descriptor.pool = pool;
+    descriptor.multisample_type = multisample_type;
+    return descriptor;
+}
+
 namespace {
 
 bool is_buffer(NativeResourceKind kind) {

@@ -29,6 +29,21 @@ struct NativeResourceDescriptor {
     std::uint32_t format = 0, usage = 0, pool = 0, multisample_type = 0;
 };
 
+constexpr std::uint32_t native_usage_depth_stencil = 0x00000002u;
+constexpr std::uint32_t native_usage_autogen_mipmaps = 0x00000400u;
+
+NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
+                                                       std::size_t byte_size, std::uint32_t format,
+                                                       std::uint32_t usage, std::uint32_t pool);
+NativeResourceDescriptor
+make_native_texture_descriptor(NativeResourceKind kind, std::uint32_t width, std::uint32_t height,
+                               std::uint32_t depth, std::uint32_t requested_levels,
+                               std::uint32_t format, std::uint32_t usage, std::uint32_t pool);
+NativeResourceDescriptor make_native_surface_descriptor(std::uint32_t width, std::uint32_t height,
+                                                        std::uint32_t format, std::uint32_t usage,
+                                                        std::uint32_t pool,
+                                                        std::uint32_t multisample_type);
+
 struct NativeSubresourceDescriptor {
     std::uint32_t face = 0, level = 0;
     std::uint32_t width = 0, height = 0, depth = 1;
