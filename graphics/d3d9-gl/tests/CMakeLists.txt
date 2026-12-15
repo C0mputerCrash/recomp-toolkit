@@ -27,6 +27,11 @@ target_link_libraries(guest_buffer_shadow_test PRIVATE recomp_d3d9_gl_native_onl
 target_compile_features(guest_buffer_shadow_test PRIVATE cxx_std_17)
 add_test(NAME guest_buffer_shadow_test COMMAND guest_buffer_shadow_test)
 
+add_executable(guest_texture_shadow_test guest_texture_shadow_test.cpp)
+target_link_libraries(guest_texture_shadow_test PRIVATE recomp_d3d9_gl_native_only)
+target_compile_features(guest_texture_shadow_test PRIVATE cxx_std_17)
+add_test(NAME guest_texture_shadow_test COMMAND guest_texture_shadow_test)
+
 add_executable(program_cache_test program_cache_test.cpp)
 target_link_libraries(program_cache_test PRIVATE recomp_d3d9_gl_native_only)
 set_target_properties(program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
