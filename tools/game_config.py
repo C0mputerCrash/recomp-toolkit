@@ -439,8 +439,34 @@ def load_controls(controls, source):
     return controls
 
 
-def load(game_dir, build_root=None):
-    """Return the parsed config with `globals` merged in and `dir`/`source` recorded."""
+PLATFORM_LAYOUT_KEYS = ("guest_size", "heap_end", "host_arena_base")
+
+
+def apply_platform_layout(cfg, platform, source):
+    """Overlay [platform.<name>] guest layout keys on [game] for one target platform.
+
+    Every [platform.*] table is checked on every build, so a typo fails on the
+    desktop too; only the requested platform's values are applied."""
+    tables = cfg.get("platform", {})
+    if not isinstance(tables, dict):
+        raise ValueError("%s: [platform] must be a table of per-platform tables" % source)
+    for name, table in tables.items():
+        if not isinstance(table, dict):
+            raise ValueError("%s: [platform.%s] must be a table" % (source, name))
+        unknown = sorted(k for k in table if k not in PLATFORM_LAYOUT_KEYS)
+        if unknown:
+            raise ValueError("%s: [platform.%s] supports only %s, not %s"
+                             % (source, name, ", ".join(PLATFORM_LAYOUT_KEYS), ", ".join(unknown)))
+    if platform:
+        for key, value in tables.get(platform, {}).items():
+            cfg["game"][key] = int(value)
+
+
+def load(game_dir, build_root=None, platform=None):
+    """Return the parsed config with `globals` merged in and `dir`/`source` recorded.
+
+    `platform` names a [platform.<name>] table whose guest layout replaces the
+    [game] values, for a target whose host cannot hold the desktop arena."""
     game_dir = Path(game_dir)
     build_root = Path(build_root) if build_root is not None else build_root_for(game_dir)
     source = game_dir / "game.toml"
@@ -450,6 +476,7 @@ def load(game_dir, build_root=None):
     missing = [key for key in REQUIRED_GAME_KEYS if key not in game]
     if missing:
         raise ValueError("%s: missing [game] keys: %s" % (source, ", ".join(missing)))
+    apply_platform_layout(cfg, platform, source)
     game["heap_end"] = int(game.get("heap_end", HEAP_END))
     game["heap_base"] = validate_heap_base(int(game.get("heap_base", HEAP_BASE_DEFAULT)),
                                            game["heap_end"])
