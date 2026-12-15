@@ -73,7 +73,7 @@ struct HostScriptStep {
     // for one is "at least N"; writing counter>99 to mean counter>=100 is
     // an invitation to an off-by-one in a file nobody re-reads.
     bool at_least;
-    uint32_t timeout_ms; // await: how long before giving up
+    uint32_t timeout_ms; // await: how long before giving up; probe: gate wall clock, 0 default
     uint32_t hold_ms;    // await: how long the claim must stay true
 
     // Pixel checks carry colour and tolerance separately from their position.
