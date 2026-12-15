@@ -185,6 +185,11 @@ void init_sd_logging() {
     ensure_dir(g_app_dir + "/shader-cache");
     g_log_path = g_app_dir + "/switch-latest.log";
     g_log = std::fopen(g_log_path.c_str(), "w");
+    if (g_log) {
+        std::setvbuf(g_log, nullptr, _IONBF, 0);
+        std::freopen(g_log_path.c_str(), "a", stderr);
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+    }
     log_line("== Switch host start (%s, version %s) ==", RECOMP_GAME_NAME, RECOMP_VERSION);
     log_line("[switch] app_dir=%s", g_app_dir.c_str());
     log_line("[switch] gamefiles_dir=%s", g_gamefiles_dir.c_str());

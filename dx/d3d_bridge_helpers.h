@@ -179,7 +179,7 @@ struct D3d9HostDevice {
                 error = "D3D9 GL context provider is unavailable on this platform";
                 return false;
             }
-            if (!gl_context->initialize(width, height, error)) {
+            if (!gl_context->initialize(width, height, error) || !gl_context->make_current(error)) {
                 gl_context.reset();
                 return false;
             }

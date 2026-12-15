@@ -198,7 +198,7 @@ class SharedSdlGlContext final : public GlContext {
             error = "Shared SDL GL context is not initialized";
             return false;
         }
-        return true;
+        return owner_->make_current(error);
     }
     bool make_current(std::string &error) override {
         return owner_->make_current(error);
