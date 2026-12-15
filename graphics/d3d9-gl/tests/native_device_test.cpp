@@ -121,6 +121,7 @@ void device_state_starts_with_d3d9_defaults() {
     assert(!state.get_render_state(6, value));
 
     assert(state.get_sampler_state(0, 1, value) && value == 1);
+    assert(state.get_sampler_state(0, 8, value) && value == 0);
     assert(state.get_sampler_state(15, 13, value) && value == 256);
     assert(!state.get_sampler_state(0, 0, value));
     assert(state.get_texture_stage_state(0, 1, value) && value == 4);
@@ -263,6 +264,25 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     std::uint32_t render_state = 0;
     assert(state.get_render_state(7, render_state) && render_state == 1);
     assert(!state.get_render_state(6, render_state));
+    const auto draw_view = device.draw_view();
+    const auto viewport_view = draw_view.viewport();
+    assert(viewport_view.status.code == NativeStatusCode::Ok &&
+           viewport_view.viewport.width == 640 && viewport_view.viewport.height == 480);
+    const auto render_view = draw_view.render_state(7);
+    assert(render_view.status.code == NativeStatusCode::Ok && render_view.value == 1);
+    const auto sampler_view = draw_view.sampler_state(3, 8);
+    assert(sampler_view.status.code == NativeStatusCode::Ok && sampler_view.value == 0);
+    const auto texture_view = draw_view.texture(3);
+    assert(texture_view.status.code == NativeStatusCode::Ok && texture_view.value == 71);
+    const auto float_view = draw_view.shader_constants_f(false, 4, 2);
+    assert(float_view.status.code == NativeStatusCode::Ok && float_view.values.size() == 8 &&
+           float_view.values[0] == 1 && float_view.values[7] == 8);
+    const auto int_view = draw_view.shader_constants_i(true, 1, 1);
+    assert(int_view.status.code == NativeStatusCode::Ok && int_view.values.size() == 4 &&
+           int_view.values[3] == 12);
+    const auto bool_view = draw_view.shader_constants_b(false, 3, 2);
+    assert(bool_view.status.code == NativeStatusCode::Ok && bool_view.values.size() == 2 &&
+           bool_view.values[0] == 1 && bool_view.values[1] == 0);
     assert(!state.set_render_state(256, 1));
     assert(!state.set_sampler_state(16, 0, 0));
     assert(!state.set_texture_stage_state(8, 0, 0));

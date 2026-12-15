@@ -310,6 +310,31 @@ struct NativeDeclarationResult {
     std::vector<NativeD3d9VertexElement> elements;
 };
 
+struct NativeFloatValuesResult {
+    NativeStatus status{};
+    std::vector<float> values;
+};
+
+struct NativeIntegerValuesResult {
+    NativeStatus status{};
+    std::vector<std::int32_t> values;
+};
+
+struct NativeWordValuesResult {
+    NativeStatus status{};
+    std::vector<std::uint32_t> values;
+};
+
+struct NativeViewportResult {
+    NativeStatus status{};
+    NativeViewport viewport{};
+};
+
+struct NativeScissorResult {
+    NativeStatus status{};
+    std::int32_t left = 0, top = 0, right = 0, bottom = 0;
+};
+
 // Implements the read-only device interface consumed by bound_geometry.h.
 // The wrapper points at native state; it owns no resources or GPU objects.
 class NativeDrawDeviceView {
@@ -320,6 +345,17 @@ class NativeDrawDeviceView {
     NativeDeclarationResult declaration_elements(std::uint32_t handle) const;
     NativeStreamResult stream_source(std::uint32_t stream) const;
     NativeValueResult stream_freq(std::uint32_t stream) const;
+    NativeValueResult render_state(std::uint32_t state) const;
+    NativeValueResult sampler_state(std::uint32_t stage, std::uint32_t state) const;
+    NativeValueResult texture(std::uint32_t stage) const;
+    NativeViewportResult viewport() const;
+    NativeScissorResult scissor() const;
+    NativeFloatValuesResult shader_constants_f(bool pixel, std::uint32_t start,
+                                               std::uint32_t register_count) const;
+    NativeIntegerValuesResult shader_constants_i(bool pixel, std::uint32_t start,
+                                                 std::uint32_t register_count) const;
+    NativeWordValuesResult shader_constants_b(bool pixel, std::uint32_t start,
+                                              std::uint32_t count) const;
 
   private:
     const NativeDeviceState *state_ = nullptr;

@@ -174,10 +174,11 @@ NativeDeviceState::NativeDeviceState() {
     }
     for (auto &stage : state_.sampler_states) {
         stage[1] = stage[2] = stage[3] = stage[5] = stage[6] = stage[10] = 1;
+        stage[8] = 0;
         stage[13] = 256;
     }
     for (auto &valid : state_.sampler_state_valid)
-        for (const std::uint32_t state : {1u, 2u, 3u, 5u, 6u, 10u, 13u})
+        for (const std::uint32_t state : {1u, 2u, 3u, 5u, 6u, 8u, 10u, 13u})
             valid.set(state);
 
     for (std::size_t stage = 0; stage < state_.texture_stage_states.size(); ++stage) {
@@ -879,6 +880,94 @@ NativeValueResult NativeDrawDeviceView::stream_freq(std::uint32_t stream) const 
     if (!state_->get_stream_source(stream, binding))
         return {};
     return {{NativeStatusCode::Ok}, binding.frequency};
+}
+
+NativeValueResult NativeDrawDeviceView::render_state(std::uint32_t state) const {
+    std::uint32_t value = 0;
+    if (!state_->get_render_state(state, value))
+        return {};
+    return {{NativeStatusCode::Ok}, value};
+}
+
+NativeValueResult NativeDrawDeviceView::sampler_state(std::uint32_t stage,
+                                                      std::uint32_t state) const {
+    std::uint32_t value = 0;
+    if (!state_->get_sampler_state(stage, state, value))
+        return {};
+    return {{NativeStatusCode::Ok}, value};
+}
+
+NativeValueResult NativeDrawDeviceView::texture(std::uint32_t stage) const {
+    std::uint32_t value = 0;
+    if (!state_->get_texture(stage, value))
+        return {};
+    return {{NativeStatusCode::Ok}, value};
+}
+
+NativeViewportResult NativeDrawDeviceView::viewport() const {
+    NativeViewportResult result;
+    result.viewport = state_->get_viewport();
+    if (result.viewport.x < 0 || result.viewport.y < 0)
+        return result;
+    result.status.code = NativeStatusCode::Ok;
+    return result;
+}
+
+NativeScissorResult NativeDrawDeviceView::scissor() const {
+    const auto value = state_->get_scissor();
+    return {{NativeStatusCode::Ok}, value.left, value.top, value.right, value.bottom};
+}
+
+NativeFloatValuesResult
+NativeDrawDeviceView::shader_constants_f(bool pixel, std::uint32_t start,
+                                         std::uint32_t register_count) const {
+    if (register_count > std::numeric_limits<std::size_t>::max() / 4)
+        return {};
+    const std::uint32_t register_limit = pixel ? 224u : 256u;
+    if (start > register_limit)
+        return {};
+    NativeFloatValuesResult result;
+    try {
+        result.values.resize(std::size_t(register_count) * 4);
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+    const std::uint32_t available = std::min(register_count, register_limit - start);
+    if (available && !state_->get_float_constants(pixel, start, result.values.data(), available))
+        return {};
+    result.status.code = NativeStatusCode::Ok;
+    return result;
+}
+
+NativeIntegerValuesResult
+NativeDrawDeviceView::shader_constants_i(bool pixel, std::uint32_t start,
+                                         std::uint32_t register_count) const {
+    if (register_count > std::numeric_limits<std::size_t>::max() / 4)
+        return {};
+    NativeIntegerValuesResult result;
+    try {
+        result.values.resize(std::size_t(register_count) * 4);
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+    if (!state_->get_int_constants(pixel, start, result.values.data(), register_count))
+        return {};
+    result.status.code = NativeStatusCode::Ok;
+    return result;
+}
+
+NativeWordValuesResult NativeDrawDeviceView::shader_constants_b(bool pixel, std::uint32_t start,
+                                                                std::uint32_t count) const {
+    NativeWordValuesResult result;
+    try {
+        result.values.resize(count);
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+    if (!state_->get_bool_constants(pixel, start, result.values.data(), count))
+        return {};
+    result.status.code = NativeStatusCode::Ok;
+    return result;
 }
 
 bool NativeDeviceState::set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,

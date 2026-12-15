@@ -1,5 +1,6 @@
 #include "../programmable_session.h"
 #include "../frame_device.h"
+#include "../native_device.h"
 #include "../wgl_context.h"
 
 #include <algorithm>
@@ -10,99 +11,6 @@
 #include <vector>
 
 namespace {
-enum class Code { Ok, Failed };
-struct Status {
-    Code code = Code::Ok;
-};
-struct Value {
-    Status status{};
-    uint32_t value = 0;
-};
-template <class T> struct Values {
-    Status status{};
-    std::vector<T> values;
-};
-
-struct Device {
-    struct Element {
-        uint16_t stream, offset;
-        uint8_t element_type, method, usage, usage_index;
-    };
-    struct Declaration {
-        Status status{};
-        std::vector<Element> elements;
-    };
-    struct Binding {
-        Status status{};
-        uint32_t buffer, offset, stride;
-    };
-    struct Viewport {
-        uint32_t x, y, width, height;
-    };
-    struct ViewportResult {
-        Status status{};
-        Viewport viewport;
-    };
-    std::array<float, 4> color{1, 0, 0, 1};
-    uint32_t vertex_id = 1;
-    ViewportResult viewport() const {
-        return {{}, {0, 0, 16, 16}};
-    }
-    Values<float> shader_constants_f(bool pixel, uint32_t, uint32_t count) const {
-        Values<float> r{{}, std::vector<float>(count * 4)};
-        if (pixel)
-            for (size_t i = 0; i < color.size(); ++i)
-                r.values[i] = color[i];
-        return r;
-    }
-    Values<uint32_t> shader_constants_i(bool, uint32_t, uint32_t count) const {
-        return {{}, std::vector<uint32_t>(count * 4)};
-    }
-    Values<uint32_t> shader_constants_b(bool, uint32_t, uint32_t count) const {
-        return {{}, std::vector<uint32_t>(count)};
-    }
-    Value render_state(uint32_t state) const {
-        return {{}, state == 25 ? 8u : 0u};
-    }
-    Value sampler_state(uint32_t, uint32_t) const {
-        return {};
-    }
-    Value vertex_declaration() const {
-        return {{}, 99};
-    }
-    Declaration declaration_elements(uint32_t) const {
-        return {{}, {{0, 0, 3, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}}};
-    }
-    Binding stream_source(uint32_t) const {
-        return {{}, vertex_id, 0, 16};
-    }
-    Value stream_freq(uint32_t) const {
-        return {{}, 1};
-    }
-    Value indices() const {
-        return {{}, 2};
-    }
-};
-struct Resource {
-    enum class Kind { Vertex, Index };
-    struct Descriptor {
-        Kind kind;
-        uint32_t size, format;
-        uint64_t generation;
-    };
-    struct Result {
-        Status status{};
-        Descriptor descriptor;
-    };
-    Result result;
-    std::vector<uint8_t> bytes;
-    Result buffer_descriptor() const {
-        return result;
-    }
-    const std::vector<uint8_t> &buffer_bytes() const {
-        return bytes;
-    }
-};
 std::string read(const char *path) {
     std::ifstream input(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
@@ -166,20 +74,50 @@ int main() {
     SessionShaders<ShaderVertexInput> shaders{vs, ps, &input, 1, true, false};
     const std::array<float, 12> vertices{-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
     const std::array<uint16_t, 4> indices{99, 1, 2, 3};
-    const auto *v = reinterpret_cast<const uint8_t *>(vertices.data());
-    const auto *i = reinterpret_cast<const uint8_t *>(indices.data());
-    Resource vb{{{}, {Resource::Kind::Vertex, uint32_t(sizeof vertices), 0, 0}},
-                std::vector<uint8_t>(v, v + sizeof vertices)};
-    Resource ib{{{}, {Resource::Kind::Index, uint32_t(sizeof indices), 101, 0}},
-                std::vector<uint8_t>(i, i + sizeof indices)};
-    const auto lookup = [&](uint32_t id, BufferSnapshotKind kind) -> const Resource * {
+    NativeD3d9Device native_device;
+    auto &native_state = native_device.state();
+    if (!native_state.set_target_size(16, 16) || !native_state.set_viewport({0, 0, 16, 16, 0, 1}))
+        return 2;
+    NativeResourceDescriptor vertex_descriptor;
+    vertex_descriptor.kind = NativeResourceKind::vertex_buffer;
+    vertex_descriptor.byte_size = sizeof(vertices);
+    if (!native_device.resources().create(1, vertex_descriptor) ||
+        !native_device.resources().update_buffer(
+            1, 0, reinterpret_cast<const uint8_t *>(vertices.data()), sizeof(vertices)))
+        return 2;
+    NativeResourceDescriptor index_descriptor;
+    index_descriptor.kind = NativeResourceKind::index_buffer;
+    index_descriptor.byte_size = sizeof(indices);
+    index_descriptor.format = 101;
+    if (!native_device.resources().create(2, index_descriptor) ||
+        !native_device.resources().update_buffer(
+            2, 0, reinterpret_cast<const uint8_t *>(indices.data()), sizeof(indices)))
+        return 2;
+    const std::array<NativeVertexElement, 2> native_elements{
+        {{0, 0, 3, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}}};
+    uint32_t declaration = 0;
+    const std::array<float, 4> initial_color{1, 0, 0, 1};
+    if (!native_state.create_vertex_declaration(native_elements.data(), native_elements.size(),
+                                                declaration) ||
+        !native_state.set_declaration(declaration) ||
+        !native_state.set_stream_source(0, {1, 0, 16, 1}) || !native_state.set_indices(2) ||
+        !native_state.set_float_constants(true, 0, initial_color.data(), 1))
+        return 2;
+    const auto set_color = [&](const std::array<float, 4> &color) {
+        return native_state.set_float_constants(true, 0, color.data(), 1);
+    };
+    const auto device = native_device.draw_view();
+    const auto vertex_resource = native_device.resource_view(1);
+    const auto index_resource = native_device.resource_view(2);
+    const auto lookup = [&](uint32_t id,
+                            BufferSnapshotKind kind) -> const NativeD3d9ResourceView * {
         if (id == 1 && kind == BufferSnapshotKind::vertex)
-            return &vb;
+            return &vertex_resource;
         if (id == 2 && kind == BufferSnapshotKind::index)
-            return &ib;
+            return &index_resource;
         return nullptr;
     };
-    Device device;
+    const auto *v = reinterpret_cast<const uint8_t *>(vertices.data());
     using Toggle = void(__stdcall *)(uint32_t);
     using ReadPixels =
         void(__stdcall *)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, void *);
@@ -229,7 +167,7 @@ int main() {
     auto r = draw(nonindexed);
     ok &= check(r && !r.program_cache_hit && r.may_have_submitted && pixel({255, 0, 0, 255}),
                 "translated shader nonindexed red");
-    device.color = {0, 1, 0, 1};
+    ok &= check(set_color({0, 1, 0, 1}), "native pixel constant update");
     ok &= check(bool(clear()), "second clear");
     r = draw(indexed);
     ok &= check(r && r.program_cache_hit && r.may_have_submitted && pixel({0, 255, 0, 255}),
@@ -259,13 +197,13 @@ int main() {
                     pixel({0, 0, 0, 255}),
                 "state rejection cannot draw");
     reject = false;
-    device.vertex_id = 999;
+    native_state.set_stream_source(0, {999, 0, 16, 1});
     const auto before = setups;
     r = session.draw(device, lookup, nonindexed, shaders, prepare);
     ok &= check(r.status == SessionStatus::geometry_failed && !r.may_have_submitted &&
                     setups == before,
                 "invalid geometry rejected before state application");
-    device.vertex_id = 1;
+    native_state.set_stream_source(0, {1, 0, 16, 1});
     ok &= check(bool(session.release_buffer(1)), "resource release");
     ok &= check(bool(draw(nonindexed)), "ID reuse after release");
     // WglContext owns a 1x1 hidden default framebuffer.
