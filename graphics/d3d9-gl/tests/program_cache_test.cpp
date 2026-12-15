@@ -1,4 +1,5 @@
 #include "../gl_program_binary.h"
+#include "../gl_program_binary_disk_cache.h"
 #include "../gl_program_cache.h"
 
 #ifdef NDEBUG
@@ -8,6 +9,7 @@
 #include <cassert>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace {
 
@@ -226,6 +228,78 @@ void program_binary_roundtrip_and_integrity() {
     assert(!extract_program_binary(bin_api, 42, fmt, raw, error));
 }
 
+struct FakeFs {
+    std::unordered_map<std::string, std::vector<uint8_t>> files;
+    int removes = 0;
+};
+
+bool fake_read_file(void *u, const std::string &path, size_t max_bytes, std::vector<uint8_t> &out,
+                    bool &not_found, bool &too_large) {
+    auto &fs = *static_cast<FakeFs *>(u);
+    auto it = fs.files.find(path);
+    if (it == fs.files.end()) {
+        not_found = true;
+        return false;
+    }
+    if (it->second.size() > max_bytes) {
+        too_large = true;
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+bool fake_write_replace(void *u, const std::string &path, const uint8_t *data, size_t size) {
+    auto &fs = *static_cast<FakeFs *>(u);
+    fs.files[path].assign(data, data + size);
+    return true;
+}
+
+void fake_remove(void *u, const std::string &path) {
+    auto &fs = *static_cast<FakeFs *>(u);
+    if (fs.files.erase(path) > 0)
+        ++fs.removes;
+}
+
+void program_binary_disk_cache_lifecycle() {
+    using namespace d3d9_gl;
+    g_bin = {};
+    FakeFs fs;
+    ProgramBinaryFileOps ops{fake_read_file, fake_write_replace, fake_remove, &fs};
+    ProgramBinaryDiskCache cache({"cache_dir", 1024, 2}, ops);
+    ProgramBinaryApi bin_api{bin_get_integer_v,      bin_program_parameter_i, bin_get_program_iv,
+                             bin_get_program_binary, bin_program_binary,      bin_create_program,
+                             bin_delete_program};
+
+    const uint64_t key = program_binary_cache_key("vs_a", "ps_a", "Mesa", "NV12B", "4.3 Mesa 24.0");
+    std::string error;
+    GlUInt loaded_prog = 0;
+    assert(!cache.try_load_program(bin_api, key, loaded_prog, error));
+    assert(cache.stats().misses == 1);
+
+    assert(cache.try_store_program(bin_api, key, 42, error));
+    assert(cache.stats().stores == 1 && fs.files.size() == 1);
+
+    assert(cache.try_load_program(bin_api, key, loaded_prog, error));
+    assert(loaded_prog == 500 && cache.stats().hits == 1);
+
+    // Corrupting the on-disk blob rejects it and removes the bad file.
+    fs.files[cache.blob_path(key)].back() ^= 0xffu;
+    assert(!cache.try_load_program(bin_api, key, loaded_prog, error));
+    assert(cache.stats().corrupt_rejections == 1 && fs.removes == 1 && fs.files.empty());
+
+    // Driver rejection of a valid blob cleans up the stale file.
+    assert(cache.try_store_program(bin_api, key, 42, error));
+    g_bin.accept_binary = false;
+    assert(!cache.try_load_program(bin_api, key, loaded_prog, error));
+    assert(fs.files.empty() && g_bin.deletes == 1);
+
+    // Entry cap is enforced.
+    g_bin.accept_binary = true;
+    assert(cache.try_store_program(bin_api, key + 1, 42, error));
+    assert(!cache.try_store_program(bin_api, key + 2, 42, error));
+}
+
 } // namespace
 
 int main() {
@@ -235,4 +309,5 @@ int main() {
     empty_sources_are_rejected_before_gl_calls();
     missing_program_proc_is_reported();
     program_binary_roundtrip_and_integrity();
+    program_binary_disk_cache_lifecycle();
 }
