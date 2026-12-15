@@ -712,6 +712,54 @@ void native_cpu_shadow_feeds_texture_snapshot_cache() {
     assert(cache.shutdown().status == S::ok);
 }
 
+void native_block_compressed_shadows_feed_texture_cache() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    for (const uint32_t format : {0x31545844u, 0x33545844u, 0x35545844u}) {
+        reset();
+        const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+        bool current = true;
+        TextureSnapshotCache cache(
+            snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, true, 2, 512);
+        NativeD3d9Device device;
+        NativeResourceDescriptor descriptor;
+        descriptor.kind = NativeResourceKind::texture_2d;
+        descriptor.width = 5;
+        descriptor.height = 7;
+        descriptor.levels = 2;
+        descriptor.format = format;
+        assert(device.resources().create(78, descriptor));
+        const size_t block = format == 0x31545844u ? 8 : 16;
+        // Two block columns, two block rows, with padding between rows.
+        const size_t pitch = 3 * block;
+        std::vector<uint8_t> base(5 * block, 0xee);
+        std::fill_n(base.begin(), 2 * block, uint8_t(0x11));
+        std::fill_n(base.begin() + pitch, 2 * block, uint8_t(0x22));
+        const NativeSubresourceDescriptor level0{0, 0, 5, 7, 1, pitch, base.size()};
+        assert(device.resources().write_subresource(78, level0, base.data(), base.size()));
+        std::vector<uint8_t> mip(block, 0x33);
+        const NativeSubresourceDescriptor level1{0, 1, 2, 3, 1, block, block};
+        assert(device.resources().write_subresource(78, level1, mip.data(), mip.size()));
+        const auto resource = device.resource_view(78);
+        const auto first = cache.resolve(78, resource);
+        assert(first.status == S::ok && !first.cache_hit && fake.uploads.size() == 2);
+        assert(fake.uploads[0].compressed && fake.uploads[0].bytes.size() == 4 * block);
+        assert(fake.uploads[0].bytes[2 * block - 1] == 0x11 &&
+               fake.uploads[0].bytes[2 * block] == 0x22);
+        assert(fake.uploads[1].compressed && fake.uploads[1].bytes == mip);
+        const auto generation = resource.cpu_texture_snapshot_face_level(0, 0).generation;
+        auto invalid = level0;
+        invalid.row_pitch = block;
+        assert(!device.resources().write_subresource(78, invalid, base.data(), base.size()));
+        invalid = level0;
+        --invalid.slice_pitch;
+        assert(!device.resources().write_subresource(78, invalid, base.data(), base.size() - 1));
+        assert(resource.cpu_texture_snapshot_face_level(0, 0).generation == generation);
+        assert(cache.resolve(78, resource).cache_hit && fake.uploads.size() == 2);
+        assert(cache.shutdown().status == S::ok);
+    }
+}
+
 void lru_eviction_policy() {
     using namespace d3d9_gl;
     using S = TextureSnapshotStatus;
@@ -775,6 +823,7 @@ int main() {
     cube_a8_snapshot_cache();
     volume_snapshot_cache();
     native_cpu_shadow_feeds_texture_snapshot_cache();
+    native_block_compressed_shadows_feed_texture_cache();
     lru_eviction_policy();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;
