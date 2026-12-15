@@ -4,8 +4,21 @@
 
 namespace d3d9_gl {
 
-// Matches the CXX D3d9GlslInput fields. The translator's shader_register
-// is the explicit GLSL attribute location, not the declaration ordinal.
+namespace detail {
+
+template <class Input>
+auto shader_input_register(const Input &input, int) -> decltype(input.shader_register) {
+    return input.shader_register;
+}
+
+template <class Input>
+auto shader_input_register(const Input &input, long) -> decltype(input.register_index) {
+    return input.register_index;
+}
+
+} // namespace detail
+
+// The bridge and native IR name the explicit GLSL location differently.
 struct ShaderVertexInput {
     uint32_t usage, usage_index, shader_register;
 };
@@ -54,10 +67,11 @@ ShaderVertexResult bind_shader_inputs(const VertexPlan &vertices, const Input *i
     p.vertices.instances = vertices.instances;
     for (size_t i = 0; i < input_count; ++i) {
         const auto &input = inputs[i];
-        if (input.usage > 13 || input.usage_index > 15 || input.shader_register >= 16)
+        const auto location = detail::shader_input_register(input, 0);
+        if (input.usage > 13 || input.usage_index > 15 || location >= 16)
             return ShaderVertexResult::invalid_shader_input;
         for (size_t j = 0; j < i; ++j)
-            if (input.shader_register == inputs[j].shader_register ||
+            if (location == detail::shader_input_register(inputs[j], 0) ||
                 (input.usage == inputs[j].usage && input.usage_index == inputs[j].usage_index))
                 return ShaderVertexResult::invalid_shader_input;
         const Attribute *found = nullptr;
@@ -70,7 +84,7 @@ ShaderVertexResult bind_shader_inputs(const VertexPlan &vertices, const Input *i
         }
         if (!found)
             return ShaderVertexResult::missing_input;
-        p.locations[p.vertices.count] = input.shader_register;
+        p.locations[p.vertices.count] = location;
         p.vertices.attributes[p.vertices.count++] = *found;
     }
     out = p;

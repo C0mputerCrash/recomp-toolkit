@@ -1,4 +1,5 @@
 #include "../shader_vertex_plan.h"
+#include "../glsl_translator.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -73,6 +74,17 @@ void test_sparse_shader_locations_and_unused_declarations() {
     check(gl.draw_mode == 4 && gl.draw_count == 3);
 }
 
+void test_native_shader_ir_locations() {
+    const auto vertices = make_vertex_plan();
+    const d3d9_gl::shader_ir::GlslShaderInput inputs[] = {{5, 0, 7}, {0, 0, 0}, {10, 0, 2}};
+    d3d9_gl::ShaderVertexPlan shader;
+    check(d3d9_gl::bind_shader_inputs(vertices, inputs, 3, shader) ==
+          d3d9_gl::ShaderVertexResult::ok);
+    check(shader.location_for(5, 0) == 7);
+    check(shader.location_for(0, 0) == 0);
+    check(shader.location_for(10, 0) == 2);
+}
+
 void test_invalid_and_missing_inputs_preserve_output() {
     const auto vertices = make_vertex_plan();
     d3d9_gl::ShaderVertexPlan shader;
@@ -106,5 +118,6 @@ void test_invalid_and_missing_inputs_preserve_output() {
 
 int main() {
     test_sparse_shader_locations_and_unused_declarations();
+    test_native_shader_ir_locations();
     test_invalid_and_missing_inputs_preserve_output();
 }
