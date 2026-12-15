@@ -45,6 +45,9 @@ explains guest memory, threads and frames.
   behavior into the native path or specify it with backend-neutral fixtures.
 - Existing Rust Switch probe results are historical evidence only. Do not rebuild or
   extend those probes; implement future Switch diagnostics in C++ as well.
+- Keep native shader decoding and translation in `graphics/d3d9-gl`; the C++17
+  `shader_ir.h/.cpp` decoder is the baseline. Switch CMake targets may compile this
+  module with devkitA64, but must not depend on `graphics/Cargo.toml` or Rust output.
 
 ## Translator cases
 
