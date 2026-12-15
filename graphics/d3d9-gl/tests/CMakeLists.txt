@@ -7,6 +7,11 @@ add_executable(render_state_test render_state_test.cpp)
 set_target_properties(render_state_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME render_state_test COMMAND render_state_test)
 
+add_executable(shader_ir_test shader_ir_test.cpp ../shader_ir.cpp)
+target_include_directories(shader_ir_test PRIVATE ..)
+target_compile_features(shader_ir_test PRIVATE cxx_std_17)
+add_test(NAME shader_ir_test COMMAND shader_ir_test)
+
 add_executable(program_cache_test program_cache_test.cpp ../gl_program_cache.cpp)
 target_include_directories(program_cache_test PRIVATE ..)
 set_target_properties(program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
