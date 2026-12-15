@@ -128,6 +128,20 @@ int main() {
         return 1;
     if (!require(!script.completed_visual_gate(), "timeout never completes a gate"))
         return 1;
+    const std::string bounded = std::string("gatetimeout 5000\n") + visual;
+    if (!script.parse(bounded.c_str(), error, true))
+        return 1;
+    script.tick(0, 0, 50, deliver, 10);
+    script.tick(0, 0, 50, deliver, 5009);
+    if (!require(!script.failed(), "gatetimeout not yet reached"))
+        return 1;
+    script.tick(0, 0, 50, deliver, 5010);
+    if (!require(script.failed(), "gatetimeout bounds the following gate"))
+        return 1;
+    if (!require(!script.parse("gatetimeout -1\n", error) &&
+                     !script.parse("gatetimeout 3600001\n", error),
+                 "reject out-of-range gatetimeout"))
+        return 1;
     const char *terminal = "probe 0 0 17 34 51 3\nprobe 1 0 68 85 102 3\n"
                            "probe 2 0 119 136 153 3\n";
     if (!require(script.parse(terminal, error, true) && script.ends_with_visual_gate(),

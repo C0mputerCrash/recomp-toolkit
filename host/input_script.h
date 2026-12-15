@@ -38,6 +38,7 @@ class HostInputScript {
     size_t gate_end_ = 0;
     uint32_t gate_guest_start_ = 0;
     uint64_t gate_wall_start_ = 0;
+    uint64_t gate_timeout_ms_ = 300000;
     unsigned matching_frames_ = 0;
     int best_gate_matches_ = -1;
     unsigned gate_diagnostics_ = 0;

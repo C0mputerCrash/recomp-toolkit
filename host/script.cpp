@@ -166,6 +166,7 @@ int host_script_parse(const char *text, HostScriptStep *out, int max, char *erro
 
     int count = 0;
     uint32_t clock_ms = 0;
+    uint32_t gate_timeout_ms = 0;
     int line_number = 0;
     const char *p = text;
     while (*p) {
@@ -215,6 +216,17 @@ int host_script_parse(const char *text, HostScriptStep *out, int max, char *erro
                 return fail(line_number, "cumulative wait exceeds script clock range", ms);
             clock_ms += (uint32_t)v;
             continue; // wait moves the clock, it is not a step
+        } else if (equal_nocase(verb, "gatetimeout")) {
+            // Wall-clock bound for the probe gates that follow; 0 restores the
+            // input script's default.
+            char *ms = word(&cursor);
+            long v = 0;
+            if (!ms)
+                return fail(line_number, "gatetimeout needs a duration in ms", nullptr);
+            if (!whole(ms, &v) || v < 0 || v > 3600000)
+                return fail(line_number, "gatetimeout is 0 to 3600000 ms", ms);
+            gate_timeout_ms = (uint32_t)v;
+            continue;
         } else if (equal_nocase(verb, "pad")) {
             // PadButton order, then hat directions, then PadState's six axes.
             static const char *names[] = {
@@ -516,6 +528,7 @@ int host_script_parse(const char *text, HostScriptStep *out, int max, char *erro
             if (!whole(pb, &vb) || vb < 0 || vb > 255)
                 return fail(line_number, "probe blue is 0 to 255", pb);
             step.op = HOST_SCRIPT_PROBE;
+            step.timeout_ms = gate_timeout_ms;
             step.x = (int32_t)vx;
             step.y = (int32_t)vy;
             step.r = (int32_t)vr;

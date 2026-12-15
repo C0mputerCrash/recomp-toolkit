@@ -126,7 +126,7 @@ void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
         return;
     if (gate_end_) {
         // Wall-clock timeout is independent of pinned/stalled guest time.
-        if (wall_ms - gate_wall_start_ >= 300000) {
+        if (wall_ms - gate_wall_start_ >= gate_timeout_ms_) {
             failed_ = true;
             gate_end_ = 0;
             next_ = steps_.size();
@@ -159,6 +159,7 @@ void HostInputScript::tick(uint32_t ms, uint32_t presents, uint32_t clock_step,
             ++gate_end_;
         gate_guest_start_ = ms;
         gate_wall_start_ = wall_ms;
+        gate_timeout_ms_ = steps_[next_].timeout_ms ? steps_[next_].timeout_ms : 300000;
         matching_frames_ = 0;
         best_gate_matches_ = -1;
         gate_diagnostics_ = 0;
