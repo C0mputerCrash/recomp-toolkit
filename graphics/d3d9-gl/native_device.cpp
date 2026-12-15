@@ -1,6 +1,7 @@
 #include "native_device.h"
 
 #include "shader_ir.h"
+#include "texture_upload.h"
 
 #include <algorithm>
 #include <cmath>
@@ -153,9 +154,33 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
         return false;
     const bool volume = descriptor.kind == NativeResourceKind::volume;
     const std::uint32_t depth = volume ? mip_dimension(descriptor.depth, subresource.level) : 1u;
-    if (subresource.row_pitch > std::numeric_limits<std::size_t>::max() / subresource.height)
-        return false;
-    const std::size_t minimum_slice_pitch = subresource.row_pitch * subresource.height;
+    std::size_t minimum_slice_pitch = 0;
+    switch (descriptor.format) {
+    case 21: // A8R8G8B8
+    case 22: // X8R8G8B8
+    case 23: // R5G6B5
+    case 28: // A8
+    case 0x31545844: // DXT1
+    case 0x33545844: // DXT3
+    case 0x35545844: { // DXT5
+        TextureUpload layout;
+        if (!describe_texture(descriptor.format, subresource.width, subresource.height,
+                              subresource.row_pitch, layout))
+            return false;
+        // Reuse the upload planner's block-row count, minimum row width
+        // and last-row span. Full trailing padding remains valid CPU data.
+        minimum_slice_pitch = layout.source_bytes;
+        break;
+    }
+    default:
+        // Formats outside the GL upload planner keep their existing CPU
+        // shadow layout contract until a format-specific planner exists.
+        if (subresource.row_pitch >
+            std::numeric_limits<std::size_t>::max() / subresource.height)
+            return false;
+        minimum_slice_pitch = subresource.row_pitch * subresource.height;
+        break;
+    }
     return subresource.width == mip_dimension(descriptor.width, subresource.level) &&
            subresource.height == mip_dimension(descriptor.height, subresource.level) &&
            subresource.depth == depth && subresource.slice_pitch >= minimum_slice_pitch &&
