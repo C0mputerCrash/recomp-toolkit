@@ -2583,7 +2583,8 @@ struct D3d9HostResource {
             return {SnapshotStatus::invalid_resource};
         const auto &descriptor = texture.descriptor;
         const uint32_t faces = descriptor.resource_type == 5 ? 6u : 1u;
-        if ((descriptor.resource_type == 3 || descriptor.resource_type == 5) &&
+        if ((descriptor.resource_type == 3 || descriptor.resource_type == 4 ||
+             descriptor.resource_type == 5) &&
             descriptor.levels > 0) {
             for (uint32_t face = 0; face < faces; ++face) {
                 for (uint32_t level = 0; level < descriptor.levels; ++level) {

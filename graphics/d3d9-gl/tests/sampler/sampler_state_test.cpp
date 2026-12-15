@@ -215,7 +215,15 @@ void live_sampler_regression() {
     cube_resource_shader.cube_stages = 1;
     assert(capture_live_samplers(d, lookup, cube_resource_shader, caps, plan).status == S::ok);
     assert(plan.stages[0].target == 0x8513);
+    r.desc = {4, 4, 3, 1, 0, 21};
+    Shader volume_resource_shader;
+    volume_resource_shader.sampled_stages = volume_resource_shader.bound_stages = 1;
+    volume_resource_shader.volume_stages = 1;
+    assert(capture_live_samplers(d, lookup, volume_resource_shader, caps, plan).status == S::ok);
+    assert(plan.bound == 1 && plan.stages[0].id == 11 && plan.stages[0].levels == 3 &&
+           plan.stages[0].target == 0x806f);
     r.desc.resource_type = 3;
+    r.desc.depth = 1;
     r.desc.format = 21;
     shader.cube_stages = 0;
     r.level = 1;

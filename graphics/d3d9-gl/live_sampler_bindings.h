@@ -96,7 +96,7 @@ inline const char *live_texture_reject_reason(uint32_t state) {
     case 7:
         return "format";
     case 8:
-        return "shader_requires_volume_or_depth_view";
+        return "shader_requires_depth_view";
     default:
         return "unknown_texture_constraint";
     }
@@ -121,8 +121,8 @@ struct LiveSamplerPlan {
 // Lookup must return an owner-checked D3d9HostResource (or equivalent).
 // Default translation metadata includes sampled stages before unbound
 // specialization. Do not query unused slots or invent a dummy texture.
-// Current snapshots cover CPU-authoritative 2D and cube views. Volume and
-// depth sampling remain explicit unsupported cases.
+// Current snapshots cover CPU-authoritative 2D, cube and volume views. Depth
+// sampling remains an explicit unsupported case.
 template <class Device, class Lookup, class Shader>
 LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, const Shader &shader,
                                         const SamplerCaps &caps, LiveSamplerPlan &out) {
@@ -141,9 +141,8 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             p.unbound |= bit;
             continue;
         }
-        if ((shader.volume_stages | shader.depth_stages) & bit)
-            return {LiveSamplerStatus::unsupported_texture, stage, 8,
-                    uint32_t((shader.volume_stages & bit) != 0 ? 1 : 2)};
+        if (shader.depth_stages & bit)
+            return {LiveSamplerStatus::unsupported_texture, stage, 8, 2};
         const auto *resource = lookup(bound.value);
         if (!resource)
             return {LiveSamplerStatus::missing_resource, stage};
@@ -154,11 +153,14 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             return {LiveSamplerStatus::getter_failed, stage};
         const auto &d = result.descriptor;
         const bool cube = d.resource_type == 5;
-        if (d.resource_type != 3 && !cube)
+        const bool volume = d.resource_type == 4;
+        if (d.resource_type != 3 && !cube && !volume)
             return {LiveSamplerStatus::unsupported_texture, stage, 1, d.resource_type};
         if (cube != ((shader.cube_stages & bit) != 0))
             return {LiveSamplerStatus::unsupported_texture, stage, 2, uint32_t(cube)};
-        if (d.depth != 1)
+        if (volume != ((shader.volume_stages & bit) != 0))
+            return {LiveSamplerStatus::unsupported_texture, stage, 3, uint32_t(volume)};
+        if ((!volume && d.depth != 1) || !d.depth)
             return {LiveSamplerStatus::unsupported_texture, stage, 3, d.depth};
         if (!d.levels)
             return {LiveSamplerStatus::unsupported_texture, stage, 4, d.levels};
@@ -200,7 +202,7 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
         // specialize.rs emits PSP.lod_bias in textureSampleBias. GL adds
         // sampler LOD bias to shader bias; applying both doubles guest bias.
         s.lod_bias = 0.f;
-        p.stages[stage] = {bound.value, d.levels, s, cube ? 0x8513u : 0x0de1u};
+        p.stages[stage] = {bound.value, d.levels, s, cube ? 0x8513u : volume ? 0x806fu : 0x0de1u};
         p.bound |= bit;
     }
     out = p;

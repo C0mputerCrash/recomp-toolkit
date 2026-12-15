@@ -34,6 +34,7 @@ inline bool load_texture_snapshot_api(TextureSnapshotProcResolver resolve, void 
     D9_TEXTURE_LOAD(textures.delete_textures, "DeleteTextures")
     D9_TEXTURE_LOAD(textures.upload.bind_texture, "BindTexture")
     D9_TEXTURE_LOAD(textures.upload.tex_image_2d, "TexImage2D")
+    D9_TEXTURE_LOAD(textures.upload.tex_image_3d, "TexImage3D")
     D9_TEXTURE_LOAD(textures.upload.tex_parameter_i, "TexParameteri")
     D9_TEXTURE_LOAD(textures.upload.pixel_store_i, "PixelStorei")
     D9_TEXTURE_LOAD(get_error, "GetError")
@@ -41,6 +42,9 @@ inline bool load_texture_snapshot_api(TextureSnapshotProcResolver resolve, void 
     api.textures.upload.compressed_tex_image_2d =
         reinterpret_cast<decltype(api.textures.upload.compressed_tex_image_2d)>(
             resolve(context, "glCompressedTexImage2D"));
+    api.textures.upload.compressed_tex_image_3d =
+        reinterpret_cast<decltype(api.textures.upload.compressed_tex_image_3d)>(
+            resolve(context, "glCompressedTexImage3D"));
     out = api;
     error.clear();
     return true;
@@ -75,9 +79,9 @@ struct TextureSnapshotResult {
     bool cache_hit = false;
 };
 
-// One cache per device/current GL context. This is only for sampled 2D and
-// cube textures with CPU-authoritative mip chains; never attach these objects
-// to an FBO or use them as a GPU write destination. IDs must be stable for
+// One cache per device/current GL context. It samples 2D, cube and volume
+// textures with CPU-authoritative mip chains; never attach these objects to
+// an FBO or use them as a GPU write destination. IDs must be stable for
 // their COM lifetime; release(id) before ID reuse. The resource and its
 // CPU bytes must not mutate concurrently with resolve().
 //
@@ -123,15 +127,18 @@ class TextureSnapshotCache {
             return {Status::invalid_resource};
         const auto &desc = d.descriptor;
         const bool cube = desc.resource_type == 5;
+        const bool volume = desc.resource_type == 4;
         const uint32_t face_count = cube ? 6 : 1;
-        // D3DRTYPE_TEXTURE or D3DRTYPE_CUBETEXTURE, DEFAULT or MANAGED pool.
+        // D3DRTYPE_TEXTURE, D3DRTYPE_CUBETEXTURE or D3DRTYPE_VOLUMETEXTURE.
         // Render-target textures are permitted only while their CPU shadow is
         // authoritative; the resource adapter rejects GPU-newer levels.
-        if ((desc.resource_type != 3 && !cube) || desc.depth != 1 || desc.pool > 1 ||
+        if ((desc.resource_type != 3 && !cube && !volume) ||
+            ((!volume && desc.depth != 1) || !desc.depth) || desc.pool > 1 ||
             (desc.usage & 0x402u) || !supported_texture_format(desc.format) ||
             (cube && desc.width != desc.height))
             return {Status::unsupported_resource};
-        if (!desc.levels || desc.levels > full_mip_count(desc.width, desc.height))
+        if (!desc.levels ||
+            desc.levels > full_mip_count(desc.width, desc.height, volume ? desc.depth : 1))
             return {Status::invalid_layout};
         const auto it = entries_.find(id);
         const bool exists = it != entries_.end();
@@ -144,11 +151,13 @@ class TextureSnapshotCache {
         candidate.format = desc.format;
         candidate.width = desc.width;
         candidate.height = desc.height;
+        candidate.depth = desc.depth;
         candidate.levels = desc.levels;
         candidate.resource_type = desc.resource_type;
         if (exists &&
             (it->second.format != candidate.format || it->second.width != candidate.width ||
-             it->second.height != candidate.height || it->second.levels != candidate.levels ||
+             it->second.height != candidate.height || it->second.depth != candidate.depth ||
+             it->second.levels != candidate.levels ||
              it->second.resource_type != candidate.resource_type))
             return {Status::invalid_resource};
         std::array<std::array<MipSource, 32>, 6> face_sources{};
@@ -162,6 +171,7 @@ class TextureSnapshotCache {
             face_offsets[face] = source_bytes;
             const size_t face_start = source_bytes;
             uint32_t width = desc.width, height = desc.height;
+            uint32_t depth = volume ? desc.depth : 1;
             for (uint32_t level = 0; level < desc.levels; ++level) {
                 const auto m = resource.cpu_texture_snapshot_face_level(face, level);
                 if (m.status.code != decltype(m.status.code)::Ok)
@@ -169,14 +179,15 @@ class TextureSnapshotCache {
                 const auto ld = resource.texture_level_descriptor(face, level);
                 if (ld.status.code != decltype(ld.status.code)::Ok ||
                     ld.descriptor.width != width || ld.descriptor.height != height ||
-                    ld.descriptor.depth != 1 || ld.descriptor.format != desc.format ||
+                    ld.descriptor.depth != depth || ld.descriptor.format != desc.format ||
                     ld.descriptor.levels != desc.levels)
                     return {Status::invalid_layout, 0, 0, level};
                 const auto &data = resource.level_bytes(face, level);
                 TextureUpload layout;
                 if (!describe_texture(desc.format, width, height, m.pitch, layout) ||
-                    m.size != layout.source_bytes || m.size != data.size() || !data.data() ||
-                    m.size > std::numeric_limits<size_t>::max() - source_bytes)
+                    layout.source_bytes > std::numeric_limits<size_t>::max() / depth ||
+                    m.size != layout.source_bytes * depth || m.size != data.size() ||
+                    !data.data() || m.size > std::numeric_limits<size_t>::max() - source_bytes)
                     return {Status::invalid_layout, 0, 0, level};
                 candidate.generations[face][level] = m.generation;
                 if (exists) {
@@ -191,13 +202,24 @@ class TextureSnapshotCache {
                 face_sizes[face] += m.size;
                 width = std::max(1u, width / 2);
                 height = std::max(1u, height / 2);
+                depth = std::max(1u, depth / 2);
             }
-            MipChain chain;
-            if (!plan_mip_chain(desc.format, desc.width, desc.height, face_sources[face].data(),
-                                desc.levels, face_sizes[face], std::numeric_limits<size_t>::max(),
-                                chain))
-                return {Status::invalid_layout};
-            const size_t logical_face = native_dxt_ ? chain.packed_bytes : chain.rgba8_bytes;
+            size_t logical_face = 0;
+            if (volume) {
+                VolumeMipChain chain;
+                if (!plan_volume_mip_chain(desc.format, desc.width, desc.height, desc.depth,
+                                           face_sources[face].data(), desc.levels, face_sizes[face],
+                                           std::numeric_limits<size_t>::max(), chain))
+                    return {Status::invalid_layout};
+                logical_face = native_dxt_ ? chain.packed_bytes : chain.rgba8_bytes;
+            } else {
+                MipChain chain;
+                if (!plan_mip_chain(desc.format, desc.width, desc.height, face_sources[face].data(),
+                                    desc.levels, face_sizes[face],
+                                    std::numeric_limits<size_t>::max(), chain))
+                    return {Status::invalid_layout};
+                logical_face = native_dxt_ ? chain.packed_bytes : chain.rgba8_bytes;
+            }
             if (logical_face > std::numeric_limits<size_t>::max() - logical_bytes_total)
                 return {Status::invalid_layout};
             logical_bytes_total += logical_face;
@@ -244,7 +266,12 @@ class TextureSnapshotCache {
         }
         TextureUploadStatus upload;
         try {
-            if (cube) {
+            if (volume) {
+                upload = upload_texture_3d(api_.textures.upload, candidate.object, desc.format,
+                                           desc.width, desc.height, desc.depth,
+                                           face_sources[0].data(), desc.levels, staging_.data(),
+                                           face_sizes[0], native_dxt_, scratch_);
+            } else if (cube) {
                 std::array<const MipSource *, 6> levels{};
                 std::array<const uint8_t *, 6> sources{};
                 std::array<size_t, 6> sizes{};
@@ -364,7 +391,8 @@ class TextureSnapshotCache {
 
   private:
     struct Entry {
-        uint32_t object = 0, format = 0, width = 0, height = 0, levels = 0, resource_type = 0;
+        uint32_t object = 0, format = 0, width = 0, height = 0, depth = 0, levels = 0,
+                 resource_type = 0;
         size_t bytes = 0;
         uint64_t last_used = 0;
         std::array<std::array<uint64_t, 32>, 6> generations{};

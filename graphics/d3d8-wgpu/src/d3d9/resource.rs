@@ -2070,7 +2070,7 @@ pub fn cpu_texture_snapshot_face_level(
     let valid_face = match t.kind {
         TextureKind::Texture2D => face == 0,
         TextureKind::Cube => face < 6,
-        TextureKind::Volume => false,
+        TextureKind::Volume => face == 0,
     };
     if !valid_face
         || t.autogen
@@ -2100,11 +2100,21 @@ pub fn cpu_texture_snapshot_face_level(
             "managed texture has deferred writes",
         ));
     }
-    let pitch = format::row_pitch(t.format, l.width)
-        .ok_or_else(|| invalid("GLTextureSnapshot", "invalid row pitch"))?;
-    let size = format::level_size(t.format, l.width, l.height)
-        .ok_or_else(|| invalid("GLTextureSnapshot", "invalid level size"))?;
-    if l.depth != 1 || size as usize != l.bytes.len() {
+    let (pitch, size) = if t.kind == TextureKind::Volume {
+        let (pitch, _, size) = format::volume_size(t.format, l.width, l.height, l.depth)
+            .ok_or_else(|| invalid("GLTextureSnapshot", "invalid volume level size"))?;
+        (pitch, size)
+    } else {
+        if l.depth != 1 {
+            return Err(invalid("GLTextureSnapshot", "invalid 2D level depth"));
+        }
+        let pitch = format::row_pitch(t.format, l.width)
+            .ok_or_else(|| invalid("GLTextureSnapshot", "invalid row pitch"))?;
+        let size = format::level_size(t.format, l.width, l.height)
+            .ok_or_else(|| invalid("GLTextureSnapshot", "invalid level size"))?;
+        (pitch, size)
+    };
+    if size as usize != l.bytes.len() {
         return Err(invalid("GLTextureSnapshot", "invalid CPU level layout"));
     }
     Ok((pitch, size, l.generation))
@@ -3436,5 +3446,45 @@ mod cpu_texture_snapshot_tests {
         assert_eq!(level_bytes(&r, 4, 0).unwrap(), &[4; 4]);
         assert!(cpu_texture_snapshot_face_level(&r, 6, 0).is_err());
         assert!(cpu_texture_snapshot_face_level(&r, 0, 1).is_err());
+    }
+
+    #[test]
+    fn cpu_texture_snapshot_reads_volume_mips_as_contiguous_slices() {
+        let mut r = D3d9Resource::default();
+        r.state = Some(ResourceState::Texture(TextureState {
+            kind: TextureKind::Volume,
+            format: format::D3DFMT_A8R8G8B8,
+            width: 2,
+            height: 2,
+            depth: 2,
+            levels: 2,
+            gpu_levels: 2,
+            usage: 0,
+            pool: D3DPOOL_SYSTEMMEM,
+            lockable: true,
+            autogen: false,
+            autogen_filter: AUTOGEN_FILTER_LINEAR,
+            subresources: vec![
+                LevelState::new((0..32).collect(), 2, 2, 2),
+                LevelState::new(vec![90, 91, 92, 93], 1, 1, 1),
+            ],
+            gpu: None,
+        }));
+
+        assert_eq!(
+            format::volume_size(format::D3DFMT_A8R8G8B8, 2, 2, 2),
+            Some((8, 16, 32))
+        );
+        assert_eq!(r.level(0, 0).unwrap().bytes.len(), 32);
+        assert_eq!(
+            cpu_texture_snapshot_face_level(&r, 0, 0).unwrap(),
+            (8, 32, 0)
+        );
+        assert_eq!(
+            cpu_texture_snapshot_face_level(&r, 0, 1).unwrap(),
+            (4, 4, 0)
+        );
+        assert_eq!(level_bytes(&r, 0, 1).unwrap(), &[90, 91, 92, 93]);
+        assert!(cpu_texture_snapshot_face_level(&r, 1, 0).is_err());
     }
 }

@@ -96,6 +96,55 @@ struct CubeA8Resource {
         return faces.at(face);
     }
 };
+
+struct VolumeResource {
+    struct Descriptor {
+        uint32_t format, resource_type, usage, pool, width, height, depth, levels;
+    };
+    struct DescResult {
+        Status status{};
+        Descriptor descriptor;
+    };
+    struct LevelDesc {
+        uint32_t format, width, height, depth, levels;
+    };
+    struct LevelResult {
+        Status status{};
+        LevelDesc descriptor;
+    };
+    struct Snapshot {
+        Status status{};
+        uint32_t pitch, size;
+        uint64_t generation;
+    };
+    std::array<std::vector<uint8_t>, 2> data = {std::vector<uint8_t>(32),
+                                                std::vector<uint8_t>{90, 91, 92, 93}};
+
+    VolumeResource() {
+        for (size_t i = 0; i < 8; ++i) {
+            data[0][i * 4 + 0] = uint8_t(10 + i);
+            data[0][i * 4 + 1] = uint8_t(20 + i);
+            data[0][i * 4 + 2] = uint8_t(30 + i);
+            data[0][i * 4 + 3] = uint8_t(40 + i);
+        }
+    }
+    DescResult texture_descriptor() const {
+        return {{}, {21, 4, 0, 1, 2, 2, 2, 2}};
+    }
+    LevelResult texture_level_descriptor(uint32_t face, uint32_t level) const {
+        assert(face == 0 && level < 2);
+        const uint32_t extent = 2u >> level;
+        return {{}, {21, extent, extent, extent, 2}};
+    }
+    Snapshot cpu_texture_snapshot_face_level(uint32_t face, uint32_t level) const {
+        assert(face == 0 && level < 2);
+        return {{}, 4u * (2u >> level), uint32_t(data[level].size()), 0};
+    }
+    const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
+        assert(face == 0);
+        return data.at(level);
+    }
+};
 } // namespace
 
 int main() {
@@ -115,6 +164,7 @@ int main() {
     LOAD(textures.delete_textures, "DeleteTextures")
     LOAD(textures.upload.bind_texture, "BindTexture")
     LOAD(textures.upload.tex_image_2d, "TexImage2D")
+    LOAD(textures.upload.tex_image_3d, "TexImage3D")
     LOAD(textures.upload.tex_parameter_i, "TexParameteri")
     LOAD(textures.upload.pixel_store_i, "PixelStorei")
     LOAD(get_error, "GetError")
@@ -174,10 +224,32 @@ int main() {
     const auto stopped = cache.shutdown();
     ok = ok && stopped.status == TextureSnapshotStatus::ok && !is_texture(second.object) &&
          !is_texture(cube.object) && api.get_error() == 0;
+    TextureSnapshotCache volume_cache(
+        api, [](void *p) { return static_cast<WglContext *>(p)->current(); }, &context, false, 1,
+        128);
+    VolumeResource volume;
+    const auto volume_result = volume_cache.resolve(9, volume);
+    ok = ok && volume_result.status == TextureSnapshotStatus::ok && volume_result.object;
+    if (volume_result.status == TextureSnapshotStatus::ok) {
+        api.textures.upload.bind_texture(0x806f, volume_result.object);
+        std::array<uint8_t, 32> pixels{};
+        read(0x806f, 0, 0x1908, 0x1401, pixels.data());
+        ok = ok && api.get_error() == 0;
+        for (size_t i = 0; i < 8; ++i)
+            ok = ok && pixels[i * 4 + 0] == uint8_t(30 + i) &&
+                 pixels[i * 4 + 1] == uint8_t(20 + i) && pixels[i * 4 + 2] == uint8_t(10 + i) &&
+                 pixels[i * 4 + 3] == uint8_t(40 + i);
+        std::array<uint8_t, 4> mip{};
+        read(0x806f, 1, 0x1908, 0x1401, mip.data());
+        ok = ok && api.get_error() == 0 && mip == std::array<uint8_t, 4>{92, 91, 90, 93};
+    }
+    const auto volume_stopped = volume_cache.shutdown();
+    ok = ok && volume_stopped.status == TextureSnapshotStatus::ok &&
+         !is_texture(volume_result.object) && api.get_error() == 0;
     if (!ok) {
         std::fprintf(stderr, "WGL live texture snapshot replacement/readback failed\n");
         return 2;
     }
-    std::puts("PASS WGL live texture snapshot cache, mip readback, replacement and release");
+    std::puts("PASS WGL live texture snapshot cache, volume/mip readback, replacement and release");
     return 0;
 }

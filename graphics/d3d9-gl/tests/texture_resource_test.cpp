@@ -17,7 +17,7 @@ namespace {
 
 struct Upload {
     uint32_t format = 0, external_format = 0, type = 0;
-    int32_t level = 0, width = 0, height = 0;
+    int32_t level = 0, width = 0, height = 0, depth = 1;
     bool compressed = false;
     std::vector<uint8_t> bytes;
 };
@@ -65,6 +65,27 @@ void tex_image_2d(uint32_t, int32_t level, int32_t format, int32_t width, int32_
         fake.error = 0x0502;
 }
 
+void tex_image_3d(uint32_t, int32_t level, int32_t format, int32_t width, int32_t height,
+                  int32_t depth, int32_t, uint32_t external_format, uint32_t type,
+                  const void *pixels) {
+    Upload upload;
+    upload.format = static_cast<uint32_t>(format);
+    upload.external_format = external_format;
+    upload.type = type;
+    upload.level = level;
+    upload.width = width;
+    upload.height = height;
+    upload.depth = depth;
+    const size_t unit = type == 0x8363 ? 2 : 4;
+    const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) *
+                        static_cast<size_t>(depth) * unit;
+    const auto *bytes = static_cast<const uint8_t *>(pixels);
+    upload.bytes.assign(bytes, bytes + size);
+    fake.uploads.push_back(std::move(upload));
+    if (level == fake.fail_level)
+        fake.error = 0x0502;
+}
+
 void compressed_tex_image_2d(uint32_t, int32_t level, uint32_t format, int32_t width,
                              int32_t height, int32_t, int32_t size, const void *pixels) {
     Upload upload;
@@ -72,6 +93,21 @@ void compressed_tex_image_2d(uint32_t, int32_t level, uint32_t format, int32_t w
     upload.level = level;
     upload.width = width;
     upload.height = height;
+    upload.compressed = true;
+    const auto *bytes = static_cast<const uint8_t *>(pixels);
+    upload.bytes.assign(bytes, bytes + size);
+    fake.uploads.push_back(std::move(upload));
+}
+
+void compressed_tex_image_3d(uint32_t, int32_t level, uint32_t format, int32_t width,
+                             int32_t height, int32_t depth, int32_t, int32_t size,
+                             const void *pixels) {
+    Upload upload;
+    upload.format = format;
+    upload.level = level;
+    upload.width = width;
+    upload.height = height;
+    upload.depth = depth;
     upload.compressed = true;
     const auto *bytes = static_cast<const uint8_t *>(pixels);
     upload.bytes.assign(bytes, bytes + size);
@@ -88,8 +124,9 @@ void pixel_store_i(uint32_t name, int32_t value) {
     fake.unpack_history.push_back(fake.unpack_alignment);
 }
 
-const d3d9_gl::TextureUploadApi api{bind_texture, tex_image_2d, compressed_tex_image_2d,
-                                    tex_parameter_i, pixel_store_i};
+const d3d9_gl::TextureUploadApi api{
+    bind_texture,    tex_image_2d, tex_image_3d, compressed_tex_image_2d, compressed_tex_image_3d,
+    tex_parameter_i, pixel_store_i};
 
 bool check(bool condition, const char *name) {
     if (!condition)
@@ -186,8 +223,9 @@ bool dxt5_upload_paths() {
         return false;
 
     reset();
-    const TextureUploadApi no_compressed{bind_texture, tex_image_2d, nullptr, tex_parameter_i,
-                                         pixel_store_i};
+    const TextureUploadApi no_compressed{
+        bind_texture,    tex_image_2d, tex_image_3d, nullptr, compressed_tex_image_3d,
+        tex_parameter_i, pixel_store_i};
     return check(upload_texture_2d(no_compressed, 7, 0x35545844, 4, 4, level, 1, source,
                                    sizeof source, true,
                                    scratch) == TextureUploadStatus::missing_entrypoint &&
@@ -234,12 +272,80 @@ bool rgb565_upload_uses_two_byte_unpack_rows() {
         return false;
 
     reset();
-    const TextureUploadApi no_pixel_store{bind_texture, tex_image_2d, compressed_tex_image_2d,
+    const TextureUploadApi no_pixel_store{bind_texture,
+                                          tex_image_2d,
+                                          tex_image_3d,
+                                          compressed_tex_image_2d,
+                                          compressed_tex_image_3d,
                                           tex_parameter_i};
     return check(upload_texture_2d(no_pixel_store, 7, 23, 3, 2, level, 1, source, sizeof source,
                                    false, scratch) == TextureUploadStatus::missing_entrypoint &&
                      fake.bound_texture == 0 && fake.uploads.empty(),
                  "RGB565 upload refuses missing pixel-store entrypoint");
+}
+
+bool volume_texture_upload_packs_slices() {
+    using namespace d3d9_gl;
+    reset();
+    std::array<uint8_t, 44> source{};
+    const MipSource levels[] = {{0, 12}, {40, 4}};
+    for (size_t z = 0; z < 2; ++z)
+        for (size_t y = 0; y < 2; ++y)
+            for (size_t x = 0; x < 2; ++x) {
+                const size_t offset = z * 20 + y * 12 + x * 4;
+                source[offset + 0] = uint8_t(10 + z * 40 + y * 20 + x * 4);
+                source[offset + 1] = uint8_t(11 + z * 40 + y * 20 + x * 4);
+                source[offset + 2] = uint8_t(12 + z * 40 + y * 20 + x * 4);
+                source[offset + 3] = 255;
+            }
+    source[40] = 90;
+    source[41] = 91;
+    source[42] = 92;
+    source[43] = 93;
+    std::vector<uint8_t> expected;
+    for (size_t z = 0; z < 2; ++z)
+        for (size_t y = 0; y < 2; ++y)
+            expected.insert(expected.end(), source.begin() + z * 20 + y * 12,
+                            source.begin() + z * 20 + y * 12 + 8);
+    std::vector<uint8_t> scratch;
+    if (!check(upload_texture_3d(api, 15, 21, 2, 2, 2, levels, 2, source.data(), source.size(),
+                                 false, scratch) == TextureUploadStatus::ok,
+               "padded volume upload") ||
+        !check(fake.bound_texture == 15 && fake.uploads.size() == 2,
+               "volume mip count and object binding"))
+        return false;
+    if (!check(fake.uploads[0].width == 2 && fake.uploads[0].height == 2 &&
+                   fake.uploads[0].depth == 2 && fake.uploads[0].bytes == expected,
+               "volume rows are packed across slices") ||
+        !check(fake.uploads[1].width == 1 && fake.uploads[1].height == 1 &&
+                   fake.uploads[1].depth == 1 &&
+                   fake.uploads[1].bytes == std::vector<uint8_t>({90, 91, 92, 93}),
+               "volume mip dimensions and bytes") ||
+        !check(fake.unpack_history == std::vector<uint32_t>({1, 4}) && fake.unpack_alignment == 4,
+               "volume unpack alignment is restored"))
+        return false;
+
+    reset();
+    const uint8_t dxt[] = {0x00, 0xf8, 0xe0, 0x07, 0, 0, 0, 0, 0xe0, 0x07, 0x00, 0xf8, 0, 0, 0, 0};
+    const MipSource dxt_level[] = {{0, 8}};
+    if (!check(upload_texture_3d(api, 16, 0x31545844, 4, 4, 2, dxt_level, 1, dxt, sizeof dxt, true,
+                                 scratch) == TextureUploadStatus::ok &&
+                   fake.uploads.size() == 1 && fake.uploads[0].compressed &&
+                   fake.uploads[0].depth == 2 && fake.uploads[0].bytes.size() == sizeof dxt,
+               "native DXT volume uses compressed 3D upload"))
+        return false;
+    reset();
+    if (!check(upload_texture_3d(api, 17, 0x31545844, 4, 4, 2, dxt_level, 1, dxt, sizeof dxt, false,
+                                 scratch) == TextureUploadStatus::ok &&
+                   fake.uploads.size() == 1 && !fake.uploads[0].compressed &&
+                   fake.uploads[0].depth == 2 && fake.uploads[0].bytes.size() == 128,
+               "DXT volume falls back to decoded 3D upload"))
+        return false;
+    const auto &decoded = fake.uploads[0].bytes;
+    return check(decoded[0] == 255 && decoded[1] == 0 && decoded[2] == 0 && decoded[3] == 255 &&
+                     decoded[4 * 16] == 0 && decoded[4 * 16 + 1] == 255 &&
+                     decoded[4 * 16 + 2] == 0 && decoded[4 * 16 + 3] == 255,
+                 "DXT fallback decodes volume slices independently");
 }
 
 bool texture_store_lifecycle() {
@@ -385,6 +491,55 @@ struct CubeSnapshotResource {
         return data.at(face).at(level);
     }
 };
+
+struct VolumeSnapshotResource {
+    using Snapshot = SnapshotResource::Snapshot;
+    struct Descriptor {
+        uint32_t format, resource_type, usage, pool, width, height, depth, levels;
+    };
+    struct DescResult {
+        SnapshotStatus status{};
+        Descriptor descriptor;
+    };
+    struct LevelDesc {
+        uint32_t format, width, height, depth, levels;
+    };
+    struct LevelResult {
+        SnapshotStatus status{};
+        LevelDesc descriptor;
+    };
+
+    Descriptor desc{21, 4, 0, 1, 2, 2, 2, 2};
+    std::array<std::vector<uint8_t>, 2> data{std::vector<uint8_t>(32), std::vector<uint8_t>(4)};
+    std::array<uint64_t, 2> generations{};
+    int stale = -1;
+    bool bad_depth = false;
+
+    VolumeSnapshotResource() {
+        for (size_t i = 0; i < data[0].size(); ++i)
+            data[0][i] = uint8_t(i + 1);
+        data[1] = {90, 91, 92, 93};
+    }
+    DescResult texture_descriptor() const {
+        return {{}, desc};
+    }
+    LevelResult texture_level_descriptor(uint32_t face, uint32_t level) const {
+        assert(face == 0 && level < 2);
+        const uint32_t extent = 2u >> level;
+        return {{}, {21, extent, extent, bad_depth && level == 1 ? 2u : extent, 2}};
+    }
+    Snapshot cpu_texture_snapshot_face_level(uint32_t face, uint32_t level) const {
+        assert(face == 0 && level < 2);
+        return {{int(level) == stale ? SnapshotCode::Failed : SnapshotCode::Ok},
+                4u * (2u >> level),
+                uint32_t(data[level].size()),
+                generations[level]};
+    }
+    const std::vector<uint8_t> &level_bytes(uint32_t face, uint32_t level) const {
+        assert(face == 0);
+        return data.at(level);
+    }
+};
 uint32_t snapshot_error() {
     const auto e = fake.error;
     fake.error = 0;
@@ -481,6 +636,46 @@ void cube_a8_snapshot_cache() {
     assert(cache.shutdown().status == TextureSnapshotStatus::ok);
 }
 
+void volume_snapshot_cache() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = true;
+    TextureSnapshotCache cache(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 2, 128);
+    VolumeSnapshotResource resource;
+    resource.bad_depth = true;
+    assert(cache.resolve(31, resource).status == S::invalid_layout && fake.uploads.empty());
+    resource.bad_depth = false;
+    resource.stale = 1;
+    assert(cache.resolve(31, resource).status == S::stale_or_locked && fake.uploads.empty());
+    resource.stale = -1;
+    const auto created = cache.resolve(31, resource);
+    assert(created.status == S::ok && created.object == 101 && !created.cache_hit);
+    assert(cache.logical_bytes() == 36 && fake.uploads.size() == 2);
+    assert(fake.uploads[0].width == 2 && fake.uploads[0].height == 2 &&
+           fake.uploads[0].depth == 2 && fake.uploads[0].bytes == resource.data[0]);
+    assert(fake.uploads[1].width == 1 && fake.uploads[1].height == 1 &&
+           fake.uploads[1].depth == 1 && fake.uploads[1].bytes == resource.data[1]);
+    assert(cache.resolve(31, resource).cache_hit && fake.uploads.size() == 2);
+    resource.data[0][0] = 0xee;
+    ++resource.generations[0];
+    const auto replacement = cache.resolve(31, resource);
+    assert(replacement.status == S::ok && !replacement.cache_hit && replacement.object == 102);
+    const bool replaced = fake.deleted.size() == 1 && fake.deleted[0] == created.object &&
+                          fake.uploads[2].bytes[0] == 0xee && cache.logical_bytes() == 36;
+    if (!replaced)
+        std::fprintf(stderr,
+                     "volume replacement state deleted=%zu first=%u expected=%u upload=%zu "
+                     "first_byte=%u logical=%zu\n",
+                     fake.deleted.size(), fake.deleted.empty() ? 0 : fake.deleted[0],
+                     created.object, fake.uploads.size(), fake.uploads.back().bytes[0],
+                     cache.logical_bytes());
+    assert(replaced);
+    assert(cache.shutdown().status == S::ok);
+}
+
 void lru_eviction_policy() {
     using namespace d3d9_gl;
     using S = TextureSnapshotStatus;
@@ -538,10 +733,11 @@ void lru_eviction_policy() {
 int main() {
     if (!padded_bgra_mips() || !x8_alpha_is_forced_opaque() || !dxt5_upload_paths() ||
         !invalid_requests_do_not_mutate_gl() || !rgb565_upload_uses_two_byte_unpack_rows() ||
-        !texture_store_lifecycle())
+        !volume_texture_upload_packs_slices() || !texture_store_lifecycle())
         return 1;
     snapshot_cache();
     cube_a8_snapshot_cache();
+    volume_snapshot_cache();
     lru_eviction_policy();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;

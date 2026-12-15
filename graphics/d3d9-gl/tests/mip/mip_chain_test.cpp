@@ -78,5 +78,20 @@ int main() {
     one = {0, SIZE_MAX};
     assert(!plan_mip_chain(21, 1, 2, &one, 1, SIZE_MAX, SIZE_MAX, p));
     assert(full_mip_count(UINT32_MAX, 1) == 32);
+    const MipSource volume_sources[] = {{0, 12}, {40, 4}};
+    VolumeMipChain volume;
+    assert(full_mip_count(2, 2, 2) == 2);
+    assert(plan_volume_mip_chain(21, 2, 2, 2, volume_sources, 2, 44, 36, volume));
+    assert(volume.count == 2 && volume.packed_bytes == 36 && volume.rgba8_bytes == 36);
+    assert(volume.levels[0].depth == 2 && volume.levels[0].source_slice_bytes == 20 &&
+           volume.levels[0].tight_slice_bytes == 16 && volume.levels[0].packed_offset == 0);
+    assert(volume.levels[1].width == 1 && volume.levels[1].height == 1 &&
+           volume.levels[1].depth == 1 && volume.levels[1].source_offset == 40 &&
+           volume.levels[1].packed_offset == 32);
+    assert(!plan_volume_mip_chain(21, 2, 2, 0, volume_sources, 2, 44, 36, volume));
+    assert(!plan_volume_mip_chain(21, 2, 2, 2, volume_sources, 2, 43, 36, volume));
+    assert(!plan_volume_mip_chain(21, 2, 2, 2, volume_sources, 2, 44, 35, volume));
+    const MipSource overflow_volume[] = {{0, SIZE_MAX}};
+    assert(!plan_volume_mip_chain(21, 2, 2, 2, overflow_volume, 1, SIZE_MAX, SIZE_MAX, volume));
     std::printf("%u mip chains, exact bytes, truncation, budgets and canaries PASS\n", cases);
 }

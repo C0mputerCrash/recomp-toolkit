@@ -73,8 +73,12 @@ struct DrawGl {
 
 static bool exercise_resource_fixture() {
     using namespace d3d9_gl;
-    const TextureUploadApi texture_api{pBindTexture, pTexImage2D, pCompressedTexImage2D,
-                                       pTexParameteri, pPixelStorei};
+    TextureUploadApi texture_api{};
+    texture_api.bind_texture = pBindTexture;
+    texture_api.tex_image_2d = pTexImage2D;
+    texture_api.compressed_tex_image_2d = pCompressedTexImage2D;
+    texture_api.tex_parameter_i = pTexParameteri;
+    texture_api.pixel_store_i = pPixelStorei;
     const TextureStoreApi texture_store_api{pGenTextures, pDeleteTextures, texture_api};
     ResourceFixture r;
     Texture2DStore texture_store(texture_store_api, false);

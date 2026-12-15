@@ -621,6 +621,12 @@ mod tests {
         ]
     }
 
+    fn pixel_sample_3d() -> Vec<u32> {
+        let mut bytecode = pixel_sample_2d();
+        bytecode[2] = 4 << 27;
+        bytecode
+    }
+
     #[test]
     fn emits_glsl_430_pixel_shader() {
         let result = translate(&pixel_mov_constant(), true).unwrap();
@@ -1012,6 +1018,19 @@ mod tests {
                 .contains("layout(binding = 0) uniform sampler2D")
         );
         assert!(result.source.contains("texture("));
+    }
+
+    #[test]
+    fn emits_volume_sampler_usage_for_d3d9_volume_declarations() {
+        let result = translate(&pixel_sample_3d(), true).unwrap();
+        assert!(
+            result
+                .source
+                .contains("layout(binding = 0) uniform sampler3D")
+        );
+        assert_eq!((result.sampled_stages, result.bound_stages), (1, 1));
+        assert_eq!(result.volume_stages, 1);
+        assert_eq!(result.cube_stages | result.depth_stages, 0);
     }
 
     #[test]
