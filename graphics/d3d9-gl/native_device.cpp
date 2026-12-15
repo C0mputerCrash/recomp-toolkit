@@ -15,6 +15,126 @@ bool is_buffer(NativeResourceKind kind) {
     return kind == NativeResourceKind::vertex_buffer || kind == NativeResourceKind::index_buffer;
 }
 
+struct RenderStateDefault {
+    std::uint32_t state, value;
+};
+
+constexpr RenderStateDefault render_state_defaults[]{
+    {7, 0},
+    {8, 3},
+    {9, 2},
+    {14, 1},
+    {15, 0},
+    {16, 1},
+    {19, 2},
+    {20, 1},
+    {22, 3},
+    {23, 4},
+    {24, 0},
+    {25, 8},
+    {26, 0},
+    {27, 0},
+    {28, 0},
+    {29, 0},
+    {34, 0},
+    {35, 0},
+    {36, 0},
+    {37, 0x3f800000u},
+    {38, 0x3f800000u},
+    {48, 0},
+    {52, 0},
+    {53, 1},
+    {54, 1},
+    {55, 1},
+    {56, 8},
+    {57, 0},
+    {58, 0xffffffffu},
+    {59, 0xffffffffu},
+    {60, 0xffffffffu},
+    {128, 0},
+    {129, 0},
+    {130, 0},
+    {131, 0},
+    {132, 0},
+    {133, 0},
+    {134, 0},
+    {135, 0},
+    {136, 1},
+    {137, 1},
+    {139, 0},
+    {140, 0},
+    {141, 1},
+    {142, 1},
+    {143, 0},
+    {145, 1},
+    {146, 2},
+    {147, 0},
+    {148, 0},
+    {151, 0},
+    {152, 0},
+    {154, 0x3f800000u},
+    {155, 0x3f800000u},
+    {156, 0},
+    {157, 0},
+    {158, 0x3f800000u},
+    {159, 0},
+    {160, 0},
+    {161, 1},
+    {162, 0xffffffffu},
+    {163, 0},
+    {165, 0},
+    {166, 0x3f800000u},
+    {167, 0},
+    {168, 0xf},
+    {170, 0},
+    {171, 1},
+    {172, 3},
+    {173, 1},
+    {174, 0},
+    {175, 0},
+    {176, 0},
+    {178, 0x3f800000u},
+    {179, 0x3f800000u},
+    {180, 0},
+    {181, 0},
+    {182, 0x3f800000u},
+    {183, 0},
+    {184, 0},
+    {185, 0},
+    {186, 1},
+    {187, 1},
+    {188, 1},
+    {189, 8},
+    {190, 0xf},
+    {191, 0xf},
+    {192, 0xf},
+    {193, 0xffffffffu},
+    {194, 0},
+    {195, 0},
+    {198, 0},
+    {199, 0},
+    {200, 0},
+    {201, 0},
+    {202, 0},
+    {203, 0},
+    {204, 0},
+    {205, 0},
+    {206, 0},
+    {207, 2},
+    {208, 1},
+    {209, 1},
+};
+
+bool render_state_default(std::uint32_t state, std::uint32_t &value) {
+    for (const auto &entry : render_state_defaults) {
+        if (entry.state == state) {
+            value = entry.value;
+            return true;
+        }
+    }
+    return false;
+}
+
 std::uint32_t mip_dimension(std::uint32_t value, std::uint32_t level) {
     return std::max(1u, level >= 32 ? 0u : (value >> level));
 }
@@ -43,6 +163,80 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 }
 
 } // namespace
+
+NativeDeviceState::NativeDeviceState() {
+    for (std::uint32_t state = 0; state < state_.render_states.size(); ++state) {
+        std::uint32_t value = 0;
+        if (render_state_default(state, value)) {
+            state_.render_states[state] = value;
+            state_.render_state_valid.set(state);
+        }
+    }
+    for (auto &stage : state_.sampler_states) {
+        stage[1] = stage[2] = stage[3] = stage[5] = stage[6] = stage[10] = 1;
+        stage[13] = 256;
+    }
+    for (auto &valid : state_.sampler_state_valid)
+        for (const std::uint32_t state : {1u, 2u, 3u, 5u, 6u, 10u, 13u})
+            valid.set(state);
+
+    for (std::size_t stage = 0; stage < state_.texture_stage_states.size(); ++stage) {
+        auto &values = state_.texture_stage_states[stage];
+        values[1] = stage == 0 ? 4u : 1u;
+        values[2] = 2;
+        values[3] = 1;
+        values[4] = stage == 0 ? 2u : 1u;
+        values[5] = 2;
+        values[6] = 1;
+        values[11] = std::uint32_t(stage);
+        values[26] = values[27] = values[28] = 1;
+        auto &valid = state_.texture_stage_state_valid[stage];
+        for (const std::uint32_t state : {1u, 2u, 3u, 4u, 5u, 6u, 11u, 26u, 27u, 28u})
+            valid.set(state);
+    }
+
+    for (const std::uint32_t state : {2u, 3u}) {
+        std::array<float, 16> identity{};
+        identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+        state_.transforms.emplace(state, identity);
+    }
+    for (std::uint32_t state = 16; state <= 23; ++state) {
+        std::array<float, 16> identity{};
+        identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+        state_.transforms.emplace(state, identity);
+    }
+    for (std::uint32_t state = 256; state <= 511; ++state) {
+        std::array<float, 16> identity{};
+        identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+        state_.transforms.emplace(state, identity);
+    }
+}
+
+bool NativeDeviceState::set_target_size(std::uint32_t width, std::uint32_t height) {
+    if (!width || !height || width > std::uint32_t(std::numeric_limits<std::int32_t>::max()) ||
+        height > std::uint32_t(std::numeric_limits<std::int32_t>::max()))
+        return false;
+    const auto previous_viewport = state_.viewport;
+    const auto previous_scissor = state_.scissor;
+    target_width_ = width;
+    target_height_ = height;
+    if (!state_.viewport_explicit)
+        state_.viewport = {0, 0, width, height, 0.0f, 1.0f};
+    if (!state_.scissor_explicit)
+        state_.scissor = {0, 0, static_cast<std::int32_t>(width),
+                          static_cast<std::int32_t>(height)};
+    if (previous_viewport.x != state_.viewport.x || previous_viewport.y != state_.viewport.y ||
+        previous_viewport.width != state_.viewport.width ||
+        previous_viewport.height != state_.viewport.height ||
+        previous_viewport.min_z != state_.viewport.min_z ||
+        previous_viewport.max_z != state_.viewport.max_z ||
+        previous_scissor.left != state_.scissor.left ||
+        previous_scissor.top != state_.scissor.top ||
+        previous_scissor.right != state_.scissor.right ||
+        previous_scissor.bottom != state_.scissor.bottom)
+        changed();
+    return true;
+}
 
 bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor &descriptor) {
     if (!id || resources_.find(id) != resources_.end())
@@ -293,10 +487,13 @@ bool NativeDeviceState::set_viewport(const NativeViewport &viewport) {
         !std::isfinite(viewport.max_z) || viewport.min_z > viewport.max_z)
         return false;
     const auto &current = state_.viewport;
-    if (current.x != viewport.x || current.y != viewport.y || current.width != viewport.width ||
-        current.height != viewport.height || current.min_z != viewport.min_z ||
-        current.max_z != viewport.max_z) {
+    const bool changed_value = !state_.viewport_explicit || current.x != viewport.x ||
+                               current.y != viewport.y || current.width != viewport.width ||
+                               current.height != viewport.height ||
+                               current.min_z != viewport.min_z || current.max_z != viewport.max_z;
+    if (changed_value) {
         state_.viewport = viewport;
+        state_.viewport_explicit = true;
         changed();
     }
     return true;
@@ -310,9 +507,12 @@ bool NativeDeviceState::set_scissor(const NativeScissor &scissor) {
     if (scissor.right < scissor.left || scissor.bottom < scissor.top)
         return false;
     const auto &current = state_.scissor;
-    if (current.left != scissor.left || current.top != scissor.top ||
-        current.right != scissor.right || current.bottom != scissor.bottom) {
+    const bool changed_value = !state_.scissor_explicit || current.left != scissor.left ||
+                               current.top != scissor.top || current.right != scissor.right ||
+                               current.bottom != scissor.bottom;
+    if (changed_value) {
         state_.scissor = scissor;
+        state_.scissor_explicit = true;
         changed();
     }
     return true;
@@ -695,6 +895,11 @@ bool NativeDeviceState::get_bool_constants(bool pixel, std::uint32_t start, std:
 void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     const std::uint64_t next_revision = state_.revision + 1;
     state_ = snapshot;
+    if (!state_.viewport_explicit)
+        state_.viewport = {0, 0, target_width_, target_height_, 0.0f, 1.0f};
+    if (!state_.scissor_explicit)
+        state_.scissor = {0, 0, static_cast<std::int32_t>(target_width_),
+                          static_cast<std::int32_t>(target_height_)};
     state_.revision = next_revision;
 }
 

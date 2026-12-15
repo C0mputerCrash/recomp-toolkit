@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 
 using namespace d3d9_gl;
@@ -89,6 +90,54 @@ void cube_and_volume_views_are_addressed_explicitly() {
     assert(resources.texture_snapshot(4, 0, 0));
     volume_desc.depth = 1;
     assert(!resources.write_subresource(4, volume_desc, slices.data(), 16));
+}
+
+void device_state_starts_with_d3d9_defaults() {
+    NativeDeviceState state;
+    std::uint32_t value = 0;
+    assert(state.get_render_state(7, value) && value == 0);
+    assert(state.get_render_state(14, value) && value == 1);
+    assert(state.get_render_state(37, value));
+    float blend_factor = 0.0f;
+    std::memcpy(&blend_factor, &value, sizeof(value));
+    assert(blend_factor == 1.0f);
+    assert(!state.get_render_state(6, value));
+
+    assert(state.get_sampler_state(0, 1, value) && value == 1);
+    assert(state.get_sampler_state(15, 13, value) && value == 256);
+    assert(!state.get_sampler_state(0, 0, value));
+    assert(state.get_texture_stage_state(0, 1, value) && value == 4);
+    assert(state.get_texture_stage_state(1, 1, value) && value == 1);
+    assert(state.get_texture_stage_state(7, 11, value) && value == 7);
+    assert(!state.get_texture_stage_state(0, 0, value));
+
+    std::array<float, 16> transform{};
+    assert(state.get_transform(2, transform));
+    assert(transform[0] == 1.0f && transform[5] == 1.0f && transform[10] == 1.0f &&
+           transform[15] == 1.0f);
+    assert(state.get_transform(256, transform));
+    assert(!state.get_transform(24, transform));
+
+    assert(state.set_target_size(640, 480));
+    assert(!state.set_target_size(0, 480));
+    assert(state.get_viewport().width == 640 && state.get_viewport().height == 480);
+    assert(state.get_scissor().right == 640 && state.get_scissor().bottom == 480);
+    assert(state.set_viewport({4, 5, 320, 240, 0.25f, 0.75f}));
+    assert(state.set_target_size(800, 600));
+    assert(state.get_viewport().x == 4 && state.get_viewport().width == 320);
+    assert(state.get_scissor().right == 800 && state.get_scissor().bottom == 600);
+    assert(state.set_scissor({8, 9, 300, 200}));
+    assert(state.set_target_size(1024, 768));
+    assert(state.get_scissor().right == 300 && state.get_scissor().bottom == 200);
+
+    NativeD3d9Device device;
+    assert(device.state().set_target_size(640, 480));
+    assert(device.create_state_block(1));
+    assert(device.state().set_viewport({4, 5, 320, 240, 0.25f, 0.75f}));
+    assert(device.apply_state_block(1));
+    assert(device.state().get_viewport().width == 640);
+    assert(device.state().set_target_size(800, 600));
+    assert(device.state().get_viewport().width == 800);
 }
 
 void device_state_tracks_bindings_constants_and_state_blocks() {
@@ -196,7 +245,7 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     assert(state.shader_bytecode(false, copied) && copied.size() == bytecode.size());
     std::uint32_t render_state = 0;
     assert(state.get_render_state(7, render_state) && render_state == 1);
-    assert(!state.get_render_state(8, render_state));
+    assert(!state.get_render_state(6, render_state));
     assert(!state.set_render_state(256, 1));
     assert(!state.set_sampler_state(16, 0, 0));
     assert(!state.set_texture_stage_state(8, 0, 0));
@@ -231,6 +280,7 @@ int main() {
     buffer_snapshots_are_immutable_and_bounded();
     texture_subresources_keep_versions_and_validate_layouts();
     cube_and_volume_views_are_addressed_explicitly();
+    device_state_starts_with_d3d9_defaults();
     device_state_tracks_bindings_constants_and_state_blocks();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }

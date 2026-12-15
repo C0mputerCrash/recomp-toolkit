@@ -115,6 +115,7 @@ struct NativeDeviceSnapshot {
     NativeTargetBinding depth_stencil{};
     NativeViewport viewport{};
     NativeScissor scissor{};
+    bool viewport_explicit = false, scissor_explicit = false;
     std::array<float, 17> material{{1.0f, 1.0f, 1.0f, 1.0f}};
     std::map<std::uint32_t, NativeLight> lights;
     std::map<std::uint32_t, bool> light_enabled;
@@ -132,6 +133,8 @@ struct NativeDeviceSnapshot {
 
 class NativeDeviceState {
   public:
+    NativeDeviceState();
+    bool set_target_size(std::uint32_t width, std::uint32_t height);
     bool set_render_state(std::uint32_t state, std::uint32_t value);
     bool get_render_state(std::uint32_t state, std::uint32_t &value) const;
     bool set_sampler_state(std::uint32_t stage, std::uint32_t state, std::uint32_t value);
@@ -204,6 +207,7 @@ class NativeDeviceState {
         ++state_.revision;
     }
     NativeDeviceSnapshot state_{};
+    std::uint32_t target_width_ = 0, target_height_ = 0;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pixel_shaders_;
     std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> declarations_;
