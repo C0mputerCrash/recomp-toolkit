@@ -88,6 +88,15 @@ struct NativeStreamBinding {
     std::uint32_t resource = 0, offset = 0, stride = 0, frequency = 1;
 };
 
+struct NativeVertexElement {
+    std::uint32_t stream = 0, offset = 0, type = 0, method = 0, usage = 0, usage_index = 0;
+};
+
+struct NativeLight {
+    std::uint32_t type = 0;
+    std::array<float, 25> values{};
+};
+
 struct NativeTargetBinding {
     std::uint32_t view = 0, resource = 0, face = 0, level = 0;
     bool volume = false;
@@ -106,8 +115,12 @@ struct NativeDeviceSnapshot {
     NativeTargetBinding depth_stencil{};
     NativeViewport viewport{};
     NativeScissor scissor{};
+    std::array<float, 17> material{{1.0f, 1.0f, 1.0f, 1.0f}};
+    std::map<std::uint32_t, NativeLight> lights;
+    std::map<std::uint32_t, bool> light_enabled;
+    std::map<std::uint32_t, std::array<float, 4>> clip_planes;
     std::map<std::uint32_t, std::array<float, 16>> transforms;
-    std::uint32_t indices = 0, vertex_shader = 0, pixel_shader = 0, declaration = 0;
+    std::uint32_t indices = 0, fvf = 0, vertex_shader = 0, pixel_shader = 0, declaration = 0;
     std::array<float, 256 * 4> vertex_float_constants{};
     std::array<float, 224 * 4> pixel_float_constants{};
     std::array<std::int32_t, 16 * 4> vertex_int_constants{};
@@ -138,12 +151,28 @@ class NativeDeviceState {
     NativeScissor get_scissor() const;
     bool set_transform(std::uint32_t state, const float *matrix, std::size_t count);
     bool get_transform(std::uint32_t state, std::array<float, 16> &matrix) const;
+    bool set_material(const float *values, std::size_t count);
+    const std::array<float, 17> &get_material() const {
+        return state_.material;
+    }
+    bool set_light(std::uint32_t index, std::uint32_t type, const float *values, std::size_t count);
+    bool get_light(std::uint32_t index, NativeLight &light) const;
+    bool set_light_enable(std::uint32_t index, bool enabled);
+    bool get_light_enable(std::uint32_t index, bool &enabled) const;
+    bool set_clip_plane(std::uint32_t index, const float *values, std::size_t count);
+    bool get_clip_plane(std::uint32_t index, std::array<float, 4> &values) const;
     bool set_stream_source(std::uint32_t stream, const NativeStreamBinding &binding);
     bool get_stream_source(std::uint32_t stream, NativeStreamBinding &binding) const;
     bool set_indices(std::uint32_t resource);
     std::uint32_t get_indices() const;
     bool set_declaration(std::uint32_t declaration);
     std::uint32_t get_declaration() const;
+    bool create_vertex_declaration(const NativeVertexElement *elements, std::size_t count,
+                                   std::uint32_t &handle);
+    bool destroy_vertex_declaration(std::uint32_t handle);
+    bool vertex_declaration(std::uint32_t handle, std::vector<NativeVertexElement> &elements) const;
+    bool set_fvf_declaration(std::uint32_t handle, std::uint32_t fvf);
+    std::uint32_t get_fvf() const;
     bool set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,
                     std::size_t word_count);
     bool destroy_shader(bool pixel, std::uint32_t handle);
@@ -177,6 +206,8 @@ class NativeDeviceState {
     NativeDeviceSnapshot state_{};
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pixel_shaders_;
+    std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> declarations_;
+    std::uint32_t next_declaration_ = 1;
 };
 
 class NativeD3d9Device {

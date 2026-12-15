@@ -343,6 +343,112 @@ bool NativeDeviceState::get_transform(std::uint32_t state, std::array<float, 16>
     return true;
 }
 
+bool NativeDeviceState::set_material(const float *values, std::size_t count) {
+    if (!values || count != state_.material.size())
+        return false;
+    std::array<float, 17> material{};
+    std::copy(values, values + count, material.begin());
+    if (state_.material != material) {
+        state_.material = material;
+        changed();
+    }
+    return true;
+}
+
+bool NativeDeviceState::set_light(std::uint32_t index, std::uint32_t type, const float *values,
+                                  std::size_t count) {
+    if (!values || count != 25 || (type != 1 && type != 2 && type != 3) ||
+        ((type == 1 || type == 2) &&
+         (!(values[20] >= 0.0f) || !(values[21] >= 0.0f) || !(values[22] >= 0.0f))))
+        return false;
+    NativeLight light;
+    light.type = type;
+    std::copy(values, values + count, light.values.begin());
+    const auto it = state_.lights.find(index);
+    const bool differs = it == state_.lights.end() || it->second.type != light.type ||
+                         it->second.values != light.values;
+    try {
+        state_.lights[index] = light;
+        state_.light_enabled.try_emplace(index, false);
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    if (differs)
+        changed();
+    return true;
+}
+
+bool NativeDeviceState::get_light(std::uint32_t index, NativeLight &light) const {
+    const auto it = state_.lights.find(index);
+    if (it == state_.lights.end())
+        return false;
+    light = it->second;
+    return true;
+}
+
+bool NativeDeviceState::set_light_enable(std::uint32_t index, bool enabled) {
+    const auto current = state_.light_enabled.find(index);
+    const bool previous = current != state_.light_enabled.end() && current->second;
+    if (previous == enabled && current != state_.light_enabled.end())
+        return true;
+    if (enabled && !previous) {
+        const auto active = std::count_if(state_.light_enabled.begin(), state_.light_enabled.end(),
+                                          [](const auto &entry) { return entry.second; });
+        if (active >= 8)
+            return false;
+    }
+    try {
+        state_.light_enabled[index] = enabled;
+        auto [light, inserted] = state_.lights.try_emplace(index);
+        if (inserted) {
+            light->second.type = 3;
+            light->second.values[0] = 1.0f;
+            light->second.values[1] = 1.0f;
+            light->second.values[2] = 1.0f;
+            light->second.values[17] = 1.0f;
+        }
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+    changed();
+    return true;
+}
+
+bool NativeDeviceState::get_light_enable(std::uint32_t index, bool &enabled) const {
+    if (state_.lights.find(index) == state_.lights.end() &&
+        state_.light_enabled.find(index) == state_.light_enabled.end())
+        return false;
+    const auto it = state_.light_enabled.find(index);
+    enabled = it != state_.light_enabled.end() && it->second;
+    return true;
+}
+
+bool NativeDeviceState::set_clip_plane(std::uint32_t index, const float *values,
+                                       std::size_t count) {
+    if (index >= 6 || !values || count != 4)
+        return false;
+    std::array<float, 4> plane{};
+    std::copy(values, values + count, plane.begin());
+    const auto it = state_.clip_planes.find(index);
+    if (it == state_.clip_planes.end() || it->second != plane) {
+        try {
+            state_.clip_planes[index] = plane;
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        changed();
+    }
+    return true;
+}
+
+bool NativeDeviceState::get_clip_plane(std::uint32_t index, std::array<float, 4> &values) const {
+    if (index >= 6)
+        return false;
+    const auto it = state_.clip_planes.find(index);
+    values = it == state_.clip_planes.end() ? std::array<float, 4>{} : it->second;
+    return true;
+}
+
 bool NativeDeviceState::set_stream_source(std::uint32_t stream,
                                           const NativeStreamBinding &binding) {
     if (stream >= state_.streams.size())
@@ -386,6 +492,56 @@ bool NativeDeviceState::set_declaration(std::uint32_t declaration) {
 
 std::uint32_t NativeDeviceState::get_declaration() const {
     return state_.declaration;
+}
+
+bool NativeDeviceState::create_vertex_declaration(const NativeVertexElement *elements,
+                                                  std::size_t count, std::uint32_t &handle) {
+    if (!elements || count == 0 || count > 64 || next_declaration_ == 0)
+        return false;
+    try {
+        std::vector<NativeVertexElement> declaration(elements, elements + count);
+        const auto id = next_declaration_++;
+        declarations_.emplace(id, std::move(declaration));
+        handle = id;
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+bool NativeDeviceState::destroy_vertex_declaration(std::uint32_t handle) {
+    if (handle == 0 || declarations_.erase(handle) == 0)
+        return false;
+    if (state_.declaration == handle) {
+        state_.declaration = 0;
+        state_.fvf = 0;
+        changed();
+    }
+    return true;
+}
+
+bool NativeDeviceState::vertex_declaration(std::uint32_t handle,
+                                           std::vector<NativeVertexElement> &elements) const {
+    const auto it = declarations_.find(handle);
+    if (it == declarations_.end())
+        return false;
+    elements = it->second;
+    return true;
+}
+
+bool NativeDeviceState::set_fvf_declaration(std::uint32_t handle, std::uint32_t fvf) {
+    if (handle != 0 && declarations_.find(handle) == declarations_.end())
+        return false;
+    if (state_.declaration != handle || state_.fvf != fvf) {
+        state_.declaration = handle;
+        state_.fvf = fvf;
+        changed();
+    }
+    return true;
+}
+
+std::uint32_t NativeDeviceState::get_fvf() const {
+    return state_.fvf;
 }
 
 bool NativeDeviceState::set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,
