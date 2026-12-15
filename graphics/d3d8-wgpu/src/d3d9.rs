@@ -34,6 +34,7 @@ pub mod d3dx_shader;
 pub mod draw;
 mod draw_correlation;
 pub mod format;
+pub mod glsl;
 pub mod gpu;
 mod memory_inventory;
 mod present;
