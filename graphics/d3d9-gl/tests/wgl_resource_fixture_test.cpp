@@ -334,6 +334,39 @@ struct StateGl {
     }
 };
 
+struct FixtureDrawGl {
+    void BindVertexArray(GLuint value) {
+        pBindVertexArray(value);
+    }
+    void BindBuffer(GLenum target, GLuint value) {
+        pBindBuffer(target, value);
+    }
+    void EnableVertexAttribArray(GLuint location) {
+        pEnableVertexAttribArray(location);
+    }
+    void DisableVertexAttribArray(GLuint location) {
+        pDisableVertexAttribArray(location);
+    }
+    void VertexAttribPointer(GLuint location, GLint size, GLenum type, bool normalized,
+                             GLsizei stride, const void *offset) {
+        pVertexAttribPointer(location, size, type, normalized ? GL_TRUE : GL_FALSE, stride, offset);
+    }
+    void VertexAttribDivisor(GLuint location, GLuint divisor) {
+        pVertexAttribDivisor(location, divisor);
+    }
+    void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *offset,
+                                GLint base_vertex) {
+        pDrawElementsBaseVertex(mode, count, type, offset, base_vertex);
+    }
+    void DrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type,
+                                         const void *offset, GLsizei instances, GLint base_vertex) {
+        pDrawElementsInstancedBaseVertex(mode, count, type, offset, instances, base_vertex);
+    }
+    void DrawArrays(GLenum mode, GLint first, GLsizei count) {
+        pDrawArrays(mode, first, count);
+    }
+};
+
 bool pixel_is(int x, int y, const uint8_t expected[4]) {
     uint8_t actual[4]{};
     pReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, actual);
@@ -343,6 +376,139 @@ bool pixel_is(int x, int y, const uint8_t expected[4]) {
     LOG("%s pixel %d,%d rgba=%u,%u,%u,%u expected=%u,%u,%u,%u\n", ok ? "PASS" : "FAIL", x, y,
         unsigned(actual[0]), unsigned(actual[1]), unsigned(actual[2]), unsigned(actual[3]),
         unsigned(expected[0]), unsigned(expected[1]), unsigned(expected[2]), unsigned(expected[3]));
+    return ok;
+}
+
+GLuint compile_shader(GLenum type, const char *source);
+
+bool exercise_live_vertex_plan() {
+    using namespace d3d9_gl;
+    constexpr char vertex_source[] = R"GLSL(#version 430 core
+layout(location=0) in vec2 position;
+layout(location=1) in vec2 instance_offset;
+layout(location=2) in vec4 instance_color;
+flat out vec4 tint;
+void main() {
+    tint = instance_color;
+    float y = (gl_InstanceID & 1) == 0 ? -0.5 : 0.5;
+    gl_Position = vec4(position + instance_offset + vec2(0.0, y), 0.0, 1.0);
+}
+)GLSL";
+    constexpr char fragment_source[] = R"GLSL(#version 430 core
+flat in vec4 tint;
+out vec4 color;
+void main() { color = tint; }
+)GLSL";
+    const GLuint vertex_shader = compile_shader(GL_VERTEX_SHADER, vertex_source);
+    const GLuint fragment_shader = compile_shader(GL_FRAGMENT_SHADER, fragment_source);
+    GLuint program = 0, vao = 0, buffers[3]{};
+    bool ok = vertex_shader && fragment_shader;
+    if (ok) {
+        program = pCreateProgram();
+        if (program) {
+            pAttachShader(program, vertex_shader);
+            pAttachShader(program, fragment_shader);
+            pLinkProgram(program);
+            GLint linked = 0;
+            pGetProgramiv(program, GL_LINK_STATUS, &linked);
+            ok = linked != 0;
+        } else {
+            ok = false;
+        }
+    }
+
+    const float positions[] = {99.0f, 99.0f, -0.3f, -0.3f, 0.3f, -0.3f, -0.3f, 0.3f, 0.3f, 0.3f};
+    const uint16_t indices[] = {99, 4, 5, 6, 7};
+    struct Instance {
+        float x, y;
+        uint8_t bgra[4];
+    };
+    struct InstanceData {
+        uint32_t prefix;
+        Instance items[2];
+    };
+    static_assert(sizeof(Instance) == 12 && offsetof(InstanceData, items) == 4,
+                  "vertex fixture stream layout");
+    const InstanceData instances = {
+        0, {{-0.5f, 0.0f, {16, 32, 64, 128}}, {0.5f, 0.0f, {192, 64, 16, 255}}}};
+    const VertexElement elements[] = {
+        {0, 0, 1, 0, 0, 0}, {1, 0, 1, 0, 5, 0}, {1, 8, 4, 0, 10, 0}, {0xff, 0, 17, 0, 0, 0}};
+    std::array<Stream, 16> streams{};
+    streams[0] = {sizeof positions, 8, 8, 0x40000004, true};
+    streams[1] = {sizeof instances, 4, 12, 0x80000002, true};
+    PrimitivePlan primitive;
+    IndexRange range;
+    VertexPlan vertices;
+    ShaderVertexPlan shader_plan;
+    const ShaderVertexInput inputs[] = {{10, 0, 2}, {0, 0, 0}, {5, 0, 1}};
+    ok = ok && primitive_plan(5, 2, primitive) &&
+         indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices, 101, 1,
+                       primitive.count, -4, 4, 4, range) &&
+         vertex_plan(elements, sizeof(elements) / sizeof(*elements), streams, true, range.first,
+                     range.last, vertices) &&
+         bind_shader_inputs(vertices, inputs, sizeof(inputs) / sizeof(*inputs), shader_plan) ==
+             ShaderVertexResult::ok &&
+         shader_plan.vertices.instances == 4 && shader_plan.vertices.attributes[0].divisor == 2 &&
+         shader_plan.vertices.attributes[2].divisor == 2;
+
+    if (ok) {
+        pGenVertexArrays(1, &vao);
+        pGenBuffers(3, buffers);
+        ok = vao && buffers[0] && buffers[1] && buffers[2];
+    }
+    if (ok) {
+        pBindVertexArray(vao);
+        pBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+        pBufferData(GL_ARRAY_BUFFER, sizeof positions, positions, GL_STATIC_DRAW);
+        pBindBuffer(GL_ARRAY_BUFFER, buffers[1]);
+        pBufferData(GL_ARRAY_BUFFER, sizeof instances, &instances, GL_STATIC_DRAW);
+        pBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[2]);
+        pBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
+        pDisable(GL_DEPTH_TEST);
+        pDisable(GL_BLEND);
+        pDisable(GL_CULL_FACE);
+        pDisable(GL_SCISSOR_TEST);
+        pDisable(GL_PRIMITIVE_RESTART);
+        pColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        pClearColor(0, 0, 0, 1);
+        pClear(GL_COLOR_BUFFER_BIT);
+        pUseProgram(program);
+        DrawBuffers draw_buffers;
+        draw_buffers.vertex_array = vao;
+        draw_buffers.streams[0] = buffers[0];
+        draw_buffers.streams[1] = buffers[1];
+        draw_buffers.indices = buffers[2];
+        DrawSubmissionState state;
+        FixtureDrawGl gl;
+        ok = submit_shader_draw(gl, primitive, &range, -4, 0, shader_plan, draw_buffers, state) ==
+                 DrawSubmissionResult::submitted &&
+             pGetError() == GL_NO_ERROR;
+    }
+    constexpr uint8_t left[] = {64, 32, 16, 128};
+    constexpr uint8_t right[] = {16, 64, 192, 255};
+    if (ok) {
+        ok = pixel_is(16, 8, left) && pixel_is(16, 24, left) && pixel_is(48, 8, right) &&
+             pixel_is(48, 24, right);
+    }
+    if (!ok)
+        LOG("FAIL desktop GL vertex fixture (stream offsets, signed base vertex, BGRA or divisor "
+            "2)\n");
+    else
+        LOG("PASS desktop GL vertex fixture (stream offsets, signed base vertex, BGRA and divisor "
+            "2)\n");
+
+    pUseProgram(0);
+    if (vao) {
+        pBindVertexArray(0);
+        pDeleteVertexArrays(1, &vao);
+    }
+    pDeleteBuffers(3, buffers);
+    if (program)
+        pDeleteProgram(program);
+    if (vertex_shader)
+        pDeleteShader(vertex_shader);
+    if (fragment_shader)
+        pDeleteShader(fragment_shader);
     return ok;
 }
 
@@ -1046,8 +1212,8 @@ int main() {
             }
             pViewport(0, 0, 64, 32);
             if (!result && (!exercise_resource_fixture() || !exercise_texture_formats() ||
-                            !exercise_buffer_arena() || !exercise_live_sampler_bindings() ||
-                            pGetError() != GL_NO_ERROR))
+                            !exercise_live_vertex_plan() || !exercise_buffer_arena() ||
+                            !exercise_live_sampler_bindings() || pGetError() != GL_NO_ERROR))
                 result = 7;
             pBindFramebuffer(GL_FRAMEBUFFER, 0);
             pDeleteRenderbuffers(1, &depth);
