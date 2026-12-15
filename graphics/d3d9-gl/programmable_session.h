@@ -1,8 +1,8 @@
 #pragma once
 
+#include "d3d9_program_cache.h"
 #include "geometry_device.h"
 #include "gl_program_binary_disk_cache.h"
-#include "gl_program_cache.h"
 #include "render_target.h"
 #include "uniform_buffers.h"
 
@@ -139,7 +139,7 @@ class ProgrammableSession {
         try {
             if (!borrowed_target_)
                 owned_target_ = std::make_unique<RenderTarget>(api_.targets);
-            programs_ = std::make_unique<ProgramCache>(api_.programs, config.program_entries);
+            programs_ = std::make_unique<D3d9ProgramCache>(api_.programs, config.program_entries);
             if (binary_disk_cache_)
                 programs_->configure_binary_disk_cache(binary_disk_cache_, binary_api_,
                                                        driver_vendor_, driver_renderer_,
@@ -514,7 +514,7 @@ class ProgrammableSession {
     std::unique_ptr<RenderTarget> owned_target_;
     RenderTarget *borrowed_target_ = nullptr;
     RenderTarget *target_override_ = nullptr;
-    std::unique_ptr<ProgramCache> programs_;
+    std::unique_ptr<D3d9ProgramCache> programs_;
     ProgramBinaryDiskCache *binary_disk_cache_ = nullptr;
     const ProgramBinaryApi *binary_api_ = nullptr;
     std::string driver_vendor_, driver_renderer_, driver_version_;

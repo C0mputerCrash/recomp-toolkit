@@ -16,6 +16,7 @@ class D3d9ProgramCache {
                                      std::string_view driver_vendor,
                                      std::string_view driver_renderer,
                                      std::string_view driver_version);
+    ProgramResult get_or_create(std::string_view vertex_source, std::string_view pixel_source);
     ProgramResult get_or_create(const std::vector<std::uint32_t> &vertex_bytecode,
                                 const std::vector<std::uint32_t> &pixel_bytecode,
                                 const shader_ir::GlslShaderVariant &vertex_variant,

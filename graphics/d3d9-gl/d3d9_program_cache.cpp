@@ -13,6 +13,11 @@ void D3d9ProgramCache::configure_binary_disk_cache(ProgramBinaryDiskCache *cache
                                           driver_version);
 }
 
+ProgramResult D3d9ProgramCache::get_or_create(std::string_view vertex_source,
+                                              std::string_view pixel_source) {
+    return programs_.get_or_create(vertex_source, pixel_source);
+}
+
 ProgramResult D3d9ProgramCache::get_or_create(const std::vector<std::uint32_t> &vertex_bytecode,
                                               const std::vector<std::uint32_t> &pixel_bytecode,
                                               const shader_ir::GlslShaderVariant &vertex_variant,
