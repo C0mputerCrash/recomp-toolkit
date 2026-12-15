@@ -13,6 +13,7 @@
 #include "../graphics/d3d9-gl/gl_program_binary.h"
 #include "../graphics/d3d9-gl/glsl_translator.h"
 #include "../graphics/d3d9-gl/render_target_cache.h"
+#include "../graphics/d3d9-gl/native_device.h"
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
@@ -118,6 +119,8 @@ struct D3d9HostResource;
 
 struct D3d9HostDevice {
     rust::Box<recomp::d3d::D3d9Device> value;
+    d3d9_gl::NativeD3d9Device native_device;
+    bool native_uniform_state_valid = true;
     bool native_present_available = true;
     bool gl_renderer = false;
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
@@ -179,6 +182,7 @@ struct D3d9HostDevice {
             error = "D3D9 GL renderer was already initialized";
             return false;
         }
+        native_device.state().set_target_size(width, height);
         try {
             gl_context = d3d9_gl::create_platform_gl_context();
             if (!gl_context) {
@@ -2287,7 +2291,13 @@ struct D3d9HostDevice {
                 result.value};
     }
     recomp::d3d::D3d9ResetResult reset(const recomp::d3d::D3d9ResetRequest &request) {
-        return recomp::d3d::d3d9_reset(*value, request);
+        auto result = recomp::d3d::d3d9_reset(*value, request);
+        if (result.status.code == recomp::d3d::StatusCode::Ok) {
+            native_device.state() = d3d9_gl::NativeDeviceState{};
+            native_device.state().set_target_size(request.present.width, request.present.height);
+            native_uniform_state_valid = true;
+        }
+        return result;
     }
     recomp::d3d::ValueResult test_cooperative_level() {
         return recomp::d3d::d3d9_test_cooperative_level(*value);
@@ -2366,7 +2376,11 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_device_caps(*value);
     }
     recomp::d3d::Status set_render_state(uint32_t state, uint32_t v) {
-        return recomp::d3d::d3d9_set_render_state(*value, state, v);
+        auto result = recomp::d3d::d3d9_set_render_state(*value, state, v);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_render_state(state, v))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult render_state(uint32_t state) const {
         return recomp::d3d::d3d9_get_render_state(*value, state);
@@ -2378,7 +2392,11 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_get_texture_stage_state(*value, stage, state);
     }
     recomp::d3d::Status set_sampler_state(uint32_t sampler, uint32_t state, uint32_t v) {
-        return recomp::d3d::d3d9_set_sampler_state(*value, sampler, state, v);
+        auto result = recomp::d3d::d3d9_set_sampler_state(*value, sampler, state, v);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_sampler_state(sampler, state, v))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult sampler_state(uint32_t sampler, uint32_t state) const {
         return recomp::d3d::d3d9_get_sampler_state(*value, sampler, state);
@@ -2393,7 +2411,18 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_multiply_transform(*value, state, values);
     }
     recomp::d3d::Status set_viewport(const recomp::d3d::Viewport &viewport) {
-        return recomp::d3d::d3d9_set_viewport(*value, viewport);
+        auto result = recomp::d3d::d3d9_set_viewport(*value, viewport);
+        if (result.code == recomp::d3d::StatusCode::Ok) {
+            const d3d9_gl::NativeViewport native{static_cast<int32_t>(viewport.x),
+                                                 static_cast<int32_t>(viewport.y),
+                                                 viewport.width,
+                                                 viewport.height,
+                                                 viewport.min_z,
+                                                 viewport.max_z};
+            if (!native_device.state().set_viewport(native))
+                native_uniform_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::ViewportResult viewport() const {
         return recomp::d3d::d3d9_get_viewport(*value);
@@ -2498,7 +2527,16 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_shader_constants_f(bool pixel, uint32_t start,
                                                rust::Slice<const float> values) {
-        return recomp::d3d::d3d9_set_shader_constants_f(*value, pixel, start, values);
+        auto result = recomp::d3d::d3d9_set_shader_constants_f(*value, pixel, start, values);
+        if (result.code == recomp::d3d::StatusCode::Ok && values.size() % 4 == 0) {
+            const uint32_t limit = pixel ? 224u : 256u;
+            const size_t count =
+                start < limit ? std::min(values.size() / 4, size_t(limit - start)) : 0;
+            if (count &&
+                !native_device.state().set_float_constants(pixel, start, values.data(), count))
+                native_uniform_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::FloatValuesResult shader_constants_f(bool pixel, uint32_t start,
                                                       uint32_t count) const {
@@ -2506,21 +2544,31 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_shader_constants_i(bool pixel, uint32_t start,
                                                rust::Slice<const int32_t> values) {
-        return recomp::d3d::d3d9_set_shader_constants_i(*value, pixel, start, values);
+        auto result = recomp::d3d::d3d9_set_shader_constants_i(*value, pixel, start, values);
+        if (result.code == recomp::d3d::StatusCode::Ok && values.size() % 4 == 0 &&
+            !native_device.state().set_int_constants(pixel, start, values.data(),
+                                                     values.size() / 4))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValuesResult shader_constants_i(bool pixel, uint32_t start, uint32_t count) const {
         return recomp::d3d::d3d9_get_shader_constants_i(*value, pixel, start, count);
     }
     recomp::d3d::Status set_shader_constants_b(bool pixel, uint32_t start,
                                                rust::Slice<const uint32_t> values) {
-        return recomp::d3d::d3d9_set_shader_constants_b(*value, pixel, start, values);
+        auto result = recomp::d3d::d3d9_set_shader_constants_b(*value, pixel, start, values);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_bool_constants(pixel, start, values.data(), values.size()))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValuesResult shader_constants_b(bool pixel, uint32_t start, uint32_t count) const {
         return recomp::d3d::d3d9_get_shader_constants_b(*value, pixel, start, count);
     }
-    // GL backend reads the authoritative live Rust state, including state blocks/effects.
+    // The GL uniform block consumes the native CPU shadow; state-block application refreshes it.
     bool capture_gl_uniforms(uint32_t target_height, d3d9_gl::UniformSnapshot &out) const {
-        return d3d9_gl::capture_uniforms(*this, target_height, out);
+        return native_uniform_state_valid &&
+               d3d9_gl::capture_uniforms(native_device.draw_view(), target_height, out);
     }
 
     recomp::d3d::ValueResult create_state_block(uint32_t type) {
@@ -2536,7 +2584,10 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_capture_state_block(*value, handle);
     }
     recomp::d3d::Status apply_state_block(uint32_t handle) {
-        return recomp::d3d::d3d9_apply_state_block(*value, handle);
+        auto result = recomp::d3d::d3d9_apply_state_block(*value, handle);
+        if (result.code == recomp::d3d::StatusCode::Ok)
+            native_uniform_state_valid = sync_native_uniform_state_from_bridge();
+        return result;
     }
     recomp::d3d::Status destroy_state_block(uint32_t handle) {
         return recomp::d3d::d3d9_destroy_state_block(*value, handle);
@@ -2546,6 +2597,56 @@ struct D3d9HostDevice {
     }
     recomp::d3d::D3d9BindingSnapshot current_bindings() const {
         return recomp::d3d::d3d9_current_bindings(*value);
+    }
+
+    bool sync_native_uniform_state_from_bridge() {
+        const auto viewport_result = recomp::d3d::d3d9_get_viewport(*value);
+        if (viewport_result.status.code != recomp::d3d::StatusCode::Ok)
+            return false;
+        const auto &viewport = viewport_result.viewport;
+        if (!native_device.state().set_viewport({static_cast<int32_t>(viewport.x),
+                                                 static_cast<int32_t>(viewport.y), viewport.width,
+                                                 viewport.height, viewport.min_z, viewport.max_z}))
+            return false;
+
+        constexpr uint32_t render_states[] = {24, 15, 25, 35, 28, 34, 36, 37, 38, 194};
+        for (const uint32_t state : render_states) {
+            const auto result = recomp::d3d::d3d9_get_render_state(*value, state);
+            if (result.status.code != recomp::d3d::StatusCode::Ok ||
+                !native_device.state().set_render_state(state, result.value))
+                return false;
+        }
+        for (uint32_t stage = 0; stage < 16; ++stage) {
+            const auto result = recomp::d3d::d3d9_get_sampler_state(*value, stage, 8);
+            if (result.status.code != recomp::d3d::StatusCode::Ok ||
+                !native_device.state().set_sampler_state(stage, 8, result.value))
+                return false;
+        }
+        const auto sync_float = [&](bool pixel, uint32_t count) {
+            const auto result = recomp::d3d::d3d9_get_shader_constants_f(*value, pixel, 0, count);
+            const uint32_t native_count = pixel ? 224u : 256u;
+            return result.status.code == recomp::d3d::StatusCode::Ok &&
+                   result.values.size() == size_t(count) * 4 &&
+                   native_device.state().set_float_constants(pixel, 0, result.values.data(),
+                                                             native_count);
+        };
+        const auto sync_integer = [&](bool pixel) {
+            const auto result = recomp::d3d::d3d9_get_shader_constants_i(*value, pixel, 0, 16);
+            if (result.status.code != recomp::d3d::StatusCode::Ok || result.values.size() != 64)
+                return false;
+            std::array<int32_t, 64> values{};
+            std::transform(result.values.begin(), result.values.end(), values.begin(),
+                           [](uint32_t value) { return static_cast<int32_t>(value); });
+            return native_device.state().set_int_constants(pixel, 0, values.data(), 16);
+        };
+        const auto sync_bool = [&](bool pixel) {
+            const auto result = recomp::d3d::d3d9_get_shader_constants_b(*value, pixel, 0, 16);
+            return result.status.code == recomp::d3d::StatusCode::Ok &&
+                   result.values.size() == 16 &&
+                   native_device.state().set_bool_constants(pixel, 0, result.values.data(), 16);
+        };
+        return sync_float(false, 512) && sync_float(true, 224) && sync_integer(false) &&
+               sync_integer(true) && sync_bool(false) && sync_bool(true);
     }
 
     std::unordered_map<uint32_t, uint32_t> shader_views;

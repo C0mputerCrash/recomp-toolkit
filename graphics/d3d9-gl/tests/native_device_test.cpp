@@ -2,6 +2,7 @@
 #include "../bound_geometry.h"
 #include "../live_sampler_bindings.h"
 #include "../native_render_target.h"
+#include "../uniform_buffers.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -475,6 +476,36 @@ void native_device_views_feed_live_sampler_planner() {
     assert(!device.resources().set_texture_lod(999, 0, previous));
 }
 
+void native_device_state_feeds_uniform_capture() {
+    NativeD3d9Device device;
+    auto &state = device.state();
+    assert(state.set_target_size(640, 480));
+    assert(state.set_viewport({12, 24, 320, 240, 0.1f, 0.9f}));
+    assert(state.set_render_state(24, 0x40));
+    assert(state.set_render_state(15, 1));
+    assert(state.set_render_state(25, 5));
+    assert(state.set_render_state(194, 1));
+    assert(state.set_sampler_state(3, 8, 0x3f800000));
+    const std::array<float, 4> vs{1.0f, 2.0f, 3.0f, 4.0f};
+    const std::array<float, 4> ps{5.0f, 6.0f, 7.0f, 8.0f};
+    assert(state.set_float_constants(false, 0, vs.data(), 1));
+    assert(state.set_float_constants(true, 223, ps.data(), 1));
+    assert(state.set_int_constants(false, 15, std::array<int32_t, 4>{-1, 2, 3, 4}.data(), 1));
+    assert(state.set_bool_constants(true, 15, std::array<uint32_t, 1>{1}.data(), 1));
+
+    UniformSnapshot snapshot;
+    assert(capture_uniforms(device.draw_view(), 480, snapshot));
+    assert(snapshot.viewport_width == 320 && snapshot.viewport_height == 240);
+    assert(snapshot.target_height == 480 && snapshot.alpha_test_enable == 1);
+    assert(snapshot.alpha_test_ref == 0x40 && snapshot.alpha_test_func == 5);
+    assert(snapshot.vs_float[0] == 1.0f && snapshot.vs_float[3] == 4.0f);
+    assert(snapshot.vs_float[256 * 4] == 0.0f);
+    assert(snapshot.ps_float[223 * 4] == 5.0f && snapshot.ps_float[223 * 4 + 3] == 8.0f);
+    assert(snapshot.vs_int[15 * 4] == 0xffffffffu && snapshot.vs_int[15 * 4 + 3] == 4);
+    assert(snapshot.ps_bool[15] == 1);
+    assert(snapshot.ps_params[12 + 3] == 0x3f800000u);
+}
+
 int main() {
     buffer_snapshots_are_immutable_and_bounded();
     texture_subresources_keep_versions_and_validate_layouts();
@@ -484,5 +515,6 @@ int main() {
     native_resource_and_state_views_feed_bound_geometry();
     native_render_target_bindings_make_backend_views();
     native_device_views_feed_live_sampler_planner();
+    native_device_state_feeds_uniform_capture();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }
