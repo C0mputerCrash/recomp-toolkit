@@ -15,6 +15,9 @@
 
 namespace d3d9_gl {
 
+class ProgramBinaryDiskCache;
+struct ProgramBinaryApi;
+
 using GlEnum = uint32_t;
 using GlUInt = uint32_t;
 using GlInt = int32_t;
@@ -34,6 +37,7 @@ struct ProgramApi {
     void(D3D9_GL_APIENTRY *get_program_iv)(GlUInt, GlEnum, GlInt *) = nullptr;
     void(D3D9_GL_APIENTRY *get_program_info_log)(GlUInt, GlSize, GlSize *, char *) = nullptr;
     void(D3D9_GL_APIENTRY *delete_program)(GlUInt) = nullptr;
+    void(D3D9_GL_APIENTRY *program_parameter_i)(GlUInt, GlEnum, GlInt) = nullptr;
 };
 
 using GlProcResolver = void *(*)(void *context, const char *name);
@@ -63,10 +67,20 @@ class ProgramCache {
     ProgramCache &operator=(ProgramCache &&) = delete;
 
     ProgramResult get_or_create(std::string_view vertex_source, std::string_view fragment_source);
+    ProgramResult find(std::string_view vertex_source, std::string_view fragment_source);
+    ProgramResult adopt(std::string_view vertex_source, std::string_view fragment_source,
+                        GlUInt linked_program);
+    void configure_binary_disk_cache(ProgramBinaryDiskCache *cache, const ProgramBinaryApi *api,
+                                     std::string_view driver_vendor,
+                                     std::string_view driver_renderer,
+                                     std::string_view driver_version);
     void clear();
     void forget_context_objects() noexcept;
     size_t size() const {
         return entries_.size();
+    }
+    const std::string &binary_cache_warning() const {
+        return binary_cache_warning_;
     }
 
   private:
@@ -84,6 +98,9 @@ class ProgramCache {
     size_t capacity_;
     EntryList entries_;
     std::unordered_multimap<uint64_t, EntryIterator> index_;
+    ProgramBinaryDiskCache *binary_disk_cache_ = nullptr;
+    const ProgramBinaryApi *binary_api_ = nullptr;
+    std::string driver_vendor_, driver_renderer_, driver_version_, binary_cache_warning_;
 
     static uint64_t source_hash(std::string_view vertex_source, std::string_view fragment_source);
     GlUInt compile_shader(GlEnum type, std::string_view source, std::string &error);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "geometry_device.h"
+#include "gl_program_binary_disk_cache.h"
 #include "gl_program_cache.h"
 #include "render_target.h"
 #include "uniform_buffers.h"
@@ -139,6 +140,10 @@ class ProgrammableSession {
             if (!borrowed_target_)
                 owned_target_ = std::make_unique<RenderTarget>(api_.targets);
             programs_ = std::make_unique<ProgramCache>(api_.programs, config.program_entries);
+            if (binary_disk_cache_)
+                programs_->configure_binary_disk_cache(binary_disk_cache_, binary_api_,
+                                                       driver_vendor_, driver_renderer_,
+                                                       driver_version_);
             uniforms_ = std::make_unique<UniformBuffers>(api_.uniforms);
             geometry_ = std::make_unique<GeometryDevice>(api_.geometry, current_, context_);
         } catch (const std::bad_alloc &) {
@@ -440,6 +445,22 @@ class ProgrammableSession {
     bool ready() const {
         return ready_ && !faulted_;
     }
+
+    void configure_program_binary_disk_cache(ProgramBinaryDiskCache *cache,
+                                             const ProgramBinaryApi *api,
+                                             std::string_view driver_vendor,
+                                             std::string_view driver_renderer,
+                                             std::string_view driver_version) {
+        binary_disk_cache_ = cache;
+        binary_api_ = api;
+        driver_vendor_.assign(driver_vendor);
+        driver_renderer_.assign(driver_renderer);
+        driver_version_.assign(driver_version);
+        if (programs_)
+            programs_->configure_binary_disk_cache(cache, api, driver_vendor, driver_renderer,
+                                                   driver_version);
+    }
+
     uint32_t width() const {
         const auto *target = active_target();
         return ready_ && target ? target->width() : 0;
@@ -494,6 +515,9 @@ class ProgrammableSession {
     RenderTarget *borrowed_target_ = nullptr;
     RenderTarget *target_override_ = nullptr;
     std::unique_ptr<ProgramCache> programs_;
+    ProgramBinaryDiskCache *binary_disk_cache_ = nullptr;
+    const ProgramBinaryApi *binary_api_ = nullptr;
+    std::string driver_vendor_, driver_renderer_, driver_version_;
     std::unique_ptr<UniformBuffers> uniforms_;
     std::unique_ptr<GeometryDevice> geometry_;
     bool ready_ = false, faulted_ = false;

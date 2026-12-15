@@ -1,0 +1,172 @@
+#include "../native_device.h"
+
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+
+using namespace d3d9_gl;
+
+void buffer_snapshots_are_immutable_and_bounded() {
+    CpuShadowResources resources;
+    NativeResourceDescriptor descriptor;
+    descriptor.kind = NativeResourceKind::vertex_buffer;
+    descriptor.byte_size = 16;
+    assert(resources.create(1, descriptor));
+    const std::array<std::uint8_t, 4> first{1, 2, 3, 4};
+    assert(resources.update_buffer(1, 4, first.data(), first.size()));
+    const auto old = resources.buffer_snapshot(1);
+    assert(old && old.generation == 2 && old.bytes->size() == 16);
+    assert((*old.bytes)[3] == 0 && (*old.bytes)[4] == 1 && (*old.bytes)[7] == 4);
+    const std::array<std::uint8_t, 2> next{8, 9};
+    assert(resources.update_buffer(1, 5, next.data(), next.size()));
+    const auto current = resources.buffer_snapshot(1);
+    assert(current.generation == 3 && (*current.bytes)[5] == 8 && (*current.bytes)[6] == 9);
+    assert((*old.bytes)[5] == 2 && (*old.bytes)[6] == 3);
+    assert(!resources.update_buffer(1, 15, next.data(), next.size()));
+    assert(!resources.update_buffer(9, 0, next.data(), next.size()));
+    assert(resources.update_buffer(1, 16, nullptr, 0));
+    assert(!resources.create(1, descriptor));
+}
+
+void texture_subresources_keep_versions_and_validate_layouts() {
+    CpuShadowResources resources;
+    NativeResourceDescriptor descriptor;
+    descriptor.kind = NativeResourceKind::texture_2d;
+    descriptor.width = 4;
+    descriptor.height = 4;
+    descriptor.depth = 1;
+    descriptor.levels = 3;
+    descriptor.format = 21;
+    assert(resources.create(2, descriptor));
+    std::array<std::uint8_t, 64> pixels{};
+    pixels[0] = 17;
+    NativeSubresourceDescriptor level0{0, 0, 4, 4, 1, 16, 64};
+    assert(resources.write_subresource(2, level0, pixels.data(), pixels.size()));
+    const auto previous = resources.texture_snapshot(2, 0, 0);
+    assert(previous && previous.generation == 2 && previous.resource.format == 21);
+    assert((*previous.bytes)[0] == 17);
+    pixels[0] = 29;
+    assert(resources.write_subresource(2, level0, pixels.data(), pixels.size()));
+    const auto current = resources.texture_snapshot(2, 0, 0);
+    assert(current.generation == 3 && (*current.bytes)[0] == 29 && (*previous.bytes)[0] == 17);
+    NativeSubresourceDescriptor invalid_level{0, 1, 4, 4, 1, 16, 64};
+    assert(!resources.write_subresource(2, invalid_level, pixels.data(), pixels.size()));
+    NativeSubresourceDescriptor short_pitch{0, 0, 4, 4, 1, 16, 63};
+    assert(!resources.write_subresource(2, short_pitch, pixels.data(), pixels.size()));
+    assert(!resources.texture_snapshot(2, 0, 2));
+}
+
+void cube_and_volume_views_are_addressed_explicitly() {
+    CpuShadowResources resources;
+    NativeResourceDescriptor cube;
+    cube.kind = NativeResourceKind::cube;
+    cube.width = cube.height = 2;
+    cube.depth = 1;
+    cube.levels = 1;
+    assert(resources.create(3, cube));
+    std::array<std::uint8_t, 16> face{};
+    NativeSubresourceDescriptor face_desc{5, 0, 2, 2, 1, 8, 16};
+    assert(resources.write_subresource(3, face_desc, face.data(), face.size()));
+    assert(resources.texture_snapshot(3, 5, 0));
+    face_desc.face = 6;
+    assert(!resources.write_subresource(3, face_desc, face.data(), face.size()));
+
+    NativeResourceDescriptor volume;
+    volume.kind = NativeResourceKind::volume;
+    volume.width = 2;
+    volume.height = 2;
+    volume.depth = 2;
+    volume.levels = 1;
+    assert(resources.create(4, volume));
+    std::array<std::uint8_t, 32> slices{};
+    NativeSubresourceDescriptor volume_desc{0, 0, 2, 2, 2, 8, 16};
+    assert(resources.write_subresource(4, volume_desc, slices.data(), slices.size()));
+    assert(resources.texture_snapshot(4, 0, 0));
+    volume_desc.depth = 1;
+    assert(!resources.write_subresource(4, volume_desc, slices.data(), 16));
+}
+
+void device_state_tracks_bindings_constants_and_state_blocks() {
+    NativeD3d9Device device;
+    auto &state = device.state();
+    assert(state.set_render_state(7, 1));
+    assert(state.set_sampler_state(3, 6, 2));
+    assert(state.set_texture_stage_state(2, 1, 4));
+    assert(state.set_texture(3, 71));
+    assert(state.set_render_target(0, {101, 100, 2, 1, false}));
+    assert(state.set_depth_stencil({102, 100, 0, 0, false}));
+    assert(state.set_viewport({1, 2, 640, 480, 0.1f, 0.9f}));
+    assert(!state.set_viewport({0, 0, 0, 480, 0.0f, 1.0f}));
+    assert(!state.set_viewport({0, 0, 640, 480, 0.9f, 0.1f}));
+    assert(state.set_scissor({2, 3, 500, 400}));
+    assert(!state.set_scissor({2, 3, 1, 4}));
+    assert(state.set_stream_source(1, {55, 12, 32, 1}));
+    assert(state.set_indices(56));
+    assert(state.set_declaration(57));
+    std::array<float, 16> transform{};
+    transform[0] = transform[5] = transform[10] = transform[15] = 1.0f;
+    assert(state.set_transform(2, transform.data(), transform.size()));
+    std::array<float, 8> floats{1, 2, 3, 4, 5, 6, 7, 8};
+    assert(state.set_float_constants(false, 4, floats.data(), 2));
+    std::array<std::int32_t, 4> ints{9, 10, 11, 12};
+    assert(state.set_int_constants(true, 1, ints.data(), 1));
+    std::array<std::uint32_t, 2> bools{1, 0};
+    assert(state.set_bool_constants(false, 3, bools.data(), bools.size()));
+    constexpr std::uint32_t parameter = 0x80000000u;
+    constexpr std::uint32_t identity = 0x00e40000u;
+    const auto dst = [=](std::uint32_t type, std::uint32_t index) {
+        return parameter | index | ((type & 7u) << 28) | ((type & 0x18u) << 8) | (15u << 16);
+    };
+    const auto src = [=](std::uint32_t type, std::uint32_t index) {
+        return parameter | index | ((type & 7u) << 28) | ((type & 0x18u) << 8) | identity;
+    };
+    const std::array<std::uint32_t, 8> bytecode{0xfffe0200u, (2u << 24) | 31u, 0,
+                                                dst(1, 0),   (2u << 24) | 1u,  dst(4, 0),
+                                                src(1, 0),   0x0000ffffu};
+    assert(state.set_shader(false, 300, bytecode.data(), bytecode.size()));
+    const std::array<std::uint32_t, 1> invalid_bytecode{0xffffffffu};
+    assert(!state.set_shader(false, 301, invalid_bytecode.data(), invalid_bytecode.size()));
+    assert(state.bind_shader(false, 300));
+    assert(!state.bind_shader(true, 300));
+    std::vector<std::uint32_t> copied;
+    assert(state.shader_bytecode(false, copied) && copied.size() == bytecode.size());
+    std::uint32_t render_state = 0;
+    assert(state.get_render_state(7, render_state) && render_state == 1);
+    assert(!state.get_render_state(8, render_state));
+    assert(!state.set_render_state(256, 1));
+    assert(!state.set_sampler_state(16, 0, 0));
+    assert(!state.set_texture_stage_state(8, 0, 0));
+    assert(!state.set_stream_source(16, {}));
+    assert(!state.set_transform(2, transform.data(), 15));
+
+    const auto saved_revision = state.revision();
+    assert(device.create_state_block(1));
+    assert(device.state().set_render_state(7, 99));
+    assert(device.state().set_texture(3, 99));
+    assert(device.apply_state_block(1));
+    assert(device.state().revision() > saved_revision);
+    assert(device.state().get_render_state(7, render_state) && render_state == 1);
+    assert(device.state().snapshot().textures[3] == 71);
+    assert(device.state().snapshot().render_targets[0].view == 101);
+    assert(device.state().snapshot().vertex_shader == 300);
+    assert(device.state().snapshot().vertex_float_constants[16] == 1.0f);
+    assert(device.capture_state_block(1));
+    assert(device.destroy_state_block(1) && device.state_block_count() == 0);
+    assert(!device.apply_state_block(1));
+    assert(state.destroy_shader(false, 300));
+    assert(state.snapshot().vertex_shader == 0);
+    assert(!state.shader_bytecode(false, copied));
+}
+
+int main() {
+    buffer_snapshots_are_immutable_and_bounded();
+    texture_subresources_keep_versions_and_validate_layouts();
+    cube_and_volume_views_are_addressed_explicitly();
+    device_state_tracks_bindings_constants_and_state_blocks();
+    std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
+}

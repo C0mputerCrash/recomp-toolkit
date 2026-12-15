@@ -1,0 +1,192 @@
+#pragma once
+
+#include <array>
+#include <bitset>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace d3d9_gl {
+
+enum class NativeResourceKind : std::uint8_t {
+    vertex_buffer,
+    index_buffer,
+    texture_2d,
+    cube,
+    volume,
+    surface
+};
+
+struct NativeResourceDescriptor {
+    NativeResourceKind kind = NativeResourceKind::surface;
+    std::size_t byte_size = 0;
+    std::uint32_t width = 0, height = 0, depth = 1, levels = 1;
+    std::uint32_t format = 0, usage = 0, pool = 0;
+};
+
+struct NativeSubresourceDescriptor {
+    std::uint32_t face = 0, level = 0;
+    std::uint32_t width = 0, height = 0, depth = 1;
+    std::size_t row_pitch = 0, slice_pitch = 0;
+};
+
+struct NativeResourceSnapshot {
+    NativeResourceDescriptor resource;
+    NativeSubresourceDescriptor subresource;
+    std::uint64_t generation = 0;
+    std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    explicit operator bool() const {
+        return bool(bytes);
+    }
+};
+
+class CpuShadowResources {
+  public:
+    bool create(std::uint32_t id, const NativeResourceDescriptor &descriptor);
+    bool erase(std::uint32_t id);
+    bool contains(std::uint32_t id) const;
+    bool descriptor(std::uint32_t id, NativeResourceDescriptor &out) const;
+    bool update_buffer(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,
+                       std::size_t size);
+    bool write_subresource(std::uint32_t id, const NativeSubresourceDescriptor &subresource,
+                           const std::uint8_t *bytes, std::size_t size);
+    NativeResourceSnapshot buffer_snapshot(std::uint32_t id) const;
+    NativeResourceSnapshot texture_snapshot(std::uint32_t id, std::uint32_t face,
+                                            std::uint32_t level) const;
+    std::size_t size() const {
+        return resources_.size();
+    }
+
+  private:
+    struct Subresource {
+        NativeSubresourceDescriptor descriptor;
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+    };
+    struct Resource {
+        NativeResourceDescriptor descriptor;
+        std::uint64_t generation = 1;
+        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+        std::map<std::uint64_t, Subresource> subresources;
+    };
+    std::unordered_map<std::uint32_t, Resource> resources_;
+};
+
+struct NativeViewport {
+    std::int32_t x = 0, y = 0;
+    std::uint32_t width = 0, height = 0;
+    float min_z = 0.0f, max_z = 1.0f;
+};
+
+struct NativeScissor {
+    std::int32_t left = 0, top = 0, right = 0, bottom = 0;
+};
+
+struct NativeStreamBinding {
+    std::uint32_t resource = 0, offset = 0, stride = 0, frequency = 1;
+};
+
+struct NativeTargetBinding {
+    std::uint32_t view = 0, resource = 0, face = 0, level = 0;
+    bool volume = false;
+};
+
+struct NativeDeviceSnapshot {
+    std::array<std::uint32_t, 256> render_states{};
+    std::bitset<256> render_state_valid{};
+    std::array<std::array<std::uint32_t, 14>, 16> sampler_states{};
+    std::array<std::bitset<14>, 16> sampler_state_valid{};
+    std::array<std::array<std::uint32_t, 33>, 8> texture_stage_states{};
+    std::array<std::bitset<33>, 8> texture_stage_state_valid{};
+    std::array<std::uint32_t, 16> textures{};
+    std::array<NativeStreamBinding, 16> streams{};
+    std::array<NativeTargetBinding, 4> render_targets{};
+    NativeTargetBinding depth_stencil{};
+    NativeViewport viewport{};
+    NativeScissor scissor{};
+    std::map<std::uint32_t, std::array<float, 16>> transforms;
+    std::uint32_t indices = 0, vertex_shader = 0, pixel_shader = 0, declaration = 0;
+    std::array<float, 256 * 4> vertex_float_constants{};
+    std::array<float, 224 * 4> pixel_float_constants{};
+    std::array<std::int32_t, 16 * 4> vertex_int_constants{};
+    std::array<std::int32_t, 16 * 4> pixel_int_constants{};
+    std::array<std::uint32_t, 16> vertex_bool_constants{};
+    std::array<std::uint32_t, 16> pixel_bool_constants{};
+    std::uint64_t revision = 0;
+};
+
+class NativeDeviceState {
+  public:
+    bool set_render_state(std::uint32_t state, std::uint32_t value);
+    bool get_render_state(std::uint32_t state, std::uint32_t &value) const;
+    bool set_sampler_state(std::uint32_t stage, std::uint32_t state, std::uint32_t value);
+    bool set_texture_stage_state(std::uint32_t stage, std::uint32_t state, std::uint32_t value);
+    bool set_texture(std::uint32_t stage, std::uint32_t resource);
+    bool set_render_target(std::uint32_t slot, const NativeTargetBinding &target);
+    bool set_depth_stencil(const NativeTargetBinding &target);
+    bool set_viewport(const NativeViewport &viewport);
+    bool set_scissor(const NativeScissor &scissor);
+    bool set_transform(std::uint32_t state, const float *matrix, std::size_t count);
+    bool get_transform(std::uint32_t state, std::array<float, 16> &matrix) const;
+    bool set_stream_source(std::uint32_t stream, const NativeStreamBinding &binding);
+    bool set_indices(std::uint32_t resource);
+    bool set_declaration(std::uint32_t declaration);
+    bool set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,
+                    std::size_t word_count);
+    bool destroy_shader(bool pixel, std::uint32_t handle);
+    bool bind_shader(bool pixel, std::uint32_t handle);
+    bool shader_bytecode(bool pixel, std::vector<std::uint32_t> &out) const;
+    bool set_float_constants(bool pixel, std::uint32_t start, const float *values,
+                             std::size_t register_count);
+    bool set_int_constants(bool pixel, std::uint32_t start, const std::int32_t *values,
+                           std::size_t register_count);
+    bool set_bool_constants(bool pixel, std::uint32_t start, const std::uint32_t *values,
+                            std::size_t count);
+    const NativeDeviceSnapshot &snapshot() const {
+        return state_;
+    }
+    void restore_snapshot(const NativeDeviceSnapshot &snapshot);
+    std::uint64_t revision() const {
+        return state_.revision;
+    }
+
+  private:
+    void changed() {
+        ++state_.revision;
+    }
+    NativeDeviceSnapshot state_{};
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
+    std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pixel_shaders_;
+};
+
+class NativeD3d9Device {
+  public:
+    CpuShadowResources &resources() {
+        return resources_;
+    }
+    const CpuShadowResources &resources() const {
+        return resources_;
+    }
+    NativeDeviceState &state() {
+        return state_;
+    }
+    const NativeDeviceState &state() const {
+        return state_;
+    }
+    bool create_state_block(std::uint32_t handle);
+    bool capture_state_block(std::uint32_t handle);
+    bool apply_state_block(std::uint32_t handle);
+    bool destroy_state_block(std::uint32_t handle);
+    std::size_t state_block_count() const {
+        return state_blocks_.size();
+    }
+
+  private:
+    CpuShadowResources resources_;
+    NativeDeviceState state_;
+    std::unordered_map<std::uint32_t, NativeDeviceSnapshot> state_blocks_;
+};
+
+} // namespace d3d9_gl

@@ -17,8 +17,13 @@ target_include_directories(glsl_translator_test PRIVATE ..)
 target_compile_features(glsl_translator_test PRIVATE cxx_std_17)
 add_test(NAME glsl_translator_test COMMAND glsl_translator_test)
 
-add_executable(program_cache_test program_cache_test.cpp ../gl_program_cache.cpp)
-target_include_directories(program_cache_test PRIVATE ..)
+add_executable(native_device_test native_device_test.cpp)
+target_link_libraries(native_device_test PRIVATE recomp_d3d9_gl_native_only)
+target_compile_features(native_device_test PRIVATE cxx_std_17)
+add_test(NAME native_device_test COMMAND native_device_test)
+
+add_executable(program_cache_test program_cache_test.cpp)
+target_link_libraries(program_cache_test PRIVATE recomp_d3d9_gl_native_only)
 set_target_properties(program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME program_cache_test COMMAND program_cache_test)
 

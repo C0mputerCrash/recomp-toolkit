@@ -1063,7 +1063,8 @@ def main():
     if args.target == "d3d9-gl-tests":
         cmake = native_cmake_tool("cmake")
         configure_args = ["-S", str(ROOT / "graphics/d3d9-gl"), "-B", str(args.build_root),
-                          "-DRECOMP_D3D9_GL_BUILD_TESTS=ON"]
+                          "-DRECOMP_D3D9_GL_BUILD_TESTS=ON",
+                          "-DRECOMP_D3D9_GL_NATIVE_ONLY=ON"]
         if os.name == "nt":
             configure_args.extend(["-DRECOMP_D3D9_GL_DRIVER_TESTS=ON", "-G",
                                    "Visual Studio 17 2022", "-A", "x64"])

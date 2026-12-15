@@ -1,6 +1,7 @@
 #include "../gl_program_binary.h"
 #include "../gl_program_binary_disk_cache.h"
 #include "../gl_program_cache.h"
+#include "../d3d9_program_cache.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -300,6 +302,71 @@ void program_binary_disk_cache_lifecycle() {
     assert(!cache.try_store_program(bin_api, key + 2, 42, error));
 }
 
+void native_shader_ir_flows_through_program_and_binary_caches() {
+    using namespace d3d9_gl;
+    constexpr std::uint32_t param = 0x80000000u;
+    constexpr std::uint32_t identity = 0x00e40000u;
+    const auto dst = [=](std::uint32_t type, std::uint32_t index) {
+        return param | (index & 0x7ffu) | ((type & 7u) << 28) | ((type & 0x18u) << 8) | (15u << 16);
+    };
+    const auto src = [=](std::uint32_t type, std::uint32_t index) {
+        return param | (index & 0x7ffu) | ((type & 7u) << 28) | ((type & 0x18u) << 8) | identity;
+    };
+    const std::vector<std::uint32_t> vertex{0xfffe0200u, (2u << 24) | 31u, 0,
+                                            dst(1, 0),   (2u << 24) | 1u,  dst(4, 0),
+                                            src(1, 0),   0x0000ffffu};
+    const std::vector<std::uint32_t> pixel{0xffff0200u, (2u << 24) | 1u, dst(8, 0), src(2, 0),
+                                           0x0000ffffu};
+
+    fake = {};
+    g_bin = {};
+    FakeFs fs;
+    ProgramBinaryFileOps file_ops{fake_read_file, fake_write_replace, fake_remove, &fs};
+    ProgramBinaryDiskCache disk_cache({"native-only-cache", 1024, 8}, file_ops);
+    ProgramBinaryApi binaries{bin_get_integer_v,      bin_program_parameter_i, bin_get_program_iv,
+                              bin_get_program_binary, bin_program_binary,      bin_create_program,
+                              bin_delete_program};
+    shader_ir::GlslShaderVariant vertex_variant, pixel_variant;
+    shader_ir::GlslShaderSource translated_vertex, translated_pixel;
+    GlUInt first_program = 0;
+    {
+        D3d9ProgramCache programs(api());
+        programs.configure_binary_disk_cache(&disk_cache, &binaries, "Mesa", "test GPU", "4.3");
+        const auto first = programs.get_or_create(vertex, pixel, vertex_variant, pixel_variant,
+                                                  &translated_vertex, &translated_pixel);
+        assert(first && !first.cache_hit);
+        first_program = first.program;
+        assert(translated_vertex.source.rfind("#version 430 core", 0) == 0);
+        assert(translated_pixel.source.rfind("#version 430 core", 0) == 0);
+        assert(translated_vertex.inputs.size() == 1);
+        assert(programs.size() == 1 && disk_cache.stats().stores == 1 && fs.files.size() == 1);
+        assert(programs.get_or_create(vertex, pixel, vertex_variant, pixel_variant).cache_hit);
+    }
+
+    fake = {};
+    g_bin = {};
+    {
+        D3d9ProgramCache programs(api());
+        programs.configure_binary_disk_cache(&disk_cache, &binaries, "Mesa", "test GPU", "4.3");
+        const auto restored = programs.get_or_create(vertex, pixel, vertex_variant, pixel_variant);
+        assert(restored && restored.cache_hit && restored.program == 500);
+        assert(fake.shader_creates == 0 && fake.program_creates == 0);
+        assert(programs.size() == 1 && disk_cache.stats().hits == 1);
+        const auto memory_hit =
+            programs.get_or_create(vertex, pixel, vertex_variant, pixel_variant);
+        assert(memory_hit.cache_hit && memory_hit.program == restored.program);
+        assert(g_bin.next_program == 501);
+    }
+
+    fake = {};
+    D3d9ProgramCache rejects_invalid_shader(api());
+    const auto invalid =
+        rejects_invalid_shader.get_or_create({}, pixel, vertex_variant, pixel_variant);
+    assert(!invalid && invalid.error.find("vertex shader translation failed") != std::string::npos);
+    assert(fake.shader_creates == 0 && fake.program_creates == 0);
+    assert(first_program != 0);
+}
+
 } // namespace
 
 int main() {
@@ -310,4 +377,5 @@ int main() {
     missing_program_proc_is_reported();
     program_binary_roundtrip_and_integrity();
     program_binary_disk_cache_lifecycle();
+    native_shader_ir_flows_through_program_and_binary_caches();
 }

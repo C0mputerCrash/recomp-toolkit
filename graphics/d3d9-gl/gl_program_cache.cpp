@@ -1,5 +1,8 @@
 #include "gl_program_cache.h"
 
+#include "gl_program_binary.h"
+#include "gl_program_binary_disk_cache.h"
+
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -59,6 +62,8 @@ bool load_program_api(GlProcResolver resolver, void *context, ProgramApi &api, s
     D3D9_GL_LOAD_PROGRAM_PROC(get_program_info_log, "glGetProgramInfoLog")
     D3D9_GL_LOAD_PROGRAM_PROC(delete_program, "glDeleteProgram")
 #undef D3D9_GL_LOAD_PROGRAM_PROC
+    api.program_parameter_i = reinterpret_cast<decltype(api.program_parameter_i)>(
+        resolver(context, "glProgramParameteri"));
     error.clear();
     return true;
 }
@@ -139,15 +144,31 @@ ProgramResult ProgramCache::get_or_create(std::string_view vertex_source,
                                           std::string_view fragment_source) {
     if (vertex_source.empty() || fragment_source.empty())
         return {0, false, "both GLSL shader stages must have source"};
-    const uint64_t hash = source_hash(vertex_source, fragment_source);
-    const auto [first, last] = index_.equal_range(hash);
-    for (auto it = first; it != last; ++it) {
-        EntryIterator entry = it->second;
-        if (entry->vertex_source == vertex_source && entry->fragment_source == fragment_source) {
-            entries_.splice(entries_.begin(), entries_, entry);
-            return {entry->program, true, {}};
+    const auto cached = find(vertex_source, fragment_source);
+    if (cached)
+        return cached;
+    binary_cache_warning_.clear();
+    const uint64_t binary_key = program_binary_cache_key(
+        vertex_source, fragment_source, driver_vendor_, driver_renderer_, driver_version_);
+    if (binary_disk_cache_ && binary_api_ && binary_disk_cache_->enabled() &&
+        program_binary_supported(*binary_api_)) {
+        const auto before = binary_disk_cache_->stats();
+        GlUInt loaded_program = 0;
+        std::string error;
+        if (binary_disk_cache_->try_load_program(*binary_api_, binary_key, loaded_program, error)) {
+            const auto adopted = adopt(vertex_source, fragment_source, loaded_program);
+            if (adopted)
+                return adopted;
+            binary_cache_warning_ = adopted.error;
+        } else {
+            const auto &after = binary_disk_cache_->stats();
+            if (after.corrupt_rejections != before.corrupt_rejections ||
+                after.oversized_rejections != before.oversized_rejections ||
+                after.io_errors != before.io_errors)
+                binary_cache_warning_ = error;
         }
     }
+    const uint64_t hash = source_hash(vertex_source, fragment_source);
 
     std::string error;
     const GlUInt vertex = compile_shader(GL_VERTEX_SHADER, vertex_source, error);
@@ -165,6 +186,8 @@ ProgramResult ProgramCache::get_or_create(std::string_view vertex_source,
         api_.delete_shader(fragment);
         return {0, false, "glCreateProgram returned zero"};
     }
+    if (api_.program_parameter_i)
+        api_.program_parameter_i(program, 0x8257u, 1);
     api_.attach_shader(program, vertex);
     api_.attach_shader(program, fragment);
     api_.link_program(program);
@@ -182,7 +205,70 @@ ProgramResult ProgramCache::get_or_create(std::string_view vertex_source,
     index_.emplace(hash, entries_.begin());
     while (entries_.size() > capacity_)
         erase(std::prev(entries_.end()));
+    if (binary_disk_cache_ && binary_api_ && binary_disk_cache_->enabled() &&
+        program_binary_supported(*binary_api_)) {
+        std::string error;
+        if (!binary_disk_cache_->try_store_program(*binary_api_, binary_key, program, error))
+            binary_cache_warning_ = error;
+    }
     return {program, false, {}};
+}
+
+ProgramResult ProgramCache::find(std::string_view vertex_source, std::string_view fragment_source) {
+    if (vertex_source.empty() || fragment_source.empty())
+        return {0, false, "both GLSL shader stages must have source"};
+    const uint64_t hash = source_hash(vertex_source, fragment_source);
+    const auto [first, last] = index_.equal_range(hash);
+    for (auto it = first; it != last; ++it) {
+        EntryIterator entry = it->second;
+        if (entry->vertex_source == vertex_source && entry->fragment_source == fragment_source) {
+            entries_.splice(entries_.begin(), entries_, entry);
+            return {entry->program, true, {}};
+        }
+    }
+    return {};
+}
+
+ProgramResult ProgramCache::adopt(std::string_view vertex_source, std::string_view fragment_source,
+                                  GlUInt linked_program) {
+    if (vertex_source.empty() || fragment_source.empty() || !linked_program)
+        return {0, false, "linked program and shader sources must be nonempty"};
+    const auto cached = find(vertex_source, fragment_source);
+    if (cached) {
+        if (cached.program != linked_program)
+            api_.delete_program(linked_program);
+        return cached;
+    }
+    const uint64_t hash = source_hash(vertex_source, fragment_source);
+    try {
+        entries_.push_front(
+            {hash, std::string(vertex_source), std::string(fragment_source), linked_program});
+        index_.emplace(hash, entries_.begin());
+    } catch (const std::bad_alloc &) {
+        if (!entries_.empty() && entries_.front().program == linked_program &&
+            entries_.front().hash == hash)
+            entries_.pop_front();
+        api_.delete_program(linked_program);
+        return {0, false, "linked program cache allocation failed"};
+    }
+    while (entries_.size() > capacity_)
+        erase(std::prev(entries_.end()));
+    return {linked_program, true, {}};
+}
+
+void ProgramCache::configure_binary_disk_cache(ProgramBinaryDiskCache *cache,
+                                               const ProgramBinaryApi *api,
+                                               std::string_view driver_vendor,
+                                               std::string_view driver_renderer,
+                                               std::string_view driver_version) {
+    binary_disk_cache_ = cache;
+    binary_api_ = api;
+    driver_vendor_.assign(driver_vendor);
+    driver_renderer_.assign(driver_renderer);
+    driver_version_.assign(driver_version);
+    if (api && !api_.program_parameter_i)
+        api_.program_parameter_i = api->program_parameter_i;
+    binary_cache_warning_.clear();
 }
 
 void ProgramCache::erase(EntryIterator entry) {

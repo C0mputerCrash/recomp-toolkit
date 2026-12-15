@@ -137,10 +137,11 @@ static void d3d9_validate_gl_program(ComObj *dev) {
             const auto &device = *dev->d3d9_device;
             const auto code = device.shader_function(true, result.pixel);
             if (code.status.code == recomp::d3d::StatusCode::Ok) {
-                const auto shader = recomp::d3d::d3d9_translate_glsl_source(
-                    true, rust::Slice<const uint32_t>(code.values.data(), code.values.size()),
-                    recomp::d3d::D3d9GlslVariant{});
-                if (shader.status.code == recomp::d3d::StatusCode::Ok) {
+                d3d9_gl::shader_ir::GlslShaderSource shader;
+                std::string translation_error;
+                if (d3d9_gl_translate_native(true, code.values.data(), code.values.size(),
+                                             recomp::d3d::D3d9GlslVariant{}, shader,
+                                             translation_error)) {
                     const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
                         const auto *r = com_get(id);
                         if (!r || r->dev_d3d != dev->id ||
@@ -5483,10 +5484,11 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
             LOGW("d3d9: GL bound geometry skipped: vertex shader bytecode unavailable");
             return;
         }
-        const auto translated = recomp::d3d::d3d9_translate_glsl_source(
-            false, rust::Slice<const uint32_t>(code.values.data(), code.values.size()),
-            recomp::d3d::D3d9GlslVariant{});
-        if (translated.status.code != recomp::d3d::StatusCode::Ok) {
+        d3d9_gl::shader_ir::GlslShaderSource translated;
+        std::string translation_error;
+        if (!d3d9_gl_translate_native(false, code.values.data(), code.values.size(),
+                                      recomp::d3d::D3d9GlslVariant{}, translated,
+                                      translation_error)) {
             LOGW("d3d9: GL bound geometry skipped: vertex shader translation failed");
             return;
         }

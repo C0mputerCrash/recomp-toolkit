@@ -9,6 +9,9 @@
 #include "../graphics/d3d9-gl/query_device.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "../graphics/d3d9-gl/programmable_session.h"
+#include "../graphics/d3d9-gl/gl_program_binary_disk_cache.h"
+#include "../graphics/d3d9-gl/gl_program_binary.h"
+#include "../graphics/d3d9-gl/glsl_translator.h"
 #include "../graphics/d3d9-gl/render_target_cache.h"
 
 #if defined(_WIN32)
@@ -35,6 +38,40 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <filesystem>
+
+inline d3d9_gl::shader_ir::GlslShaderVariant
+d3d9_gl_native_variant(const recomp::d3d::D3d9GlslVariant &variant) {
+    d3d9_gl::shader_ir::GlslShaderVariant result;
+    result.unbound = variant.unbound;
+    result.cube = variant.cube;
+    result.volume = variant.volume;
+    result.projected = variant.projected;
+    result.depth = variant.depth;
+    result.alpha = variant.alpha;
+    result.raw_inputs = variant.raw_inputs;
+    result.dynamic_int = variant.dynamic_int;
+    result.dynamic_bool = variant.dynamic_bool;
+    return result;
+}
+
+inline bool d3d9_gl_translate_native(bool pixel, const std::uint32_t *bytecode,
+                                     std::size_t word_count,
+                                     const recomp::d3d::D3d9GlslVariant &variant,
+                                     d3d9_gl::shader_ir::GlslShaderSource &output,
+                                     std::string &error) {
+    return d3d9_gl::shader_ir::translate_glsl_430(bytecode, word_count, pixel,
+                                                  d3d9_gl_native_variant(variant), &output, &error);
+}
+
+inline std::vector<recomp::d3d::D3d9GlslInput>
+d3d9_gl_bridge_inputs(const std::vector<d3d9_gl::shader_ir::GlslShaderInput> &inputs) {
+    std::vector<recomp::d3d::D3d9GlslInput> result;
+    result.reserve(inputs.size());
+    for (const auto &input : inputs)
+        result.push_back({input.usage, input.usage_index, input.register_index});
+    return result;
+}
 
 #include "../graphics/d3d9-gl/texture_snapshot_cache.h"
 
@@ -102,6 +139,9 @@ struct D3d9HostDevice {
     std::unique_ptr<d3d9_gl::LiveSamplerBindings> gl_sampler_bindings;
     std::unique_ptr<d3d9_gl::GlQueryDevice> gl_query_device;
     std::unique_ptr<d3d9_gl::RenderTargetCache> gl_render_target_cache;
+    std::unique_ptr<d3d9_gl::ProgramBinaryDiskCache> gl_program_binary_cache;
+    d3d9_gl::ProgramBinaryApi gl_program_binary_api{};
+    std::string gl_driver_vendor, gl_driver_renderer, gl_driver_version;
     std::array<GlTargetBinding, 8> gl_color_target_bindings{};
     GlTargetBinding gl_depth_target_binding;
     d3d9_gl::RasterApi gl_raster_api{};
@@ -276,6 +316,54 @@ struct D3d9HostDevice {
             shutdown_gl_renderer();
             return false;
         }
+        const auto binary_resolver = [](void *context, const char *name) -> void * {
+            return static_cast<d3d9_gl::GlContext *>(context)->proc_address(name);
+        };
+        std::string binary_api_error;
+        if (d3d9_gl::load_program_binary_api(binary_resolver, gl_context.get(),
+                                             gl_program_binary_api, binary_api_error) &&
+            d3d9_gl::program_binary_supported(gl_program_binary_api)) {
+#if defined(_WIN32)
+            using GlGetString = const unsigned char *(__stdcall *)(uint32_t);
+#else
+            using GlGetString = const unsigned char *(*)(uint32_t);
+#endif
+            const auto get_string =
+                reinterpret_cast<GlGetString>(gl_context->proc_address("glGetString"));
+            const auto driver_string = [&](uint32_t name) {
+                const auto *value = get_string ? get_string(name) : nullptr;
+                return value ? std::string(reinterpret_cast<const char *>(value)) : std::string{};
+            };
+            gl_driver_vendor = driver_string(0x1f00u);
+            gl_driver_renderer = driver_string(0x1f01u);
+            gl_driver_version = driver_string(0x1f02u);
+            const char *configured_dir = os_getenv("RECOMP_D3D9_GL_PROGRAM_CACHE_DIR");
+            const char *profile_dir = os_getenv("RECOMP_PROFILE_DIR");
+            std::string cache_dir;
+            if (configured_dir && *configured_dir) {
+                cache_dir = configured_dir;
+            } else if (profile_dir && *profile_dir) {
+                cache_dir = (std::filesystem::path(profile_dir) / "d3d9-gl-programs").string();
+            }
+            if (!cache_dir.empty()) {
+                std::error_code directory_error;
+                std::filesystem::create_directories(cache_dir, directory_error);
+                if (!directory_error) {
+                    try {
+                        gl_program_binary_cache = std::make_unique<d3d9_gl::ProgramBinaryDiskCache>(
+                            d3d9_gl::ProgramBinaryDiskCacheConfig{cache_dir});
+                        gl_session->configure_program_binary_disk_cache(
+                            gl_program_binary_cache.get(), &gl_program_binary_api, gl_driver_vendor,
+                            gl_driver_renderer, gl_driver_version);
+                    } catch (const std::bad_alloc &) {
+                        LOGW("d3d9: GL program-binary cache allocation failed; using memory cache");
+                    }
+                } else {
+                    LOGW("d3d9: GL program-binary cache directory could not be created: %s",
+                         directory_error.message().c_str());
+                }
+            }
+        }
         const d3d9_gl::SessionConfig session_config{
             width, height, color_format, depth_format, 32u * 1024u * 1024u, 16, 512, 256};
         const auto session_result = gl_session->initialize(session_config);
@@ -361,6 +449,11 @@ struct D3d9HostDevice {
             }
             gl_session.reset();
         }
+        gl_program_binary_cache.reset();
+        gl_program_binary_api = {};
+        gl_driver_vendor.clear();
+        gl_driver_renderer.clear();
+        gl_driver_version.clear();
         if (gl_render_target_cache) {
             if (current) {
                 uint32_t gl_error = 0;
@@ -1010,16 +1103,14 @@ struct D3d9HostDevice {
 #if defined(_WIN32)
     std::string validate_gl_shader(bool pixel, rust::Slice<const uint32_t> code) {
         std::lock_guard lock(gl_shader_diagnostics_mutex);
-        const auto translated =
-            recomp::d3d::d3d9_translate_glsl_source(pixel, code, recomp::d3d::D3d9GlslVariant{});
-        if (translated.status.code != recomp::d3d::StatusCode::Ok)
-            return std::string("D3D9-to-GLSL translation failed: ") +
-                   std::string(translated.status.message.data(), translated.status.message.size());
+        d3d9_gl::shader_ir::GlslShaderSource translated;
+        std::string error;
+        if (!d3d9_gl::shader_ir::translate_glsl_430(code.data(), code.size(), pixel, {},
+                                                    &translated, &error))
+            return std::string("D3D9-to-GLSL translation failed: ") + error;
         if (!gl_shader_diagnostics)
             gl_shader_diagnostics = std::make_unique<d3d9_gl::ShaderDiagnostics>();
-        std::string error;
-        if (!gl_shader_diagnostics->compile(
-                pixel, std::string_view(translated.source.data(), translated.source.size()), error))
+        if (!gl_shader_diagnostics->compile(pixel, translated.source, error))
             return error;
         return {};
     }
@@ -1056,27 +1147,23 @@ struct D3d9HostDevice {
         recomp::d3d::D3d9GlslVariant variant{};
         variant.dynamic_int = true;
         variant.dynamic_bool = true;
-        const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
-            false,
-            rust::Slice<const uint32_t>(vertex_code.values.data(), vertex_code.values.size()),
-            variant);
-        const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
-            true, rust::Slice<const uint32_t>(pixel_code.values.data(), pixel_code.values.size()),
-            variant);
-        if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
-            pixel.status.code != recomp::d3d::StatusCode::Ok) {
-            const bool vertex_failed = vertex.status.code != recomp::d3d::StatusCode::Ok;
-            const auto &status = vertex_failed ? vertex.status : pixel.status;
-            result.error =
-                std::string(vertex_failed ? "vertex translation: " : "pixel translation: ") +
-                std::string(status.message.data(), status.message.size());
+        d3d9_gl::shader_ir::GlslShaderSource vertex, pixel;
+        std::string translation_error;
+        const bool vertex_ok =
+            d3d9_gl_translate_native(false, vertex_code.values.data(), vertex_code.values.size(),
+                                     variant, vertex, translation_error);
+        const bool pixel_ok =
+            vertex_ok &&
+            d3d9_gl_translate_native(true, pixel_code.values.data(), pixel_code.values.size(),
+                                     variant, pixel, translation_error);
+        if (!vertex_ok || !pixel_ok) {
+            result.error = std::string(vertex_ok ? "pixel translation: " : "vertex translation: ") +
+                           translation_error;
             return result;
         }
         if (!gl_shader_diagnostics)
             gl_shader_diagnostics = std::make_unique<d3d9_gl::ShaderDiagnostics>();
-        const auto linked = gl_shader_diagnostics->link(
-            std::string_view(vertex.source.data(), vertex.source.size()),
-            std::string_view(pixel.source.data(), pixel.source.size()));
+        const auto linked = gl_shader_diagnostics->link(vertex.source, pixel.source);
         if (!linked) {
             result.error = linked.error.empty()
                                ? "shader pair validation failed without a diagnostic"
@@ -1215,20 +1302,21 @@ struct D3d9HostDevice {
         // The GL vertex planner currently normalizes integer attributes.
         if (vertex_variant.raw_inputs)
             return {Status::invalid_request};
-        const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
-            false, rust::Slice<const uint32_t>(vc.values.data(), vc.values.size()), vertex_variant);
-        const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
-            true, rust::Slice<const uint32_t>(pc.values.data(), pc.values.size()), pixel_variant);
-        if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
-            pixel.status.code != recomp::d3d::StatusCode::Ok) {
+        d3d9_gl::shader_ir::GlslShaderSource vertex, pixel;
+        std::string translation_error;
+        const bool vertex_ok = d3d9_gl_translate_native(false, vc.values.data(), vc.values.size(),
+                                                        vertex_variant, vertex, translation_error);
+        const bool pixel_ok =
+            vertex_ok && d3d9_gl_translate_native(true, pc.values.data(), pc.values.size(),
+                                                  pixel_variant, pixel, translation_error);
+        if (!vertex_ok || !pixel_ok) {
             d3d9_gl::SessionResult r;
             r.status = Status::shader_failed;
-            const auto &s =
-                vertex.status.code != recomp::d3d::StatusCode::Ok ? vertex.status : pixel.status;
-            r.message.assign(s.message.data(), s.message.size());
+            r.message = std::string(vertex_ok ? "pixel translation: " : "vertex translation: ") +
+                        translation_error;
             return r;
         }
-        std::string_view pixel_source(pixel.source.data(), pixel.source.size());
+        std::string_view pixel_source(pixel.source);
         bool pixel_uses_vpos = pixel.uses_vpos;
         if (gl_force_flat_fragment_shaders().contains({vs.value, ps.value}) ||
             recomp::d3d::d3d9_gl_force_flat_fragment_requested(*value)) {
@@ -1239,13 +1327,10 @@ struct D3d9HostDevice {
             pixel_source = flat_fragment;
             pixel_uses_vpos = false;
         }
+        const auto inputs = d3d9_gl_bridge_inputs(vertex.inputs);
         const d3d9_gl::SessionShaders<recomp::d3d::D3d9GlslInput> sources{
-            std::string_view(vertex.source.data(), vertex.source.size()),
-            pixel_source,
-            vertex.inputs.data(),
-            vertex.inputs.size(),
-            vertex.uses_viewport_size,
-            pixel_uses_vpos};
+            std::string_view(vertex.source), pixel_source,   inputs.data(), inputs.size(),
+            vertex.uses_viewport_size,       pixel_uses_vpos};
         return session.draw(*this, lookup, request, sources,
                             [&](d3d9_gl::RenderTarget &target, uint32_t program) {
                                 return prepare_state(target, program, vertex, pixel);
@@ -1278,24 +1363,27 @@ struct D3d9HostDevice {
         pixel_variant.dynamic_int = pixel_variant.dynamic_bool = true;
         if (vertex_variant.raw_inputs)
             return {Status::invalid_request};
-        const auto vertex = recomp::d3d::d3d9_translate_glsl_source(
-            false, rust::Slice<const uint32_t>(vc.values.data(), vc.values.size()), vertex_variant);
-        const auto pixel = recomp::d3d::d3d9_translate_glsl_source(
-            true, rust::Slice<const uint32_t>(pc.values.data(), pc.values.size()), pixel_variant);
-        if (vertex.status.code != recomp::d3d::StatusCode::Ok ||
-            pixel.status.code != recomp::d3d::StatusCode::Ok) {
+        d3d9_gl::shader_ir::GlslShaderSource vertex, pixel;
+        std::string translation_error;
+        const bool vertex_ok = d3d9_gl_translate_native(false, vc.values.data(), vc.values.size(),
+                                                        vertex_variant, vertex, translation_error);
+        const bool pixel_ok =
+            vertex_ok && d3d9_gl_translate_native(true, pc.values.data(), pc.values.size(),
+                                                  pixel_variant, pixel, translation_error);
+        if (!vertex_ok || !pixel_ok) {
             d3d9_gl::SessionResult result;
             result.status = Status::shader_failed;
-            const auto &translation =
-                vertex.status.code != recomp::d3d::StatusCode::Ok ? vertex.status : pixel.status;
-            result.message.assign(translation.message.data(), translation.message.size());
+            result.message =
+                std::string(vertex_ok ? "pixel translation: " : "vertex translation: ") +
+                translation_error;
             return result;
         }
+        const auto inputs = d3d9_gl_bridge_inputs(vertex.inputs);
         const d3d9_gl::SessionShaders<recomp::d3d::D3d9GlslInput> sources{
-            std::string_view(vertex.source.data(), vertex.source.size()),
-            std::string_view(pixel.source.data(), pixel.source.size()),
-            vertex.inputs.data(),
-            vertex.inputs.size(),
+            std::string_view(vertex.source),
+            std::string_view(pixel.source),
+            inputs.data(),
+            inputs.size(),
             vertex.uses_viewport_size,
             pixel.uses_vpos};
         return session.draw_inline(*this, request, vertices.data(), vertices.size(), indices.data(),
@@ -1831,13 +1919,16 @@ struct D3d9HostDevice {
             const auto pc = shader_function(true, ps.value);
             if (vc.status.code != Code::Ok || pc.status.code != Code::Ok)
                 return finish(Code::Backend, "D3D9 GL Draw could not read shader bytecode");
-            const auto vertex_probe = recomp::d3d::d3d9_translate_glsl_source(
-                false, rust::Slice<const uint32_t>(vc.values.data(), vc.values.size()),
-                recomp::d3d::D3d9GlslVariant{});
-            const auto pixel_probe = recomp::d3d::d3d9_translate_glsl_source(
-                true, rust::Slice<const uint32_t>(pc.values.data(), pc.values.size()),
-                recomp::d3d::D3d9GlslVariant{});
-            if (vertex_probe.status.code != Code::Ok || pixel_probe.status.code != Code::Ok)
+            d3d9_gl::shader_ir::GlslShaderSource vertex_probe, pixel_probe;
+            std::string translation_error;
+            const bool vertex_ok = d3d9_gl_translate_native(
+                false, vc.values.data(), vc.values.size(), recomp::d3d::D3d9GlslVariant{},
+                vertex_probe, translation_error);
+            const bool pixel_ok =
+                vertex_ok && d3d9_gl_translate_native(true, pc.values.data(), pc.values.size(),
+                                                      recomp::d3d::D3d9GlslVariant{}, pixel_probe,
+                                                      translation_error);
+            if (!vertex_ok || !pixel_ok)
                 return finish(Code::Unsupported,
                               "D3D9 GL Draw could not translate the bound shaders");
             struct SamplingMetadata {
