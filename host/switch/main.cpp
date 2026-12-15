@@ -1,0 +1,562 @@
+// switch/main.cpp - Nintendo Switch SDL2 + OpenGL 4.3 Core host entry point.
+#include <switch.h>
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_opengl.h>
+
+#include "game_config.h"
+#include "version.h"
+#include "../../dx/dx.h"
+#include "../../dx/host_api.h"
+#include "../../graphics/d3d9-gl/sdl_gl_context.h"
+#include "../../platform/os.h"
+#include "../../platform/os_switch_paths.h"
+#include "../../runtime/layout.h"
+#include "../../runtime/loader.h"
+#include "../../runtime/memory.h"
+#include "../../runtime/win32.h"
+#include "../boot.h"
+#include "../input.h"
+#include "../input_gate.h"
+#include "../present.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cinttypes>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+enum {
+    WM_CLOSE_ = 0x0010,
+    WM_KEYDOWN_ = 0x0100,
+    WM_KEYUP_ = 0x0101,
+    WM_MOUSEMOVE_ = 0x0200,
+    WM_LBUTTONDOWN_ = 0x0201,
+    WM_LBUTTONUP_ = 0x0202,
+    WM_RBUTTONDOWN_ = 0x0204,
+    WM_RBUTTONUP_ = 0x0205,
+};
+
+constexpr int kDefaultWidth = 1280;
+constexpr int kDefaultHeight = 720;
+
+FILE *g_log = nullptr;
+std::string g_app_dir;
+std::string g_gamefiles_dir;
+std::string g_exe_path;
+std::string g_log_path;
+
+d3d9_gl::SdlGlContext g_gl;
+SDL_GameController *g_controller = nullptr;
+std::atomic<bool> g_close_requested{false};
+bool g_close_sent = false;
+int g_guest_w = kDefaultWidth;
+int g_guest_h = kDefaultHeight;
+double g_cursor_x = kDefaultWidth * 0.5;
+double g_cursor_y = kDefaultHeight * 0.5;
+uint8_t g_mouse_buttons = 0;
+uint32_t g_last_tick_ms = 0;
+uint64_t g_present_count = 0;
+
+// GDI/DirectDraw fallback texture upload state (used if guest presents before D3D9-GL).
+struct FallbackGl {
+    bool loaded = false;
+    bool failed = false;
+    GLuint tex = 0;
+    GLuint fbo = 0;
+    int tex_w = 0;
+    int tex_h = 0;
+    std::vector<uint8_t> rgba;
+    decltype(&glGenTextures) gen_textures = nullptr;
+    decltype(&glDeleteTextures) delete_textures = nullptr;
+    decltype(&glBindTexture) bind_texture = nullptr;
+    decltype(&glTexImage2D) tex_image_2d = nullptr;
+    decltype(&glTexSubImage2D) tex_sub_image_2d = nullptr;
+    decltype(&glTexParameteri) tex_parameteri = nullptr;
+    PFNGLGENFRAMEBUFFERSPROC gen_framebuffers = nullptr;
+    PFNGLDELETEFRAMEBUFFERSPROC delete_framebuffers = nullptr;
+    PFNGLBINDFRAMEBUFFERPROC bind_framebuffer = nullptr;
+    PFNGLFRAMEBUFFERTEXTURE2DPROC framebuffer_texture_2d = nullptr;
+    PFNGLBLITFRAMEBUFFERPROC blit_framebuffer = nullptr;
+} g_fallback_gl;
+
+void log_line(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    std::vprintf(fmt, args);
+    va_end(args);
+    std::printf("\n");
+    std::fflush(stdout);
+    if (g_log) {
+        va_start(args, fmt);
+        std::vfprintf(g_log, fmt, args);
+        va_end(args);
+        std::fprintf(g_log, "\n");
+        std::fflush(g_log);
+    }
+}
+
+void log_memory_info(const char *stage) {
+    u64 total = 0, used = 0;
+    const Result a = svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    const Result b = svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    log_line("[switch] memory %s total=%" PRIu64 " MiB used=%" PRIu64 " MiB rc=%08x/%08x",
+             stage, uint64_t(total / (1024ull * 1024ull)),
+             uint64_t(used / (1024ull * 1024ull)), unsigned(a), unsigned(b));
+}
+
+bool file_exists(const std::string &path) {
+    OsStat st{};
+    return os_stat(path.c_str(), &st) == 0 && st.is_regular;
+}
+
+bool dir_exists(const std::string &path) {
+    OsStat st{};
+    return os_stat(path.c_str(), &st) == 0 && st.is_dir;
+}
+
+void ensure_dir(const std::string &path) {
+    if (!path.empty() && !dir_exists(path))
+        os_mkdir(path.c_str());
+}
+
+std::string dirname_of(const std::string &path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+std::string stem_of(const std::string &path) {
+    const size_t slash = path.find_last_of('/');
+    const std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    const size_t dot = base.find_last_of('.');
+    return dot == std::string::npos ? base : base.substr(0, dot);
+}
+
+void resolve_switch_paths(int argc, char **argv) {
+    std::vector<std::string> candidates;
+    if (const char *env_dir = os_getenv("RECOMP_SWITCH_DIR"); env_dir && *env_dir)
+        candidates.emplace_back(env_dir);
+    if (argc > 0 && argv && argv[0] && *argv[0]) {
+        const std::string argv0 = argv[0];
+        const std::string dir = dirname_of(argv0);
+        const std::string stem = stem_of(argv0);
+        if (!dir.empty() && dir != "sdmc:/switch" && dir != "sdmc:")
+            candidates.push_back(dir);
+        if (!stem.empty())
+            candidates.push_back(std::string("sdmc:/switch/") + stem);
+    }
+    candidates.push_back(std::string("sdmc:/switch/") + RECOMP_APP_NAME);
+    candidates.push_back(std::string("sdmc:/switch/") + RECOMP_GAME_ID);
+
+    for (const auto &cand : candidates) {
+        const std::string gf = cand + "/gamefiles";
+        const std::string exe_gf = gf + "/" + RECOMP_EXECUTABLE;
+        const std::string exe_root = cand + "/" + RECOMP_EXECUTABLE;
+        if (file_exists(exe_gf)) {
+            g_app_dir = cand;
+            g_gamefiles_dir = gf;
+            g_exe_path = exe_gf;
+            return;
+        }
+        if (file_exists(exe_root)) {
+            g_app_dir = cand;
+            g_gamefiles_dir = cand;
+            g_exe_path = exe_root;
+            return;
+        }
+    }
+
+    g_app_dir = candidates.front();
+    g_gamefiles_dir = g_app_dir + "/gamefiles";
+    g_exe_path = g_gamefiles_dir + "/" + RECOMP_EXECUTABLE;
+}
+
+void init_sd_logging() {
+    ensure_dir("sdmc:/switch");
+    ensure_dir(g_app_dir);
+    ensure_dir(g_app_dir + "/profile");
+    ensure_dir(g_app_dir + "/shader-cache");
+    g_log_path = g_app_dir + "/switch-latest.log";
+    g_log = std::fopen(g_log_path.c_str(), "w");
+    log_line("== Switch host start (%s, version %s) ==", RECOMP_GAME_NAME, RECOMP_VERSION);
+    log_line("[switch] app_dir=%s", g_app_dir.c_str());
+    log_line("[switch] gamefiles_dir=%s", g_gamefiles_dir.c_str());
+    log_line("[switch] exe_path=%s (exists=%d)", g_exe_path.c_str(),
+             file_exists(g_exe_path) ? 1 : 0);
+}
+
+void apply_switch_defaults() {
+    if (!os_getenv("RECOMP_SKIP_BINK"))
+        os_setenv("RECOMP_SKIP_BINK", "1");
+    if (!os_getenv("RECOMP_D3D9_BACKEND"))
+        os_setenv("RECOMP_D3D9_BACKEND", "gl");
+    if (!os_getenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES"))
+        os_setenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES", "1");
+    os_setenv("RECOMP_PROFILE_DIR", (g_app_dir + "/profile").c_str());
+    os_setenv("RECOMP_RESOURCES_DIR", g_app_dir.c_str());
+    os_setenv("RECOMP_D3D9_GL_PROGRAM_CACHE_DIR", (g_app_dir + "/shader-cache").c_str());
+    os_setenv("RECOMP_EXE", g_exe_path.c_str());
+    log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_D3D9_BACKEND=%s",
+             os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));
+}
+
+void post_mouse_move(double x, double y, double dx, double dy) {
+    g_cursor_x = std::clamp(x, 0.0, double(std::max(1, g_guest_w) - 1));
+    g_cursor_y = std::clamp(y, 0.0, double(std::max(1, g_guest_h) - 1));
+    const int32_t gx = int32_t(std::lround(g_cursor_x));
+    const int32_t gy = int32_t(std::lround(g_cursor_y));
+    host_input_motion(gx, gy, int32_t(std::lround(dx)), int32_t(std::lround(dy)));
+    host_post_mouse_message(WM_MOUSEMOVE_, g_mouse_buttons, gx, gy);
+}
+
+void post_mouse_button(int button, bool down) {
+    const uint8_t mask = button == 0 ? 0x01u : (button == 1 ? 0x02u : 0x10u);
+    if (down)
+        g_mouse_buttons |= mask;
+    else
+        g_mouse_buttons &= ~mask;
+    host_input_button(button, down);
+    const uint32_t msg = button == 0 ? (down ? WM_LBUTTONDOWN_ : WM_LBUTTONUP_)
+                                     : (down ? WM_RBUTTONDOWN_ : WM_RBUTTONUP_);
+    host_post_mouse_message(msg, g_mouse_buttons, int32_t(std::lround(g_cursor_x)),
+                            int32_t(std::lround(g_cursor_y)));
+}
+
+void open_first_controller() {
+    if (g_controller)
+        return;
+    const int count = SDL_NumJoysticks();
+    for (int i = 0; i < count; ++i) {
+        if (SDL_IsGameController(i)) {
+            g_controller = SDL_GameControllerOpen(i);
+            if (g_controller) {
+                log_line("[switch] controller opened: %s", SDL_GameControllerName(g_controller));
+                break;
+            }
+        }
+    }
+}
+
+void pump_sdl_events() {
+    if (!appletMainLoop()) {
+        g_close_requested.store(true, std::memory_order_release);
+        return;
+    }
+
+    SDL_Event event{};
+    while (SDL_PollEvent(&event)) {
+        switch (event.type) {
+        case SDL_QUIT:
+            g_close_requested.store(true, std::memory_order_release);
+            break;
+        case SDL_CONTROLLERDEVICEADDED:
+            open_first_controller();
+            break;
+        case SDL_CONTROLLERDEVICEREMOVED:
+            if (g_controller &&
+                SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_controller)) ==
+                    event.cdevice.which) {
+                SDL_GameControllerClose(g_controller);
+                g_controller = nullptr;
+            }
+            break;
+        case SDL_FINGERDOWN:
+            post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h, 0.0, 0.0);
+            post_mouse_button(0, true);
+            break;
+        case SDL_FINGERMOTION:
+            post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h,
+                            event.tfinger.dx * g_guest_w, event.tfinger.dy * g_guest_h);
+            break;
+        case SDL_FINGERUP:
+            post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h, 0.0, 0.0);
+            post_mouse_button(0, false);
+            break;
+        case SDL_CONTROLLERBUTTONDOWN:
+        case SDL_CONTROLLERBUTTONUP: {
+            const bool down = event.type == SDL_CONTROLLERBUTTONDOWN;
+            if (event.cbutton.button == SDL_CONTROLLER_BUTTON_A)
+                post_mouse_button(0, down);
+            else if (event.cbutton.button == SDL_CONTROLLER_BUTTON_B)
+                post_mouse_button(1, down);
+            else if (event.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
+                host_input_key(0x35 /* kVK_Escape */, down);
+                host_post_key_message(down ? WM_KEYDOWN_ : WM_KEYUP_, 0x1B /* VK_ESCAPE */, 0);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    const uint32_t now_ms = SDL_GetTicks();
+    const double dt = g_last_tick_ms ? std::min(0.05, (now_ms - g_last_tick_ms) * 0.001) : 0.0;
+    g_last_tick_ms = now_ms;
+    if (g_controller && dt > 0.0) {
+        const auto norm_axis = [](SDL_GameController *c, SDL_GameControllerAxis axis) -> double {
+            const double v = double(SDL_GameControllerGetAxis(c, axis)) / 32767.0;
+            return std::abs(v) < 0.18 ? 0.0 : v;
+        };
+        const double ax = norm_axis(g_controller, SDL_CONTROLLER_AXIS_LEFTX);
+        const double ay = norm_axis(g_controller, SDL_CONTROLLER_AXIS_LEFTY);
+        if (ax != 0.0 || ay != 0.0) {
+            const double speed = 640.0;
+            const double dx = ax * speed * dt;
+            const double dy = ay * speed * dt;
+            post_mouse_move(g_cursor_x + dx, g_cursor_y + dy, dx, dy);
+        }
+        if (SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_START) &&
+            SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_BACK)) {
+            g_close_requested.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void on_tick() {
+    if (!boot_on_run_thread())
+        return;
+    pump_sdl_events();
+    if (g_close_requested.load(std::memory_order_acquire) && !g_close_sent) {
+        g_close_sent = true;
+        if (const uint32_t hwnd = host_main_window())
+            host_post_message(hwnd, WM_CLOSE_, 0, 0);
+        boot_close_requested();
+    }
+}
+
+int on_idle_wait(double seconds) {
+    if (!boot_on_run_thread())
+        return 0;
+    pump_sdl_events();
+    const Uint32 ms = seconds > 0.0 ? Uint32(std::min(16.0, seconds * 1000.0)) : 1u;
+    if (ms > 0)
+        SDL_Delay(ms);
+    return g_close_requested.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+void on_report(FILE *out, bool abnormal) {
+    log_line("[switch] run report (abnormal=%d, elapsed=%.3f s, presents=%" PRIu64 ")",
+             abnormal ? 1 : 0, boot_elapsed(), g_present_count);
+    if (out && out != stdout)
+        std::fprintf(out, "switch presents=%" PRIu64 " elapsed=%.3f\n", g_present_count,
+                     boot_elapsed());
+}
+
+bool ensure_fallback_gl() {
+    if (g_fallback_gl.loaded)
+        return !g_fallback_gl.failed;
+    g_fallback_gl.loaded = true;
+    auto resolve = [](const char *name) -> void * { return g_gl.proc_address(name); };
+    g_fallback_gl.gen_textures =
+        reinterpret_cast<decltype(g_fallback_gl.gen_textures)>(resolve("glGenTextures"));
+    g_fallback_gl.delete_textures =
+        reinterpret_cast<decltype(g_fallback_gl.delete_textures)>(resolve("glDeleteTextures"));
+    g_fallback_gl.bind_texture =
+        reinterpret_cast<decltype(g_fallback_gl.bind_texture)>(resolve("glBindTexture"));
+    g_fallback_gl.tex_image_2d =
+        reinterpret_cast<decltype(g_fallback_gl.tex_image_2d)>(resolve("glTexImage2D"));
+    g_fallback_gl.tex_sub_image_2d =
+        reinterpret_cast<decltype(g_fallback_gl.tex_sub_image_2d)>(resolve("glTexSubImage2D"));
+    g_fallback_gl.tex_parameteri =
+        reinterpret_cast<decltype(g_fallback_gl.tex_parameteri)>(resolve("glTexParameteri"));
+    g_fallback_gl.gen_framebuffers =
+        reinterpret_cast<PFNGLGENFRAMEBUFFERSPROC>(resolve("glGenFramebuffers"));
+    g_fallback_gl.delete_framebuffers =
+        reinterpret_cast<PFNGLDELETEFRAMEBUFFERSPROC>(resolve("glDeleteFramebuffers"));
+    g_fallback_gl.bind_framebuffer =
+        reinterpret_cast<PFNGLBINDFRAMEBUFFERPROC>(resolve("glBindFramebuffer"));
+    g_fallback_gl.framebuffer_texture_2d =
+        reinterpret_cast<PFNGLFRAMEBUFFERTEXTURE2DPROC>(resolve("glFramebufferTexture2D"));
+    g_fallback_gl.blit_framebuffer =
+        reinterpret_cast<PFNGLBLITFRAMEBUFFERPROC>(resolve("glBlitFramebuffer"));
+    if (!g_fallback_gl.gen_textures || !g_fallback_gl.bind_texture ||
+        !g_fallback_gl.tex_image_2d || !g_fallback_gl.gen_framebuffers ||
+        !g_fallback_gl.bind_framebuffer || !g_fallback_gl.framebuffer_texture_2d ||
+        !g_fallback_gl.blit_framebuffer) {
+        g_fallback_gl.failed = true;
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
+void host_set_display_mode(int w, int h, int bpp) {
+    (void)bpp;
+    if (w > 0 && h > 0) {
+        g_guest_w = w;
+        g_guest_h = h;
+    }
+}
+
+void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *palette, int pitch) {
+    if (!pixels || w <= 0 || h <= 0 || !g_gl.initialized())
+        return;
+    std::string error;
+    if (!g_gl.make_current(error))
+        return;
+    if (ensure_fallback_gl()) {
+        g_fallback_gl.rgba.resize(size_t(w) * size_t(h) * 4u);
+        if (bpp == 8 && palette)
+            host_present_expand_indexed(static_cast<const uint8_t *>(pixels), w, h, pitch, palette,
+                                        g_fallback_gl.rgba.data());
+        else if (bpp == 16)
+            host_present_expand_rgb565(static_cast<const uint8_t *>(pixels), w, h, pitch,
+                                       g_fallback_gl.rgba.data());
+        else if (bpp == 32)
+            host_present_expand_xrgb8888(static_cast<const uint8_t *>(pixels), w, h, pitch,
+                                         g_fallback_gl.rgba.data());
+        if (!g_fallback_gl.tex) {
+            g_fallback_gl.gen_textures(1, &g_fallback_gl.tex);
+            g_fallback_gl.gen_framebuffers(1, &g_fallback_gl.fbo);
+        }
+        g_fallback_gl.bind_texture(GL_TEXTURE_2D, g_fallback_gl.tex);
+        if (g_fallback_gl.tex_w != w || g_fallback_gl.tex_h != h) {
+            g_fallback_gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            g_fallback_gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            g_fallback_gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+                                       GL_UNSIGNED_BYTE, g_fallback_gl.rgba.data());
+            g_fallback_gl.tex_w = w;
+            g_fallback_gl.tex_h = h;
+        } else {
+            g_fallback_gl.tex_sub_image_2d(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA,
+                                           GL_UNSIGNED_BYTE, g_fallback_gl.rgba.data());
+        }
+        int dw = kDefaultWidth, dh = kDefaultHeight;
+        g_gl.drawable_size(dw, dh, error);
+        g_fallback_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, g_fallback_gl.fbo);
+        g_fallback_gl.framebuffer_texture_2d(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                             GL_TEXTURE_2D, g_fallback_gl.tex, 0);
+        g_fallback_gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        g_fallback_gl.blit_framebuffer(0, 0, w, h, 0, dh, dw, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        g_fallback_gl.bind_framebuffer(GL_READ_FRAMEBUFFER, 0);
+        g_gl.swap_buffers(error);
+    }
+    g_gl.release_current(error);
+    ++g_present_count;
+}
+
+int host_pad_mode(void) {
+    return g_controller ? 1 : 0;
+}
+
+int host_pad_native_apis(void) {
+    return g_controller ? 1 : 0;
+}
+
+uint32_t host_pad_state(HostPadState *out) {
+    if (!out)
+        return 0;
+    std::memset(out, 0, sizeof(*out));
+    if (!g_controller)
+        return 0;
+    out->lx = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTX);
+    out->ly = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_LEFTY);
+    out->rx = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_RIGHTX);
+    out->ry = SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_RIGHTY);
+    out->l2 = uint8_t(std::clamp(SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7, 0, 255));
+    out->r2 = uint8_t(std::clamp(SDL_GameControllerGetAxis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7, 0, 255));
+    static uint32_t packet = 0;
+    return ++packet;
+}
+
+} // extern "C"
+
+int main(int argc, char **argv) {
+    resolve_switch_paths(argc, argv);
+    init_sd_logging();
+    apply_switch_defaults();
+    log_memory_info("startup");
+
+    if (os_switch_configure_paths(g_exe_path.c_str(), g_app_dir.c_str()) != 0) {
+        log_line("[switch] FAIL os_switch_configure_paths(%s, %s) errno=%d", g_exe_path.c_str(),
+                 g_app_dir.c_str(), errno);
+        if (g_log)
+            std::fclose(g_log);
+        return 1;
+    }
+    log_line("[switch] paths configured ok");
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
+        log_line("[switch] FAIL SDL_Init: %s", SDL_GetError());
+        if (g_log)
+            std::fclose(g_log);
+        return 1;
+    }
+    open_first_controller();
+
+    d3d9_gl::SdlGlConfig gl_cfg{};
+    gl_cfg.title = RECOMP_GAME_NAME;
+    gl_cfg.width = kDefaultWidth;
+    gl_cfg.height = kDefaultHeight;
+    gl_cfg.major_version = 4;
+    gl_cfg.minor_version = 3;
+    gl_cfg.depth_bits = 24;
+    gl_cfg.stencil_bits = 8;
+    gl_cfg.hidden = false;
+    gl_cfg.fullscreen = true;
+    gl_cfg.double_buffer = true;
+
+    std::string error;
+    if (!g_gl.initialize(gl_cfg, error)) {
+        log_line("[switch] FAIL SdlGlContext::initialize: %s", error.c_str());
+        SDL_Quit();
+        if (g_log)
+            std::fclose(g_log);
+        return 1;
+    }
+    d3d9_gl::set_shared_sdl_gl_context(&g_gl);
+    if (g_gl.make_current(error)) {
+        int maj = 0, min = 0;
+        g_gl.version(maj, min, error);
+        g_gl.set_swap_interval(1, error);
+        log_line("[switch] SdlGlContext initialized: OpenGL %d.%d (%dx%d)", maj, min,
+                 kDefaultWidth, kDefaultHeight);
+        g_gl.release_current(error);
+    }
+
+    BootOptions opts{};
+    opts.exe = g_exe_path.c_str();
+    opts.name = "switch";
+    opts.activate = true;
+    opts.signal_handlers = false;
+    opts.load_mods = true;
+    opts.tick = on_tick;
+    opts.idle_wait = on_idle_wait;
+    opts.report = on_report;
+
+    log_line("[switch] calling boot_load (GUEST_SIZE=0x%08x)", unsigned(GUEST_SIZE));
+    if (!boot_load(opts)) {
+        log_line("[switch] FAIL boot_load: %s", loader_error());
+        g_gl.shutdown(error);
+        SDL_Quit();
+        if (g_log)
+            std::fclose(g_log);
+        return 1;
+    }
+    log_memory_info("after-boot_load");
+    log_line("[switch] calling boot_run");
+    boot_run();
+    log_line("[switch] boot_run returned");
+
+    d3d9_gl::set_shared_sdl_gl_context(nullptr);
+    g_gl.shutdown(error);
+    if (g_controller) {
+        SDL_GameControllerClose(g_controller);
+        g_controller = nullptr;
+    }
+    SDL_Quit();
+    if (g_log)
+        std::fclose(g_log);
+    return 0;
+}

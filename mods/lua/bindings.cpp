@@ -26,6 +26,7 @@
 // where every other callback's function reference lives, so it is the one
 // standard library that would undo the isolation above.
 #include "../mods_internal.h"
+#include <climits>
 
 extern "C" {
 #include "lua.h"

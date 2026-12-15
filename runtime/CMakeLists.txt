@@ -53,7 +53,7 @@ recomp_optimize(recomp_runtime 2)
 
 # POPM_TESTING compiles the test-only entry points (loader reset, owner
 # counter seam, scheduler latch reset). None exists in a real build.
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
 add_library(recomp_runtime_testing OBJECT ${RECOMP_RUNTIME_SOURCES})
 target_include_directories(recomp_runtime_testing PUBLIC ${RECOMP_ROOT} ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(recomp_runtime_testing PUBLIC recomp_platform)
@@ -70,7 +70,7 @@ endif()
 
 # The interpreter for heap code, on its own: it needs guest memory and
 # recomp_call, which the test provides.
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
 set(ENTRY_FIXTURE_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated/entry-fixture)
 set(ENTRY_FIXTURE_SOURCES
   ${ENTRY_FIXTURE_DIR}/fixture_body.c
@@ -165,7 +165,7 @@ set_tests_properties(gdi_draw_tests PROPERTIES LABELS nogame)
 
 endif()
 
-if(RECOMP_REAL_GEN AND NOT IOS AND NOT ANDROID)
+if(RECOMP_REAL_GEN AND NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
   # CALL_FN takes an address token (without 0x), not a numeric expression.
   # Select the first generated entry; define the suite only when one exists.
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${RECOMP_GEN_DIR}/funcs.h)

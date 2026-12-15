@@ -20,13 +20,13 @@
 #include "../graphics/d3d9-gl/native_device.h"
 #include "../graphics/d3d9-gl/guest_buffer_shadow.h"
 #include "../graphics/d3d9-gl/native_render_target.h"
+#include <fstream>
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
 #include "../graphics/d3d9-gl/shader_pair_tracker.h"
 #include "../graphics/d3d9-gl/wgl_context.h"
 #include <filesystem>
-#include <fstream>
 #endif
 
 #include <array>
@@ -827,8 +827,43 @@ struct D3d9HostDevice {
             return frame;
         }
         std::vector<uint8_t> pixels;
-        const auto result = gl_frame_device->readback(pixels);
         const uint64_t present_frame = gl_present_trace_frame;
+        if (gl_context->direct_present()) {
+            if (gl_present_trace_window().enabled) {
+                const auto trace_readback = gl_frame_device->readback(pixels);
+                if (trace_readback.status == d3d9_gl::FrameDeviceStatus::ok)
+                    trace_gl_present_readback(present_frame, pixels);
+            }
+            int dst_w = int(gl_frame_device->width());
+            int dst_h = int(gl_frame_device->height());
+            std::string size_error;
+            gl_context->drawable_size(dst_w, dst_h, size_error);
+            const auto blit = gl_session ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
+                                         : d3d9_gl::SessionResult{};
+            if (!gl_session || !blit || !gl_context->swap_buffers(error)) {
+                std::string release_error;
+                gl_context->release_current(release_error);
+                const std::string detail =
+                    !gl_session ? std::string("missing GL session")
+                                : (!blit ? ("status=" + std::to_string(unsigned(blit.status)))
+                                         : error);
+                frame.status = gl_failure(recomp::d3d::StatusCode::Backend,
+                                          "D3D9 GL direct present failed: " + detail);
+                return frame;
+            }
+            if (!gl_context->release_current(error)) {
+                frame.status = gl_failure(recomp::d3d::StatusCode::Backend,
+                                          "D3D9 GL Present context release failed: " + error);
+                return frame;
+            }
+            frame.width = gl_frame_device->width();
+            frame.height = gl_frame_device->height();
+            frame.status = gl_failure(recomp::d3d::StatusCode::Ok, {});
+            recomp::d3d::d3d9_note_gl_present(*value);
+            ++gl_present_trace_frame;
+            return frame;
+        }
+        const auto result = gl_frame_device->readback(pixels);
         if (result.status == d3d9_gl::FrameDeviceStatus::ok)
             trace_gl_present_readback(present_frame, pixels);
         const bool released = gl_context->release_current(error);

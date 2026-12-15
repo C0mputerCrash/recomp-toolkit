@@ -29,6 +29,62 @@ else()
   set(RECOMP_OBJC_ARC "")
 endif()
 
+# recomp_host(<target> [GEN] [UI_LAYER] [OPT <n>] SOURCES ... LIBS ... FRAMEWORKS ...):
+# a host or a test binary over the runtime, shims, mods and Lua.
+function(recomp_host target)
+  cmake_parse_arguments(ARG "GEN;UI_LAYER" "OPT" "SOURCES;FRAMEWORKS;LIBS" ${ARGN})
+  if(ANDROID AND target STREQUAL "recomp_app")
+    add_library(${target} SHARED ${ARG_SOURCES})
+  else()
+    add_executable(${target} ${ARG_SOURCES})
+  endif()
+  target_link_libraries(${target} PRIVATE ${ARG_LIBS} ${ARG_FRAMEWORKS})
+  target_include_directories(${target} PRIVATE ${RECOMP_ROOT} ${RECOMP_ROOT}/runtime
+                                               ${RECOMP_ROOT}/host ${RECOMP_ROOT}/third_party/lua
+                                               ${CMAKE_BINARY_DIR}/generated)
+  target_compile_options(${target} PRIVATE ${RECOMP_WARN_HOST} ${RECOMP_OBJC_ARC})
+  if(ARG_UI_LAYER)
+    target_compile_definitions(${target} PRIVATE RECOMP_PRESENT_HAS_UI_LAYER=1)
+  endif()
+  if(NOT ARG_OPT)
+    set(ARG_OPT 1)
+  endif()
+  recomp_optimize(${target} ${ARG_OPT})
+  if(ARG_GEN)
+    recomp_link_gen(${target})
+    recomp_link_aux(${target})
+  endif()
+endfunction()
+
+if(RECOMP_SWITCH AND TARGET recomp_gen)
+  set(RECOMP_SWITCH_AUDIO_SOURCES ${HOST}/audio/mixer.cpp ${HOST}/audio/sdl2_sink.cpp
+                                  ${HOST}/audio_math.cpp ${HOST}/audio_capture.cpp)
+  if(RECOMP_AUDIO_MIDI)
+    list(APPEND RECOMP_SWITCH_AUDIO_SOURCES ${HOST}/audio/midi_synth.cpp)
+  endif()
+  recomp_host(recomp_app GEN OPT 2
+    SOURCES ${HOST}/switch/main.cpp
+            ${HOST}/input.cpp ${HOST}/input_gate.cpp
+            ${HOST}/script.cpp ${HOST}/input_script.cpp ${HOST}/input_script_host.cpp
+            ${HOST}/page_overlay.cpp ${HOST}/present_pixels.cpp ${HOST}/indexed_frame.cpp
+            ${RECOMP_SWITCH_AUDIO_SOURCES}
+    LIBS recomp_platform recomp_runtime recomp_dx recomp_mods lua host_common)
+  recomp_link_sdl(recomp_app)
+  set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
+  recomp_add_builtin_mods(recomp_app)
+
+  find_program(NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+  find_program(ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+  set(RECOMP_SWITCH_NACP "${RECOMP_OUT}/${RECOMP_APP_NAME}.nacp")
+  set(RECOMP_SWITCH_NRO "${RECOMP_OUT}/${RECOMP_APP_NAME}.nro")
+  add_custom_command(
+    OUTPUT "${RECOMP_SWITCH_NRO}" "${RECOMP_SWITCH_NACP}"
+    COMMAND "${NACPTOOL}" --create "${RECOMP_GAME_NAME}" "recomp-toolkit" "${RECOMP_VERSION}" "${RECOMP_SWITCH_NACP}"
+    COMMAND "${ELF2NRO}" "$<TARGET_FILE:recomp_app>" "${RECOMP_SWITCH_NRO}" "--nacp=${RECOMP_SWITCH_NACP}"
+    DEPENDS recomp_app VERBATIM)
+  add_custom_target(switch_nro DEPENDS "${RECOMP_SWITCH_NRO}" "${RECOMP_SWITCH_NACP}")
+endif()
+
 if(RECOMP_D3D9_GL_NATIVE_ONLY)
   return()
 endif()

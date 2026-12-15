@@ -8,7 +8,7 @@
 #include "d3dx9_effect_disk_cache.h"
 #include "d3dx9_effect_failure_capture.h"
 #include "d3dx9_effect_recovery.h"
-#ifndef RECOMP_NULL_HOST
+#if !defined(RECOMP_NULL_HOST) && !defined(RECOMP_NO_VKD3D)
 #include <vkd3d_shader.h>
 #endif
 #include <atomic>
@@ -41,7 +41,7 @@ uint32_t d3dx_make_buffer(const void *data, uint32_t size) {
     return view;
 }
 
-#ifdef RECOMP_NULL_HOST
+#if defined(RECOMP_NULL_HOST) || defined(RECOMP_NO_VKD3D)
 void X_D3DXCompileShader(X86 *c) {
     LOGW("D3DXCompileShader: unavailable on the null host");
     com_ret(c, 0x80004001);

@@ -12,15 +12,17 @@
 #include "../platform/os.h"
 #include "x86.h"
 
-extern "C" const int recomp_profile_enabled = [] {
+static int init_profile_enabled() {
     const char *value = recomp_env("PROFILE");
     const bool on = value && std::strcmp(value, "1") == 0;
     if (on) {
         std::memset(recomp_slow, 1, recomp_func_count);
         recomp_slow_routes = 1;
     }
-    return on;
-}();
+    return on ? 1 : 0;
+}
+
+extern "C" const int recomp_profile_enabled = init_profile_enabled();
 // Generated table supplies names; runtime-only tests need no generated table.
 extern "C" __attribute__((weak)) const char *recomp_profile_name(uint32_t) {
     return nullptr;

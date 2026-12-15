@@ -54,12 +54,13 @@ TARGETS = {
     "plugins": ["plugins"],
     "ios": ["recomp_app"],
     "android": ["recomp_app"],
+    "switch": ["recomp_app", "switch_nro"],
     "web": ["recomp_app"],
 }
 MACOS_ONLY = {"ios"}
-NEEDS_GEN = {"app", "smoke", "headless", "gen", "dispatch-tests", "interp-tests", "ios", "android", "web"}
+NEEDS_GEN = {"app", "smoke", "headless", "gen", "dispatch-tests", "interp-tests", "ios", "android", "switch", "web"}
 # Targets with presets of their own, whatever the host system.
-OWN_PRESET = {"ios", "android", "web"}
+OWN_PRESET = {"ios", "android", "switch", "web"}
 
 
 def default_preset(system=None):
@@ -1104,6 +1105,57 @@ def main():
                     build_gl_probe(args.build_root / "switch-gl-probe", cmake_tool("cmake"), args.jobs)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             sys.exit(f"Switch probe build failed: {error}")
+        return
+    if args.target == "switch":
+        from build_switch_probe import _cmake_path, _msys2_bin, _switch_gl_cmake
+        sdk_value = os.environ.get("DEVKITPRO")
+        if not sdk_value:
+            sys.exit("set DEVKITPRO to the native devkitPro installation directory")
+        sdk = Path(sdk_value).resolve()
+        cmake = _switch_gl_cmake(sdk, cmake_tool("cmake"))
+        toolchain = sdk / "cmake/Switch.cmake"
+        if not toolchain.is_file():
+            sys.exit(f"missing devkitPro toolchain: {toolchain}")
+        msys_bin = _msys2_bin(cmake)
+        build_dir = build_dir_for(args.build_root, "switch-stub" if args.stub else "switch")
+        translate_mode = "STUB" if args.stub else "AUTO"
+        cfg_cmd = [
+            "cmake" if msys_bin else cmake,
+            "-S", _cmake_path(cmake, ROOT),
+            "-B", _cmake_path(cmake, build_dir),
+            "-G", "Ninja",
+            f"-DCMAKE_TOOLCHAIN_FILE={_cmake_path(cmake, toolchain)}",
+            f"-DDEVKITPRO={_cmake_path(cmake, sdk)}",
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DPython3_EXECUTABLE={_cmake_path(cmake, sys.executable)}",
+            f"-DRECOMP_GAME_DIR={_cmake_path(cmake, args.game_dir)}",
+            f"-DRECOMP_BUILD_ROOT={_cmake_path(cmake, args.build_root)}",
+            f"-DRECOMP_TRANSLATE={translate_mode}",
+            "-DRECOMP_D3D9_GL_NATIVE_ONLY=ON",
+            "-DRECOMP_D3D8_WGPU=OFF",
+        ]
+        bld_cmd = [
+            "cmake" if msys_bin else cmake,
+            "--build", _cmake_path(cmake, build_dir),
+            "--parallel", str(args.jobs),
+            "--target", "recomp_app", "switch_nro",
+        ]
+        try:
+            if msys_bin:
+                bash = msys_bin / "bash.exe"
+                env = dict(os.environ, DEVKITPRO=_cmake_path(cmake, sdk),
+                           DEVKITA64=_cmake_path(cmake, sdk / "devkitA64"))
+                with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch"):
+                    subprocess.run([str(bash), "-lc", 'exec cmake "$@"', "cmake", *cfg_cmd[1:]],
+                                   env=env, check=True)
+                    subprocess.run([str(bash), "-lc", 'exec cmake "$@"', "cmake", *bld_cmd[1:]],
+                                   env=env, check=True)
+            else:
+                with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch"):
+                    subprocess.run(cfg_cmd, cwd=ROOT, check=True)
+                    subprocess.run(bld_cmd, cwd=ROOT, check=True)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f"Switch build failed: {error}")
         return
     if args.renderer_consumer or args.compositor_consumer:
         from cargo_build import native_target_args

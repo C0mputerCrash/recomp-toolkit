@@ -1,5 +1,31 @@
 # Third-party code that is fetched rather than vendored. Pinned to a tag, never
 # a branch, so a configure today and a configure next year build the same bytes.
+if(RECOMP_SWITCH)
+  set(DEVKITPRO "$ENV{DEVKITPRO}" CACHE PATH "devkitPro root")
+  if(NOT PKG_CONFIG_EXECUTABLE)
+    find_program(PKG_CONFIG_EXECUTABLE NAMES aarch64-none-elf-pkg-config
+      HINTS "${DEVKITPRO}/portlibs/switch/bin" "${DEVKITPRO}/tools/bin"
+      NO_CMAKE_FIND_ROOT_PATH)
+  endif()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(SDL2 REQUIRED sdl2)
+  pkg_get_variable(SDL2_INCLUDEDIR sdl2 includedir)
+  set(RECOMP_SWITCH_GL_LIBS "")
+  foreach(lib EGL glapi drm_nouveau)
+    find_library(RECOMP_SW_${lib} ${lib} HINTS "${DEVKITPRO}/portlibs/switch/lib")
+    if(RECOMP_SW_${lib})
+      list(APPEND RECOMP_SWITCH_GL_LIBS "${RECOMP_SW_${lib}}")
+    endif()
+  endforeach()
+  function(recomp_link_sdl target)
+    target_compile_definitions(${target} PRIVATE SDL_MAIN_HANDLED)
+    target_compile_options(${target} PRIVATE ${SDL2_STATIC_CFLAGS_OTHER})
+    target_include_directories(${target} PRIVATE "${SDL2_INCLUDEDIR}" ${SDL2_STATIC_INCLUDE_DIRS})
+    target_link_directories(${target} PRIVATE ${SDL2_STATIC_LIBRARY_DIRS}
+      "${DEVKITPRO}/portlibs/switch/lib" "${DEVKITPRO}/libnx/lib")
+    target_link_libraries(${target} PRIVATE ${SDL2_STATIC_LIBRARIES} ${RECOMP_SWITCH_GL_LIBS} nx m)
+  endfunction()
+else()
 include(FetchContent)
 
 set(RECOMP_DEPENDENCIES "" CACHE PATH "Prebuilt desktop dependencies")
@@ -32,6 +58,7 @@ endif()
 function(recomp_link_sdl target)
   target_link_libraries(${target} PRIVATE SDL3::SDL3-static)
 endfunction()
+endif()
 
 # Video is enabled on the hosts with shared-library packaging support.
 set(RECOMP_VIDEO_DEFAULT OFF)
@@ -60,7 +87,9 @@ if(WIN32 AND NOT MINGW AND (MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC"))
   set(RECOMP_FFMPEG_MSVC ON)
 endif()
 option(RECOMP_VIDEO "Build the shared FFmpeg movie and music dependency" ${RECOMP_VIDEO_DEFAULT})
-if(WIN32 AND CMAKE_HOST_WIN32 AND NOT RECOMP_VIDEO_DEFAULT)
+if(RECOMP_SWITCH)
+  set(RECOMP_VIDEO OFF CACHE BOOL "Build the shared FFmpeg movie and music dependency" FORCE)
+elseif(WIN32 AND CMAKE_HOST_WIN32 AND NOT RECOMP_VIDEO_DEFAULT)
   set(RECOMP_VIDEO OFF CACHE BOOL "Build the shared FFmpeg movie and music dependency" FORCE)
 endif()
 

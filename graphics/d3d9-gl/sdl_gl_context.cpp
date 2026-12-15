@@ -187,10 +187,58 @@ void *sdl_proc_address(void *, const char *name) {
 
 #endif
 
+SdlGlContext *g_shared_sdl_gl_context = nullptr;
+
+class SharedSdlGlContext final : public GlContext {
+  public:
+    explicit SharedSdlGlContext(SdlGlContext *owner) : owner_(owner) {}
+
+    bool initialize(uint32_t, uint32_t, std::string &error) override {
+        if (!owner_ || !owner_->initialized()) {
+            error = "Shared SDL GL context is not initialized";
+            return false;
+        }
+        return true;
+    }
+    bool make_current(std::string &error) override {
+        return owner_->make_current(error);
+    }
+    bool release_current(std::string &error) override {
+        return owner_->release_current(error);
+    }
+    bool version(int &major, int &minor, std::string &error) const override {
+        return owner_->version(major, minor, error);
+    }
+    void *proc_address(const char *name) const override {
+        return owner_->proc_address(name);
+    }
+    bool current() const override {
+        return owner_->current();
+    }
+    bool direct_present() const override {
+        return true;
+    }
+    bool swap_buffers(std::string &error) override {
+        return owner_->swap_buffers(error);
+    }
+    bool drawable_size(int &width, int &height, std::string &error) const override {
+        return owner_->drawable_size(width, height, error);
+    }
+
+  private:
+    SdlGlContext *owner_;
+};
+
 } // namespace
+
+void set_shared_sdl_gl_context(SdlGlContext *context) {
+    g_shared_sdl_gl_context = context;
+}
 
 #if defined(RECOMP_D3D9_GL_SDL2_CONTEXT)
 std::unique_ptr<GlContext> create_platform_gl_context() {
+    if (g_shared_sdl_gl_context)
+        return std::make_unique<SharedSdlGlContext>(g_shared_sdl_gl_context);
     return std::make_unique<SdlGlContext>();
 }
 #endif

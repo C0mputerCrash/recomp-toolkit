@@ -16,6 +16,9 @@ else()
     $<$<PLATFORM_ID:Darwin>:LUA_USE_MACOSX>
     $<$<PLATFORM_ID:iOS>:LUA_USE_IOS>
     $<$<PLATFORM_ID:Linux>:LUA_USE_LINUX>)
+  if(RECOMP_SWITCH)
+    target_compile_definitions(lua PUBLIC _ISOC99_SOURCE)
+  endif()
   recomp_optimize(lua 2)
 endif()
 
@@ -29,7 +32,7 @@ set_target_properties(recomp_builtin_defaults PROPERTIES ARCHIVE_OUTPUT_DIRECTOR
 # The capture seam includes the page-tracking harness from native,
 # which is mprotect and signal handlers. Windows gets the stub that says so.
 list(REMOVE_ITEM RECOMP_MODS_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/capture_seam_win32.cpp)
-if(WIN32)
+if(WIN32 OR RECOMP_SWITCH)
   list(REMOVE_ITEM RECOMP_MODS_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/capture_seam.cpp)
   list(APPEND RECOMP_MODS_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/capture_seam_win32.cpp)
 endif()
@@ -50,7 +53,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(recomp_mods PUBLIC atomic)
 endif()
 
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
 add_library(recomp_mods_testing OBJECT ${RECOMP_MODS_SOURCES})
 target_include_directories(recomp_mods_testing PUBLIC ${RECOMP_ROOT} ${RECOMP_ROOT}/runtime)
 target_link_libraries(recomp_mods_testing PUBLIC lua recomp_runtime_testing recomp_builtin_defaults)
@@ -65,7 +68,7 @@ endif()
 
 # Plugin fixtures the loader tests load. Every .c becomes a module of the same
 # name.
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
 file(GLOB RECOMP_FIXTURE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/*.c)
 add_custom_target(mod_fixtures)
 foreach(src ${RECOMP_FIXTURE_SOURCES})
@@ -82,7 +85,7 @@ endforeach()
 endif()
 
 # Where resources and the profile live, for every layout an executable can have.
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
 add_executable(layout_tests ${RECOMP_ROOT}/runtime/layout.cpp tests/layout_tests.cpp)
 target_include_directories(layout_tests PRIVATE ${RECOMP_ROOT})
 target_link_libraries(layout_tests PRIVATE recomp_platform)
@@ -93,7 +96,7 @@ add_test(NAME layout_tests COMMAND layout_tests WORKING_DIRECTORY ${RECOMP_ROOT}
 set_tests_properties(layout_tests PROPERTIES LABELS nogame)
 endif()
 
-if(TARGET recomp_gen AND NOT IOS AND NOT ANDROID)
+if(TARGET recomp_gen AND NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
   add_library(mods_api_header_test OBJECT tests/api_header_test.c)
   target_compile_definitions(mods_api_header_test PRIVATE POPM_TESTING=1)
   target_include_directories(mods_api_header_test PRIVATE ${RECOMP_ROOT} ${RECOMP_ROOT}/runtime ${RECOMP_GEN_DIR})

@@ -71,9 +71,12 @@ class SdlGlContext final : public GlContext {
 
     bool make_current(std::string &error) override;
     bool release_current(std::string &error) override;
-    bool swap_buffers(std::string &error);
+    bool swap_buffers(std::string &error) override;
     bool set_swap_interval(int interval, std::string &error);
-    bool drawable_size(int &width, int &height, std::string &error) const;
+    bool drawable_size(int &width, int &height, std::string &error) const override;
+    bool direct_present() const override {
+        return true;
+    }
     bool version(int &major, int &minor, std::string &error) const override;
     void *proc_address(const char *name) const override;
     bool current() const override;
@@ -97,5 +100,7 @@ class SdlGlContext final : public GlContext {
     bool check_owner_thread(std::string &error) const;
     void rollback_init();
 };
+
+void set_shared_sdl_gl_context(SdlGlContext *context);
 
 } // namespace d3d9_gl

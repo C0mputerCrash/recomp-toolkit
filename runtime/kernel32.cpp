@@ -19,6 +19,7 @@
 #include "native_seam.h"
 #include "loader.h"
 
+#include <cstring>
 #include <errno.h>
 #include <initializer_list>
 #include "../platform/os.h"

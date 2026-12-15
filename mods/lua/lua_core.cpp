@@ -6,6 +6,7 @@
 // including its own owner id, so nothing it registers is rolled back by a user
 // mod's failure.
 #include "../mods_internal.h"
+#include <climits>
 
 extern "C" {
 #include "lua.h"
