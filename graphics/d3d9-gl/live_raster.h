@@ -30,6 +30,20 @@ namespace raster_detail {
 template <class Result> bool ok(const Result &r) {
     return r.status.code == decltype(r.status.code)::Ok;
 }
+
+inline float depth_bias_scale(uint32_t depth_format) {
+    switch (depth_format) {
+    case 71: // D3DFMT_D32
+        return 4294967295.f;
+    case 75: // D3DFMT_D24S8
+    case 77: // D3DFMT_D24X8
+        return 16777215.f;
+    case 80: // D3DFMT_D16
+        return 65535.f;
+    default:
+        return 0.f;
+    }
+}
 } // namespace raster_detail
 
 // Current programmable GLSL subset. Capture actual device state after any
@@ -41,8 +55,8 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
                                 bool guest_cw_is_gl_cw, DrawState &out) {
     RenderState state(false);
     constexpr uint32_t supported[] = {
-        7,  14,  15,  19,  20,  22,  23,  24,  25,  27,  52,  53,  54,  55,  56,  57,  58,
-        59, 168, 171, 174, 185, 186, 187, 188, 189, 190, 191, 192, 193, 206, 207, 208, 209,
+        7,   14,  15,  19,  20,  22,  23,  24,  25,  27,  52,  53,  54,  55,  56,  57,  58,  59,
+        168, 171, 174, 175, 185, 186, 187, 188, 189, 190, 191, 192, 193, 195, 206, 207, 208, 209,
     };
     for (uint32_t id : supported) {
         const auto v = device.render_state(id);
@@ -65,21 +79,19 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
         uint32_t id, value;
     };
     constexpr Required required[] = {
-        {8, 3},           {9, 2},   {16, 1},
-        {26, 0},          {28, 0},  {48, 0},
-        {136, 1},         {152, 0}, {162, 0xffffffffu},
-        {163, 0},         {167, 0}, {170, 0},
-        {175, 0},         {176, 0}, {178, one_float},
-        {179, one_float}, {180, 0}, {181, 0},
-        {183, 0},         {184, 0}, {194, 0},
-        {195, 0},
+        {8, 3},   {9, 2},           {16, 1},
+        {26, 0},  {28, 0},          {48, 0},
+        {136, 1}, {152, 0},         {162, 0xffffffffu},
+        {163, 0}, {167, 0},         {170, 0},
+        {176, 0}, {178, one_float}, {179, one_float},
+        {180, 0}, {181, 0},         {183, 0},
+        {184, 0}, {194, 0},
     };
     for (const auto &r : required) {
         const auto v = device.render_state(r.id);
         if (!raster_detail::ok(v))
             return {RasterStatus::getter_failed, r.id};
-        // Both IEEE zero representations denote no depth bias.
-        if (v.value != r.value && !((r.id == 175 || r.id == 195) && v.value == 0x80000000u))
+        if (v.value != r.value)
             return {RasterStatus::unsupported_state, r.id, v.value};
     }
     for (uint32_t id = 128; id <= 205; ++id) {
@@ -181,6 +193,7 @@ struct RasterApi {
     void(D9_RASTER_CALL *StencilMaskSeparate)(uint32_t, uint32_t) = nullptr;
     void(D9_RASTER_CALL *ColorMaski)(uint32_t, uint8_t, uint8_t, uint8_t, uint8_t) = nullptr;
     void(D9_RASTER_CALL *PolygonMode)(uint32_t, uint32_t) = nullptr;
+    void(D9_RASTER_CALL *PolygonOffset)(float, float) = nullptr;
     void(D9_RASTER_CALL *PointSize)(float) = nullptr;
     void(D9_RASTER_CALL *LineWidth)(float) = nullptr;
     uint32_t(D9_RASTER_CALL *GetError)() = nullptr;
@@ -189,7 +202,7 @@ struct RasterApi {
         return Enable && Disable && DepthMask && DepthFunc && BlendFuncSeparate &&
                BlendEquationSeparate && BlendColor && FrontFace && CullFace &&
                StencilFuncSeparate && StencilOpSeparate && StencilMaskSeparate && ColorMaski &&
-               PolygonMode && PointSize && LineWidth && GetError;
+               PolygonMode && PolygonOffset && PointSize && LineWidth && GetError;
     }
 };
 #undef D9_RASTER_CALL
@@ -221,6 +234,7 @@ inline bool load_raster_api(void *(*resolve)(void *, const char *), void *contex
     D9_LOAD(StencilMaskSeparate)
     D9_LOAD(ColorMaski)
     D9_LOAD(PolygonMode)
+    D9_LOAD(PolygonOffset)
     D9_LOAD(PointSize)
     D9_LOAD(LineWidth)
     D9_LOAD(GetError)
@@ -267,6 +281,18 @@ inline RasterResult apply_raster(RasterApi &gl, RenderTarget &target, const Rast
         draw.stencil = false;
     }
     apply_draw_state(gl, draw);
+    const bool has_bias = target.depth_format() != 0 &&
+                          (draw.slope_scale_depth_bias != 0.f || draw.depth_bias != 0.f);
+    if (has_bias) {
+        const float depth_scale = raster_detail::depth_bias_scale(target.depth_format());
+        if (depth_scale == 0.f)
+            return {RasterStatus::incompatible_target, 195, target.depth_format()};
+        gl.Enable(0x8037u); // GL_POLYGON_OFFSET_FILL
+        gl.PolygonOffset(draw.slope_scale_depth_bias, draw.depth_bias * depth_scale);
+    } else {
+        gl.Disable(0x8037u);
+        gl.PolygonOffset(0.f, 0.f);
+    }
     if (auto e = gl.GetError())
         return {RasterStatus::driver_error, 0, 0, e};
     return {};

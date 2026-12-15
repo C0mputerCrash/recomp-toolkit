@@ -66,8 +66,22 @@ static void enums() {
     }
     assert(state.plan(true).depth && state.plan(true).depth_write && state.plan(true).blend &&
            state.plan(true).stencil && state.plan(true).scissor);
-    assert(!state.set(195, 1)); // depth bias not implemented
+    assert(state.set(175, 0x3f800000u) && state.set(195, 0xbf000000u));
+    assert(state.plan(true).slope_scale_depth_bias == 1.f && state.plan(true).depth_bias == -0.5f);
+    assert(!state.set(175, 0x7fc00000u) && !state.set(195, 0x7f800000u));
+    assert(state.plan(true).slope_scale_depth_bias == 1.f && state.plan(true).depth_bias == -0.5f);
+    assert(state.set(175, 0x80000000u) && state.set(195, 0x80000000u));
+    assert(state.plan(true).slope_scale_depth_bias == 0.f && state.plan(true).depth_bias == 0.f);
     assert(!state.set(0xffffffffu, 0));
+}
+
+static void depth_bias_scales_follow_d3d9_depth_formats() {
+    using d3d9_gl::raster_detail::depth_bias_scale;
+    assert(depth_bias_scale(71) == 4294967295.f); // D32
+    assert(depth_bias_scale(75) == 16777215.f);   // D24S8
+    assert(depth_bias_scale(77) == 16777215.f);   // D24X8
+    assert(depth_bias_scale(80) == 65535.f);      // D16
+    assert(depth_bias_scale(0) == 0.f);           // no depth attachment
 }
 
 static void factors() {
@@ -336,13 +350,21 @@ void live_capture() {
     dev.state[25] = 7;
     assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
     assert(p.draw.alpha_test && p.draw.alpha_ref == 73 && p.draw.alpha_func == 0x0206);
-    for (auto id : {28u, 152u, 175u, 194u, 195u, 205u}) {
+    for (auto id : {28u, 152u, 194u, 205u}) {
         dev.state[id] = 1;
         r = capture_raster(dev, 4, true, 16, 12, p);
         assert(r.status == RasterStatus::unsupported_state && r.state == id);
         dev.state[id] = 0;
     }
+    dev.state[175] = 0x40000000u; // 2.0f
+    dev.state[195] = 0x3a83126fu; // 0.001f
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
+    assert(p.draw.slope_scale_depth_bias == 2.f && p.draw.depth_bias > 0.0009f &&
+           p.draw.depth_bias < 0.0011f);
+    dev.state[175] = 0x7fc00000u; // NaN rejected
+    assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::unsupported_state);
     dev.state[175] = 0x80000000u;
+    dev.state[195] = 0;
     dev.state[157] = 1;
     assert(capture_raster(dev, 1, true, 16, 12, p).state == 157);
     assert(capture_raster(dev, 4, true, 16, 12, p).status == RasterStatus::ok);
@@ -363,6 +385,7 @@ void live_capture() {
 
 int main() {
     enums();
+    depth_bias_scales_follow_d3d9_depth_formats();
     factors();
     apply();
     live_capture();
