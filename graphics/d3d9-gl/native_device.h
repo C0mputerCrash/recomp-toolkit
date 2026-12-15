@@ -49,6 +49,8 @@ class CpuShadowResources {
     bool erase(std::uint32_t id);
     bool contains(std::uint32_t id) const;
     bool descriptor(std::uint32_t id, NativeResourceDescriptor &out) const;
+    bool get_texture_lod(std::uint32_t id, std::uint32_t &value) const;
+    bool set_texture_lod(std::uint32_t id, std::uint32_t value, std::uint32_t &previous);
     bool update_buffer(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,
                        std::size_t size);
     bool write_subresource(std::uint32_t id, const NativeSubresourceDescriptor &subresource,
@@ -68,6 +70,7 @@ class CpuShadowResources {
     struct Resource {
         NativeResourceDescriptor descriptor;
         std::uint64_t generation = 1;
+        std::uint32_t lod = 0;
         std::shared_ptr<const std::vector<std::uint8_t>> bytes;
         std::map<std::uint64_t, Subresource> subresources;
     };
@@ -80,6 +83,11 @@ enum class NativeStatusCode : std::uint8_t { Ok, Invalid };
 
 struct NativeStatus {
     NativeStatusCode code = NativeStatusCode::Invalid;
+};
+
+struct NativeValueResult {
+    NativeStatus status{};
+    std::uint32_t value = 0;
 };
 
 enum class NativeBufferKind : std::uint8_t { Vertex, Index };
@@ -139,6 +147,7 @@ class NativeD3d9ResourceView {
     NativeBufferDescriptorResult buffer_descriptor() const;
     NativeByteSnapshot buffer_bytes() const;
     NativeTextureDescriptorResult texture_descriptor() const;
+    NativeValueResult lod() const;
     NativeLevelDescriptorResult texture_level_descriptor(std::uint32_t face,
                                                          std::uint32_t level) const;
     NativeCpuTextureLevel cpu_texture_snapshot_face_level(std::uint32_t face,
@@ -295,11 +304,6 @@ struct NativeD3d9VertexElement {
     std::uint8_t element_type = 0, method = 0, usage = 0, usage_index = 0;
 };
 
-struct NativeValueResult {
-    NativeStatus status{};
-    std::uint32_t value = 0;
-};
-
 struct NativeStreamResult {
     NativeStatus status{};
     std::uint32_t buffer = 0, offset = 0, stride = 0;
@@ -310,7 +314,8 @@ struct NativeDeclarationResult {
     std::vector<NativeD3d9VertexElement> elements;
 };
 
-// Implements the read-only device interface consumed by bound_geometry.h.
+// Implements the read-only device interfaces consumed by bound_geometry.h
+// and live_sampler_bindings.h.
 // The wrapper points at native state; it owns no resources or GPU objects.
 class NativeDrawDeviceView {
   public:
@@ -320,6 +325,8 @@ class NativeDrawDeviceView {
     NativeDeclarationResult declaration_elements(std::uint32_t handle) const;
     NativeStreamResult stream_source(std::uint32_t stream) const;
     NativeValueResult stream_freq(std::uint32_t stream) const;
+    NativeValueResult texture(std::uint32_t stage) const;
+    NativeValueResult sampler_state(std::uint32_t stage, std::uint32_t state) const;
 
   private:
     const NativeDeviceState *state_ = nullptr;
