@@ -201,8 +201,10 @@ NativeDeviceState::NativeDeviceState() {
         stage[8] = 0;
         stage[13] = 256;
     }
+    // Zero is a valid default for border color, mip filter, LOD bias,
+    // maximum mip level, sRGB and element index as well.
     for (auto &valid : state_.sampler_state_valid)
-        for (const std::uint32_t state : {1u, 2u, 3u, 5u, 6u, 8u, 10u, 13u})
+        for (std::uint32_t state = 1; state <= 13; ++state)
             valid.set(state);
 
     for (std::size_t stage = 0; stage < state_.texture_stage_states.size(); ++stage) {
@@ -313,6 +315,29 @@ bool CpuShadowResources::descriptor(std::uint32_t id, NativeResourceDescriptor &
     if (it == resources_.end())
         return false;
     out = it->second.descriptor;
+    return true;
+}
+
+bool CpuShadowResources::get_texture_lod(std::uint32_t id, std::uint32_t &value) const {
+    const auto it = resources_.find(id);
+    if (it == resources_.end() || is_buffer(it->second.descriptor.kind) ||
+        it->second.descriptor.kind == NativeResourceKind::surface)
+        return false;
+    value = it->second.lod;
+    return true;
+}
+
+bool CpuShadowResources::set_texture_lod(std::uint32_t id, std::uint32_t value,
+                                         std::uint32_t &previous) {
+    auto it = resources_.find(id);
+    if (it == resources_.end() || is_buffer(it->second.descriptor.kind) ||
+        it->second.descriptor.kind == NativeResourceKind::surface)
+        return false;
+    auto &resource = it->second;
+    previous = resource.lod;
+    // D3DPOOL_MANAGED only. Other pools keep LOD zero.
+    if (resource.descriptor.pool == 1)
+        resource.lod = std::min(value, resource.descriptor.levels - 1);
     return true;
 }
 
@@ -440,6 +465,13 @@ NativeTextureDescriptorResult NativeD3d9ResourceView::texture_descriptor() const
     result.descriptor.usage = descriptor.usage;
     result.descriptor.pool = descriptor.pool;
     return result;
+}
+
+NativeValueResult NativeD3d9ResourceView::lod() const {
+    std::uint32_t value = 0;
+    if (!resources_->get_texture_lod(id_, value))
+        return {};
+    return {{NativeStatusCode::Ok}, value};
 }
 
 NativeLevelDescriptorResult
@@ -920,7 +952,6 @@ NativeValueResult NativeDrawDeviceView::sampler_state(std::uint32_t stage,
         return {};
     return {{NativeStatusCode::Ok}, value};
 }
-
 NativeValueResult NativeDrawDeviceView::texture(std::uint32_t stage) const {
     std::uint32_t value = 0;
     if (!state_->get_texture(stage, value))
