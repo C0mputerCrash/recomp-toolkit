@@ -157,7 +157,71 @@ void device_state_starts_with_d3d9_defaults() {
     assert(device.apply_state_block(1));
     assert(device.state().get_viewport().width == 640);
     assert(device.state().set_target_size(800, 600));
-    assert(device.state().get_viewport().width == 800);
+    assert(device.state().get_viewport().width == 640);
+}
+
+void native_state_blocks_select_categories_and_record_changes() {
+    NativeD3d9Device device;
+    auto &state = device.state();
+    std::uint32_t value = 0;
+    assert(state.set_render_state(7, 1));
+    assert(state.set_render_state(22, 2));
+    assert(state.set_sampler_state(0, 1, 2));
+    assert(state.set_texture(0, 41));
+    const std::array<float, 4> vs_initial{1, 2, 3, 4};
+    const std::array<float, 4> ps_initial{5, 6, 7, 8};
+    assert(state.set_float_constants(false, 0, vs_initial.data(), 1));
+    assert(state.set_float_constants(true, 0, ps_initial.data(), 1));
+
+    assert(device.create_state_block(10, 2));
+    assert(state.set_render_state(7, 2));
+    assert(state.set_render_state(22, 1));
+    assert(state.set_sampler_state(0, 1, 4));
+    assert(state.set_texture(0, 99));
+    const std::array<float, 4> vs_changed{9, 10, 11, 12};
+    const std::array<float, 4> ps_changed{13, 14, 15, 16};
+    assert(state.set_float_constants(false, 0, vs_changed.data(), 1));
+    assert(state.set_float_constants(true, 0, ps_changed.data(), 1));
+    assert(device.apply_state_block(10));
+    assert(state.get_render_state(7, value) && value == 1);
+    assert(state.get_render_state(22, value) && value == 1);
+    assert(state.get_sampler_state(0, 1, value) && value == 2);
+    assert(state.get_texture(0, value) && value == 41);
+    std::array<float, 4> constants{};
+    assert(state.get_float_constants(false, 0, constants.data(), 1) && constants[0] == 9);
+    assert(state.get_float_constants(true, 0, constants.data(), 1) && constants[0] == 5);
+
+    assert(!device.create_state_block(9, 0));
+    assert(device.create_state_block(11, 3));
+    assert(state.set_render_state(7, 0));
+    assert(state.set_render_state(22, 3));
+    assert(device.apply_state_block(11));
+    assert(state.get_render_state(7, value) && value == 0);
+    assert(state.get_render_state(22, value) && value == 1);
+
+    assert(device.begin_state_block());
+    assert(!device.create_state_block(13, 1));
+    assert(!device.capture_state_block(10));
+    assert(!device.apply_state_block(10));
+    assert(state.set_render_state(7, 2));
+    assert(state.set_render_state(22, 2));
+    assert(state.get_render_state(7, value) && value == 0);
+    assert(state.get_render_state(22, value) && value == 1);
+    assert(device.end_state_block(12));
+    assert(state.set_render_state(7, 1));
+    assert(state.set_render_state(22, 3));
+    assert(device.apply_state_block(12));
+    assert(state.get_render_state(7, value) && value == 2);
+    assert(state.get_render_state(22, value) && value == 2);
+
+    assert(state.set_render_state(7, 0));
+    assert(state.set_render_state(22, 1));
+    assert(device.capture_state_block(12));
+    assert(state.set_render_state(7, 1));
+    assert(state.set_render_state(22, 3));
+    assert(device.apply_state_block(12));
+    assert(state.get_render_state(7, value) && value == 0);
+    assert(state.get_render_state(22, value) && value == 1);
 }
 
 void device_state_tracks_bindings_constants_and_state_blocks() {
@@ -595,6 +659,7 @@ int main() {
     cube_and_volume_views_are_addressed_explicitly();
     device_state_starts_with_d3d9_defaults();
     device_state_tracks_bindings_constants_and_state_blocks();
+    native_state_blocks_select_categories_and_record_changes();
     native_resource_and_state_views_feed_bound_geometry();
     native_render_target_bindings_make_backend_views();
     native_device_views_feed_live_sampler_planner();

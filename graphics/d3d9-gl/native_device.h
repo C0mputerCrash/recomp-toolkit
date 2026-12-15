@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -233,6 +234,23 @@ struct NativeDeviceSnapshot {
     std::uint64_t revision = 0;
 };
 
+struct NativeStateBlock {
+    std::uint32_t type = 1;
+    NativeDeviceSnapshot values{};
+    std::bitset<16> textures{};
+    std::bitset<16> streams{};
+    std::bitset<16> stream_frequencies{};
+    std::bitset<512> vertex_float_constants{};
+    std::bitset<224> pixel_float_constants{};
+    std::bitset<16> vertex_int_constants{};
+    std::bitset<16> pixel_int_constants{};
+    std::bitset<16> vertex_bool_constants{};
+    std::bitset<16> pixel_bool_constants{};
+    bool viewport = false, scissor = false, material = false;
+    bool indices = false, fvf = false, declaration = false;
+    bool vertex_shader = false, pixel_shader = false;
+};
+
 class NativeDeviceState {
   public:
     NativeDeviceState();
@@ -267,6 +285,7 @@ class NativeDeviceState {
     bool set_clip_plane(std::uint32_t index, const float *values, std::size_t count);
     bool get_clip_plane(std::uint32_t index, std::array<float, 4> &values) const;
     bool set_stream_source(std::uint32_t stream, const NativeStreamBinding &binding);
+    bool set_stream_frequency(std::uint32_t stream, std::uint32_t frequency);
     bool get_stream_source(std::uint32_t stream, NativeStreamBinding &binding) const;
     bool set_indices(std::uint32_t resource);
     std::uint32_t get_indices() const;
@@ -302,6 +321,14 @@ class NativeDeviceState {
         return state_;
     }
     void restore_snapshot(const NativeDeviceSnapshot &snapshot);
+    bool create_state_block(std::uint32_t type, NativeStateBlock &block) const;
+    bool begin_state_block();
+    bool end_state_block(NativeStateBlock &block);
+    bool capture_state_block(NativeStateBlock &block) const;
+    bool apply_state_block(const NativeStateBlock &block);
+    bool recording_state_block() const {
+        return recording_block_.has_value();
+    }
     std::uint64_t revision() const {
         return state_.revision;
     }
@@ -315,6 +342,7 @@ class NativeDeviceState {
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pixel_shaders_;
     std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> declarations_;
+    std::optional<NativeStateBlock> recording_block_;
     std::uint32_t next_declaration_ = 1;
 };
 
@@ -405,10 +433,13 @@ class NativeD3d9Device {
     NativeDrawDeviceView draw_view() const {
         return NativeDrawDeviceView(state_);
     }
-    bool create_state_block(std::uint32_t handle);
+    bool create_state_block(std::uint32_t handle, std::uint32_t type = 1);
+    bool begin_state_block();
+    bool end_state_block(std::uint32_t handle);
     bool capture_state_block(std::uint32_t handle);
     bool apply_state_block(std::uint32_t handle);
     bool destroy_state_block(std::uint32_t handle);
+    void clear_state_blocks();
     std::size_t state_block_count() const {
         return state_blocks_.size();
     }
@@ -416,7 +447,7 @@ class NativeD3d9Device {
   private:
     CpuShadowResources resources_;
     NativeDeviceState state_;
-    std::unordered_map<std::uint32_t, NativeDeviceSnapshot> state_blocks_;
+    std::unordered_map<std::uint32_t, NativeStateBlock> state_blocks_;
 };
 
 } // namespace d3d9_gl

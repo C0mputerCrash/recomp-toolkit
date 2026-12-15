@@ -1,6 +1,6 @@
 # D3D9-GL Native-Only Audit
 
-Status at toolkit commit `723bffb9` (`d3d9-gl: source draw geometry from native state`).
+Status updated 2026-12-15 after the native state-block shadow work.
 This document tracks the boundary between the native C++ renderer and the still
 Bridge-backed D3D9 guest adapter.
 
@@ -14,7 +14,7 @@ Bridge-backed D3D9 guest adapter.
 | Buffer snapshots | Clean native buffers are consumed through `NativeD3d9ResourceView`. The GL guest Lock/Unlock and draw-time sync paths now use C++ `NativeGuestBuffer`, C++ guest-memory callbacks, and a per-device retained-staging budget. | The first/invalidated snapshot fallback calls Bridge buffer descriptor/byte getters; buffer resource creation and other resource operations remain Bridge-backed. Windows WGPU continues to use Bridge guest-buffer staging. |
 | Texture snapshots | Clean native textures resolve from `CpuShadowResources`; unlock paths preserve pitch and slice pitch. | A dirty fallback queries Bridge texture metadata, requests stale-level readback, then obtains CPU level metadata and bytes through Bridge getters. Update, render-target readback, mip generation and D3DX stores still originate in the Bridge-backed resource. |
 | Render targets | `NativeDeviceState` holds target bindings; `RenderTargetCache` and GL `StretchRect` use native resource views first when registered. | `SetRenderTarget`/`GetRenderTarget`, depth binding, implicit backbuffer/depth registration, reset and present still call Bridge APIs. Native target bindings are mirrors after Bridge validation. |
-| Device state | `NativeDeviceState` stores render/sampler/texture-stage state, viewport/scissor, transforms, material, lights, clip planes, shader constants, stream bindings, indices, declarations and shader bindings. The GL bound-draw and UP-draw sessions now consume `NativeDrawDeviceView`; stream/index/declaration setters mirror successful Bridge mutations, and state-block application refreshes geometry bindings too. It now stores and exposes the full 512-register vertex float bank used by uniform capture. | Setters still call Bridge for validation and mutation. Most guest getters, device setup/reset, resource/shader/declaration handles and state-block capture/apply remain Bridge-backed. |
+| Device state | `NativeDeviceState` stores render/sampler/texture-stage state, viewport/scissor, transforms, material, lights, clip planes, shader constants, stream bindings, indices, declarations, shader bindings, and selective D3D9 state-block snapshots. The GL bound-draw and UP-draw sessions consume `NativeDrawDeviceView`; successful setters mirror state into C++, while state-block create/begin/end/capture/apply/destroy keep a parallel native snapshot. It stores and exposes the full 512-register vertex float bank used by uniform capture. | The Bridge remains authoritative for validation, actual state mutation and handles. The C++ state blocks are mirrors, not yet a replacement; most guest getters, device setup/reset and resource/shader/declaration lifetime still use Bridge calls. |
 | Guest COM adapter | C++ guest callbacks and GL draw submission live in `dx/d3d9.cpp`. For an active GL device, buffer Lock/Unlock and draw-time locked-buffer sync use the native C++ staging path; WGPU keeps the Bridge path. | The callbacks still use Bridge-owned `D3d9HostDevice`/`D3d9HostResource` and Bridge result/request types for device, resource, shader, query, D3DX, texture-lock, and guest-memory operations. The adapter has not been compiled without generated Bridge headers. |
 | CMake selection | Standalone `graphics/d3d9-gl` builds the renderer, translator, resource/state core, guest-buffer staging, and CPU tests without Cargo or CXX. The `switch-gl-probe` also cross-compiles `guest_buffer_shadow.cpp` with devkitA64. | `dx/CMakeLists.txt` still compiles `dx/d3d9.cpp`, generates/includes the D3D bridge headers, builds the `d3d8-wgpu` Rust library, and links it into `recomp_dx`. `RECOMP_D3D9_GL_NATIVE_ONLY` remains isolated to the renderer subproject and does not select a native guest adapter. |
 
@@ -28,7 +28,7 @@ Bridge-backed D3D9 guest adapter.
 ## Remaining work to remove the Bridge from the Switch game build
 
 1. Replace the Bridge-owned `D3d9HostResource` backing with native resource ownership and guest-memory callbacks. Route every create/lock/unlock/update/readback/reset path to the native CPU shadow or native GL resource implementation.
-2. Replace `D3d9HostDevice` Bridge-backed state/device services with C++ implementations, including guest getters, shader handles and state blocks. Stream/index/declaration state now has a native draw-path mirror; its setters and state-block refresh still use Bridge calls. Keep Windows WGPU behavior on its existing target.
+2. Replace `D3d9HostDevice` Bridge-backed state/device services with C++ implementations, including guest getters and shader handles. Stream/index/declaration state and state-block snapshots now have native mirrors, but Bridge validation/application remains authoritative. Keep Windows WGPU behavior on its existing target.
 3. Implement the D3DX/COM services the game uses without depending on CXX Bridge types; isolate unsupported legacy operations explicitly.
 4. Split CMake source/target selection so a real `recomp_dx` guest adapter can compile and link with no generated `d3d_bridge.h`, `rust/cxx.h`, Cargo target, or `d3d8_wgpu` library. Add a link test for that target before claiming Switch-host readiness.
 
@@ -77,6 +77,26 @@ Bridge-backed path.
 The requested rust-free `recomp_dx` configure/build/link remains open. Resource
 creation and several dirty-snapshot fallbacks, D3DX/COM services, and most
 device lifecycle APIs still depend on the Bridge; see the dependency rows above.
+
+## 2026-12-15 — Native state-block shadow
+
+`NativeDeviceState` now supports selective ALL, PIXELSTATE and VERTEXSTATE
+blocks, Begin/End recording, Capture and Apply. The state masks follow the
+existing D3D9 reference categories for render states, texture-stage states,
+samplers, textures, shaders, constants, streams/frequencies, viewport/scissor,
+transforms, material, lights, clip planes, indices and declarations. The
+existing COM helper mirrors successful Bridge operations into this C++ layer;
+the Bridge remains authoritative and the renderer is not yet a Rust-free
+`recomp_dx` target.
+
+The fast native CTests cover category selection, deferred Begin/End recording,
+apply/capture behavior and invalid handles. Windows `d3d9-gl-tests` pass
+32/32. The devkitA64 `switch-gl-probe` crossbuild passes 14/14 steps without
+compiler warnings; it compiles `native_device.cpp` but does not build the Guest
+COM adapter. Both build roots are under `C:\Anno1404Gold` and the generated
+NRO is an internal crossbuild artifact, not a request for a hardware run.
+Format, game-literal checks and `git diff --check` pass. No Cargo/rustc,
+guest-code regeneration or Anno run was used.
 
 ## 2026-12-15 — Native vertex constant bank parity
 

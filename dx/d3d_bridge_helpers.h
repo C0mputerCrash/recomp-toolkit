@@ -2254,6 +2254,7 @@ struct D3d9HostDevice {
     recomp::d3d::D3d9ResetResult reset(const recomp::d3d::D3d9ResetRequest &request) {
         auto result = recomp::d3d::d3d9_reset(*value, request);
         if (result.status.code == recomp::d3d::StatusCode::Ok) {
+            native_device.clear_state_blocks();
             native_device.state() = d3d9_gl::NativeDeviceState{};
             native_device.resources().erase(d3d9_gl::native_implicit_depth_descriptor_id);
             native_device.state().set_target_size(request.present.width, request.present.height);
@@ -2492,14 +2493,8 @@ struct D3d9HostDevice {
     recomp::d3d::Status set_stream_freq(uint32_t stream, uint32_t divider) {
         auto result = recomp::d3d::d3d9_set_stream_freq(*value, stream, divider);
         if (result.code == recomp::d3d::StatusCode::Ok) {
-            d3d9_gl::NativeStreamBinding binding;
-            if (!native_device.state().get_stream_source(stream, binding)) {
+            if (!native_device.state().set_stream_frequency(stream, divider))
                 native_geometry_state_valid = false;
-            } else {
-                binding.frequency = divider;
-                if (!native_device.state().set_stream_source(stream, binding))
-                    native_geometry_state_valid = false;
-            }
         }
         return result;
     }
@@ -2672,20 +2667,47 @@ struct D3d9HostDevice {
     }
 
     recomp::d3d::ValueResult create_state_block(uint32_t type) {
-        return recomp::d3d::d3d9_create_state_block(*value, type);
+        auto result = recomp::d3d::d3d9_create_state_block(*value, type);
+        if (result.status.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.create_state_block(result.value, type)) {
+            native_uniform_state_valid = false;
+            native_geometry_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::Status begin_state_block() {
-        return recomp::d3d::d3d9_begin_state_block(*value);
+        auto result = recomp::d3d::d3d9_begin_state_block(*value);
+        if (result.code == recomp::d3d::StatusCode::Ok && !native_device.begin_state_block()) {
+            native_uniform_state_valid = false;
+            native_geometry_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::ValueResult end_state_block() {
-        return recomp::d3d::d3d9_end_state_block(*value);
+        auto result = recomp::d3d::d3d9_end_state_block(*value);
+        if (result.status.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.end_state_block(result.value)) {
+            native_uniform_state_valid = false;
+            native_geometry_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::Status capture_state_block(uint32_t handle) {
-        return recomp::d3d::d3d9_capture_state_block(*value, handle);
+        auto result = recomp::d3d::d3d9_capture_state_block(*value, handle);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.capture_state_block(handle)) {
+            native_uniform_state_valid = false;
+            native_geometry_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::Status apply_state_block(uint32_t handle) {
         auto result = recomp::d3d::d3d9_apply_state_block(*value, handle);
         if (result.code == recomp::d3d::StatusCode::Ok) {
+            if (!native_device.apply_state_block(handle)) {
+                native_uniform_state_valid = false;
+                native_geometry_state_valid = false;
+            }
             native_uniform_state_valid = sync_native_uniform_state_from_bridge();
             native_shader_state_valid = sync_native_shader_state_from_bridge();
             native_geometry_state_valid = sync_native_geometry_state_from_bridge();
@@ -2693,7 +2715,13 @@ struct D3d9HostDevice {
         return result;
     }
     recomp::d3d::Status destroy_state_block(uint32_t handle) {
-        return recomp::d3d::d3d9_destroy_state_block(*value, handle);
+        auto result = recomp::d3d::d3d9_destroy_state_block(*value, handle);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.destroy_state_block(handle)) {
+            native_uniform_state_valid = false;
+            native_geometry_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::D3d9BlockBindingsResult state_block_bindings(uint32_t handle) const {
         return recomp::d3d::d3d9_state_block_bindings(*value, handle);
