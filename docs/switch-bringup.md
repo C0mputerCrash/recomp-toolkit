@@ -251,3 +251,25 @@ zero shader inputs, unused declaration streams, malformed semantic metadata,
 and stale-attribute cleanup. No new hardware report or fixture version is
 required by this CPU hardening alone; existing v13 is still a pending device
 acceptance run for the previously built version.
+
+## Rust toolchain probe
+
+The game host links the Rust renderer (graphics/d3d8-wgpu) as a static
+library. Rust's aarch64-nintendo-switch-freestanding target offers only core
+and alloc, no std. Before any renderer work targets Horizon, this probe shows
+that no_std + alloc Rust built for that target links into an ordinary libnx
+NRO and runs there:
+
+    rustup toolchain install nightly --component rust-src
+    python tools/build.py --target switch-rust-probe --build-root <ignored-build-dir>
+
+The crate (platform/switch_rust_probe) allocates through newlib malloc and
+memalign, aborts on panic, and checks a 1 Mi-element sort, a BTreeMap, u128
+multiply/divide/shift (compiler-builtins against libgcc), an f64 series and
+page-aligned allocations. main.c prints the report and writes
+sdmc:/switch/recomp-probe/rust-v1-latest.txt, then waits for PLUS. The build
+directory holds the NRO, ELF, map and build.json (rustc and compiler versions,
+commands, source, static library and NRO hashes).
+
+A pass proves the toolchain and link path only. It does not make the existing
+renderer build for Horizon: d3d8-wgpu, wgpu, naga, image and cxx need std.

@@ -1,0 +1,22 @@
+[package]
+name = "switch-rust-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Links no_std + alloc Rust into a libnx NRO to test the Switch Rust toolchain path"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "switch_rust_probe"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev]
+panic = "abort"
+
+[workspace]
