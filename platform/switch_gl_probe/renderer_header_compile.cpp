@@ -1,4 +1,5 @@
 #include "../../graphics/d3d9-gl/live_sampler_bindings.h"
+#include "../../graphics/d3d9-gl/query_device.h"
 #include "../../graphics/d3d9-gl/live_raster.h"
 #include "../../graphics/d3d9-gl/programmable_session.h"
 #include "../../graphics/d3d9-gl/texture_snapshot_cache.h"

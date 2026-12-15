@@ -8,6 +8,7 @@
 #include "../render_state.h"
 #include "../sampler_state.h"
 #include "../live_sampler_bindings.h"
+#include "../query_device.h"
 #include "../shader_vertex_plan.h"
 #include "../arena_draw.h"
 #include "../geometry_device.h"
@@ -440,6 +441,7 @@ void main() { color = tint; }
     IndexRange range;
     VertexPlan vertices;
     ShaderVertexPlan shader_plan;
+    QueryPollResult samples{};
     const ShaderVertexInput inputs[] = {{10, 0, 2}, {0, 0, 0}, {5, 0, 1}};
     ok = ok && primitive_plan(5, 2, primitive) &&
          indexed_range(reinterpret_cast<const uint8_t *>(indices), sizeof indices, 101, 1,
@@ -480,22 +482,83 @@ void main() { color = tint; }
         draw_buffers.indices = buffers[2];
         DrawSubmissionState state;
         FixtureDrawGl gl;
-        ok = submit_shader_draw(gl, primitive, &range, -4, 0, shader_plan, draw_buffers, state) ==
-                 DrawSubmissionResult::submitted &&
-             pGetError() == GL_NO_ERROR;
-    }
-    constexpr uint8_t left[] = {64, 32, 16, 128};
-    constexpr uint8_t right[] = {16, 64, 192, 255};
-    if (ok) {
-        ok = pixel_is(16, 8, left) && pixel_is(16, 24, left) && pixel_is(48, 8, right) &&
-             pixel_is(48, 24, right);
+        QueryApi query_api{};
+        std::string query_error;
+        if (ok &&
+            !load_query_api(
+                [](void *, const char *name) { return reinterpret_cast<void *>(load_gl(name)); },
+                nullptr, query_api, query_error)) {
+            LOG("FAIL GL query API load: %s\n", query_error.c_str());
+            ok = false;
+        }
+        GlQueryDevice queries(
+            query_api,
+            [](void *context) { return wglGetCurrentContext() == static_cast<HGLRC>(context); },
+            wglGetCurrentContext());
+        QueryDeviceResult query_init{QueryDeviceStatus::missing_api};
+        QueryDeviceResult occlusion{QueryDeviceStatus::missing_api};
+        if (ok) {
+            query_init = queries.initialize();
+            if (query_init.status == QueryDeviceStatus::ok)
+                occlusion = queries.create(d3d9_query_occlusion);
+            ok = query_init.status == QueryDeviceStatus::ok &&
+                 occlusion.status == QueryDeviceStatus::ok;
+        }
+        bool query_active = false;
+        if (ok) {
+            ok = queries.issue(occlusion.value, 2).status == QueryDeviceStatus::ok;
+            query_active = ok;
+        }
+        if (ok)
+            ok = submit_shader_draw(gl, primitive, &range, -4, 0, shader_plan, draw_buffers,
+                                    state) == DrawSubmissionResult::submitted &&
+                 pGetError() == GL_NO_ERROR;
+        if (query_active) {
+            const auto ended = queries.issue(occlusion.value, 1);
+            query_active = false;
+            ok = ok && ended.status == QueryDeviceStatus::ok;
+        }
+        constexpr uint8_t left[] = {64, 32, 16, 128};
+        constexpr uint8_t right[] = {16, 64, 192, 255};
+        if (ok) {
+            ok = pixel_is(16, 8, left) && pixel_is(16, 24, left) && pixel_is(48, 8, right) &&
+                 pixel_is(48, 24, right);
+        }
+        if (ok) {
+            for (unsigned attempt = 0; attempt < 100; ++attempt) {
+                samples = queries.get_data(occlusion.value, true);
+                if (samples.status != QueryDeviceStatus::ok || samples.ready)
+                    break;
+                Sleep(1);
+            }
+            ok = samples.status == QueryDeviceStatus::ok && samples.ready && samples.value != 0;
+        }
+        if (ok) {
+            const auto event = queries.create(d3d9_query_event);
+            ok = event.status == QueryDeviceStatus::ok &&
+                 queries.issue(event.value, 1).status == QueryDeviceStatus::ok;
+            QueryPollResult completed{};
+            for (unsigned attempt = 0; attempt < 100 && ok; ++attempt) {
+                completed = queries.get_data(event.value, true);
+                if (completed.status != QueryDeviceStatus::ok || completed.ready)
+                    break;
+                Sleep(1);
+            }
+            ok = ok && completed.status == QueryDeviceStatus::ok && completed.ready &&
+                 completed.value == 1 &&
+                 queries.destroy(event.value).status == QueryDeviceStatus::ok;
+        }
+        if (queries.shutdown().status != QueryDeviceStatus::ok)
+            ok = false;
     }
     if (!ok)
         LOG("FAIL desktop GL vertex fixture (stream offsets, signed base vertex, BGRA or divisor "
-            "2)\n");
-    else
+            "2) or native D3D9 event/occlusion queries\n");
+    else {
+        LOG("PASS desktop GL occlusion query samples=%u and event fence\n", samples.value);
         LOG("PASS desktop GL vertex fixture (stream offsets, signed base vertex, BGRA and divisor "
             "2)\n");
+    }
 
     pUseProgram(0);
     if (vao) {

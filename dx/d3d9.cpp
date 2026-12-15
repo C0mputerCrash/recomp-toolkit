@@ -5272,10 +5272,15 @@ void Dev_CreateQuery(X86 *c) {
         com_ret(c, D3DERR_NOTAVAILABLE);
         return;
     }
-    recomp::d3d::ValueResult result = dev->d3d9_device->create_query(type);
+    const bool gl_backend = dev->d3d9_device->gl_renderer_enabled();
+    recomp::d3d::ValueResult result =
+        gl_backend ? dev->d3d9_device->gl_create_query(type) : dev->d3d9_device->create_query(type);
     if (!out) {
         if (result.status.code == recomp::d3d::StatusCode::Ok && result.value) {
-            dev->d3d9_device->destroy_query(result.value);
+            if (gl_backend)
+                dev->d3d9_device->gl_destroy_query(result.value);
+            else
+                dev->d3d9_device->destroy_query(result.value);
             com_ret(c, D3D_OK9);
         } else {
             com_ret(c, D3DERR_NOTAVAILABLE);
@@ -5288,7 +5293,10 @@ void Dev_CreateQuery(X86 *c) {
     }
     ComObj *q = com_new(K_D3D9QUERY);
     if (!q) {
-        dev->d3d9_device->destroy_query(result.value);
+        if (gl_backend)
+            dev->d3d9_device->gl_destroy_query(result.value);
+        else
+            dev->d3d9_device->destroy_query(result.value);
         com_ret(c, E_OUTOFMEMORY);
         return;
     }
@@ -6522,8 +6530,12 @@ static const uint32_t S_FALSE9 = 1;
 static void query_destroy(ComObj *o) {
     if (o->d3d9_query) {
         if (ComObj *dev = com_get(o->dev_d3d)) {
-            if (dev->d3d9_device)
-                dev->d3d9_device->destroy_query(o->d3d9_query);
+            if (dev->d3d9_device) {
+                if (dev->d3d9_device->gl_renderer_enabled())
+                    dev->d3d9_device->gl_destroy_query(o->d3d9_query);
+                else
+                    dev->d3d9_device->destroy_query(o->d3d9_query);
+            }
         }
         o->d3d9_query = 0;
     }
@@ -6541,7 +6553,9 @@ void Query_GetType9(X86 *c) {
         imports_unsupported(c);
         return;
     }
-    recomp::d3d::ValueResult result = dev->d3d9_device->query_type(q->d3d9_query);
+    recomp::d3d::ValueResult result = dev->d3d9_device->gl_renderer_enabled()
+                                          ? dev->d3d9_device->gl_query_type(q->d3d9_query)
+                                          : dev->d3d9_device->query_type(q->d3d9_query);
     if (!d3d_bridge_ok(result.status)) {
         bridge_result(c, result.status);
         return;
@@ -6555,7 +6569,9 @@ void Query_GetDataSize(X86 *c) {
         imports_unsupported(c);
         return;
     }
-    recomp::d3d::ValueResult kind = dev->d3d9_device->query_type(q->d3d9_query);
+    recomp::d3d::ValueResult kind = dev->d3d9_device->gl_renderer_enabled()
+                                        ? dev->d3d9_device->gl_query_type(q->d3d9_query)
+                                        : dev->d3d9_device->query_type(q->d3d9_query);
     if (!d3d_bridge_ok(kind.status)) {
         bridge_result(c, kind.status);
         return;
@@ -6584,7 +6600,10 @@ void Query_Issue(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    com_ret(c, bridge_result(c, dev->d3d9_device->query_issue(q->d3d9_query, flags)));
+    recomp::d3d::Status result = dev->d3d9_device->gl_renderer_enabled()
+                                     ? dev->d3d9_device->gl_query_issue(q->d3d9_query, flags)
+                                     : dev->d3d9_device->query_issue(q->d3d9_query, flags);
+    com_ret(c, bridge_result(c, result));
 }
 // (this, pData, dwSize, dwGetDataFlags)
 void Query_GetData(X86 *c) {
@@ -6616,7 +6635,9 @@ void Query_GetData(X86 *c) {
     uint8_t staged[4]{};
     rust::Slice<uint8_t> out(size ? staged : nullptr, size);
     recomp::d3d::ValueResult result =
-        dev->d3d9_device->query_get_data(q->d3d9_query, out, size, flags);
+        dev->d3d9_device->gl_renderer_enabled()
+            ? dev->d3d9_device->gl_query_get_data(q->d3d9_query, out, size, flags)
+            : dev->d3d9_device->query_get_data(q->d3d9_query, out, size, flags);
     if (result.status.code != recomp::d3d::StatusCode::Ok) {
         com_ret(c, bridge_result(c, result.status));
         return;

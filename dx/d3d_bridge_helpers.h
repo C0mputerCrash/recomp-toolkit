@@ -6,6 +6,7 @@
 #include "../graphics/d3d9-gl/gl_context.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/live_sampler_bindings.h"
+#include "../graphics/d3d9-gl/query_device.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "../graphics/d3d9-gl/programmable_session.h"
 #include "../graphics/d3d9-gl/render_target_cache.h"
@@ -99,6 +100,7 @@ struct D3d9HostDevice {
     std::unique_ptr<d3d9_gl::ProgrammableSession> gl_session;
     std::unique_ptr<d3d9_gl::TextureSnapshotCache> gl_texture_cache;
     std::unique_ptr<d3d9_gl::LiveSamplerBindings> gl_sampler_bindings;
+    std::unique_ptr<d3d9_gl::GlQueryDevice> gl_query_device;
     std::unique_ptr<d3d9_gl::RenderTargetCache> gl_render_target_cache;
     GlTargetBinding gl_color_target_binding;
     GlTargetBinding gl_depth_target_binding;
@@ -188,6 +190,12 @@ struct D3d9HostDevice {
             shutdown_gl_renderer();
             return false;
         }
+        d3d9_gl::QueryApi query_api{};
+        if (!d3d9_gl::load_query_api(resolve, gl_context.get(), query_api, error)) {
+            error = "D3D9 GL query API loading failed: " + error;
+            shutdown_gl_renderer();
+            return false;
+        }
         d3d9_gl::SamplerCapabilityApi sampler_capability_api{
             reinterpret_cast<decltype(d3d9_gl::SamplerCapabilityApi::get_string_i)>(
                 resolve(gl_context.get(), "glGetStringi")),
@@ -215,8 +223,12 @@ struct D3d9HostDevice {
                 sampler_api,
                 [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
                 gl_context.get());
+            gl_query_device = std::make_unique<d3d9_gl::GlQueryDevice>(
+                query_api,
+                [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
+                gl_context.get());
         } catch (const std::bad_alloc &) {
-            error = "D3D9 GL texture/sampler cache allocation failed";
+            error = "D3D9 GL texture/sampler/query allocation failed";
             shutdown_gl_renderer();
             return false;
         }
@@ -225,6 +237,14 @@ struct D3d9HostDevice {
             error = "D3D9 GL sampler initialization failed (status=" +
                     std::to_string(unsigned(sampler_result.status)) +
                     ", GL error=" + std::to_string(sampler_result.gl_error) + ")";
+            shutdown_gl_renderer();
+            return false;
+        }
+        const auto query_result = gl_query_device->initialize();
+        if (query_result.status != d3d9_gl::QueryDeviceStatus::ok) {
+            error = "D3D9 GL query initialization failed (status=" +
+                    std::to_string(unsigned(query_result.status)) +
+                    ", GL error=" + std::to_string(query_result.gl_error) + ")";
             shutdown_gl_renderer();
             return false;
         }
@@ -297,6 +317,17 @@ struct D3d9HostDevice {
         if (!current && gl_context)
             LOGW("d3d9: abandoning GL renderer objects after context-current failure: %s",
                  error.c_str());
+        if (gl_query_device) {
+            if (current) {
+                const auto result = gl_query_device->shutdown();
+                if (result.status != d3d9_gl::QueryDeviceStatus::ok)
+                    LOGW("d3d9: GL query shutdown failed (status=%u, GL error=0x%x)",
+                         unsigned(result.status), result.gl_error);
+            } else {
+                gl_query_device->abandon_context();
+            }
+            gl_query_device.reset();
+        }
         if (gl_sampler_bindings) {
             if (current) {
                 const auto result = gl_sampler_bindings->shutdown();
@@ -371,6 +402,60 @@ struct D3d9HostDevice {
 
     recomp::d3d::Status gl_failure(recomp::d3d::StatusCode code, const std::string &message) const {
         return {code, rust::String(message.c_str())};
+    }
+
+    static recomp::d3d::StatusCode gl_query_status_code(d3d9_gl::QueryDeviceStatus status) {
+        switch (status) {
+        case d3d9_gl::QueryDeviceStatus::ok:
+            return recomp::d3d::StatusCode::Ok;
+        case d3d9_gl::QueryDeviceStatus::invalid_argument:
+        case d3d9_gl::QueryDeviceStatus::invalid_handle:
+        case d3d9_gl::QueryDeviceStatus::invalid_state:
+            return recomp::d3d::StatusCode::InvalidArgument;
+        case d3d9_gl::QueryDeviceStatus::unsupported_type:
+            return recomp::d3d::StatusCode::Unsupported;
+        case d3d9_gl::QueryDeviceStatus::out_of_memory:
+            return recomp::d3d::StatusCode::OutOfMemory;
+        case d3d9_gl::QueryDeviceStatus::missing_api:
+        case d3d9_gl::QueryDeviceStatus::wrong_context:
+        case d3d9_gl::QueryDeviceStatus::driver_error:
+            return recomp::d3d::StatusCode::Backend;
+        }
+        return recomp::d3d::StatusCode::Backend;
+    }
+
+    recomp::d3d::Status gl_query_status(const char *operation,
+                                        const d3d9_gl::QueryDeviceResult &result) const {
+        std::string message = std::string("D3D9 GL ") + operation +
+                              " failed (status=" + std::to_string(unsigned(result.status)) +
+                              ", GL error=" + std::to_string(result.gl_error) + ")";
+        return gl_failure(gl_query_status_code(result.status), message);
+    }
+
+    template <class Call>
+    d3d9_gl::QueryDeviceResult gl_query_operation(const char *operation, Call call) {
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+        if (!gl_renderer || !gl_query_device || !gl_context)
+            return {d3d9_gl::QueryDeviceStatus::unsupported_type};
+        std::string error;
+        if (!gl_context->make_current(error)) {
+            LOGW("d3d9: GL %s context acquisition failed: %s", operation, error.c_str());
+            return {d3d9_gl::QueryDeviceStatus::wrong_context};
+        }
+        auto result = call(*gl_query_device);
+        std::string release_error;
+        if (!gl_context->release_current(release_error) &&
+            result.status == d3d9_gl::QueryDeviceStatus::ok) {
+            LOGW("d3d9: GL %s context release failed: %s", operation, release_error.c_str());
+            result.status = d3d9_gl::QueryDeviceStatus::driver_error;
+        }
+        return result;
+#else
+        (void)operation;
+        (void)call;
+        return {d3d9_gl::QueryDeviceStatus::unsupported_type};
+#endif
     }
 
     template <class Lookup>
@@ -1936,11 +2021,34 @@ struct D3d9HostDevice {
     recomp::d3d::ValueResult create_query(uint32_t kind) {
         return recomp::d3d::d3d9_create_query(*value, kind);
     }
+    recomp::d3d::ValueResult gl_create_query(uint32_t kind) {
+        const auto result =
+            gl_query_operation("CreateQuery", [kind](auto &device) { return device.create(kind); });
+        return {result.status == d3d9_gl::QueryDeviceStatus::ok
+                    ? gl_failure(recomp::d3d::StatusCode::Ok, {})
+                    : gl_query_status("CreateQuery", result),
+                result.value};
+    }
     recomp::d3d::Status destroy_query(uint32_t handle) {
         return recomp::d3d::d3d9_destroy_query(*value, handle);
     }
+    recomp::d3d::Status gl_destroy_query(uint32_t handle) {
+        const auto result = gl_query_operation(
+            "DestroyQuery", [handle](auto &device) { return device.destroy(handle); });
+        return result.status == d3d9_gl::QueryDeviceStatus::ok
+                   ? gl_failure(recomp::d3d::StatusCode::Ok, {})
+                   : gl_query_status("DestroyQuery", result);
+    }
     recomp::d3d::ValueResult query_type(uint32_t handle) const {
         return recomp::d3d::d3d9_query_type(*value, handle);
+    }
+    recomp::d3d::ValueResult gl_query_type(uint32_t handle) {
+        const auto result =
+            gl_query_operation("GetType", [handle](auto &device) { return device.type(handle); });
+        return {result.status == d3d9_gl::QueryDeviceStatus::ok
+                    ? gl_failure(recomp::d3d::StatusCode::Ok, {})
+                    : gl_query_status("GetType", result),
+                result.value};
     }
     recomp::d3d::ValueResult query_data_size(uint32_t kind) const {
         return recomp::d3d::d3d9_query_data_size(kind);
@@ -1948,9 +2056,39 @@ struct D3d9HostDevice {
     recomp::d3d::Status query_issue(uint32_t handle, uint32_t flags) {
         return recomp::d3d::d3d9_query_issue(*value, handle, flags);
     }
+    recomp::d3d::Status gl_query_issue(uint32_t handle, uint32_t flags) {
+        const auto result = gl_query_operation(
+            "Issue", [handle, flags](auto &device) { return device.issue(handle, flags); });
+        return result.status == d3d9_gl::QueryDeviceStatus::ok
+                   ? gl_failure(recomp::d3d::StatusCode::Ok, {})
+                   : gl_query_status("Issue", result);
+    }
     recomp::d3d::ValueResult query_get_data(uint32_t handle, rust::Slice<uint8_t> data,
                                             uint32_t size, uint32_t flags) {
         return recomp::d3d::d3d9_query_get_data(*value, handle, data, size, flags);
+    }
+    recomp::d3d::ValueResult gl_query_get_data(uint32_t handle, rust::Slice<uint8_t> data,
+                                               uint32_t size, uint32_t flags) {
+        if ((size != 0 && size != 4) || (flags & ~1u) || (size && data.size() < size))
+            return {
+                gl_failure(recomp::d3d::StatusCode::InvalidArgument,
+                           "D3D9 GL GetData accepts only a four-byte result and the FLUSH flag"),
+                0};
+        const auto result = gl_query_operation("GetData", [&](auto &device) {
+            const auto poll = device.get_data(handle, (flags & 1u) != 0);
+            d3d9_gl::QueryDeviceResult converted{poll.status, poll.ready ? 1u : 0u, poll.gl_error};
+            if (poll.status == d3d9_gl::QueryDeviceStatus::ok && poll.ready && size == 4) {
+                data[0] = uint8_t(poll.value);
+                data[1] = uint8_t(poll.value >> 8);
+                data[2] = uint8_t(poll.value >> 16);
+                data[3] = uint8_t(poll.value >> 24);
+            }
+            return converted;
+        });
+        return {result.status == d3d9_gl::QueryDeviceStatus::ok
+                    ? gl_failure(recomp::d3d::StatusCode::Ok, {})
+                    : gl_query_status("GetData", result),
+                result.value};
     }
     recomp::d3d::D3d9ResetResult reset(const recomp::d3d::D3d9ResetRequest &request) {
         return recomp::d3d::d3d9_reset(*value, request);
