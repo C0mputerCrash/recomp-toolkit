@@ -839,6 +839,15 @@ static bool d3d9_gl_backend_requested() {
     return backend && strcmp(backend, "gl") == 0;
 }
 
+static void d3d9_log_backend(const char *selected) {
+    const char *requested = os_getenv("RECOMP_D3D9_BACKEND");
+    fprintf(stderr, "[d3d9] backend=%s requested=%s\n", selected,
+            requested && *requested ? requested : "unset");
+    if (requested && *requested && strcmp(requested, "gl") != 0 && strcmp(requested, "wgpu") != 0)
+        LOGW("d3d9: RECOMP_D3D9_BACKEND=%s is not gl or wgpu; rendering with %s", requested,
+             selected);
+}
+
 void D9_GetDeviceCaps(X86 *c) {
     uint32_t out = arg(c, 3);
     if (!this_d3d9(c) || arg(c, 1) != 0 || arg(c, 2) < D3DDEVTYPE_HAL || arg(c, 2) > 3 || !out ||
@@ -968,6 +977,7 @@ void D9_CreateDevice(X86 *c) {
              "partial",
              result.present.width, result.present.height, result.present.format, depth_format);
     }
+    d3d9_log_backend(d3d9_gl_backend_requested() ? "gl" : "wgpu");
     uint32_t view = com_view(dev, IF_D3DDEVICE9);
     if (!view) {
         com_release(dev);
