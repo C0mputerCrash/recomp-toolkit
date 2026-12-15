@@ -517,6 +517,7 @@ NativeTextureDescriptorResult NativeD3d9ResourceView::texture_descriptor() const
     result.descriptor.format = descriptor.format;
     result.descriptor.usage = descriptor.usage;
     result.descriptor.pool = descriptor.pool;
+    result.descriptor.multisample_type = descriptor.multisample_type;
     return result;
 }
 

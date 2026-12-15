@@ -557,6 +557,12 @@ void native_resource_descriptors_follow_d3d9_create_requests() {
     assert(surface.kind == NativeResourceKind::surface && surface.width == 640 &&
            surface.height == 480 && surface.depth == 1 && surface.levels == 1 &&
            surface.multisample_type == 4);
+    CpuShadowResources resources;
+    assert(resources.create(9, surface));
+    const auto surface_view = NativeD3d9ResourceView(resources, 9).texture_descriptor();
+    assert(surface_view.status.code == NativeStatusCode::Ok &&
+           surface_view.descriptor.resource_type == 1 &&
+           surface_view.descriptor.multisample_type == 4);
 }
 
 int main() {

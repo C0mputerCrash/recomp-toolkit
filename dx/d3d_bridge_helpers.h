@@ -3049,6 +3049,13 @@ struct D3d9HostResource {
         return cache.resolve(id, *entry->second.view);
     }
 
+    const d3d9_gl::NativeD3d9ResourceView *native_resource_view(uint32_t id) const {
+        const auto entry = native_shadow_entries.find(id);
+        if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
+            return nullptr;
+        return &*entry->second.view;
+    }
+
     const d3d9_gl::NativeD3d9ResourceView *native_buffer_view(uint32_t id) const {
         auto entry = native_shadow_entries.find(id);
         if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)

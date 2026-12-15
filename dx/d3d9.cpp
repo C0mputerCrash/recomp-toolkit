@@ -341,26 +341,11 @@ static bool d3d9_gl_color_view(ComObj *surface, d3d9_gl::D3d9ColorView &view, st
     result.face = surface->d3d9_face;
     result.level = surface->d3d9_level;
     result.volume = surface->d3d9_volume;
-    const auto texture = owner->d3d9_resource->texture_descriptor();
-    if (texture.status.code == recomp::d3d::StatusCode::Ok) {
-        const auto level =
-            owner->d3d9_resource->texture_level_descriptor(result.face, result.level);
-        if (level.status.code != recomp::d3d::StatusCode::Ok) {
-            error = "D3D9 GL StretchRect texture level descriptor is unavailable";
-            return false;
-        }
-        result.resource_type = texture.descriptor.resource_type;
-        result.format = level.descriptor.format;
-        result.width = texture.descriptor.width;
-        result.height = texture.descriptor.height;
-        result.usage = texture.descriptor.usage;
-        result.levels = texture.descriptor.levels;
-    } else {
-        const auto descriptor = surface->d3d9_resource
-                                    ? surface->d3d9_resource->surface_descriptor()
-                                    : recomp::d3d::D3d9SurfaceDescriptorResult{};
-        if (descriptor.status.code != recomp::d3d::StatusCode::Ok) {
-            error = "D3D9 GL StretchRect surface descriptor is unavailable";
+    const auto *native_view = owner->d3d9_resource->native_resource_view(surface->id);
+    if (native_view) {
+        const auto descriptor = native_view->texture_descriptor();
+        if (descriptor.status.code != d3d9_gl::NativeStatusCode::Ok) {
+            error = "D3D9 GL StretchRect native resource descriptor is unavailable";
             return false;
         }
         result.resource_type = descriptor.descriptor.resource_type;
@@ -368,8 +353,49 @@ static bool d3d9_gl_color_view(ComObj *surface, d3d9_gl::D3d9ColorView &view, st
         result.width = descriptor.descriptor.width;
         result.height = descriptor.descriptor.height;
         result.usage = descriptor.descriptor.usage;
-        result.levels = 1;
-        result.multisample = descriptor.descriptor.multisample_type;
+        result.levels = descriptor.descriptor.levels;
+        if (result.resource_type == 1) {
+            result.levels = 1;
+            result.multisample = descriptor.descriptor.multisample_type;
+        } else {
+            const auto level = native_view->texture_level_descriptor(result.face, result.level);
+            if (level.status.code != d3d9_gl::NativeStatusCode::Ok) {
+                error = "D3D9 GL StretchRect native texture level is unavailable";
+                return false;
+            }
+            result.format = level.descriptor.format;
+        }
+    } else {
+        const auto texture = owner->d3d9_resource->texture_descriptor();
+        if (texture.status.code == recomp::d3d::StatusCode::Ok) {
+            const auto level =
+                owner->d3d9_resource->texture_level_descriptor(result.face, result.level);
+            if (level.status.code != recomp::d3d::StatusCode::Ok) {
+                error = "D3D9 GL StretchRect texture level descriptor is unavailable";
+                return false;
+            }
+            result.resource_type = texture.descriptor.resource_type;
+            result.format = level.descriptor.format;
+            result.width = texture.descriptor.width;
+            result.height = texture.descriptor.height;
+            result.usage = texture.descriptor.usage;
+            result.levels = texture.descriptor.levels;
+        } else {
+            const auto descriptor = surface->d3d9_resource
+                                        ? surface->d3d9_resource->surface_descriptor()
+                                        : recomp::d3d::D3d9SurfaceDescriptorResult{};
+            if (descriptor.status.code != recomp::d3d::StatusCode::Ok) {
+                error = "D3D9 GL StretchRect surface descriptor is unavailable";
+                return false;
+            }
+            result.resource_type = descriptor.descriptor.resource_type;
+            result.format = descriptor.descriptor.format;
+            result.width = descriptor.descriptor.width;
+            result.height = descriptor.descriptor.height;
+            result.usage = descriptor.descriptor.usage;
+            result.levels = 1;
+            result.multisample = descriptor.descriptor.multisample_type;
+        }
     }
     view = result;
     error.clear();

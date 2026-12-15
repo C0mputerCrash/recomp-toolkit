@@ -123,7 +123,7 @@ struct NativeBufferDescriptorResult {
 
 struct NativeTextureDescriptor {
     std::uint32_t resource_type = 0, width = 0, height = 0, depth = 1, levels = 0;
-    std::uint32_t format = 0, usage = 0, pool = 0;
+    std::uint32_t format = 0, usage = 0, pool = 0, multisample_type = 0;
 };
 
 struct NativeTextureDescriptorResult {
