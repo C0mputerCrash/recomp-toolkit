@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace d3d9_gl {
 
@@ -90,6 +92,16 @@ inline bool color_mask(uint32_t v, uint8_t &out) {
     return true;
 }
 
+inline bool finite_float(uint32_t v, float &out) {
+    static_assert(sizeof(float) == sizeof(v), "DWORD float representation");
+    float f = 0.f;
+    std::memcpy(&f, &v, sizeof f);
+    if (!std::isfinite(f))
+        return false;
+    out = f == 0.f ? 0.f : f;
+    return true;
+}
+
 inline std::array<float, 4> argb(uint32_t v) {
     return {float((v >> 16) & 255) / 255.f, float((v >> 8) & 255) / 255.f, float(v & 255) / 255.f,
             float(v >> 24) / 255.f};
@@ -116,6 +128,7 @@ struct DrawState {
     // This subset targets an 8-bit stencil attachment (e.g. D24S8).
     uint32_t stencil_ref = 0, stencil_read_mask = 255, stencil_write_mask = 255;
     StencilFace front_stencil, back_stencil;
+    float depth_bias = 0.f, slope_scale_depth_bias = 0.f;
 };
 
 class RenderState {
@@ -187,6 +200,8 @@ class RenderState {
             return operation(v, state_.rgb_op);
         case 174:
             return boolean(v, state_.scissor);
+        case 175:
+            return finite_float(v, state_.slope_scale_depth_bias);
         case 185:
             return boolean(v, two_sided_);
         case 186:
@@ -204,6 +219,8 @@ class RenderState {
         case 193:
             state_.blend_color = argb(v);
             return true;
+        case 195:
+            return finite_float(v, state_.depth_bias);
         case 206:
             return boolean(v, separate_alpha_);
         case 207:
