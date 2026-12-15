@@ -137,8 +137,16 @@ fn active_effect_pass() -> Option<EffectPass> {
 fn effect_requests_readback(pass: Option<&EffectPass>, filters: Option<&[String]>) -> bool {
     pass.is_some_and(|pass| {
         pass.succeeded
-            && filters.is_some_and(|filters| effect_filter_matches(filters, &pass.technique))
+            && filters
+                .is_some_and(|filters| effect_readback_filter_matches(filters, &pass.technique))
     })
+}
+
+fn effect_readback_filter_matches(filters: &[String], technique: &str) -> bool {
+    let technique = technique.to_ascii_lowercase();
+    filters
+        .iter()
+        .any(|filter| filter == "*" || filter == &technique)
 }
 
 fn effect_pass_for_filters(
@@ -188,16 +196,17 @@ pub(super) fn begin_effect_pass(
         } else {
             None
         };
-    let readback_context = effect_pass_for_filters(
-        gl_draw_readback_effect_filter(),
-        effect_id,
-        source_hash,
-        technique,
-        pass,
-        pass_name,
-        frame,
-        succeeded,
-    );
+    let readback_context = gl_draw_readback_effect_filter()
+        .filter(|filters| effect_readback_filter_matches(filters, technique))
+        .map(|_| EffectPass {
+            effect_id,
+            source_hash,
+            technique: technique.to_owned(),
+            pass,
+            pass_name: pass_name.to_owned(),
+            frame,
+            succeeded,
+        });
     let context = correlation_context.or(readback_context);
     ACTIVE_EFFECT_PASS.with(|active| *active.borrow_mut() = context);
 }
@@ -532,6 +541,22 @@ mod tests {
             effect_pass_for_filters(Some(&filters), 4, 0x5678, "Water", 0, "p0", 99, true).unwrap();
         assert!(effect_requests_readback(Some(&pass), Some(&filters)));
         assert!(!effect_requests_readback(Some(&pass), None));
+
+        let water_shadow = effect_pass_for_filters(
+            Some(&filters),
+            4,
+            0x5678,
+            "StandardShadow_ConstWaterDepth",
+            0,
+            "p0",
+            99,
+            true,
+        )
+        .unwrap();
+        assert!(!effect_requests_readback(
+            Some(&water_shadow),
+            Some(&filters)
+        ));
 
         let failed_pass = EffectPass {
             succeeded: false,
