@@ -2287,7 +2287,7 @@ D3d9AdapterIdentifierResult d3d9_adapter_identifier(uint32_t adapter) {
 
 Status d3d9_check_device_type(const D3d9CheckDeviceTypeRequest &req) {
     if (req.adapter != 0 || req.device_type != 1u)
-        return err_status(StatusCode::Unsupported, "unsupported device type");
+        return err_status(StatusCode::NotAvailable, "unsupported device type");
     return ok_status();
 }
 
@@ -2296,7 +2296,7 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
         return err_status(StatusCode::InvalidArgument, "invalid adapter");
     uint32_t p = 0, s = 0;
     if (!format_layout(req.check_format, 4u, 4u, p, s))
-        return err_status(StatusCode::Unsupported, "unsupported format");
+        return err_status(StatusCode::NotAvailable, "unsupported format");
     return ok_status();
 }
 
@@ -2304,13 +2304,13 @@ ValueResult d3d9_check_device_multisample_type(const D3d9CheckMultiSampleRequest
     if (req.adapter != 0)
         return {err_status(StatusCode::InvalidArgument, "invalid adapter"), 0};
     if (req.multisample_type > 1u)
-        return {err_status(StatusCode::Unsupported, "multisampling unsupported"), 0};
+        return {err_status(StatusCode::NotAvailable, "multisampling unavailable"), 0};
     return {ok_status(), 1u};
 }
 
 Status d3d9_check_depth_stencil_match(const D3d9CheckDepthStencilRequest &req) {
     if (req.adapter != 0 || !is_depth_format(req.depth_stencil_format))
-        return err_status(StatusCode::Unsupported, "unsupported depth stencil format");
+        return err_status(StatusCode::NotAvailable, "unsupported depth stencil format");
     return ok_status();
 }
 
