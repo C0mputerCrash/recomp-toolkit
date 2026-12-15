@@ -9,6 +9,7 @@
 #include "d3d_bridge_helpers.h"
 #include "../graphics/d3d9-gl/live_sampler_bindings.h"
 #include "../graphics/d3d9-gl/bound_geometry.h"
+#include "../graphics/d3d9-gl/geometry_diagnostic_budget.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "guest_memory.h"
 #include "d3dx9shader_shim.h"
@@ -5451,18 +5452,15 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
         return;
     const bool trace_selected =
         trace_inputs && recomp::d3d::d3d9_gl_draw_readback_requested(*dev->d3d9_device->value);
-    if (!enabled && !trace_selected)
+    static d3d9_gl::GeometryDiagnosticBudget budget;
+    const auto action = budget.reserve(enabled, trace_selected);
+    if (action == d3d9_gl::GeometryDiagnosticAction::skip)
         return;
-    static std::atomic<uint32_t> attempts{0};
-    uint32_t attempt = attempts.load(std::memory_order_relaxed);
-    do {
-        if (attempt >= (trace_selected ? 8u : 65u))
-            return;
-    } while (!attempts.compare_exchange_weak(attempt, attempt + 1, std::memory_order_relaxed));
-    if (!trace_selected && attempt == 64) {
+    if (action == d3d9_gl::GeometryDiagnosticAction::validation_cap) {
         LOGW("d3d9: GL bound geometry diagnostic capped at 64 attempted draws");
         return;
     }
+    const bool emit_trace = action == d3d9_gl::GeometryDiagnosticAction::trace;
 
     try {
         const auto &device = *dev->d3d9_device;
@@ -5509,7 +5507,7 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
              result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected",
              shader.value, unsigned(request.indexed), unsigned(result.status),
              plan.shader.vertices.count, plan.primitive.count);
-        if (trace_selected && result.status == d3d9_gl::BoundGeometryStatus::ok) {
+        if (emit_trace && result.status == d3d9_gl::BoundGeometryStatus::ok) {
             const auto constants = device.shader_constants_f(false, 0, 14);
             if (constants.status.code == recomp::d3d::StatusCode::Ok &&
                 constants.values.size() >= 56) {

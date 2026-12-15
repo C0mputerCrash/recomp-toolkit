@@ -1,4 +1,5 @@
 #include "../geometry_device.h"
+#include "../geometry_diagnostic_budget.h"
 
 #ifdef NDEBUG
 #undef NDEBUG // Tests must run even in Release builds.
@@ -15,6 +16,33 @@
 #endif
 
 namespace {
+
+void exercise_geometry_diagnostic_budget() {
+    using d3d9_gl::GeometryDiagnosticAction;
+    using d3d9_gl::GeometryDiagnosticBudget;
+    using Action = GeometryDiagnosticAction;
+
+    GeometryDiagnosticBudget late_trace;
+    for (unsigned i = 0; i < 64; ++i)
+        assert(late_trace.reserve(true, false) == Action::validate);
+    assert(late_trace.reserve(true, false) == Action::validation_cap);
+    assert(late_trace.reserve(true, false) == Action::skip);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(late_trace.reserve(true, true) == Action::trace);
+    assert(late_trace.reserve(true, true) == Action::skip);
+    assert(late_trace.reserve(true, false) == Action::skip);
+
+    GeometryDiagnosticBudget early_trace;
+    for (unsigned i = 0; i < 100; ++i)
+        assert(early_trace.reserve(false, false) == Action::skip);
+    for (unsigned i = 0; i < 8; ++i)
+        assert(early_trace.reserve(false, true) == Action::trace);
+    assert(early_trace.reserve(false, true) == Action::skip);
+    for (unsigned i = 0; i < 64; ++i)
+        assert(early_trace.reserve(true, true) == Action::validate);
+    assert(early_trace.reserve(true, true) == Action::validation_cap);
+    assert(early_trace.reserve(true, true) == Action::skip);
+}
 
 constexpr uint32_t array_buffer = 0x8892;
 constexpr uint32_t stream_draw = 0x88e0;
@@ -507,6 +535,7 @@ int main() {
            DrawSubmissionResult::empty);
     assert(gl.calls == calls);
     assert(arena.shutdown().status == ArenaStatus::ok);
+    exercise_geometry_diagnostic_budget();
     exercise_inline_geometry_plan();
     exercise_geometry_owner();
 }
