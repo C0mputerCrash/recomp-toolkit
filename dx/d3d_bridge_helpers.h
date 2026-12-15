@@ -1,6 +1,10 @@
 #pragma once
 
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+#include "d3d_bridge_native.h"
+#else
 #include "d3d_bridge.h"
+#endif
 #include "../platform/os.h"
 #include "../graphics/d3d9-gl/frame_device.h"
 #include "../graphics/d3d9-gl/gl_context.h"
@@ -54,6 +58,7 @@ inline bool d3d9_gl_translate_native(bool pixel, const std::uint32_t *bytecode,
 
 #include "../graphics/d3d9-gl/texture_snapshot_cache.h"
 
+#if !defined(RECOMP_D3D9_GL_NATIVE_ONLY)
 struct D3dTextureSync {
     bool valid = false;
     uint32_t texture_id = 0;
@@ -92,6 +97,9 @@ struct D3dHostDevice {
 
     D3dHostDevice() : value(recomp::d3d::new_device()) {}
 };
+#else
+struct D3dHostDevice {};
+#endif
 
 struct D3d9HostResource;
 
@@ -3541,6 +3549,7 @@ inline recomp::d3d::D3dxImageInfoResult d3dx_image_info(rust::Slice<const uint8_
     return recomp::d3d::d3d9_d3dx_image_info(bytes);
 }
 
+#if !defined(RECOMP_D3D9_GL_NATIVE_ONLY)
 struct D3dHostStorage {
     rust::Box<recomp::d3d::Storage> value;
 
@@ -3614,6 +3623,19 @@ struct D3dHostDevice7State {
 
     D3dHostDevice7State() : value(recomp::d3d::new_device7_state()) {}
 };
+#else
+struct D3dHostStorage {};
+struct D3dHostResource {
+    uint64_t bump_generation() {
+        return 0;
+    }
+};
+struct D3dHostDevice7State {
+    uint32_t d3d_obj = 0;
+    uint8_t device_guid[16] = {};
+    bool tnl = false;
+};
+#endif
 
 inline bool d3d_bridge_ok(const recomp::d3d::Status &status) {
     return status.code == recomp::d3d::StatusCode::Ok;

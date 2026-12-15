@@ -6,11 +6,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 
 option(RECOMP_D3D9_GL_NATIVE_ONLY
-       "Build the standalone native C++ D3D9-GL renderer without Rust or the CXX bridge" OFF)
-if(RECOMP_D3D9_GL_NATIVE_ONLY AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  message(FATAL_ERROR
-    "RECOMP_D3D9_GL_NATIVE_ONLY is an isolated renderer build; configure graphics/d3d9-gl directly")
-endif()
+       "Build the native C++ D3D9-GL renderer without Rust or the CXX bridge" OFF)
 
 add_library(recomp_d3d9_gl STATIC frame_device.cpp gl_program_cache.cpp gl_shader_diagnostics.cpp
                                    shader_ir.cpp glsl_translator.cpp native_device.cpp

@@ -920,7 +920,11 @@ static void configure_d3d9_shader_model() {
 
 static bool d3d9_gl_backend_requested() {
     const char *backend = os_getenv("RECOMP_D3D9_BACKEND");
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    return !backend || !*backend || strcmp(backend, "gl") == 0;
+#else
     return backend && strcmp(backend, "gl") == 0;
+#endif
 }
 
 static void d3d9_log_backend(const char *selected) {

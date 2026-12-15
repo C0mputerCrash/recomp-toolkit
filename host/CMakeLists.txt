@@ -29,6 +29,10 @@ else()
   set(RECOMP_OBJC_ARC "")
 endif()
 
+if(RECOMP_D3D9_GL_NATIVE_ONLY)
+  return()
+endif()
+
 add_subdirectory(gpu)
 include(${RECOMP_ROOT}/cmake/RustCompositor.cmake)
 

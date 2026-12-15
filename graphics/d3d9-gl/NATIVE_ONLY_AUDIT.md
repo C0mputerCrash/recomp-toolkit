@@ -1,8 +1,8 @@
 # D3D9-GL Native-Only Audit
 
-Status updated 2026-12-15 after the native state-block shadow work.
-This document tracks the boundary between the native C++ renderer and the still
-Bridge-backed D3D9 guest adapter.
+Status updated 2026-12-15 after Step 3B (`RECOMP_D3D9_GL_NATIVE_ONLY=ON` in `recomp_dx`).
+This document tracks the boundary between the native C++ renderer/adapter and the
+remaining D3DX effect/image services.
 
 ## Source map
 
@@ -16,7 +16,7 @@ Bridge-backed D3D9 guest adapter.
 | Render targets | `NativeDeviceState` holds target bindings; `RenderTargetCache` and GL `StretchRect` use native resource views first when registered. | `SetRenderTarget`/`GetRenderTarget`, depth binding, implicit backbuffer/depth registration, reset and present still call Bridge APIs. Native target bindings are mirrors after Bridge validation. |
 | Device state | `NativeDeviceState` stores render/sampler/texture-stage state, viewport/scissor, transforms, material, lights, clip planes, shader constants, stream bindings, indices, declarations, shader bindings, and selective D3D9 state-block snapshots. The GL bound-draw and UP-draw sessions consume `NativeDrawDeviceView`; successful setters mirror state into C++, while state-block create/begin/end/capture/apply/destroy keep a parallel native snapshot. It stores and exposes the full 512-register vertex float bank used by uniform capture. | The Bridge remains authoritative for validation, actual state mutation and handles. The C++ state blocks are mirrors, not yet a replacement; most guest getters, device setup/reset and resource/shader/declaration lifetime still use Bridge calls. |
 | Guest COM adapter | C++ guest callbacks and GL draw submission live in `dx/d3d9.cpp`. For an active GL device, buffer Lock/Unlock and draw-time locked-buffer sync use the native C++ staging path; WGPU keeps the Bridge path. | The callbacks still use Bridge-owned `D3d9HostDevice`/`D3d9HostResource` and Bridge result/request types for device, resource, shader, query, D3DX, texture-lock, and guest-memory operations. The adapter has not been compiled without generated Bridge headers. |
-| CMake selection | Standalone `graphics/d3d9-gl` builds the renderer, translator, resource/state core, guest-buffer and guest-texture staging, and CPU tests without Cargo or CXX. The `switch-gl-probe` also cross-compiles `guest_buffer_shadow.cpp` and `guest_texture_shadow.cpp` with devkitA64. | `dx/CMakeLists.txt` still compiles `dx/d3d9.cpp`, generates/includes the D3D bridge headers, builds the `d3d8-wgpu` Rust library, and links it into `recomp_dx`. `RECOMP_D3D9_GL_NATIVE_ONLY` remains isolated to the renderer subproject and does not select a native guest adapter. |
+| CMake selection | `RECOMP_D3D9_GL_NATIVE_ONLY=ON` is now supported in `dx/CMakeLists.txt`, `graphics/d3d9-gl/CMakeLists.txt`, and `host/CMakeLists.txt`. It compiles and links `recomp_dx`, `recomp_dx_null`, `d3d9_native_dx_tests`, `pad_tests`, and `null_host_link` using `dx/d3d_bridge_native.h/.cpp` + `dx/d3d_legacy_native_stubs.cpp` with zero Cargo, `rustc`, `d3d8-wgpu`, or CXX bridge headers. | `RECOMP_D3D9_GL_NATIVE_ONLY=OFF` keeps the existing Windows WGPU reference path unchanged. D3DX Effect/ConstantTable/image-decode calls in `d3d_bridge_native.cpp` fail closed with `StatusCode::Unsupported` until ported natively. |
 
 ## What current checks prove
 

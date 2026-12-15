@@ -1,9 +1,20 @@
+option(RECOMP_D3D9_GL_NATIVE_ONLY
+       "Build recomp_dx using only the native C++ D3D9-GL backend without Rust or Cargo" OFF)
+option(RECOMP_D3D8_WGPU "Enable Rust GPU rendering in native shims" OFF)
+if(RECOMP_D3D9_GL_NATIVE_ONLY AND RECOMP_D3D8_WGPU)
+  message(FATAL_ERROR "RECOMP_D3D9_GL_NATIVE_ONLY and RECOMP_D3D8_WGPU are mutually exclusive")
+endif()
+
 set(RECOMP_DX_SOURCES
-  com.cpp dx.cpp host_api.cpp display_stubs.cpp ddraw.cpp d3d.cpp d3d7.cpp d3d11.cpp dxgi.cpp d3dcompiler.cpp
+  com.cpp dx.cpp host_api.cpp display_stubs.cpp ddraw.cpp d3d.cpp d3d11.cpp dxgi.cpp d3dcompiler.cpp
   d3dx10.cpp dsound.cpp dshow.cpp mp3_source.cpp dinput.cpp dinput_joystick.cpp xinput.cpp qmixer.cpp
   mss32.cpp redbook.cpp avi.cpp waveout.cpp fmod.cpp soundlib.cpp galaxy_stub.cpp riff.cpp wav_source.cpp bink.cpp video_frame.cpp mf_media.cpp
-  mf.cpp weanetr.cpp dplayx.cpp d3d9.cpp d3dx9_compile.cpp
-  d3dx9.cpp d3d8.cpp)
+  mf.cpp weanetr.cpp dplayx.cpp d3d9.cpp d3dx9_compile.cpp d3dx9.cpp)
+if(RECOMP_D3D9_GL_NATIVE_ONLY)
+  list(APPEND RECOMP_DX_SOURCES d3d_bridge_native.cpp d3d_legacy_native_stubs.cpp)
+else()
+  list(APPEND RECOMP_DX_SOURCES d3d7.cpp d3d8.cpp)
+endif()
 
 include(${CMAKE_SOURCE_DIR}/cmake/Vkd3dShader.cmake)
 
@@ -127,7 +138,6 @@ recomp_link_video(recomp_dx)
 target_compile_options(recomp_dx PRIVATE ${RECOMP_WARN_HOST})
 recomp_optimize(recomp_dx 2)
 
-option(RECOMP_D3D8_WGPU "Enable Rust GPU rendering in native shims" OFF)
 set(RECOMP_RENDERER_CARGO_TARGET "" CACHE STRING "Native Cargo target triple for the renderer")
 if(EXISTS "${RECOMP_GAME_DIR}/graphics/d3d8-wgpu/Cargo.toml")
   message(FATAL_ERROR "Per-game renderer overrides are unsupported; use the kit graphics workspace so native headers and Rust libraries agree")
@@ -136,6 +146,7 @@ set(RECOMP_GRAPHICS_DIR "${RECOMP_ROOT}/graphics")
 set(RECOMP_GRAPHICS_DIR "${RECOMP_GRAPHICS_DIR}" PARENT_SCOPE)
 add_subdirectory("${RECOMP_GRAPHICS_DIR}/d3d9-gl" "${RECOMP_BUILD_ROOT}/d3d9-gl")
 target_link_libraries(recomp_dx PUBLIC recomp_d3d9_gl)
+if(NOT RECOMP_D3D9_GL_NATIVE_ONLY)
 set(RECOMP_D3D8_WGPU_DIR "${RECOMP_GRAPHICS_DIR}/d3d8-wgpu")
 if(RECOMP_DEPENDENCIES)
   if(RECOMP_RENDERER_CARGO_TARGET)
@@ -218,6 +229,9 @@ if(RECOMP_D3D8_WGPU)
   target_compile_definitions(recomp_dx PRIVATE RECOMP_D3D8_WGPU=1)
 endif()
 target_link_libraries(recomp_dx PUBLIC d3d8_wgpu)
+else()
+  target_compile_definitions(recomp_dx PUBLIC RECOMP_D3D9_GL_NATIVE_ONLY=1)
+endif()
 
 # The same shims with every host callback a strong no-op: a binary linking
 # these can neither draw nor play sound. Profile and mod tests use it.
@@ -233,6 +247,9 @@ recomp_link_video(recomp_dx_null)
 target_compile_definitions(recomp_dx_null PUBLIC RECOMP_NULL_HOST)
 target_compile_options(recomp_dx_null PRIVATE ${RECOMP_WARN_HOST})
 recomp_optimize(recomp_dx_null 1)
+if(RECOMP_D3D9_GL_NATIVE_ONLY)
+  target_compile_definitions(recomp_dx_null PUBLIC RECOMP_D3D9_GL_NATIVE_ONLY=1)
+endif()
 if(TARGET d3d8_wgpu)
   if(TARGET d3d_bridge_headers)
     add_dependencies(recomp_dx_null d3d_bridge_headers)
@@ -244,6 +261,7 @@ endif()
 
 
 if(NOT IOS AND NOT ANDROID)
+if(NOT RECOMP_D3D9_GL_NATIVE_ONLY)
 # Descriptor/lifetime tests use CPU resources and GPU-backed render-target fixtures.
 add_executable(d3d8_surface_tests tests/d3d8_surface_tests.cpp
   ${RECOMP_ROOT}/runtime/tests/stub_recomp_call.cpp)
@@ -253,6 +271,20 @@ recomp_optimize(d3d8_surface_tests 1)
 recomp_test_binary(d3d8_surface_tests)
 add_test(NAME d3d8_surface_tests COMMAND d3d8_surface_tests)
 set_tests_properties(d3d8_surface_tests PROPERTIES LABELS gpu)
+endif()
+if(RECOMP_D3D9_GL_NATIVE_ONLY)
+  add_executable(d3d9_native_dx_tests tests/d3d9_native_dx_tests.cpp
+    ${RECOMP_ROOT}/runtime/tests/stub_recomp_call.cpp)
+  target_link_libraries(d3d9_native_dx_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
+  target_compile_options(d3d9_native_dx_tests PRIVATE ${RECOMP_WARN_HOST})
+  recomp_optimize(d3d9_native_dx_tests 1)
+  recomp_test_binary(d3d9_native_dx_tests)
+  add_test(NAME d3d9_native_dx_tests COMMAND d3d9_native_dx_tests)
+  set_tests_properties(d3d9_native_dx_tests PROPERTIES LABELS nogame)
+endif()
+if(RECOMP_D3D9_GL_NATIVE_ONLY)
+  target_compile_definitions(recomp_dx_null PUBLIC RECOMP_D3D9_GL_NATIVE_ONLY=1)
+endif()
 if(TARGET d3d8_wgpu)
   add_executable(d3d9_guest_tests tests/d3d9_guest_tests.cpp
     ${RECOMP_ROOT}/runtime/tests/stub_recomp_call.cpp)
@@ -297,6 +329,7 @@ add_test(NAME host_api_header_check
           -I${RECOMP_ROOT} -fsyntax-only -x c++ ${CMAKE_CURRENT_SOURCE_DIR}/host_api.h)
 set_tests_properties(host_api_header_check PROPERTIES LABELS nogame)
 
+if(NOT RECOMP_D3D9_GL_NATIVE_ONLY)
 add_executable(dx_tests tests/dx_tests.cpp
   ${RECOMP_ROOT}/runtime/tests/stub_recomp_call.cpp
   $<TARGET_OBJECTS:host_api_header_test>)
@@ -306,6 +339,7 @@ recomp_optimize(dx_tests 1)
 recomp_test_binary(dx_tests)
 add_test(NAME dx_tests COMMAND dx_tests WORKING_DIRECTORY ${RECOMP_ROOT})
 set_tests_properties(dx_tests PROPERTIES LABELS nogame)
+endif()
 
 # The virtual pad through the DirectInput joystick and XInput. Its own binary
 # because it defines the host_pad_* callbacks strongly, which dx_tests must not.
