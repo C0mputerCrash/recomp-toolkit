@@ -2737,6 +2737,11 @@ struct D3d9Staging {
 };
 
 struct D3d9HostResource {
+    uint32_t native_buffer_guest_base = 0;
+    uint32_t native_buffer_guest_size = 0;
+    bool native_buffer_guest_base_valid = false;
+    bool native_buffer_lock_writable = false;
+
     struct NativeShadowEntry {
         std::optional<d3d9_gl::NativeD3d9ResourceView> view;
         std::map<uint64_t, uint64_t> texture_generations;
@@ -2886,6 +2891,23 @@ struct D3d9HostResource {
             (void)id;
             entry.buffer_dirty = true;
         }
+    }
+
+    bool write_native_buffer_shadow(uint32_t id, const uint8_t *bytes, size_t size) const {
+        auto entry = native_shadow_entries.find(id);
+        d3d9_gl::NativeResourceDescriptor descriptor;
+        if (!native_shadow_resources || entry == native_shadow_entries.end() ||
+            !entry->second.view || !bytes || !size ||
+            !native_shadow_resources->descriptor(id, descriptor) ||
+            (descriptor.kind != d3d9_gl::NativeResourceKind::vertex_buffer &&
+             descriptor.kind != d3d9_gl::NativeResourceKind::index_buffer) ||
+            descriptor.byte_size != size ||
+            !native_shadow_resources->update_buffer(id, 0, bytes, size))
+            return false;
+        for (auto &[resource_id, resource_entry] : native_shadow_entries) {
+            resource_entry.buffer_dirty = resource_id != id;
+        }
+        return true;
     }
 
     void mark_native_texture_shadow_dirty() const {

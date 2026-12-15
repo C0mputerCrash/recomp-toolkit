@@ -39,6 +39,7 @@ static const uint32_t D3DERR_NOTFOUND = MAKE_D3DHRESULT(2150);
 static const uint32_t D3DERR_MOREDATA = MAKE_D3DHRESULT(2151);
 static const uint32_t D3DERR_DEVICELOST = MAKE_D3DHRESULT(2152);
 static const uint32_t D3DERR_DEVICENOTRESET = MAKE_D3DHRESULT(2153);
+static constexpr uint32_t D3D9_LOCK_READONLY = 0x00000010u;
 static constexpr uint32_t D3D9_PIXEL_SHADER_FLOAT_CONSTANTS = 224;
 static recomp::d3d::GuestBufferBudget &d3d9_buffer_budget() {
     static auto budget = recomp::d3d::new_guest_buffer_budget();
@@ -6083,6 +6084,23 @@ static void buffer_lock_wgpu(X86 *c) {
     auto status = recomp::d3d::guest_buffer_lock(
         **resource.guest_buffer, d3d9_buffer_budget(), *resource.value,
         reinterpret_cast<uintptr_t>(&callbacks), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
+    if (status.code == recomp::d3d::StatusCode::Ok && resource.native_shadow_resources) {
+        d3d9_gl::NativeResourceDescriptor descriptor;
+        const uint32_t lock_pointer = arg(c, 3) && gm_valid(arg(c, 3), 4) ? rd32(arg(c, 3)) : 0;
+        const bool has_descriptor =
+            resource.native_shadow_resources->descriptor(o->id, descriptor) &&
+            (descriptor.kind == d3d9_gl::NativeResourceKind::vertex_buffer ||
+             descriptor.kind == d3d9_gl::NativeResourceKind::index_buffer) &&
+            descriptor.byte_size > 0 && descriptor.byte_size <= UINT32_MAX;
+        const uint32_t size = has_descriptor ? static_cast<uint32_t>(descriptor.byte_size) : 0;
+        const uint32_t offset = arg(c, 1);
+        const bool valid_base =
+            has_descriptor && lock_pointer >= offset && gm_valid(lock_pointer - offset, size);
+        resource.native_buffer_guest_base = valid_base ? lock_pointer - offset : 0;
+        resource.native_buffer_guest_size = valid_base ? size : 0;
+        resource.native_buffer_guest_base_valid = valid_base;
+        resource.native_buffer_lock_writable |= (arg(c, 4) & D3D9_LOCK_READONLY) == 0;
+    }
     com_ret(c, bridge_result(c, status));
 }
 
@@ -6095,11 +6113,40 @@ static void buffer_unlock_wgpu(X86 *c) {
     }
     auto callbacks = guest_memory_callbacks();
     auto &resource = *o->d3d9_resource;
+    std::vector<uint8_t> native_buffer_bytes;
+    const bool native_buffer_write = resource.native_buffer_lock_writable;
+    bool native_buffer_copy_valid = false;
+    if (native_buffer_write && resource.native_buffer_guest_base_valid &&
+        resource.native_buffer_guest_size &&
+        gm_valid(resource.native_buffer_guest_base, resource.native_buffer_guest_size)) {
+        try {
+            const uint8_t *begin = gm_ptr(resource.native_buffer_guest_base);
+            native_buffer_bytes.assign(begin, begin + resource.native_buffer_guest_size);
+            native_buffer_copy_valid = true;
+        } catch (const std::bad_alloc &) {
+            LOGW("d3d9: native GL buffer shadow staging allocation failed for resource %u", o->id);
+        }
+    }
     auto status =
         recomp::d3d::guest_buffer_unlock(**resource.guest_buffer, d3d9_buffer_budget(),
                                          *resource.value, reinterpret_cast<uintptr_t>(&callbacks));
-    if (status.code == recomp::d3d::StatusCode::Ok)
+    if (status.code == recomp::d3d::StatusCode::Ok) {
+        if (native_buffer_write &&
+            (!native_buffer_copy_valid ||
+             !resource.write_native_buffer_shadow(o->id, native_buffer_bytes.data(),
+                                                  native_buffer_bytes.size())))
+            resource.mark_native_buffer_shadow_dirty();
+        resource.native_buffer_guest_base = 0;
+        resource.native_buffer_guest_size = 0;
+        resource.native_buffer_guest_base_valid = false;
+        resource.native_buffer_lock_writable = false;
+    } else {
         resource.mark_native_buffer_shadow_dirty();
+        resource.native_buffer_guest_base = 0;
+        resource.native_buffer_guest_size = 0;
+        resource.native_buffer_guest_base_valid = false;
+        resource.native_buffer_lock_writable = false;
+    }
     com_ret(c, bridge_result(c, status));
 }
 
