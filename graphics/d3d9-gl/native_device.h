@@ -74,6 +74,82 @@ class CpuShadowResources {
     std::unordered_map<std::uint32_t, Resource> resources_;
 };
 
+// Small value views which adapt the native CPU shadow to the existing GL
+// snapshot consumers. They deliberately contain no CXX or Rust types.
+enum class NativeStatusCode : std::uint8_t { Ok, Invalid };
+
+struct NativeStatus {
+    NativeStatusCode code = NativeStatusCode::Invalid;
+};
+
+enum class NativeBufferKind : std::uint8_t { Vertex, Index };
+
+struct NativeBufferDescriptor {
+    NativeBufferKind kind = NativeBufferKind::Vertex;
+    std::size_t size = 0;
+    std::uint32_t format = 0;
+    std::uint64_t generation = 0;
+};
+
+struct NativeBufferDescriptorResult {
+    NativeStatus status{};
+    NativeBufferDescriptor descriptor{};
+};
+
+struct NativeTextureDescriptor {
+    std::uint32_t resource_type = 0, width = 0, height = 0, depth = 1, levels = 0;
+    std::uint32_t format = 0, usage = 0, pool = 0;
+};
+
+struct NativeTextureDescriptorResult {
+    NativeStatus status{};
+    NativeTextureDescriptor descriptor{};
+};
+
+struct NativeLevelDescriptor {
+    std::uint32_t width = 0, height = 0, depth = 1, levels = 0, format = 0;
+};
+
+struct NativeLevelDescriptorResult {
+    NativeStatus status{};
+    NativeLevelDescriptor descriptor{};
+};
+
+struct NativeCpuTextureLevel {
+    NativeStatus status{};
+    std::size_t pitch = 0, size = 0;
+    std::uint64_t generation = 0;
+};
+
+struct NativeByteSnapshot {
+    std::shared_ptr<const std::vector<std::uint8_t>> storage;
+    const std::uint8_t *data() const {
+        return storage && !storage->empty() ? storage->data() : nullptr;
+    }
+    std::size_t size() const {
+        return storage ? storage->size() : 0;
+    }
+};
+
+class NativeD3d9ResourceView {
+  public:
+    NativeD3d9ResourceView(const CpuShadowResources &resources, std::uint32_t id)
+        : resources_(&resources), id_(id) {}
+
+    NativeBufferDescriptorResult buffer_descriptor() const;
+    NativeByteSnapshot buffer_bytes() const;
+    NativeTextureDescriptorResult texture_descriptor() const;
+    NativeLevelDescriptorResult texture_level_descriptor(std::uint32_t face,
+                                                         std::uint32_t level) const;
+    NativeCpuTextureLevel cpu_texture_snapshot_face_level(std::uint32_t face,
+                                                          std::uint32_t level) const;
+    NativeByteSnapshot level_bytes(std::uint32_t face, std::uint32_t level) const;
+
+  private:
+    const CpuShadowResources *resources_ = nullptr;
+    std::uint32_t id_ = 0;
+};
+
 struct NativeViewport {
     std::int32_t x = 0, y = 0;
     std::uint32_t width = 0, height = 0;
@@ -214,6 +290,41 @@ class NativeDeviceState {
     std::uint32_t next_declaration_ = 1;
 };
 
+struct NativeD3d9VertexElement {
+    std::uint16_t stream = 0, offset = 0;
+    std::uint8_t element_type = 0, method = 0, usage = 0, usage_index = 0;
+};
+
+struct NativeValueResult {
+    NativeStatus status{};
+    std::uint32_t value = 0;
+};
+
+struct NativeStreamResult {
+    NativeStatus status{};
+    std::uint32_t buffer = 0, offset = 0, stride = 0;
+};
+
+struct NativeDeclarationResult {
+    NativeStatus status{};
+    std::vector<NativeD3d9VertexElement> elements;
+};
+
+// Implements the read-only device interface consumed by bound_geometry.h.
+// The wrapper points at native state; it owns no resources or GPU objects.
+class NativeDrawDeviceView {
+  public:
+    explicit NativeDrawDeviceView(const NativeDeviceState &state) : state_(&state) {}
+    NativeValueResult indices() const;
+    NativeValueResult vertex_declaration() const;
+    NativeDeclarationResult declaration_elements(std::uint32_t handle) const;
+    NativeStreamResult stream_source(std::uint32_t stream) const;
+    NativeValueResult stream_freq(std::uint32_t stream) const;
+
+  private:
+    const NativeDeviceState *state_ = nullptr;
+};
+
 class NativeD3d9Device {
   public:
     CpuShadowResources &resources() {
@@ -227,6 +338,12 @@ class NativeD3d9Device {
     }
     const NativeDeviceState &state() const {
         return state_;
+    }
+    NativeD3d9ResourceView resource_view(std::uint32_t id) const {
+        return NativeD3d9ResourceView(resources_, id);
+    }
+    NativeDrawDeviceView draw_view() const {
+        return NativeDrawDeviceView(state_);
     }
     bool create_state_block(std::uint32_t handle);
     bool capture_state_block(std::uint32_t handle);

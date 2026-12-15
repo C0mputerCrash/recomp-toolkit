@@ -1,4 +1,5 @@
 #include "../native_device.h"
+#include "../bound_geometry.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -60,6 +61,21 @@ void texture_subresources_keep_versions_and_validate_layouts() {
     NativeSubresourceDescriptor short_pitch{0, 0, 4, 4, 1, 16, 63};
     assert(!resources.write_subresource(2, short_pitch, pixels.data(), pixels.size()));
     assert(!resources.texture_snapshot(2, 0, 2));
+
+    const NativeD3d9ResourceView view(resources, 2);
+    const auto texture = view.texture_descriptor();
+    assert(texture.status.code == NativeStatusCode::Ok);
+    assert(texture.descriptor.resource_type == 3 && texture.descriptor.width == 4 &&
+           texture.descriptor.levels == 3 && texture.descriptor.format == 21);
+    const auto mip = view.texture_level_descriptor(0, 1);
+    assert(mip.status.code == NativeStatusCode::Ok && mip.descriptor.width == 2 &&
+           mip.descriptor.height == 2 && mip.descriptor.levels == 3);
+    const auto cpu_mip = view.cpu_texture_snapshot_face_level(0, 0);
+    assert(cpu_mip.status.code == NativeStatusCode::Ok && cpu_mip.pitch == 16 &&
+           cpu_mip.size == 64 && cpu_mip.generation == current.generation);
+    const auto level_bytes = view.level_bytes(0, 0);
+    assert(level_bytes.size() == 64 && level_bytes.data()[0] == 29);
+    assert(view.cpu_texture_snapshot_face_level(0, 1).status.code == NativeStatusCode::Invalid);
 }
 
 void cube_and_volume_views_are_addressed_explicitly() {
@@ -276,11 +292,68 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     assert(!state.shader_bytecode(false, copied));
 }
 
+void native_resource_and_state_views_feed_bound_geometry() {
+    NativeD3d9Device device;
+    NativeResourceDescriptor vertex_descriptor;
+    vertex_descriptor.kind = NativeResourceKind::vertex_buffer;
+    vertex_descriptor.byte_size = 36;
+    assert(device.resources().create(11, vertex_descriptor));
+    std::array<std::uint8_t, 36> vertices{};
+    vertices[12] = 1;
+    assert(device.resources().update_buffer(11, 0, vertices.data(), vertices.size()));
+
+    NativeResourceDescriptor index_descriptor;
+    index_descriptor.kind = NativeResourceKind::index_buffer;
+    index_descriptor.byte_size = 6;
+    index_descriptor.format = 101;
+    assert(device.resources().create(12, index_descriptor));
+    const std::array<std::uint8_t, 6> indices{0, 0, 1, 0, 2, 0};
+    assert(device.resources().update_buffer(12, 0, indices.data(), indices.size()));
+
+    auto &state = device.state();
+    assert(state.set_stream_source(0, {11, 0, 12, 1}));
+    assert(state.set_indices(12));
+    const std::array<NativeVertexElement, 2> elements{{{0, 0, 2, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}}};
+    std::uint32_t declaration = 0;
+    assert(state.create_vertex_declaration(elements.data(), elements.size(), declaration));
+    assert(state.set_declaration(declaration));
+
+    const auto draw_device = device.draw_view();
+    auto vertex_view = device.resource_view(11);
+    auto index_view = device.resource_view(12);
+    const auto lookup = [&](std::uint32_t id,
+                            BufferSnapshotKind expected) -> const NativeD3d9ResourceView * {
+        if (id == 11 && expected == BufferSnapshotKind::vertex)
+            return &vertex_view;
+        if (id == 12 && expected == BufferSnapshotKind::index)
+            return &index_view;
+        return nullptr;
+    };
+    const ShaderVertexInput input{0, 0, 3};
+    BoundGeometry plan;
+    const auto result = prepare_bound_geometry(
+        draw_device, lookup, BoundDrawRequest{4, 1, true, 0, 0, 0, 3}, &input, 1, nullptr, plan);
+    assert(result.status == BoundGeometryStatus::ok);
+    assert(plan.indexed && plan.index.first == 0 && plan.index.last == 2);
+    assert(plan.shader.vertices.count == 1 && plan.shader.vertices.attributes[0].stride == 12);
+
+    const auto vertex_snapshot = vertex_view.buffer_descriptor();
+    const auto index_snapshot = index_view.buffer_descriptor();
+    assert(vertex_snapshot.status.code == NativeStatusCode::Ok &&
+           vertex_snapshot.descriptor.kind == NativeBufferKind::Vertex &&
+           vertex_snapshot.descriptor.generation == 2);
+    assert(index_snapshot.status.code == NativeStatusCode::Ok &&
+           index_snapshot.descriptor.kind == NativeBufferKind::Index &&
+           index_snapshot.descriptor.format == 101);
+    assert(index_view.buffer_bytes().data()[2] == 1);
+}
+
 int main() {
     buffer_snapshots_are_immutable_and_bounded();
     texture_subresources_keep_versions_and_validate_layouts();
     cube_and_volume_views_are_addressed_explicitly();
     device_state_starts_with_d3d9_defaults();
     device_state_tracks_bindings_constants_and_state_blocks();
+    native_resource_and_state_views_feed_bound_geometry();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }

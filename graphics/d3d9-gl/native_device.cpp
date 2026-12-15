@@ -366,6 +366,94 @@ NativeResourceSnapshot CpuShadowResources::texture_snapshot(std::uint32_t id, st
     return snapshot;
 }
 
+NativeBufferDescriptorResult NativeD3d9ResourceView::buffer_descriptor() const {
+    const auto snapshot = resources_->buffer_snapshot(id_);
+    if (!snapshot)
+        return {};
+    NativeBufferDescriptorResult result;
+    result.status.code = NativeStatusCode::Ok;
+    result.descriptor.kind = snapshot.resource.kind == NativeResourceKind::index_buffer
+                                 ? NativeBufferKind::Index
+                                 : NativeBufferKind::Vertex;
+    result.descriptor.size = snapshot.resource.byte_size;
+    result.descriptor.format = snapshot.resource.format;
+    result.descriptor.generation = snapshot.generation;
+    return result;
+}
+
+NativeByteSnapshot NativeD3d9ResourceView::buffer_bytes() const {
+    return {resources_->buffer_snapshot(id_).bytes};
+}
+
+NativeTextureDescriptorResult NativeD3d9ResourceView::texture_descriptor() const {
+    NativeResourceDescriptor descriptor;
+    if (!resources_->descriptor(id_, descriptor) || is_buffer(descriptor.kind))
+        return {};
+    NativeTextureDescriptorResult result;
+    result.status.code = NativeStatusCode::Ok;
+    switch (descriptor.kind) {
+    case NativeResourceKind::texture_2d:
+        result.descriptor.resource_type = 3;
+        break;
+    case NativeResourceKind::volume:
+        result.descriptor.resource_type = 4;
+        break;
+    case NativeResourceKind::cube:
+        result.descriptor.resource_type = 5;
+        break;
+    case NativeResourceKind::surface:
+        result.descriptor.resource_type = 1;
+        break;
+    default:
+        return {};
+    }
+    result.descriptor.width = descriptor.width;
+    result.descriptor.height = descriptor.height;
+    result.descriptor.depth = descriptor.depth;
+    result.descriptor.levels = descriptor.levels;
+    result.descriptor.format = descriptor.format;
+    result.descriptor.usage = descriptor.usage;
+    result.descriptor.pool = descriptor.pool;
+    return result;
+}
+
+NativeLevelDescriptorResult
+NativeD3d9ResourceView::texture_level_descriptor(std::uint32_t face, std::uint32_t level) const {
+    NativeResourceDescriptor resource;
+    if (!resources_->descriptor(id_, resource) || is_buffer(resource.kind) ||
+        level >= resource.levels ||
+        (resource.kind == NativeResourceKind::cube ? face >= 6 : face != 0))
+        return {};
+    NativeLevelDescriptorResult result;
+    result.status.code = NativeStatusCode::Ok;
+    result.descriptor.width = mip_dimension(resource.width, level);
+    result.descriptor.height = mip_dimension(resource.height, level);
+    result.descriptor.depth =
+        resource.kind == NativeResourceKind::volume ? mip_dimension(resource.depth, level) : 1;
+    result.descriptor.levels = resource.levels;
+    result.descriptor.format = resource.format;
+    return result;
+}
+
+NativeCpuTextureLevel
+NativeD3d9ResourceView::cpu_texture_snapshot_face_level(std::uint32_t face,
+                                                        std::uint32_t level) const {
+    const auto snapshot = resources_->texture_snapshot(id_, face, level);
+    if (!snapshot)
+        return {};
+    NativeCpuTextureLevel result;
+    result.status.code = NativeStatusCode::Ok;
+    result.pitch = snapshot.subresource.row_pitch;
+    result.size = snapshot.bytes->size();
+    result.generation = snapshot.generation;
+    return result;
+}
+
+NativeByteSnapshot NativeD3d9ResourceView::level_bytes(std::uint32_t face,
+                                                       std::uint32_t level) const {
+    return {resources_->texture_snapshot(id_, face, level).bytes};
+}
+
 bool NativeDeviceState::set_render_state(std::uint32_t state, std::uint32_t value) {
     if (state >= state_.render_states.size())
         return false;
@@ -742,6 +830,55 @@ bool NativeDeviceState::set_fvf_declaration(std::uint32_t handle, std::uint32_t 
 
 std::uint32_t NativeDeviceState::get_fvf() const {
     return state_.fvf;
+}
+
+NativeValueResult NativeDrawDeviceView::indices() const {
+    return {{NativeStatusCode::Ok}, state_->get_indices()};
+}
+
+NativeValueResult NativeDrawDeviceView::vertex_declaration() const {
+    return {{NativeStatusCode::Ok}, state_->get_declaration()};
+}
+
+NativeDeclarationResult NativeDrawDeviceView::declaration_elements(std::uint32_t handle) const {
+    std::vector<NativeVertexElement> native_elements;
+    if (!state_->vertex_declaration(handle, native_elements))
+        return {};
+    NativeDeclarationResult result;
+    result.status.code = NativeStatusCode::Ok;
+    try {
+        result.elements.reserve(native_elements.size());
+        for (const auto &element : native_elements) {
+            result.elements.push_back({static_cast<std::uint16_t>(element.stream),
+                                       static_cast<std::uint16_t>(element.offset),
+                                       static_cast<std::uint8_t>(element.type),
+                                       static_cast<std::uint8_t>(element.method),
+                                       static_cast<std::uint8_t>(element.usage),
+                                       static_cast<std::uint8_t>(element.usage_index)});
+        }
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+    return result;
+}
+
+NativeStreamResult NativeDrawDeviceView::stream_source(std::uint32_t stream) const {
+    NativeStreamBinding binding;
+    if (!state_->get_stream_source(stream, binding))
+        return {};
+    NativeStreamResult result;
+    result.status.code = NativeStatusCode::Ok;
+    result.buffer = binding.resource;
+    result.offset = binding.offset;
+    result.stride = binding.stride;
+    return result;
+}
+
+NativeValueResult NativeDrawDeviceView::stream_freq(std::uint32_t stream) const {
+    NativeStreamBinding binding;
+    if (!state_->get_stream_source(stream, binding))
+        return {};
+    return {{NativeStatusCode::Ok}, binding.frequency};
 }
 
 bool NativeDeviceState::set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,

@@ -128,6 +128,7 @@ if(RECOMP_D3D9_GL_DRIVER_TESTS)
 endif()
 add_executable(texture_resource_test texture_resource_test.cpp)
 target_include_directories(texture_resource_test PRIVATE ..)
+target_link_libraries(texture_resource_test PRIVATE recomp_d3d9_gl_native_only)
 set_target_properties(texture_resource_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)
 add_test(NAME texture_resource_test COMMAND texture_resource_test)
 

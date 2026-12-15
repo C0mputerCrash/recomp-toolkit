@@ -1,6 +1,7 @@
 #include "../texture_resource.h"
 #include "../texture_store.h"
 #include "../texture_snapshot_cache.h"
+#include "../native_device.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -676,6 +677,41 @@ void volume_snapshot_cache() {
     assert(cache.shutdown().status == S::ok);
 }
 
+void native_cpu_shadow_feeds_texture_snapshot_cache() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = true;
+    TextureSnapshotCache cache(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 2, 64);
+    NativeD3d9Device device;
+    NativeResourceDescriptor descriptor;
+    descriptor.kind = NativeResourceKind::texture_2d;
+    descriptor.width = descriptor.height = 2;
+    descriptor.depth = 1;
+    descriptor.levels = 1;
+    descriptor.format = 21;
+    assert(device.resources().create(77, descriptor));
+    std::array<std::uint8_t, 16> pixels{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const NativeSubresourceDescriptor subresource{0, 0, 2, 2, 1, 8, 16};
+    assert(device.resources().write_subresource(77, subresource, pixels.data(), pixels.size()));
+    const auto resource = device.resource_view(77);
+    auto first = cache.resolve(77, resource);
+    assert(first.status == S::ok && first.object == 101 && fake.uploads.size() == 1);
+    assert(fake.uploads[0].width == 2 && fake.uploads[0].height == 2 &&
+           fake.uploads[0].bytes.size() == pixels.size());
+    const auto hit = cache.resolve(77, resource);
+    assert(hit.status == S::ok && hit.cache_hit && hit.object == first.object &&
+           fake.uploads.size() == 1);
+    pixels[0] = 0xfe;
+    assert(device.resources().write_subresource(77, subresource, pixels.data(), pixels.size()));
+    const auto updated = cache.resolve(77, resource);
+    assert(updated.status == S::ok && !updated.cache_hit && updated.object != first.object &&
+           fake.uploads.size() == 2 && fake.uploads.back().bytes[0] == 0xfe);
+    assert(cache.shutdown().status == S::ok);
+}
+
 void lru_eviction_policy() {
     using namespace d3d9_gl;
     using S = TextureSnapshotStatus;
@@ -738,6 +774,7 @@ int main() {
     snapshot_cache();
     cube_a8_snapshot_cache();
     volume_snapshot_cache();
+    native_cpu_shadow_feeds_texture_snapshot_cache();
     lru_eviction_policy();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;
