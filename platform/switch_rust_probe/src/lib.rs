@@ -99,12 +99,14 @@ fn wide_integers(report: &mut Report) {
     let a: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
     let b: u128 = 0x0000_0000_0000_0001_0000_0000_0000_0007;
     let product = a.wrapping_mul(b);
-    let quotient = product / b;
+    let quotient = a / b;
     let shifted = (a << 67) >> 67;
     report.check(
         "u128_mul_div_shift",
-        quotient == a && shifted == a & ((1u128 << 61) - 1),
-        format!("product={product:#034x}"),
+        product == 0x06d3_a06d_3a06_d39f_f809_1a2b_3c4d_5e70
+            && quotient == 0x0123_4567_89ab_cdef
+            && shifted == 0x1edc_ba98_7654_3210,
+        format!("product={product:#034x} quotient={quotient:#x}"),
     );
 }
 
