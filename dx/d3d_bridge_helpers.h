@@ -98,6 +98,7 @@ struct D3d9HostDevice {
     d3d9_gl::NativeD3d9Device native_device;
     bool native_uniform_state_valid = true;
     bool native_shader_state_valid = true;
+    bool native_target_state_valid = true;
     bool native_present_available = true;
     bool gl_renderer = false;
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
@@ -684,16 +685,12 @@ struct D3d9HostDevice {
         d3d9_gl::D3d9ColorView color;
         if (!resolve_gl_color_view(lookup, gl_color_target_bindings[0], color, error))
             return nullptr;
-        const auto depth = depth_stencil();
-        if (depth.status.code != recomp::d3d::StatusCode::Ok) {
-            error = "D3D9 GL could not read the active depth-stencil binding";
-            return nullptr;
-        }
+        const auto depth = native_device.state().get_depth_stencil();
         d3d9_gl::D3d9DepthView depth_view;
-        if (depth.value) {
-            depth_view.view_id = depth.value;
+        if (depth.view) {
+            depth_view.view_id = depth.view;
             depth_view.resource_id = gl_depth_target_binding.resource_id;
-            if (depth.value == UINT32_MAX) {
+            if (depth.view == UINT32_MAX) {
                 const auto descriptor = depthbuffer_descriptor();
                 if (descriptor.status.code != recomp::d3d::StatusCode::Ok || !gl_frame_device ||
                     !gl_frame_device->render_target()) {
@@ -707,11 +704,11 @@ struct D3d9HostDevice {
                 depth_view.external_renderbuffer =
                     gl_frame_device->render_target()->depth_renderbuffer();
             } else {
-                if (gl_depth_target_binding.view_id != depth.value) {
+                if (gl_depth_target_binding.view_id != depth.view) {
                     error = "D3D9 GL depth-stencil view does not match the live binding";
                     return nullptr;
                 }
-                const auto *depth_resource = lookup(depth.value);
+                const auto *depth_resource = lookup(depth.view);
                 if (!depth_resource) {
                     error = "D3D9 GL depth-stencil has no owner-checked resource";
                     return nullptr;
@@ -740,8 +737,8 @@ struct D3d9HostDevice {
                     depth_view.texture_backed = texture.descriptor.resource_type == 3;
                 }
                 if (!depth_view.resource_id)
-                    depth_view.resource_id = depth.value;
-                depth_view.texture_backed |= depth_view.resource_id != depth.value;
+                    depth_view.resource_id = depth.view;
+                depth_view.texture_backed |= depth_view.resource_id != depth.view;
             }
         }
         const auto result = gl_render_target_cache->resolve(color, depth_view);
@@ -783,8 +780,11 @@ struct D3d9HostDevice {
         if (!gl_renderer || !gl_context || !gl_frame_device)
             return gl_failure(recomp::d3d::StatusCode::Unsupported,
                               "D3D9 GL Clear requested without an initialized GL device");
-        const auto active_target = render_target();
-        if (active_target.status.code != recomp::d3d::StatusCode::Ok)
+        if (!native_target_state_valid)
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL Clear native target state is out of sync");
+        d3d9_gl::NativeTargetBinding active_target;
+        if (!native_device.state().get_render_target(0, active_target))
             return gl_failure(recomp::d3d::StatusCode::Backend,
                               "D3D9 GL Clear could not read the render target");
         const auto viewport_state = viewport();
@@ -810,8 +810,7 @@ struct D3d9HostDevice {
             return gl_failure(recomp::d3d::StatusCode::Backend,
                               "D3D9 GL Clear could not release retired targets or textures");
         }
-        d3d9_gl::RenderTarget *target =
-            resolve_gl_render_target(lookup, active_target.value, error);
+        d3d9_gl::RenderTarget *target = resolve_gl_render_target(lookup, active_target.view, error);
         if (!target) {
             gl_context->release_current(error);
             return gl_failure(recomp::d3d::StatusCode::Unsupported, error);
@@ -822,8 +821,8 @@ struct D3d9HostDevice {
         const auto result = target->clear_d3d9(flags, color, z, stencil, vp,
                                                clear_rects.empty() ? nullptr : clear_rects.data(),
                                                clear_rects.size());
-        if (result == d3d9_gl::RenderTargetStatus::ok && active_target.value == 0)
-            trace_gl_backbuffer_mutation("clear", active_target.value, flags, color);
+        if (result == d3d9_gl::RenderTargetStatus::ok && active_target.view == 0)
+            trace_gl_backbuffer_mutation("clear", active_target.view, flags, color);
         const bool released = gl_context->release_current(error);
         if (result != d3d9_gl::RenderTargetStatus::ok || !released) {
             std::string message =
@@ -1218,6 +1217,9 @@ struct D3d9HostDevice {
             if (multiple_render_targets)
                 gl_color_target_bindings[index] = {id, resource_id, face, level, volume};
         }
+        if (result.code == recomp::d3d::StatusCode::Ok && index < 4 &&
+            !native_device.state().set_render_target(index, {id, resource_id, face, level, volume}))
+            native_target_state_valid = false;
 #else
         (void)resource_id;
 #endif
@@ -1226,6 +1228,9 @@ struct D3d9HostDevice {
     recomp::d3d::Status set_depth_stencil(uint32_t id, uint32_t face, uint32_t level, bool volume,
                                           uint32_t resource_id) {
         const auto result = recomp::d3d::d3d9_set_depth_stencil(*value, id, face, level, volume);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_depth_stencil({id, resource_id, face, level, volume}))
+            native_target_state_valid = false;
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (result.code == recomp::d3d::StatusCode::Ok)
             gl_depth_target_binding = {id, resource_id, face, level, volume};
@@ -1837,8 +1842,10 @@ struct D3d9HostDevice {
         trace.up_index_format = up_index_format;
         // Sentinel distinguishes no session invocation from SessionStatus::ok.
         trace.session = trace.geometry = UINT32_MAX;
-        const auto active_target = render_target();
-        if (active_target.status.code != Code::Ok)
+        if (!native_target_state_valid)
+            return gl_failure(Code::Backend, "D3D9 GL Draw native target state is out of sync");
+        d3d9_gl::NativeTargetBinding active_target;
+        if (!native_device.state().get_render_target(0, active_target))
             return gl_failure(Code::Backend, "D3D9 GL Draw could not read the render target");
 
         std::string error;
@@ -1865,15 +1872,14 @@ struct D3d9HostDevice {
                               std::to_string(unsigned(released.status)) +
                               ", GL error=" + std::to_string(released.gl_error) + ")");
 
-        d3d9_gl::RenderTarget *target =
-            resolve_gl_render_target(lookup, active_target.value, error);
+        d3d9_gl::RenderTarget *target = resolve_gl_render_target(lookup, active_target.view, error);
         if (!target)
             return finish(Code::Unsupported, error);
         trace.framebuffer = target->framebuffer();
         trace.color_object = target->color_texture();
         trace.depth_object =
             target->depth_texture() ? target->depth_texture() : target->depth_renderbuffer();
-        if (active_target.value) {
+        if (active_target.view) {
             trace.color_resource = gl_color_target_bindings[0].resource_id;
             trace.color_face = gl_color_target_bindings[0].face;
             trace.color_level = gl_color_target_bindings[0].level;
@@ -2075,12 +2081,12 @@ struct D3d9HostDevice {
             trace.may_have_submitted = result.may_have_submitted;
             trace.gl_error = result.gl_error ? result.gl_error : result.geometry.gl_error;
             if (result) {
-                if (!active_target.value) {
+                if (!active_target.view) {
                     if (gl_draw_readback_shaders().contains({vs, ps}) ||
                         recomp::d3d::d3d9_gl_draw_readback_requested(*value))
                         trace_gl_draw_readback(vs, ps);
                     trace.mutation_sample =
-                        trace_gl_backbuffer_mutation("draw", active_target.value, vs, ps);
+                        trace_gl_backbuffer_mutation("draw", active_target.view, vs, ps);
                 }
                 return finish(Code::Ok, {});
             }
