@@ -122,21 +122,33 @@ class NativeDeviceState {
     bool set_render_state(std::uint32_t state, std::uint32_t value);
     bool get_render_state(std::uint32_t state, std::uint32_t &value) const;
     bool set_sampler_state(std::uint32_t stage, std::uint32_t state, std::uint32_t value);
+    bool get_sampler_state(std::uint32_t stage, std::uint32_t state, std::uint32_t &value) const;
     bool set_texture_stage_state(std::uint32_t stage, std::uint32_t state, std::uint32_t value);
+    bool get_texture_stage_state(std::uint32_t stage, std::uint32_t state,
+                                 std::uint32_t &value) const;
     bool set_texture(std::uint32_t stage, std::uint32_t resource);
+    bool get_texture(std::uint32_t stage, std::uint32_t &resource) const;
     bool set_render_target(std::uint32_t slot, const NativeTargetBinding &target);
+    bool get_render_target(std::uint32_t slot, NativeTargetBinding &target) const;
     bool set_depth_stencil(const NativeTargetBinding &target);
+    NativeTargetBinding get_depth_stencil() const;
     bool set_viewport(const NativeViewport &viewport);
+    NativeViewport get_viewport() const;
     bool set_scissor(const NativeScissor &scissor);
+    NativeScissor get_scissor() const;
     bool set_transform(std::uint32_t state, const float *matrix, std::size_t count);
     bool get_transform(std::uint32_t state, std::array<float, 16> &matrix) const;
     bool set_stream_source(std::uint32_t stream, const NativeStreamBinding &binding);
+    bool get_stream_source(std::uint32_t stream, NativeStreamBinding &binding) const;
     bool set_indices(std::uint32_t resource);
+    std::uint32_t get_indices() const;
     bool set_declaration(std::uint32_t declaration);
+    std::uint32_t get_declaration() const;
     bool set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,
                     std::size_t word_count);
     bool destroy_shader(bool pixel, std::uint32_t handle);
     bool bind_shader(bool pixel, std::uint32_t handle);
+    std::uint32_t get_shader(bool pixel) const;
     bool shader_bytecode(bool pixel, std::vector<std::uint32_t> &out) const;
     bool set_float_constants(bool pixel, std::uint32_t start, const float *values,
                              std::size_t register_count);
@@ -144,6 +156,12 @@ class NativeDeviceState {
                            std::size_t register_count);
     bool set_bool_constants(bool pixel, std::uint32_t start, const std::uint32_t *values,
                             std::size_t count);
+    bool get_float_constants(bool pixel, std::uint32_t start, float *values,
+                             std::size_t register_count) const;
+    bool get_int_constants(bool pixel, std::uint32_t start, std::int32_t *values,
+                           std::size_t register_count) const;
+    bool get_bool_constants(bool pixel, std::uint32_t start, std::uint32_t *values,
+                            std::size_t count) const;
     const NativeDeviceSnapshot &snapshot() const {
         return state_;
     }

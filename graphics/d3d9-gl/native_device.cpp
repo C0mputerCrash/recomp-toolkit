@@ -203,6 +203,15 @@ bool NativeDeviceState::set_sampler_state(std::uint32_t stage, std::uint32_t sta
     return true;
 }
 
+bool NativeDeviceState::get_sampler_state(std::uint32_t stage, std::uint32_t state,
+                                          std::uint32_t &value) const {
+    if (stage >= state_.sampler_states.size() || state >= state_.sampler_states[stage].size() ||
+        !state_.sampler_state_valid[stage].test(state))
+        return false;
+    value = state_.sampler_states[stage][state];
+    return true;
+}
+
 bool NativeDeviceState::set_texture_stage_state(std::uint32_t stage, std::uint32_t state,
                                                 std::uint32_t value) {
     if (stage >= state_.texture_stage_states.size() ||
@@ -217,6 +226,16 @@ bool NativeDeviceState::set_texture_stage_state(std::uint32_t stage, std::uint32
     return true;
 }
 
+bool NativeDeviceState::get_texture_stage_state(std::uint32_t stage, std::uint32_t state,
+                                                std::uint32_t &value) const {
+    if (stage >= state_.texture_stage_states.size() ||
+        state >= state_.texture_stage_states[stage].size() ||
+        !state_.texture_stage_state_valid[stage].test(state))
+        return false;
+    value = state_.texture_stage_states[stage][state];
+    return true;
+}
+
 bool NativeDeviceState::set_texture(std::uint32_t stage, std::uint32_t resource) {
     if (stage >= state_.textures.size())
         return false;
@@ -224,6 +243,13 @@ bool NativeDeviceState::set_texture(std::uint32_t stage, std::uint32_t resource)
         state_.textures[stage] = resource;
         changed();
     }
+    return true;
+}
+
+bool NativeDeviceState::get_texture(std::uint32_t stage, std::uint32_t &resource) const {
+    if (stage >= state_.textures.size())
+        return false;
+    resource = state_.textures[stage];
     return true;
 }
 
@@ -240,6 +266,13 @@ bool NativeDeviceState::set_render_target(std::uint32_t slot, const NativeTarget
     return true;
 }
 
+bool NativeDeviceState::get_render_target(std::uint32_t slot, NativeTargetBinding &target) const {
+    if (slot >= state_.render_targets.size())
+        return false;
+    target = state_.render_targets[slot];
+    return true;
+}
+
 bool NativeDeviceState::set_depth_stencil(const NativeTargetBinding &target) {
     const auto &current = state_.depth_stencil;
     if (current.view != target.view || current.resource != target.resource ||
@@ -249,6 +282,10 @@ bool NativeDeviceState::set_depth_stencil(const NativeTargetBinding &target) {
         changed();
     }
     return true;
+}
+
+NativeTargetBinding NativeDeviceState::get_depth_stencil() const {
+    return state_.depth_stencil;
 }
 
 bool NativeDeviceState::set_viewport(const NativeViewport &viewport) {
@@ -265,6 +302,10 @@ bool NativeDeviceState::set_viewport(const NativeViewport &viewport) {
     return true;
 }
 
+NativeViewport NativeDeviceState::get_viewport() const {
+    return state_.viewport;
+}
+
 bool NativeDeviceState::set_scissor(const NativeScissor &scissor) {
     if (scissor.right < scissor.left || scissor.bottom < scissor.top)
         return false;
@@ -275,6 +316,10 @@ bool NativeDeviceState::set_scissor(const NativeScissor &scissor) {
         changed();
     }
     return true;
+}
+
+NativeScissor NativeDeviceState::get_scissor() const {
+    return state_.scissor;
 }
 
 bool NativeDeviceState::set_transform(std::uint32_t state, const float *matrix, std::size_t count) {
@@ -311,6 +356,14 @@ bool NativeDeviceState::set_stream_source(std::uint32_t stream,
     return true;
 }
 
+bool NativeDeviceState::get_stream_source(std::uint32_t stream,
+                                          NativeStreamBinding &binding) const {
+    if (stream >= state_.streams.size())
+        return false;
+    binding = state_.streams[stream];
+    return true;
+}
+
 bool NativeDeviceState::set_indices(std::uint32_t resource) {
     if (state_.indices != resource) {
         state_.indices = resource;
@@ -319,12 +372,20 @@ bool NativeDeviceState::set_indices(std::uint32_t resource) {
     return true;
 }
 
+std::uint32_t NativeDeviceState::get_indices() const {
+    return state_.indices;
+}
+
 bool NativeDeviceState::set_declaration(std::uint32_t declaration) {
     if (state_.declaration != declaration) {
         state_.declaration = declaration;
         changed();
     }
     return true;
+}
+
+std::uint32_t NativeDeviceState::get_declaration() const {
+    return state_.declaration;
 }
 
 bool NativeDeviceState::set_shader(bool pixel, std::uint32_t handle, const std::uint32_t *bytecode,
@@ -376,6 +437,10 @@ bool NativeDeviceState::bind_shader(bool pixel, std::uint32_t handle) {
     return true;
 }
 
+std::uint32_t NativeDeviceState::get_shader(bool pixel) const {
+    return pixel ? state_.pixel_shader : state_.vertex_shader;
+}
+
 bool NativeDeviceState::shader_bytecode(bool pixel, std::vector<std::uint32_t> &out) const {
     const std::uint32_t active = pixel ? state_.pixel_shader : state_.vertex_shader;
     const auto &shaders = pixel ? pixel_shaders_ : vertex_shaders_;
@@ -384,8 +449,13 @@ bool NativeDeviceState::shader_bytecode(bool pixel, std::vector<std::uint32_t> &
         out.clear();
         return false;
     }
-    out = it->second;
-    return true;
+    try {
+        out = it->second;
+        return true;
+    } catch (const std::bad_alloc &) {
+        out.clear();
+        return false;
+    }
 }
 
 bool NativeDeviceState::set_float_constants(bool pixel, std::uint32_t start, const float *values,
@@ -426,6 +496,44 @@ bool NativeDeviceState::set_bool_constants(bool pixel, std::uint32_t start,
         changed();
     }
     return true;
+}
+
+bool NativeDeviceState::get_float_constants(bool pixel, std::uint32_t start, float *values,
+                                            std::size_t register_count) const {
+    const auto copy = [start, values, register_count](const auto &constants) {
+        if ((register_count && !values) || start > constants.size() / 4 ||
+            register_count > constants.size() / 4 - start)
+            return false;
+        if (register_count)
+            std::copy_n(constants.begin() + start * 4, register_count * 4, values);
+        return true;
+    };
+    return pixel ? copy(state_.pixel_float_constants) : copy(state_.vertex_float_constants);
+}
+
+bool NativeDeviceState::get_int_constants(bool pixel, std::uint32_t start, std::int32_t *values,
+                                          std::size_t register_count) const {
+    const auto copy = [start, values, register_count](const auto &constants) {
+        if ((register_count && !values) || start > constants.size() / 4 ||
+            register_count > constants.size() / 4 - start)
+            return false;
+        if (register_count)
+            std::copy_n(constants.begin() + start * 4, register_count * 4, values);
+        return true;
+    };
+    return pixel ? copy(state_.pixel_int_constants) : copy(state_.vertex_int_constants);
+}
+
+bool NativeDeviceState::get_bool_constants(bool pixel, std::uint32_t start, std::uint32_t *values,
+                                           std::size_t count) const {
+    const auto copy = [start, values, count](const auto &constants) {
+        if ((count && !values) || start > constants.size() || count > constants.size() - start)
+            return false;
+        if (count)
+            std::copy_n(constants.begin() + start, count, values);
+        return true;
+    };
+    return pixel ? copy(state_.pixel_bool_constants) : copy(state_.vertex_bool_constants);
 }
 
 void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {

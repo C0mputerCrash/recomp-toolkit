@@ -117,6 +117,26 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     assert(state.set_int_constants(true, 1, ints.data(), 1));
     std::array<std::uint32_t, 2> bools{1, 0};
     assert(state.set_bool_constants(false, 3, bools.data(), bools.size()));
+    std::uint32_t state_value = 0;
+    assert(state.get_sampler_state(3, 6, state_value) && state_value == 2);
+    assert(state.get_texture_stage_state(2, 1, state_value) && state_value == 4);
+    assert(state.get_texture(3, state_value) && state_value == 71);
+    NativeTargetBinding target;
+    assert(state.get_render_target(0, target) && target.view == 101 && target.resource == 100);
+    assert(state.get_depth_stencil().view == 102);
+    assert(state.get_viewport().width == 640 && state.get_viewport().height == 480);
+    assert(state.get_scissor().right == 500 && state.get_scissor().bottom == 400);
+    NativeStreamBinding stream;
+    assert(state.get_stream_source(1, stream) && stream.resource == 55 && stream.stride == 32);
+    assert(state.get_indices() == 56 && state.get_declaration() == 57);
+    std::array<float, 8> floats_out{};
+    assert(state.get_float_constants(false, 4, floats_out.data(), 2));
+    assert(floats_out == floats);
+    std::array<std::int32_t, 4> ints_out{};
+    assert(state.get_int_constants(true, 1, ints_out.data(), 1) && ints_out == ints);
+    std::array<std::uint32_t, 2> bools_out{};
+    assert(state.get_bool_constants(false, 3, bools_out.data(), bools.size()) &&
+           bools_out == bools);
     constexpr std::uint32_t parameter = 0x80000000u;
     constexpr std::uint32_t identity = 0x00e40000u;
     const auto dst = [=](std::uint32_t type, std::uint32_t index) {
@@ -132,6 +152,7 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     const std::array<std::uint32_t, 1> invalid_bytecode{0xffffffffu};
     assert(!state.set_shader(false, 301, invalid_bytecode.data(), invalid_bytecode.size()));
     assert(state.bind_shader(false, 300));
+    assert(state.get_shader(false) == 300 && state.get_shader(true) == 0);
     assert(!state.bind_shader(true, 300));
     std::vector<std::uint32_t> copied;
     assert(state.shader_bytecode(false, copied) && copied.size() == bytecode.size());
