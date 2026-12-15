@@ -39,6 +39,7 @@ pub struct GlslShaderVariant {
     pub raw_inputs: u16,
     pub dynamic_int: bool,
     pub dynamic_bool: bool,
+    pub mrt: bool,
     pub fog: bool,
     pub srgb_write: bool,
 }
@@ -134,9 +135,10 @@ fn insert_before_main_returns(source: &mut String, statement: &str) -> Result<()
     Ok(())
 }
 
-fn fragment_color_output_name(source: &str) -> Result<String, RenderError> {
+fn fragment_color_output_name_at(source: &str, location: u32) -> Result<String, RenderError> {
+    let declaration = format!("layout(location = {location}) out vec4 ");
     let output = source
-        .split("layout(location = 0) out vec4 ")
+        .split(&declaration)
         .nth(1)
         .and_then(|tail| tail.split(';').next())
         .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing fragment color output"))?;
@@ -152,6 +154,27 @@ fn fragment_color_output_name(source: &str) -> Result<String, RenderError> {
         ));
     }
     Ok(output)
+}
+
+fn fragment_color_output_name(source: &str) -> Result<String, RenderError> {
+    fragment_color_output_name_at(source, 0)
+}
+
+fn fragment_color_output_names(source: &str) -> Result<Vec<String>, RenderError> {
+    let mut outputs = Vec::new();
+    for location in 0..4 {
+        let declaration = format!("layout(location = {location}) out vec4 ");
+        if source.contains(&declaration) {
+            outputs.push(fragment_color_output_name_at(source, location)?);
+        }
+    }
+    if outputs.is_empty() {
+        return Err(RenderError::invalid_data(
+            "D3D9ToGLSL",
+            "missing fragment color output",
+        ));
+    }
+    Ok(outputs)
 }
 
 fn inject_pixel_alpha_test(source: &mut String) -> Result<(), RenderError> {
@@ -201,7 +224,7 @@ fn inject_pixel_fog(source: &mut String) -> Result<(), RenderError> {
 }
 
 fn inject_pixel_srgb_write(source: &mut String) -> Result<(), RenderError> {
-    let output = fragment_color_output_name(source)?;
+    let outputs = fragment_color_output_names(source)?;
     let main = source
         .find("void main(")
         .ok_or_else(|| RenderError::invalid_data("D3D9ToGLSL", "missing GLSL main entry point"))?;
@@ -209,10 +232,12 @@ fn inject_pixel_srgb_write(source: &mut String) -> Result<(), RenderError> {
         main,
         "vec3 d9_linear_to_srgb(vec3 linear_rgb) {\n    vec3 c = clamp(linear_rgb, vec3(0.0), vec3(1.0));\n    vec3 low = 12.92 * c;\n    vec3 high = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;\n    return vec3(\n        c.r <= 0.0031308 ? low.r : high.r,\n        c.g <= 0.0031308 ? low.g : high.g,\n        c.b <= 0.0031308 ? low.b : high.b);\n}\n\n",
     );
-    insert_before_main_returns(
-        source,
-        &format!("{output}.rgb = d9_linear_to_srgb({output}.rgb);"),
-    )
+    let statements = outputs
+        .iter()
+        .map(|output| format!("{output}.rgb = d9_linear_to_srgb({output}.rgb);"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insert_before_main_returns(source, &statements)
 }
 
 fn initialize_pixel_alpha(wgsl: &mut String) -> Result<(), RenderError> {
@@ -239,7 +264,11 @@ pub fn translate_variant(
     variant: GlslShaderVariant,
 ) -> Result<GlslShaderSource, RenderError> {
     let program = Program::decode(bytecode, pixel)?;
-    let (mut wgsl, samplers) = specialize::translate_with_sampler_usage(&program, &variant.into())?;
+    let (mut wgsl, samplers) = if pixel && variant.mrt {
+        specialize::translate_with_sampler_usage_mrt(&program, &variant.into())?
+    } else {
+        specialize::translate_with_sampler_usage(&program, &variant.into())?
+    };
     if pixel {
         initialize_pixel_alpha(&mut wgsl)?;
     }
@@ -460,6 +489,25 @@ mod tests {
         code
     }
 
+    fn pixel_mrt_outputs() -> Vec<u32> {
+        vec![
+            0xffff_0300,
+            (2 << 24) | 1,
+            dst(8, 0),
+            src(2, 0),
+            (2 << 24) | 1,
+            dst(8, 1),
+            src(2, 1),
+            (2 << 24) | 1,
+            dst(8, 2),
+            src(2, 2),
+            (2 << 24) | 1,
+            dst(8, 3),
+            src(2, 3),
+            END,
+        ]
+    }
+
     fn pixel_depth_output() -> Vec<u32> {
         vec![0xffff_0200, (2 << 24) | 1, dst(9, 0), src(2, 0), END]
     }
@@ -590,6 +638,52 @@ mod tests {
                 .source
                 .contains("if (d9_alpha_test_failed(_fs2p_location0.a)) discard;")
         );
+    }
+
+    #[test]
+    fn gl_mrt_translation_emits_each_written_color_register() {
+        let bytecode = pixel_mrt_outputs();
+        let gl = translate_variant(
+            &bytecode,
+            true,
+            GlslShaderVariant {
+                mrt: true,
+                ..GlslShaderVariant::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            gl.source.contains("layout(location = 0) out vec4"),
+            "{}",
+            gl.source
+        );
+        assert!(
+            gl.source.contains("layout(location = 1) out vec4"),
+            "{}",
+            gl.source
+        );
+        assert!(
+            gl.source.contains("layout(location = 2) out vec4")
+                && gl.source.contains("layout(location = 3) out vec4"),
+            "{}",
+            gl.source
+        );
+
+        let wgpu = translate(&bytecode, true).unwrap();
+        assert!(wgpu.source.contains("layout(location = 0) out vec4"));
+        assert!(!wgpu.source.contains("layout(location = 1) out vec4"));
+
+        let srgb = translate_variant(
+            &bytecode,
+            true,
+            GlslShaderVariant {
+                mrt: true,
+                srgb_write: true,
+                ..GlslShaderVariant::default()
+            },
+        )
+        .unwrap();
+        assert!(srgb.source.matches("d9_linear_to_srgb(").count() >= 3);
     }
 
     #[test]
@@ -730,6 +824,26 @@ mod tests {
                 include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mov_constant.glsl")
             ),
             "SM3 pixel GLSL fixture drift"
+        );
+        let pixel_mrt = translate_variant(
+            &pixel_mrt_outputs(),
+            true,
+            GlslShaderVariant {
+                mrt: true,
+                ..GlslShaderVariant::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches_fixture(
+                &pixel_mrt.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mrt_outputs.glsl")
+            ),
+            "SM3 MRT pixel GLSL fixture drift: {}",
+            fixture_difference(
+                &pixel_mrt.source,
+                include_str!("../../d3d9-gl/tests/fixtures/d3d9_ps3_mrt_outputs.glsl")
+            )
         );
     }
 

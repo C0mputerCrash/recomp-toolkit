@@ -7,6 +7,7 @@
 #include "../render_target.h"
 #include "../uniform_buffers.h"
 
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -44,8 +45,9 @@ std::string read_source(const char *path) {
 // Execute the actual translated D3D9 SM2/SM3 fixture, rather than only
 // compiling it. The VSP scale, pixel constant bank and viewport uniform
 // must all be installed correctly for a covered pixel to appear.
-bool exercise_uniforms(uint32_t sm2, uint32_t sm3, std::string &error) {
+bool exercise_uniforms(uint32_t sm2, uint32_t sm3, uint32_t mrt, std::string &error) {
     using namespace d3d9_gl;
+    constexpr uint32_t gl_color_attachment0 = 0x8ce0;
     UniformApi api{};
     RenderTargetApi rt_api{};
     if (!load_uniform_api(resolve_program_proc, nullptr, api, error) ||
@@ -122,6 +124,86 @@ bool exercise_uniforms(uint32_t sm2, uint32_t sm3, std::string &error) {
     };
     bool ok = vao && vb && glGetError() == GL_NO_ERROR && draw(sm2, false) && draw(sm3, true) &&
               draw(sm2, true);
+    std::array<uint32_t, 3> additional_colors{};
+    if (ok) {
+        constexpr uint32_t gl_texture_2d = 0x0de1;
+        constexpr uint32_t gl_rgba8 = 0x8058;
+        rt_api.gen_textures(static_cast<int32_t>(additional_colors.size()),
+                            additional_colors.data());
+        for (size_t i = 0; i < additional_colors.size() && ok; ++i) {
+            rt_api.bind_texture(gl_texture_2d, additional_colors[i]);
+            rt_api.tex_image_2d(gl_texture_2d, 0, gl_rgba8, 16, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                                nullptr);
+            ok = additional_colors[i] &&
+                 target.attach_color(static_cast<uint32_t>(i + 1), additional_colors[i], 16, 16,
+                                     22) == RenderTargetStatus::ok;
+        }
+        ok = ok && target.bind() == RenderTargetStatus::ok;
+    }
+    if (ok) {
+        if (target.clear_d3d9(1, 0xff000000, 1, 0, {0, 0, 16, 16}, nullptr, 0) !=
+            RenderTargetStatus::ok) {
+            error = "MRT draw clear failed";
+            ok = false;
+        } else {
+            snapshot.ps_float[0] = 1.f;
+            snapshot.ps_float[1] = 0.f;
+            snapshot.ps_float[2] = 0.f;
+            snapshot.ps_float[3] = 1.f;
+            snapshot.ps_float[4] = 0.f;
+            snapshot.ps_float[5] = 1.f;
+            snapshot.ps_float[6] = 0.f;
+            snapshot.ps_float[7] = 1.f;
+            snapshot.ps_float[8] = 0.f;
+            snapshot.ps_float[9] = 0.f;
+            snapshot.ps_float[10] = 1.f;
+            snapshot.ps_float[11] = 1.f;
+            snapshot.ps_float[12] = 1.f;
+            snapshot.ps_float[13] = 1.f;
+            snapshot.ps_float[14] = 0.f;
+            snapshot.ps_float[15] = 1.f;
+            const auto bound = uniforms.bind(mrt, snapshot, true, false);
+            if (bound.status != UniformStatus::ok) {
+                error = "MRT uniform bind failed";
+                ok = false;
+            } else {
+                use(mrt);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                const std::array<std::array<unsigned char, 4>, 4> expected = {
+                    {{{255, 0, 0, 255}},
+                     {{0, 255, 0, 255}},
+                     {{0, 0, 255, 255}},
+                     {{255, 255, 0, 255}}}};
+                std::array<std::array<unsigned char, 4>, 4> pixels{};
+                for (uint32_t index = 0; index < pixels.size(); ++index) {
+                    rt_api.read_buffer(gl_color_attachment0 + index);
+                    glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels[index].data());
+                }
+                const auto gl_error = glGetError();
+                ok = gl_error == GL_NO_ERROR && pixels == expected;
+                if (!ok) {
+                    for (size_t index = 0; index < pixels.size(); ++index)
+                        if (pixels[index] != expected[index])
+                            std::fprintf(stderr, "MRT oC%zu readback mismatch rgba=%u,%u,%u,%u\n",
+                                         index, pixels[index][0], pixels[index][1],
+                                         pixels[index][2], pixels[index][3]);
+                    if (gl_error != GL_NO_ERROR)
+                        std::fprintf(stderr, "MRT shader readback GL error=%u\n", gl_error);
+                    error = "translated shader MRT draw/readback mismatch";
+                }
+            }
+        }
+    }
+    rt_api.read_buffer(0x8ce0);
+    for (uint32_t index = 3; index > 0; --index) {
+        if (target.color_texture(index) &&
+            target.attach_color(index, 0, 16, 16, 22) != RenderTargetStatus::ok) {
+            error = "MRT attachment cleanup failed";
+            ok = false;
+        }
+    }
+    rt_api.delete_textures(static_cast<int32_t>(additional_colors.size()),
+                           additional_colors.data());
     use(0);
     if (vao)
         delete_vao(1, &vao);
@@ -129,7 +211,7 @@ bool exercise_uniforms(uint32_t sm2, uint32_t sm3, std::string &error) {
         api.delete_buffers(1, &vb);
     const auto stopped = uniforms.shutdown();
     ok = ok && stopped.status == UniformStatus::ok && glGetError() == GL_NO_ERROR;
-    if (!ok)
+    if (!ok && error.empty())
         error = "translated shader uniform draw/readback mismatch";
     return ok;
 }
@@ -206,13 +288,15 @@ void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
 
     int result = 0;
     {
-        d3d9_gl::ProgramCache cache(api, 2);
+        d3d9_gl::ProgramCache cache(api, 3);
         const std::string translated_vertex_sm2 = read_source("d3d9_vs2_passthrough.glsl");
         const std::string translated_vertex_sm3 = read_source("d3d9_vs3_passthrough.glsl");
         const std::string translated_pixel_sm2 = read_source("d3d9_ps2_mov_constant.glsl");
         const std::string translated_pixel_sm3 = read_source("d3d9_ps3_mov_constant.glsl");
+        const std::string translated_pixel_mrt = read_source("d3d9_ps3_mrt_outputs.glsl");
         if (translated_vertex_sm2.empty() || translated_vertex_sm3.empty() ||
-            translated_pixel_sm2.empty() || translated_pixel_sm3.empty()) {
+            translated_pixel_sm2.empty() || translated_pixel_sm3.empty() ||
+            translated_pixel_mrt.empty()) {
             std::fprintf(stderr, "D3D9 GLSL translation fixtures could not be read\n");
             result = 6;
         } else {
@@ -220,13 +304,17 @@ void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
                 cache.get_or_create(translated_vertex_sm2, translated_pixel_sm2);
             const auto translated_sm3 =
                 cache.get_or_create(translated_vertex_sm3, translated_pixel_sm3);
-            if (!translated_sm2 || !translated_sm3) {
-                const auto &error = translated_sm2 ? translated_sm3.error : translated_sm2.error;
+            const auto translated_mrt =
+                cache.get_or_create(translated_vertex_sm3, translated_pixel_mrt);
+            if (!translated_sm2 || !translated_sm3 || !translated_mrt) {
+                const auto &error = !translated_sm2   ? translated_sm2.error
+                                    : !translated_sm3 ? translated_sm3.error
+                                                      : translated_mrt.error;
                 std::fprintf(stderr, "D3D9 SM2/SM3-translated GLSL failed to compile: %s\n",
                              error.c_str());
                 result = 6;
             } else if (!exercise_uniforms(translated_sm2.program, translated_sm3.program,
-                                          load_error)) {
+                                          translated_mrt.program, load_error)) {
                 std::fprintf(stderr, "OpenGL uniform fixture: %s\n", load_error.c_str());
                 result = 10;
             }

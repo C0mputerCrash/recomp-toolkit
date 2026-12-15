@@ -2417,6 +2417,7 @@ pub fn d3d9_translate_glsl_source(
         raw_inputs: variant.raw_inputs,
         dynamic_int: variant.dynamic_int,
         dynamic_bool: variant.dynamic_bool,
+        mrt: true,
         ..Default::default()
     };
     match crate::d3d9_glsl::translate_variant(code, pixel, variant) {

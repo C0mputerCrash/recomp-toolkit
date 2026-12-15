@@ -36,6 +36,7 @@ fn swizzle(swz: u32) -> String {
 struct Gen<'a> {
     p: &'a Program,
     variant: &'a Variant,
+    mrt: bool,
     body: String,
     stages: BTreeSet<u32>,
     sampled_stages: u16,
@@ -45,10 +46,11 @@ struct Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
-    fn new(p: &'a Program, variant: &'a Variant) -> Self {
+    fn new(p: &'a Program, variant: &'a Variant, mrt: bool) -> Self {
         Self {
             p,
             variant,
+            mrt,
             body: String::new(),
             stages: BTreeSet::new(),
             sampled_stages: 0,
@@ -229,7 +231,7 @@ impl<'a> Gen<'a> {
                 }
             }
             R_COLOROUT => {
-                if d.index != 0 {
+                if d.index != 0 && !self.mrt {
                     // DIVERGENCE(original): writes to oC1-oC3 are dropped; multiple render targets are not implemented.
                     eprintln!(
                         "d3d9: dropping color output oC{}; multiple render targets are not implemented",
@@ -979,11 +981,32 @@ impl<'a> Gen<'a> {
             .code
             .iter()
             .any(|inst| inst.dst.ty == R_DEPTHOUT && inst.dst.mask != 0);
-        if depth_output {
-            s +=
-                "struct PSOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 }\n";
+        let color_output_mask = if self.mrt && self.p.major >= 2 {
+            self.p.code.iter().fold(1u8, |mask, inst| {
+                if inst.dst.ty == R_COLOROUT && inst.dst.mask != 0 {
+                    mask | (1 << inst.dst.index)
+                } else {
+                    mask
+                }
+            })
+        } else {
+            1
+        };
+        let color_outputs: Vec<u32> = (0..4)
+            .filter(|index| color_output_mask & (1 << index) != 0)
+            .collect();
+        let output_struct = depth_output || color_outputs.len() > 1;
+        if output_struct {
+            s += "struct PSOut { ";
+            for &index in &color_outputs {
+                s += &format!("@location({index}) color{index}: vec4<f32>, ");
+            }
+            if depth_output {
+                s += "@builtin(frag_depth) depth: f32, ";
+            }
+            s += "}\n";
         }
-        let output_type = if depth_output {
+        let output_type = if output_struct {
             "PSOut"
         } else {
             "@location(0) vec4<f32>"
@@ -1018,13 +1041,20 @@ impl<'a> Gen<'a> {
             s += "    var od = vec4<f32>(0.0);\n";
         }
         s += &self.body;
-        if self.p.major >= 2 {
+        if !output_struct && self.p.major >= 2 {
             s += "    var col = oc[0];\n";
-        } else {
+        } else if !output_struct {
             s += "    var col = clamp(r[0], vec4<f32>(0.0), vec4<f32>(1.0));\n";
         }
-        if depth_output {
-            s += "    return PSOut(col, od.x);\n}\n";
+        if output_struct {
+            let mut values: Vec<String> = color_outputs
+                .iter()
+                .map(|index| format!("oc[{index}]"))
+                .collect();
+            if depth_output {
+                values.push("od.x".into());
+            }
+            s += &format!("    return PSOut({});\n}}\n", values.join(", "));
         } else {
             s += "    return col;\n}\n";
         }
@@ -1059,7 +1089,22 @@ pub(crate) fn translate_with_sampler_usage(
     p: &Program,
     variant: &Variant,
 ) -> Result<(String, SamplerUsage), RenderError> {
-    let mut g = Gen::new(p, variant);
+    translate_with_sampler_usage_mode(p, variant, false)
+}
+
+pub(crate) fn translate_with_sampler_usage_mrt(
+    p: &Program,
+    variant: &Variant,
+) -> Result<(String, SamplerUsage), RenderError> {
+    translate_with_sampler_usage_mode(p, variant, true)
+}
+
+fn translate_with_sampler_usage_mode(
+    p: &Program,
+    variant: &Variant,
+    mrt: bool,
+) -> Result<(String, SamplerUsage), RenderError> {
+    let mut g = Gen::new(p, variant, mrt);
     g.generate()?;
     let source = g.compose();
     if let Some(cause) = g.failed.take() {
