@@ -312,7 +312,8 @@ class LiveSamplerBindings {
                 continue;
             const auto &s = p.stages[stage];
             if (!s.id || !s.levels || s.sampler.first_level || s.sampler.srgb ||
-                s.sampler.lod_bias != 0.f || (s.target != 0x0de1 && s.target != 0x8513))
+                s.sampler.lod_bias != 0.f ||
+                (s.target != 0x0de1 && s.target != 0x8513 && s.target != 0x806f))
                 return {LiveSamplerStatus::invalid_plan, stage};
             for (uint32_t prior = 0; prior < stage; ++prior)
                 if (p.stages[prior].id == s.id && objects[prior]) {

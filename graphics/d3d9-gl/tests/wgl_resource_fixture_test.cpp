@@ -36,6 +36,7 @@ using GLsizeiptr = std::ptrdiff_t;
 #define GL_STATIC_DRAW 0x88e4
 #define GL_TEXTURE0 0x84c0
 #define GL_TEXTURE1 0x84c1
+#define GL_TEXTURE_3D 0x806f
 #define GL_TEXTURE_WRAP_R 0x8072
 #define GL_TEXTURE_BASE_LEVEL 0x813c
 #define GL_TEXTURE_MAX_LEVEL 0x813d
@@ -85,6 +86,8 @@ D9GL_PROC(GenTextures, void, (GLsizei, GLuint *));
 D9GL_PROC(BindTexture, void, (GLenum, GLuint));
 D9GL_PROC(TexImage2D, void,
           (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *));
+D9GL_PROC(TexImage3D, void,
+          (GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *));
 D9GL_PROC(CompressedTexImage2D, void,
           (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *));
 D9GL_PROC(TexParameteri, void, (GLenum, GLenum, GLint));
@@ -207,6 +210,7 @@ bool load_functions() {
     D9GL_LOAD(GenTextures)
     D9GL_LOAD(BindTexture)
     D9GL_LOAD(TexImage2D)
+    D9GL_LOAD(TexImage3D)
     D9GL_LOAD(CompressedTexImage2D)
     D9GL_LOAD(TexParameteri)
     D9GL_LOAD(PixelStorei)
@@ -1004,6 +1008,10 @@ bool exercise_live_sampler_bindings() {
     pBindTexture(GL_TEXTURE_2D, texture);
     constexpr uint8_t rgba[] = {51, 102, 153, 255};
     pTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    GLuint volume_texture = 0;
+    pGenTextures(1, &volume_texture);
+    pBindTexture(GL_TEXTURE_3D, volume_texture);
+    pTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     LiveSamplerPlan plan;
     plan.sampled = plan.bound = 0x81;
     plan.stages[0].id = plan.stages[7].id = 11;
@@ -1031,6 +1039,20 @@ bool exercise_live_sampler_bindings() {
     if (!ok)
         LOG("FAIL GL sampler initial bind resolves=%u sampler0=%d sampler7=%d bound=%d mag=%x/%x\n",
             resolves, sampler0, sampler7, bound, mag0, mag7);
+    LiveSamplerPlan volume_plan;
+    volume_plan.sampled = volume_plan.bound = 1;
+    volume_plan.stages[0].id = 12;
+    volume_plan.stages[0].levels = 1;
+    volume_plan.stages[0].target = GL_TEXTURE_3D;
+    const auto volume_resolve = [&](uint32_t id) { return id == 12 ? volume_texture : 0u; };
+    ok = ok && volume_texture &&
+         owner.bind(volume_plan, volume_plan.bound, volume_resolve).status == LiveSamplerStatus::ok;
+    GLint bound_volume = 0;
+    pGetIntegerv(0x806a, &bound_volume); // GL_TEXTURE_BINDING_3D
+    ok = ok && uint32_t(bound_volume) == volume_texture;
+    if (!ok)
+        LOG("FAIL GL volume sampler binding texture=%u bound=%d error=0x%x\n", volume_texture,
+            bound_volume, pGetError());
     plan.bound = 1;
     plan.unbound = 0x80;
     ok = ok && owner.bind(plan, plan.bound, resolve).status == LiveSamplerStatus::ok;
@@ -1042,6 +1064,7 @@ bool exercise_live_sampler_bindings() {
         LOG("FAIL GL sampler unbind resolves=%u sampler7=%d bound=%d\n", resolves, sampler7, bound);
     pActiveTexture(GL_TEXTURE0);
     const auto stopped = owner.shutdown();
+    pDeleteTextures(1, &volume_texture);
     pDeleteTextures(1, &texture);
     ok = ok && stopped.status == LiveSamplerStatus::ok && pGetError() == GL_NO_ERROR;
     if (!ok)

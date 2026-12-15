@@ -222,6 +222,7 @@ void live_sampler_regression() {
     assert(capture_live_samplers(d, lookup, volume_resource_shader, caps, plan).status == S::ok);
     assert(plan.bound == 1 && plan.stages[0].id == 11 && plan.stages[0].levels == 3 &&
            plan.stages[0].target == 0x806f);
+    const LiveSamplerPlan volume_plan = plan;
     r.desc.resource_type = 3;
     r.desc.depth = 1;
     r.desc.format = 21;
@@ -247,12 +248,14 @@ void live_sampler_regression() {
     assert(Gl::targets[0] == 0x0de1 && Gl::targets[7] == 0x0de1);
     assert(Gl::samplers[0] == 100 && Gl::samplers[7] == 107 && !Gl::samplers[2]);
     assert(Gl::mags[0] == 0x2600 && Gl::mags[7] == 0x2601 && !Gl::active);
+    assert(owner.bind(volume_plan, volume_plan.bound, resolve).status == S::ok && resolves == 2);
+    assert(Gl::textures[0] == 73 && Gl::targets[0] == 0x806f && Gl::samplers[0] == 100);
     const auto calls = Gl::calls;
     assert(owner.bind(plan, plan.bound, [](uint32_t) { return 0u; }).status == S::missing_resource);
     assert(Gl::calls == calls);
     d.ids[7] = 0;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
-    assert(owner.bind(plan, plan.bound, resolve).status == S::ok && resolves == 2);
+    assert(owner.bind(plan, plan.bound, resolve).status == S::ok && resolves == 3);
     assert(!Gl::textures[7] && !Gl::samplers[7] && Gl::textures[0] == 73);
     Shader cube_shader;
     cube_shader.sampled_stages = cube_shader.bound_stages = 1;
