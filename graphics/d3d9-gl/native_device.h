@@ -11,6 +11,8 @@
 
 namespace d3d9_gl {
 
+constexpr std::uint32_t native_implicit_depth_descriptor_id = 0xffffffffu;
+
 enum class NativeResourceKind : std::uint8_t {
     vertex_buffer,
     index_buffer,
@@ -24,7 +26,7 @@ struct NativeResourceDescriptor {
     NativeResourceKind kind = NativeResourceKind::surface;
     std::size_t byte_size = 0;
     std::uint32_t width = 0, height = 0, depth = 1, levels = 1;
-    std::uint32_t format = 0, usage = 0, pool = 0;
+    std::uint32_t format = 0, usage = 0, pool = 0, multisample_type = 0;
 };
 
 struct NativeSubresourceDescriptor {

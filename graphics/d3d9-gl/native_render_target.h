@@ -56,7 +56,7 @@ inline bool native_color_target_view(const CpuShadowResources &resources,
            native_target_mip_extent(descriptor.height, binding.level),
            descriptor.usage,
            descriptor.levels,
-           0,
+           descriptor.multisample_type,
            false};
     return true;
 }

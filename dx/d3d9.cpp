@@ -151,9 +151,14 @@ static void d3d9_validate_gl_program(ComObj *dev) {
                             return nullptr;
                         return r->d3d9_resource.get();
                     };
+                    const auto native_lookup = [&](uint32_t id) {
+                        const auto *resource = lookup(id);
+                        return resource ? resource->native_texture_view() : nullptr;
+                    };
                     d3d9_gl::LiveSamplerPlan plan;
                     const auto sampled = d3d9_gl::capture_live_samplers(
-                        device, lookup, shader, {false, false, 1.f, 2.f}, plan);
+                        device.native_device.draw_view(), native_lookup, shader,
+                        {false, false, 1.f, 2.f}, plan);
                     if (sampled.status != d3d9_gl::LiveSamplerStatus::ok) {
                         uint32_t texture_id = 0, descriptor_status = UINT32_MAX;
                         uint32_t resource_type = 0, format = 0, usage = 0, pool = 0;
@@ -5479,7 +5484,8 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
         d3d9_gl::DrawState raster;
         // Diagnostic only: orientation has no bearing on whether the
         // live state can be represented. Never change WGPU draw behavior.
-        const auto raster_result = d3d9_gl::capture_draw_state(device, request.type, true, raster);
+        const auto raster_result = d3d9_gl::capture_draw_state(device.native_device.draw_view(),
+                                                               request.type, true, raster);
         if (raster_result.status != d3d9_gl::RasterStatus::ok)
             LOGW("d3d9: GL raster state rejected status=%u state=%u value=%u",
                  unsigned(raster_result.status), raster_result.state, raster_result.value);

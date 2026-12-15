@@ -14,6 +14,7 @@
 #include "../graphics/d3d9-gl/glsl_translator.h"
 #include "../graphics/d3d9-gl/render_target_cache.h"
 #include "../graphics/d3d9-gl/native_device.h"
+#include "../graphics/d3d9-gl/native_render_target.h"
 
 #if defined(_WIN32)
 #include "../graphics/d3d9-gl/gl_shader_diagnostics.h"
@@ -537,51 +538,18 @@ struct D3d9HostDevice {
     bool resolve_gl_color_view(Lookup lookup, const GlTargetBinding &binding,
                                d3d9_gl::D3d9ColorView &color, std::string &error) {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        (void)lookup;
         if (!binding.view_id) {
             error = "D3D9 GL MRT slot has no bound color view";
             return false;
         }
-        const auto *resource = lookup(binding.view_id);
-        if (!resource) {
-            error = "D3D9 GL render target has no owner-checked resource";
+        d3d9_gl::NativeTargetBinding native{
+            binding.view_id, binding.resource_id ? binding.resource_id : binding.view_id,
+            binding.face, binding.level, binding.volume};
+        if (!d3d9_gl::native_color_target_view(native_device.resources(), native, color)) {
+            error = "D3D9 GL native render-target descriptor is unavailable or unsupported";
             return false;
         }
-        color.view_id = binding.view_id;
-        color.resource_id = binding.resource_id;
-        color.face = binding.face;
-        color.level = binding.level;
-        color.volume = binding.volume;
-        const auto surface = resource->surface_descriptor();
-        if (surface.status.code == recomp::d3d::StatusCode::Ok) {
-            color.resource_type = surface.descriptor.resource_type;
-            color.format = surface.descriptor.format;
-            color.width = surface.descriptor.width;
-            color.height = surface.descriptor.height;
-            color.usage = surface.descriptor.usage;
-            color.levels = 1;
-            color.multisample = surface.descriptor.multisample_type;
-            if (!color.resource_id)
-                color.resource_id = binding.view_id;
-            return true;
-        }
-        const auto texture = resource->texture_descriptor();
-        if (texture.status.code != recomp::d3d::StatusCode::Ok) {
-            error = "D3D9 GL render target is neither a surface nor a texture view";
-            return false;
-        }
-        const auto level = resource->texture_level_descriptor(binding.face, binding.level);
-        if (level.status.code != recomp::d3d::StatusCode::Ok) {
-            error = "D3D9 GL render-target texture level is unavailable";
-            return false;
-        }
-        color.resource_type = texture.descriptor.resource_type;
-        color.format = level.descriptor.format;
-        color.width = level.descriptor.width;
-        color.height = level.descriptor.height;
-        color.usage = texture.descriptor.usage;
-        color.levels = texture.descriptor.levels;
-        if (!color.resource_id)
-            color.resource_id = binding.view_id;
         return true;
 #else
         (void)lookup;
@@ -688,19 +656,19 @@ struct D3d9HostDevice {
         const auto depth = native_device.state().get_depth_stencil();
         d3d9_gl::D3d9DepthView depth_view;
         if (depth.view) {
-            depth_view.view_id = depth.view;
-            depth_view.resource_id = gl_depth_target_binding.resource_id;
             if (depth.view == UINT32_MAX) {
-                const auto descriptor = depthbuffer_descriptor();
-                if (descriptor.status.code != recomp::d3d::StatusCode::Ok || !gl_frame_device ||
+                d3d9_gl::NativeResourceDescriptor descriptor;
+                if (!native_device.resources().descriptor(
+                        d3d9_gl::native_implicit_depth_descriptor_id, descriptor) ||
+                    descriptor.kind != d3d9_gl::NativeResourceKind::surface || !gl_frame_device ||
                     !gl_frame_device->render_target()) {
                     error = "D3D9 GL implicit depth-stencil surface is unavailable";
                     return nullptr;
                 }
                 depth_view.resource_id = UINT32_MAX;
-                depth_view.format = descriptor.descriptor.format;
-                depth_view.width = descriptor.descriptor.width;
-                depth_view.height = descriptor.descriptor.height;
+                depth_view.format = descriptor.format;
+                depth_view.width = descriptor.width;
+                depth_view.height = descriptor.height;
                 depth_view.external_renderbuffer =
                     gl_frame_device->render_target()->depth_renderbuffer();
             } else {
@@ -708,37 +676,11 @@ struct D3d9HostDevice {
                     error = "D3D9 GL depth-stencil view does not match the live binding";
                     return nullptr;
                 }
-                const auto *depth_resource = lookup(depth.view);
-                if (!depth_resource) {
-                    error = "D3D9 GL depth-stencil has no owner-checked resource";
+                if (!d3d9_gl::native_depth_target_view(native_device.resources(), depth,
+                                                       depth_view)) {
+                    error = "D3D9 GL native depth-stencil descriptor is unavailable or unsupported";
                     return nullptr;
                 }
-                const auto descriptor = depth_resource->surface_descriptor();
-                if (descriptor.status.code == recomp::d3d::StatusCode::Ok) {
-                    depth_view.format = descriptor.descriptor.format;
-                    depth_view.width = descriptor.descriptor.width;
-                    depth_view.height = descriptor.descriptor.height;
-                    depth_view.texture_backed = descriptor.descriptor.resource_type == 3;
-                } else {
-                    const auto texture = depth_resource->texture_descriptor();
-                    if (texture.status.code != recomp::d3d::StatusCode::Ok) {
-                        error = "D3D9 GL depth-stencil is neither a surface nor a texture view";
-                        return nullptr;
-                    }
-                    const auto level = depth_resource->texture_level_descriptor(
-                        gl_depth_target_binding.face, gl_depth_target_binding.level);
-                    if (level.status.code != recomp::d3d::StatusCode::Ok) {
-                        error = "D3D9 GL depth-stencil texture level is unavailable";
-                        return nullptr;
-                    }
-                    depth_view.format = level.descriptor.format;
-                    depth_view.width = level.descriptor.width;
-                    depth_view.height = level.descriptor.height;
-                    depth_view.texture_backed = texture.descriptor.resource_type == 3;
-                }
-                if (!depth_view.resource_id)
-                    depth_view.resource_id = depth.view;
-                depth_view.texture_backed |= depth_view.resource_id != depth.view;
             }
         }
         const auto result = gl_render_target_cache->resolve(color, depth_view);
@@ -780,6 +722,9 @@ struct D3d9HostDevice {
         if (!gl_renderer || !gl_context || !gl_frame_device)
             return gl_failure(recomp::d3d::StatusCode::Unsupported,
                               "D3D9 GL Clear requested without an initialized GL device");
+        if (!native_uniform_state_valid)
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL Clear native device state is out of sync");
         if (!native_target_state_valid)
             return gl_failure(recomp::d3d::StatusCode::Backend,
                               "D3D9 GL Clear native target state is out of sync");
@@ -787,10 +732,13 @@ struct D3d9HostDevice {
         if (!native_device.state().get_render_target(0, active_target))
             return gl_failure(recomp::d3d::StatusCode::Backend,
                               "D3D9 GL Clear could not read the render target");
-        const auto viewport_state = viewport();
-        if (viewport_state.status.code != recomp::d3d::StatusCode::Ok)
+        const auto viewport_state = native_device.draw_view().viewport();
+        if (viewport_state.status.code != d3d9_gl::NativeStatusCode::Ok)
             return gl_failure(recomp::d3d::StatusCode::Backend,
                               "D3D9 GL Clear could not read the live viewport");
+        if (viewport_state.viewport.x < 0 || viewport_state.viewport.y < 0)
+            return gl_failure(recomp::d3d::StatusCode::InvalidArgument,
+                              "D3D9 GL Clear viewport has a negative origin");
         std::vector<d3d9_gl::ClearRect> clear_rects;
         try {
             clear_rects.reserve(rects.size());
@@ -815,7 +763,8 @@ struct D3d9HostDevice {
             gl_context->release_current(error);
             return gl_failure(recomp::d3d::StatusCode::Unsupported, error);
         }
-        const d3d9_gl::ClearViewport vp{viewport_state.viewport.x, viewport_state.viewport.y,
+        const d3d9_gl::ClearViewport vp{static_cast<uint32_t>(viewport_state.viewport.x),
+                                        static_cast<uint32_t>(viewport_state.viewport.y),
                                         viewport_state.viewport.width,
                                         viewport_state.viewport.height};
         const auto result = target->clear_d3d9(flags, color, z, stencil, vp,
@@ -1147,8 +1096,8 @@ struct D3d9HostDevice {
                                : linked.error;
             return result;
         }
-        const auto viewport_state = viewport();
-        if (viewport_state.status.code != recomp::d3d::StatusCode::Ok ||
+        const auto viewport_state = native_device.draw_view().viewport();
+        if (viewport_state.status.code != d3d9_gl::NativeStatusCode::Ok ||
             !viewport_state.viewport.width || !viewport_state.viewport.height) {
             result.error = "could not read D3D9 viewport for OpenGL uniform capture";
             return result;
@@ -1192,7 +1141,37 @@ struct D3d9HostDevice {
     recomp::d3d::Status register_resource_view(uint32_t id, const D3d9HostResource &resource,
                                                uint32_t face, uint32_t level, bool volume);
     recomp::d3d::Status register_implicit_targets(uint32_t backbuffer, uint32_t depth) {
-        return recomp::d3d::d3d9_register_implicit_targets(*value, backbuffer, depth);
+        const auto result = recomp::d3d::d3d9_register_implicit_targets(*value, backbuffer, depth);
+        if (result.code != recomp::d3d::StatusCode::Ok || !gl_renderer_enabled())
+            return result;
+
+        auto &resources = native_device.resources();
+        resources.erase(d3d9_gl::native_implicit_depth_descriptor_id);
+        if (!depth)
+            return result;
+
+        const auto descriptor = depthbuffer_descriptor();
+        if (descriptor.status.code != recomp::d3d::StatusCode::Ok) {
+            native_target_state_valid = false;
+            return gl_failure(recomp::d3d::StatusCode::Backend,
+                              "D3D9 GL implicit depth descriptor is unavailable");
+        }
+        d3d9_gl::NativeResourceDescriptor native{};
+        native.kind = d3d9_gl::NativeResourceKind::surface;
+        native.width = descriptor.descriptor.width;
+        native.height = descriptor.descriptor.height;
+        native.depth = 1;
+        native.levels = 1;
+        native.format = descriptor.descriptor.format;
+        native.usage = descriptor.descriptor.usage;
+        native.pool = descriptor.descriptor.pool;
+        native.multisample_type = descriptor.descriptor.multisample_type;
+        if (!resources.create(d3d9_gl::native_implicit_depth_descriptor_id, native)) {
+            native_target_state_valid = false;
+            return gl_failure(recomp::d3d::StatusCode::OutOfMemory,
+                              "D3D9 GL implicit depth shadow allocation failed");
+        }
+        return result;
     }
     recomp::d3d::Status begin_scene() {
         return recomp::d3d::d3d9_begin_scene(*value);
@@ -1825,6 +1804,8 @@ struct D3d9HostDevice {
             !gl_sampler_bindings)
             return gl_failure(Code::Unsupported,
                               "D3D9 GL Draw requested without a complete GL device");
+        if (!native_uniform_state_valid)
+            return gl_failure(Code::Backend, "D3D9 GL Draw native device state is out of sync");
         if (!in_scene())
             return gl_failure(Code::InvalidArgument, "D3D9 Draw requires BeginScene");
         if (!request.primitive_count)
@@ -1932,8 +1913,13 @@ struct D3d9HostDevice {
             sampling.volume_stages = vertex_probe.volume_stages | pixel_probe.volume_stages;
             sampling.depth_stages = vertex_probe.depth_stages | pixel_probe.depth_stages;
             d3d9_gl::LiveSamplerPlan samplers;
+            const auto native_texture_lookup = [&](uint32_t id) {
+                const auto *resource = lookup(id);
+                return resource ? resource->native_texture_view() : nullptr;
+            };
             const auto captured =
-                d3d9_gl::capture_live_samplers(*this, lookup, sampling, gl_sampler_caps, samplers);
+                d3d9_gl::capture_live_samplers(native_device.draw_view(), native_texture_lookup,
+                                               sampling, gl_sampler_caps, samplers);
             if (captured.status != d3d9_gl::LiveSamplerStatus::ok) {
                 const std::string reason =
                     captured.status == d3d9_gl::LiveSamplerStatus::unsupported_texture
@@ -1970,8 +1956,9 @@ struct D3d9HostDevice {
                 d3d9_gl::RasterPlan raster;
                 // The GLSL translator preserves D3D9 clip-space Y, so D3D
                 // clockwise faces remain clockwise in GL window space.
-                const auto raster_state = d3d9_gl::capture_raster(
-                    *this, request.type, true, target.width(), target.height(), raster);
+                const auto raster_state =
+                    d3d9_gl::capture_raster(native_device.draw_view(), request.type, true,
+                                            target.width(), target.height(), raster);
                 if (raster_state.status != d3d9_gl::RasterStatus::ok) {
                     state_error = "D3D9 GL Draw rejected live raster state (status=" +
                                   std::to_string(unsigned(raster_state.status)) +
@@ -2278,8 +2265,11 @@ struct D3d9HostDevice {
         auto result = recomp::d3d::d3d9_reset(*value, request);
         if (result.status.code == recomp::d3d::StatusCode::Ok) {
             native_device.state() = d3d9_gl::NativeDeviceState{};
+            native_device.resources().erase(d3d9_gl::native_implicit_depth_descriptor_id);
             native_device.state().set_target_size(request.present.width, request.present.height);
             native_uniform_state_valid = true;
+            native_shader_state_valid = true;
+            native_target_state_valid = true;
         }
         return result;
     }
@@ -2412,7 +2402,11 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_get_viewport(*value);
     }
     recomp::d3d::Status set_scissor(int32_t l, int32_t t, int32_t r, int32_t b) {
-        return recomp::d3d::d3d9_set_scissor(*value, l, t, r, b);
+        auto result = recomp::d3d::d3d9_set_scissor(*value, l, t, r, b);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_scissor({l, t, r, b}))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::D3d9ScissorResult scissor() const {
         return recomp::d3d::d3d9_get_scissor(*value);
@@ -2442,7 +2436,11 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_get_clip_plane(*value, index);
     }
     recomp::d3d::Status set_texture(uint32_t stage, uint32_t id) {
-        return recomp::d3d::d3d9_set_texture(*value, stage, id);
+        auto result = recomp::d3d::d3d9_set_texture(*value, stage, id);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_texture(stage, id))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult texture(uint32_t stage) const {
         return recomp::d3d::d3d9_get_texture(*value, stage);
@@ -2639,18 +2637,43 @@ struct D3d9HostDevice {
                                                  viewport.height, viewport.min_z, viewport.max_z}))
             return false;
 
-        constexpr uint32_t render_states[] = {24, 15, 25, 35, 28, 34, 36, 37, 38, 194};
+        const auto scissor_result = recomp::d3d::d3d9_get_scissor(*value);
+        if (scissor_result.status.code != recomp::d3d::StatusCode::Ok ||
+            !native_device.state().set_scissor({scissor_result.left, scissor_result.top,
+                                                scissor_result.right, scissor_result.bottom}))
+            return false;
+
+        constexpr uint32_t render_states[] = {
+            7,   8,   9,   14,  15,  16,  19,  20,  22,  23,  24,  25,  26,  27,  28,
+            48,  52,  53,  54,  55,  56,  57,  58,  59,  136, 152, 154, 156, 157, 162,
+            163, 167, 168, 170, 171, 174, 175, 176, 178, 179, 180, 181, 183, 184, 185,
+            186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 206, 207, 208, 209,
+        };
         for (const uint32_t state : render_states) {
             const auto result = recomp::d3d::d3d9_get_render_state(*value, state);
             if (result.status.code != recomp::d3d::StatusCode::Ok ||
                 !native_device.state().set_render_state(state, result.value))
                 return false;
         }
+        for (const auto range : {std::pair<uint32_t, uint32_t>{128, 135}, {198, 205}}) {
+            for (uint32_t state = range.first; state <= range.second; ++state) {
+                const auto result = recomp::d3d::d3d9_get_render_state(*value, state);
+                if (result.status.code != recomp::d3d::StatusCode::Ok ||
+                    !native_device.state().set_render_state(state, result.value))
+                    return false;
+            }
+        }
         for (uint32_t stage = 0; stage < 16; ++stage) {
-            const auto result = recomp::d3d::d3d9_get_sampler_state(*value, stage, 8);
-            if (result.status.code != recomp::d3d::StatusCode::Ok ||
-                !native_device.state().set_sampler_state(stage, 8, result.value))
+            const auto texture = recomp::d3d::d3d9_get_texture(*value, stage);
+            if (texture.status.code != recomp::d3d::StatusCode::Ok ||
+                !native_device.state().set_texture(stage, texture.value))
                 return false;
+            for (uint32_t state = 1; state <= 13; ++state) {
+                const auto result = recomp::d3d::d3d9_get_sampler_state(*value, stage, state);
+                if (result.status.code != recomp::d3d::StatusCode::Ok ||
+                    !native_device.state().set_sampler_state(stage, state, result.value))
+                    return false;
+            }
         }
         const auto sync_float = [&](bool pixel, uint32_t count) {
             const auto result = recomp::d3d::d3d9_get_shader_constants_f(*value, pixel, 0, count);
@@ -2736,6 +2759,7 @@ struct D3d9HostResource {
     mutable std::optional<d3d9_gl::NativeD3d9ResourceView> native_view;
     mutable uint64_t native_buffer_generation = UINT64_MAX;
     mutable std::map<uint64_t, uint64_t> native_texture_generations;
+    mutable bool native_lod_valid = true;
 
     D3d9HostResource() : value(recomp::d3d::new_d3d9_resource()) {}
 
@@ -2784,28 +2808,41 @@ struct D3d9HostResource {
             native.pool = buffer.descriptor.pool;
         } else {
             const auto texture = texture_descriptor();
-            if (texture.status.code != recomp::d3d::StatusCode::Ok)
-                return true;
-            switch (texture.descriptor.resource_type) {
-            case 3:
-                native.kind = d3d9_gl::NativeResourceKind::texture_2d;
-                break;
-            case 4:
-                native.kind = d3d9_gl::NativeResourceKind::volume;
-                break;
-            case 5:
-                native.kind = d3d9_gl::NativeResourceKind::cube;
-                break;
-            default:
-                return true;
+            if (texture.status.code == recomp::d3d::StatusCode::Ok) {
+                switch (texture.descriptor.resource_type) {
+                case 3:
+                    native.kind = d3d9_gl::NativeResourceKind::texture_2d;
+                    break;
+                case 4:
+                    native.kind = d3d9_gl::NativeResourceKind::volume;
+                    break;
+                case 5:
+                    native.kind = d3d9_gl::NativeResourceKind::cube;
+                    break;
+                default:
+                    return true;
+                }
+                native.width = texture.descriptor.width;
+                native.height = texture.descriptor.height;
+                native.depth = texture.descriptor.depth;
+                native.levels = texture.descriptor.levels;
+                native.format = texture.descriptor.format;
+                native.usage = texture.descriptor.usage;
+                native.pool = texture.descriptor.pool;
+            } else {
+                const auto surface = surface_descriptor();
+                if (surface.status.code != recomp::d3d::StatusCode::Ok)
+                    return true;
+                native.kind = d3d9_gl::NativeResourceKind::surface;
+                native.width = surface.descriptor.width;
+                native.height = surface.descriptor.height;
+                native.depth = 1;
+                native.levels = 1;
+                native.format = surface.descriptor.format;
+                native.usage = surface.descriptor.usage;
+                native.pool = surface.descriptor.pool;
+                native.multisample_type = surface.descriptor.multisample_type;
             }
-            native.width = texture.descriptor.width;
-            native.height = texture.descriptor.height;
-            native.depth = texture.descriptor.depth;
-            native.levels = texture.descriptor.levels;
-            native.format = texture.descriptor.format;
-            native.usage = texture.descriptor.usage;
-            native.pool = texture.descriptor.pool;
         }
         if (!id || (resources.contains(id) && !resources.erase(id)) ||
             !resources.create(id, native))
@@ -2815,6 +2852,7 @@ struct D3d9HostResource {
         native_view.emplace(resources, id);
         native_buffer_generation = UINT64_MAX;
         native_texture_generations.clear();
+        native_lod_valid = true;
         return true;
     }
 
@@ -2893,6 +2931,18 @@ struct D3d9HostResource {
         return &*native_view;
     }
 
+    const d3d9_gl::NativeD3d9ResourceView *native_texture_view() const {
+        if (!native_shadow_resources || !native_view || !native_shadow_id || !native_lod_valid)
+            return nullptr;
+        d3d9_gl::NativeResourceDescriptor descriptor;
+        if (!native_shadow_resources->descriptor(native_shadow_id, descriptor) ||
+            descriptor.kind == d3d9_gl::NativeResourceKind::vertex_buffer ||
+            descriptor.kind == d3d9_gl::NativeResourceKind::index_buffer ||
+            descriptor.kind == d3d9_gl::NativeResourceKind::surface)
+            return nullptr;
+        return &*native_view;
+    }
+
     bool sync_native_texture_shadow() const {
         if (!native_shadow_resources || !native_view || !native_shadow_id)
             return false;
@@ -2962,7 +3012,22 @@ struct D3d9HostResource {
         return recomp::d3d::d3d9_priority(*value);
     }
     recomp::d3d::ValueResult set_lod(uint32_t lod) {
-        return recomp::d3d::d3d9_set_lod(*value, lod);
+        auto result = recomp::d3d::d3d9_set_lod(*value, lod);
+        if (result.status.code == recomp::d3d::StatusCode::Ok && native_shadow_resources &&
+            native_shadow_id) {
+            d3d9_gl::NativeResourceDescriptor descriptor;
+            uint32_t previous = 0;
+            if (native_shadow_resources->descriptor(native_shadow_id, descriptor) &&
+                descriptor.kind != d3d9_gl::NativeResourceKind::surface &&
+                descriptor.kind != d3d9_gl::NativeResourceKind::vertex_buffer &&
+                descriptor.kind != d3d9_gl::NativeResourceKind::index_buffer &&
+                !native_shadow_resources->set_texture_lod(native_shadow_id, lod, previous)) {
+                native_lod_valid = false;
+                LOGW("d3d9: native texture LOD shadow update failed for resource %u",
+                     native_shadow_id);
+            }
+        }
+        return result;
     }
     recomp::d3d::ValueResult lod() const {
         return recomp::d3d::d3d9_lod(*value);

@@ -391,6 +391,20 @@ void native_render_target_bindings_make_backend_views() {
     assert(!native_color_target_view(resources, {120, 20, 0, 4, false}, color_view));
     assert(!native_color_target_view(resources, {120, 20, 0, 0, true}, color_view));
 
+    NativeResourceDescriptor surface;
+    surface.kind = NativeResourceKind::surface;
+    surface.width = 32;
+    surface.height = 16;
+    surface.depth = 1;
+    surface.levels = 1;
+    surface.format = 21;
+    surface.usage = 1;
+    surface.multisample_type = 4;
+    assert(resources.create(23, surface));
+    assert(native_color_target_view(resources, {123, 23, 0, 0, false}, color_view));
+    assert(color_view.resource_type == 1 && color_view.width == 32 && color_view.height == 16 &&
+           color_view.multisample == 4);
+
     NativeResourceDescriptor cube;
     cube.kind = NativeResourceKind::cube;
     cube.width = cube.height = 4;
@@ -417,6 +431,16 @@ void native_render_target_bindings_make_backend_views() {
     assert(native_depth_target_view(resources, {122, 22, 0, 0, false}, depth_view));
     assert(depth_view.view_id == 122 && depth_view.resource_id == 22 && depth_view.format == 75 &&
            depth_view.width == 640 && depth_view.height == 480 && !depth_view.texture_backed);
+    NativeResourceDescriptor implicit_depth = depth;
+    implicit_depth.width = 1280;
+    implicit_depth.height = 720;
+    assert(resources.create(native_implicit_depth_descriptor_id, implicit_depth));
+    assert(native_depth_target_view(
+        resources,
+        {native_implicit_depth_descriptor_id, native_implicit_depth_descriptor_id, 0, 0, false},
+        depth_view));
+    assert(depth_view.format == 75 && depth_view.width == 1280 && depth_view.height == 720 &&
+           !depth_view.texture_backed);
     assert(native_depth_target_view(resources, {}, depth_view) && !depth_view.view_id);
 }
 
