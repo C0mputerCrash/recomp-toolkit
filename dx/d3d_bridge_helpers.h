@@ -2345,7 +2345,11 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_get_render_state(*value, state);
     }
     recomp::d3d::Status set_texture_stage_state(uint32_t stage, uint32_t state, uint32_t v) {
-        return recomp::d3d::d3d9_set_texture_stage_state(*value, stage, state, v);
+        auto result = recomp::d3d::d3d9_set_texture_stage_state(*value, stage, state, v);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_texture_stage_state(stage, state, v))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult texture_stage_state(uint32_t stage, uint32_t state) const {
         return recomp::d3d::d3d9_get_texture_stage_state(*value, stage, state);
@@ -2361,13 +2365,26 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_get_sampler_state(*value, sampler, state);
     }
     recomp::d3d::Status set_transform(uint32_t state, rust::Slice<const float> values) {
-        return recomp::d3d::d3d9_set_transform(*value, state, values);
+        auto result = recomp::d3d::d3d9_set_transform(*value, state, values);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_transform(state, values.data(), values.size()))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::FloatValuesResult transform(uint32_t state) const {
         return recomp::d3d::d3d9_get_transform(*value, state);
     }
     recomp::d3d::Status multiply_transform(uint32_t state, rust::Slice<const float> values) {
-        return recomp::d3d::d3d9_multiply_transform(*value, state, values);
+        auto result = recomp::d3d::d3d9_multiply_transform(*value, state, values);
+        if (result.code == recomp::d3d::StatusCode::Ok) {
+            const auto transformed = recomp::d3d::d3d9_get_transform(*value, state);
+            if (transformed.status.code != recomp::d3d::StatusCode::Ok ||
+                transformed.values.size() != 16 ||
+                !native_device.state().set_transform(state, transformed.values.data(),
+                                                     transformed.values.size()))
+                native_uniform_state_valid = false;
+        }
+        return result;
     }
     recomp::d3d::Status set_viewport(const recomp::d3d::Viewport &viewport) {
         auto result = recomp::d3d::d3d9_set_viewport(*value, viewport);
@@ -2397,25 +2414,41 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_get_scissor(*value);
     }
     recomp::d3d::Status set_material(rust::Slice<const float> values) {
-        return recomp::d3d::d3d9_set_material(*value, values);
+        auto result = recomp::d3d::d3d9_set_material(*value, values);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_material(values.data(), values.size()))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::FloatValuesResult material() const {
         return recomp::d3d::d3d9_get_material(*value);
     }
     recomp::d3d::Status set_light(uint32_t index, uint32_t type, rust::Slice<const float> values) {
-        return recomp::d3d::d3d9_set_light(*value, index, type, values);
+        auto result = recomp::d3d::d3d9_set_light(*value, index, type, values);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_light(index, type, values.data(), values.size()))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::D3d9LightResult light(uint32_t index) const {
         return recomp::d3d::d3d9_get_light(*value, index);
     }
     recomp::d3d::Status set_light_enable(uint32_t index, bool enable) {
-        return recomp::d3d::d3d9_set_light_enable(*value, index, enable);
+        auto result = recomp::d3d::d3d9_set_light_enable(*value, index, enable);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_light_enable(index, enable))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult light_enable(uint32_t index) const {
         return recomp::d3d::d3d9_get_light_enable(*value, index);
     }
     recomp::d3d::Status set_clip_plane(uint32_t index, rust::Slice<const float> values) {
-        return recomp::d3d::d3d9_set_clip_plane(*value, index, values);
+        auto result = recomp::d3d::d3d9_set_clip_plane(*value, index, values);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_clip_plane(index, values.data(), values.size()))
+            native_uniform_state_valid = false;
+        return result;
     }
     recomp::d3d::FloatValuesResult clip_plane(uint32_t index) const {
         return recomp::d3d::d3d9_get_clip_plane(*value, index);
