@@ -201,8 +201,10 @@ def main():
     parser.add_argument("--build-root", type=Path, default=None)
     parser.add_argument("--header", type=Path, required=True)
     parser.add_argument("--cmake", type=Path, required=True)
+    parser.add_argument("--platform", default=None,
+                        help="apply this [platform.<name>] guest layout from game.toml")
     args = parser.parse_args()
-    cfg = game_config.load(args.game_dir, args.build_root)
+    cfg = game_config.load(args.game_dir, args.build_root, args.platform)
     write_if_changed(args.header, render_header(cfg))
     write_if_changed(args.cmake, render_cmake(cfg))
 

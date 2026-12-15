@@ -88,11 +88,16 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 if(EXISTS ${RECOMP_GAME_DIR}/globals.toml)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${RECOMP_GAME_DIR}/globals.toml)
 endif()
+set(RECOMP_CONFIG_PLATFORM_ARGS)
+if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  set(RECOMP_CONFIG_PLATFORM_ARGS --platform switch)
+endif()
 execute_process(
   COMMAND ${Python3_EXECUTABLE} ${RECOMP_ROOT}/tools/gen_game_config.py
           --game-dir ${RECOMP_GAME_DIR} --build-root ${RECOMP_BUILD_ROOT}
           --header ${CMAKE_BINARY_DIR}/generated/game_config.h
           --cmake ${CMAKE_BINARY_DIR}/generated/game_config.cmake
+          ${RECOMP_CONFIG_PLATFORM_ARGS}
   RESULT_VARIABLE RECOMP_GAME_CONFIG_RESULT)
 if(NOT RECOMP_GAME_CONFIG_RESULT EQUAL 0)
   message(FATAL_ERROR "tools/gen_game_config.py failed for ${RECOMP_GAME_DIR}")
