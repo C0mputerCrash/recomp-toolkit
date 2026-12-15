@@ -1,0 +1,279 @@
+#include "guest_buffer_shadow.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <new>
+
+namespace d3d9_gl {
+namespace {
+
+constexpr std::uint32_t lock_readonly = 0x00000010;
+constexpr std::uint32_t lock_nosyslock = 0x00000800;
+constexpr std::uint32_t lock_nooverwrite = 0x00001000;
+constexpr std::uint32_t lock_discard = 0x00002000;
+constexpr std::uint32_t lock_donotwait = 0x00004000;
+constexpr std::uint32_t lock_no_dirty_update = 0x00008000;
+constexpr std::uint32_t lock_known = lock_readonly | lock_nosyslock | lock_nooverwrite |
+                                     lock_discard | lock_donotwait | lock_no_dirty_update;
+constexpr std::uint32_t usage_writeonly = 0x00000008;
+constexpr std::uint64_t retained_limit = 64ull * 1024ull * 1024ull;
+
+bool callbacks_valid(const NativeGuestMemory &memory) {
+    return memory.validate && memory.read && memory.write && memory.allocate && memory.free &&
+           memory.generation;
+}
+
+bool guest_valid(const NativeGuestMemory &memory, std::uint32_t address, std::uint32_t size) {
+    return address != 0 && memory.validate(memory.context, address, size) != 0;
+}
+
+bool write_u32(const NativeGuestMemory &memory, std::uint32_t address, std::uint32_t value) {
+    const std::array<std::uint8_t, 4> bytes{
+        {static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8),
+         static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24)}};
+    return memory.write(memory.context, address, bytes.data(), bytes.size()) != 0;
+}
+
+NativeGuestBufferStatus read_staging(const NativeGuestMemory &memory, std::uint32_t address,
+                                     std::uint32_t size, std::vector<std::uint8_t> &scratch) {
+    if (!guest_valid(memory, address, size))
+        return NativeGuestBufferStatus::invalid_memory;
+    try {
+        if (scratch.size() < size)
+            scratch.reserve(size);
+        scratch.resize(size);
+    } catch (const std::bad_alloc &) {
+        return NativeGuestBufferStatus::out_of_memory;
+    }
+    return memory.read(memory.context, address, scratch.data(), size)
+               ? NativeGuestBufferStatus::ok
+               : NativeGuestBufferStatus::invalid_memory;
+}
+
+} // namespace
+
+NativeGuestBufferResult
+NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id,
+                        NativeGuestBufferBudget &budget, const NativeGuestMemory &memory,
+                        std::uint32_t offset, std::uint32_t size, std::uint32_t flags,
+                        std::uint32_t guest_output_pointer) {
+    if (!callbacks_valid(memory) || !guest_valid(memory, guest_output_pointer, 4))
+        return {NativeGuestBufferStatus::invalid_memory};
+    if ((flags & ~lock_known) || (flags & lock_donotwait) ||
+        ((flags & lock_readonly) && (flags & lock_discard)))
+        return {NativeGuestBufferStatus::invalid_request};
+
+    NativeResourceDescriptor descriptor;
+    if (!resources.descriptor(resource_id, descriptor) ||
+        (descriptor.kind != NativeResourceKind::vertex_buffer &&
+         descriptor.kind != NativeResourceKind::index_buffer) ||
+        descriptor.byte_size == 0 || descriptor.byte_size > UINT32_MAX)
+        return {NativeGuestBufferStatus::invalid_resource};
+    if ((descriptor.usage & usage_writeonly) && (flags & lock_readonly))
+        return {NativeGuestBufferStatus::invalid_request};
+
+    const auto total = static_cast<std::uint32_t>(descriptor.byte_size);
+    if (offset > total)
+        return {NativeGuestBufferStatus::invalid_request};
+    const auto range_size = size == 0 ? total - offset : size;
+    if (range_size > total - offset)
+        return {NativeGuestBufferStatus::invalid_request};
+    const auto generation = memory.generation(memory.context);
+    if (budget.generation_valid_ && budget.generation_ != generation) {
+        budget.generation_ = generation;
+        budget.retained_bytes_ = 0;
+    } else if (!budget.generation_valid_) {
+        budget.generation_ = generation;
+        budget.generation_valid_ = true;
+    }
+    if (staging_address_ && generation_ != generation)
+        return {NativeGuestBufferStatus::stale_generation};
+
+    bool fresh = false;
+    if (!staging_address_) {
+        const auto remaining =
+            budget.retained_bytes_ <= retained_limit ? retained_limit - budget.retained_bytes_ : 0;
+        const auto address = memory.allocate(memory.context, total, 16);
+        if (!address)
+            return {NativeGuestBufferStatus::out_of_memory};
+        staging_address_ = address;
+        generation_ = generation;
+        size_ = total;
+        retain_ = total <= remaining;
+        if (retain_)
+            budget.retained_bytes_ += total;
+        fresh = true;
+    } else if (size_ != total) {
+        return {NativeGuestBufferStatus::invalid_resource};
+    }
+
+    const auto snapshot = resources.buffer_snapshot(resource_id);
+    if (!snapshot || !snapshot.bytes || snapshot.bytes->size() != total) {
+        if (fresh)
+            release_staging(budget, memory);
+        return {NativeGuestBufferStatus::invalid_resource};
+    }
+    const bool starting = !active_;
+    if (starting && !synchronized_ &&
+        !memory.write(memory.context, staging_address_, snapshot.bytes->data(), total)) {
+        if (fresh)
+            release_staging(budget, memory);
+        return {NativeGuestBufferStatus::invalid_memory};
+    }
+
+    if (lock_count_ == UINT32_MAX || offset > UINT32_MAX - staging_address_) {
+        if (fresh)
+            release_staging(budget, memory);
+        return {NativeGuestBufferStatus::invalid_request};
+    }
+    if (!(flags & lock_readonly)) {
+        try {
+            writable_ranges_.reserve(writable_ranges_.size() + 1);
+        } catch (const std::bad_alloc &) {
+            if (fresh)
+                release_staging(budget, memory);
+            return {NativeGuestBufferStatus::out_of_memory};
+        }
+    }
+    const auto pointer = staging_address_ + offset;
+    if (!write_u32(memory, guest_output_pointer, pointer)) {
+        if (fresh)
+            release_staging(budget, memory);
+        return {NativeGuestBufferStatus::invalid_memory};
+    }
+
+    ++lock_count_;
+    if (starting) {
+        active_ = true;
+        synchronized_ = false;
+        writable_ = false;
+    }
+    if (!(flags & lock_readonly)) {
+        std::uint32_t merged_start = offset;
+        std::uint32_t merged_end = offset + range_size;
+        for (std::size_t index = 0; index < writable_ranges_.size();) {
+            const auto range = writable_ranges_[index];
+            if (merged_end < range.first || merged_start > range.second) {
+                ++index;
+                continue;
+            }
+            merged_start = std::min(merged_start, range.first);
+            merged_end = std::max(merged_end, range.second);
+            writable_ranges_.erase(writable_ranges_.begin() + index);
+        }
+        writable_ranges_.emplace_back(merged_start, merged_end);
+        writable_ = true;
+    }
+    return {NativeGuestBufferStatus::ok, pointer};
+}
+
+NativeGuestBufferStatus NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResources &resources,
+                                                                  std::uint32_t resource_id) {
+    NativeResourceSnapshot snapshot = resources.buffer_snapshot(resource_id);
+    if (!snapshot || !snapshot.bytes || snapshot.bytes->size() != size_ || scratch_.size() != size_)
+        return NativeGuestBufferStatus::invalid_resource;
+    for (const auto &[start, end] : writable_ranges_) {
+        if (start > end || end > size_)
+            return NativeGuestBufferStatus::invalid_resource;
+        if (start == end ||
+            std::memcmp(snapshot.bytes->data() + start, scratch_.data() + start, end - start) == 0)
+            continue;
+        if (!resources.update_buffer(resource_id, start, scratch_.data() + start, end - start))
+            return NativeGuestBufferStatus::invalid_resource;
+        snapshot = resources.buffer_snapshot(resource_id);
+        if (!snapshot || !snapshot.bytes || snapshot.bytes->size() != size_)
+            return NativeGuestBufferStatus::invalid_resource;
+    }
+    return NativeGuestBufferStatus::ok;
+}
+
+NativeGuestBufferStatus NativeGuestBuffer::sync(CpuShadowResources &resources,
+                                                std::uint32_t resource_id,
+                                                const NativeGuestMemory &memory) {
+    if (!active_ || !writable_)
+        return NativeGuestBufferStatus::ok;
+    if (!callbacks_valid(memory))
+        return NativeGuestBufferStatus::invalid_memory;
+    if (memory.generation(memory.context) != generation_)
+        return NativeGuestBufferStatus::stale_generation;
+    const auto read = read_staging(memory, staging_address_, size_, scratch_);
+    return read == NativeGuestBufferStatus::ok ? copy_staging_to_shadow(resources, resource_id)
+                                               : read;
+}
+
+NativeGuestBufferStatus NativeGuestBuffer::unlock(CpuShadowResources &resources,
+                                                  std::uint32_t resource_id,
+                                                  NativeGuestBufferBudget &budget,
+                                                  const NativeGuestMemory &memory) {
+    if (!staging_address_)
+        return NativeGuestBufferStatus::ok;
+    if (!callbacks_valid(memory))
+        return NativeGuestBufferStatus::invalid_memory;
+    if (memory.generation(memory.context) != generation_)
+        return NativeGuestBufferStatus::stale_generation;
+    const auto read = read_staging(memory, staging_address_, size_, scratch_);
+    if (read != NativeGuestBufferStatus::ok)
+        return read;
+    if (!lock_count_)
+        return NativeGuestBufferStatus::ok;
+
+    --lock_count_;
+    if (lock_count_ != 0)
+        return NativeGuestBufferStatus::ok;
+
+    const bool was_writable = writable_;
+    NativeGuestBufferStatus result = NativeGuestBufferStatus::ok;
+    if (was_writable)
+        result = copy_staging_to_shadow(resources, resource_id);
+    active_ = false;
+    synchronized_ = result == NativeGuestBufferStatus::ok && was_writable;
+    writable_ = false;
+    writable_ranges_.clear();
+    if (!retain_ || result != NativeGuestBufferStatus::ok) {
+        const auto cleanup = release_staging(budget, memory);
+        if (result == NativeGuestBufferStatus::ok)
+            result = cleanup;
+    }
+    return result;
+}
+
+NativeGuestBufferStatus NativeGuestBuffer::release_staging(NativeGuestBufferBudget &budget,
+                                                           const NativeGuestMemory &memory) {
+    NativeGuestBufferStatus result = NativeGuestBufferStatus::ok;
+    if (staging_address_ && callbacks_valid(memory) &&
+        memory.generation(memory.context) == generation_) {
+        if (retain_) {
+            if (budget.generation_valid_ && budget.generation_ == generation_ &&
+                budget.retained_bytes_ >= size_) {
+                budget.retained_bytes_ -= size_;
+            } else {
+                result = NativeGuestBufferStatus::invalid_request;
+            }
+        }
+        if (!memory.free(memory.context, staging_address_, generation_))
+            result = NativeGuestBufferStatus::invalid_memory;
+    }
+    staging_address_ = 0;
+    size_ = 0;
+    generation_ = 0;
+    lock_count_ = 0;
+    retain_ = false;
+    active_ = false;
+    synchronized_ = false;
+    writable_ = false;
+    writable_ranges_.clear();
+    return result;
+}
+
+NativeGuestBufferStatus NativeGuestBuffer::release(NativeGuestBufferBudget &budget,
+                                                   const NativeGuestMemory &memory) {
+    if (!staging_address_)
+        return NativeGuestBufferStatus::ok;
+    if (!callbacks_valid(memory))
+        return NativeGuestBufferStatus::invalid_memory;
+    return release_staging(budget, memory);
+}
+
+} // namespace d3d9_gl

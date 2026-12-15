@@ -14,6 +14,7 @@ endif()
 
 add_library(recomp_d3d9_gl STATIC frame_device.cpp gl_program_cache.cpp gl_shader_diagnostics.cpp
                                    shader_ir.cpp glsl_translator.cpp native_device.cpp
+                                   guest_buffer_shadow.cpp
                                    d3d9_program_cache.cpp
                                    render_target.cpp render_target_cache.cpp sdl_gl_context.cpp)
 target_include_directories(recomp_d3d9_gl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

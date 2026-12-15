@@ -46,6 +46,36 @@ static recomp::d3d::GuestBufferBudget &d3d9_buffer_budget() {
     return *budget;
 }
 
+static d3d9_gl::NativeGuestMemory
+d3d9_native_guest_memory(const GuestMemoryCallbacks &callbacks) noexcept {
+    return {callbacks.context,  callbacks.validate, callbacks.read,      callbacks.write,
+            callbacks.allocate, callbacks.free,     callbacks.generation};
+}
+
+static uint32_t d3d9_native_guest_buffer_hresult(d3d9_gl::NativeGuestBufferStatus status) {
+    switch (status) {
+    case d3d9_gl::NativeGuestBufferStatus::ok:
+        return D3D_OK9;
+    case d3d9_gl::NativeGuestBufferStatus::out_of_memory:
+        return E_OUTOFMEMORY;
+    case d3d9_gl::NativeGuestBufferStatus::invalid_request:
+    case d3d9_gl::NativeGuestBufferStatus::invalid_memory:
+    case d3d9_gl::NativeGuestBufferStatus::stale_generation:
+    case d3d9_gl::NativeGuestBufferStatus::invalid_resource:
+        return D3DERR_INVALIDCALL;
+    }
+    return D3DERR_INVALIDCALL;
+}
+
+static D3d9HostDevice *d3d9_gl_device_for_resource(ComObj *resource) {
+    if (!resource || !resource->dev_d3d)
+        return nullptr;
+    ComObj *device = com_get(resource->dev_d3d);
+    if (!device || !device->d3d9_device || !device->d3d9_device->gl_renderer_enabled())
+        return nullptr;
+    return device->d3d9_device.get();
+}
+
 static uint32_t bridge_result(X86 *c, const recomp::d3d::Status &status) {
     if (status.code == recomp::d3d::StatusCode::Ok)
         return D3D_OK9;
@@ -521,12 +551,33 @@ static void d3d9_bind_slot(ComObj *dev, size_t slot, uint32_t id) {
     current = id;
 }
 static bool d3d9_sync_locked_buffers(X86 *c, ComObj *dev) {
+    if (!dev || !dev->d3d9_device) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return false;
+    }
     auto callbacks = guest_memory_callbacks();
+    const auto native_memory = d3d9_native_guest_memory(callbacks);
+    auto *host = dev && dev->d3d9_device ? dev->d3d9_device.get() : nullptr;
     for (size_t slot = 16; slot <= 32; ++slot) {
         ComObj *o = com_get(dev->d3d9_device->live_bindings[slot]);
-        if (!o || !o->d3d9_resource || !o->d3d9_resource->guest_buffer)
+        if (!o || !o->d3d9_resource)
             continue;
         auto &resource = *o->d3d9_resource;
+        if (host && host->gl_renderer_enabled() && resource.native_shadow_resources) {
+            const bool sync_pending = resource.native_guest_buffer.sync_pending();
+            const auto native_status = resource.native_guest_buffer.sync(
+                *resource.native_shadow_resources, o->id, native_memory);
+            if (native_status != d3d9_gl::NativeGuestBufferStatus::ok) {
+                resource.mark_native_buffer_shadow_dirty();
+                com_ret(c, d3d9_native_guest_buffer_hresult(native_status));
+                return false;
+            }
+            if (sync_pending)
+                resource.mark_native_buffer_shadow_clean(o->id);
+            continue;
+        }
+        if (!resource.guest_buffer)
+            continue;
         auto status = recomp::d3d::guest_buffer_sync(**resource.guest_buffer, *resource.value,
                                                      reinterpret_cast<uintptr_t>(&callbacks));
         if (status.code != recomp::d3d::StatusCode::Ok) {
@@ -1561,9 +1612,18 @@ static void d3d9_free_staging(D3d9Staging &staging) {
     staging = {};
 }
 
-static void d3d9_release_staging(D3d9HostResource *h) {
+static void d3d9_release_staging(D3d9HostResource *h,
+                                 d3d9_gl::NativeGuestBufferBudget *native_budget) {
     if (!h)
         return;
+    if (h->native_guest_buffer.staging_address()) {
+        auto callbacks = guest_memory_callbacks();
+        const auto status = native_budget ? h->native_guest_buffer.release(
+                                                *native_budget, d3d9_native_guest_memory(callbacks))
+                                          : d3d9_gl::NativeGuestBufferStatus::invalid_request;
+        if (status != d3d9_gl::NativeGuestBufferStatus::ok)
+            LOGW("d3d9: native GL guest buffer release failed (%u)", static_cast<unsigned>(status));
+    }
     if (h->guest_buffer) {
         auto callbacks = guest_memory_callbacks();
         auto status = recomp::d3d::guest_buffer_release(**h->guest_buffer, d3d9_buffer_budget(),
@@ -1586,14 +1646,18 @@ static void d3d9_release_staging(D3d9HostResource *h) {
 }
 
 static void d3d9_resource_destroy(ComObj *o) {
+    D3d9HostDevice *native_device = nullptr;
     if (o->d3d9_resource && o->dev_d3d) {
         if (ComObj *dev = com_get(o->dev_d3d)) {
-            if (dev->d3d9_device)
+            if (dev->d3d9_device) {
+                native_device = dev->d3d9_device.get();
                 dev->d3d9_device->unregister_resource(o->id, *o->d3d9_resource);
+            }
         }
     }
     if (!o->d3d9_parent && o->d3d9_resource)
-        d3d9_release_staging(o->d3d9_resource.get());
+        d3d9_release_staging(o->d3d9_resource.get(),
+                             native_device ? &native_device->native_buffer_budget : nullptr);
     o->d3d9_resource.reset();
     if (o->d3d9_parent_retained) {
         o->d3d9_parent_retained = false;
@@ -6100,13 +6164,28 @@ static void resource_preload(X86 *c) {
 
 static void buffer_lock_wgpu(X86 *c) {
     ComObj *o = com_this_arg(c);
-    if (!o || (o->kind != K_D3D9VB && o->kind != K_D3D9IB) || !o->d3d9_resource ||
-        !o->d3d9_resource->guest_buffer) {
+    if (!o || (o->kind != K_D3D9VB && o->kind != K_D3D9IB) || !o->d3d9_resource) {
+        imports_unsupported(c);
+        return;
+    }
+    auto &resource = *o->d3d9_resource;
+    if (auto *device = d3d9_gl_device_for_resource(o)) {
+        if (!resource.native_shadow_resources || !resource.native_buffer_view(o->id)) {
+            com_ret(c, D3DERR_INVALIDCALL);
+            return;
+        }
+        auto callbacks = guest_memory_callbacks();
+        auto result = resource.native_guest_buffer.lock(
+            *resource.native_shadow_resources, o->id, device->native_buffer_budget,
+            d3d9_native_guest_memory(callbacks), arg(c, 1), arg(c, 2), arg(c, 4), arg(c, 3));
+        com_ret(c, d3d9_native_guest_buffer_hresult(result.status));
+        return;
+    }
+    if (!resource.guest_buffer) {
         imports_unsupported(c);
         return;
     }
     auto callbacks = guest_memory_callbacks();
-    auto &resource = *o->d3d9_resource;
     auto status = recomp::d3d::guest_buffer_lock(
         **resource.guest_buffer, d3d9_buffer_budget(), *resource.value,
         reinterpret_cast<uintptr_t>(&callbacks), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4));
@@ -6132,13 +6211,32 @@ static void buffer_lock_wgpu(X86 *c) {
 
 static void buffer_unlock_wgpu(X86 *c) {
     ComObj *o = com_this_arg(c);
-    if (!o || (o->kind != K_D3D9VB && o->kind != K_D3D9IB) || !o->d3d9_resource ||
-        !o->d3d9_resource->guest_buffer) {
+    if (!o || (o->kind != K_D3D9VB && o->kind != K_D3D9IB) || !o->d3d9_resource) {
+        imports_unsupported(c);
+        return;
+    }
+    auto &resource = *o->d3d9_resource;
+    if (auto *device = d3d9_gl_device_for_resource(o)) {
+        if (!resource.native_shadow_resources) {
+            com_ret(c, D3DERR_INVALIDCALL);
+            return;
+        }
+        auto callbacks = guest_memory_callbacks();
+        const auto status = resource.native_guest_buffer.unlock(
+            *resource.native_shadow_resources, o->id, device->native_buffer_budget,
+            d3d9_native_guest_memory(callbacks));
+        if (status == d3d9_gl::NativeGuestBufferStatus::ok)
+            resource.mark_native_buffer_shadow_clean(o->id);
+        else
+            resource.mark_native_buffer_shadow_dirty();
+        com_ret(c, d3d9_native_guest_buffer_hresult(status));
+        return;
+    }
+    if (!resource.guest_buffer) {
         imports_unsupported(c);
         return;
     }
     auto callbacks = guest_memory_callbacks();
-    auto &resource = *o->d3d9_resource;
     std::vector<uint8_t> native_buffer_bytes;
     const bool native_buffer_write = resource.native_buffer_lock_writable;
     bool native_buffer_copy_valid = false;

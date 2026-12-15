@@ -14,6 +14,7 @@
 #include "../graphics/d3d9-gl/glsl_translator.h"
 #include "../graphics/d3d9-gl/render_target_cache.h"
 #include "../graphics/d3d9-gl/native_device.h"
+#include "../graphics/d3d9-gl/guest_buffer_shadow.h"
 #include "../graphics/d3d9-gl/native_render_target.h"
 
 #if defined(_WIN32)
@@ -97,6 +98,7 @@ struct D3d9HostResource;
 struct D3d9HostDevice {
     rust::Box<recomp::d3d::D3d9Device> value;
     d3d9_gl::NativeD3d9Device native_device;
+    d3d9_gl::NativeGuestBufferBudget native_buffer_budget;
     bool native_uniform_state_valid = true;
     bool native_shader_state_valid = true;
     bool native_geometry_state_valid = true;
@@ -2898,6 +2900,7 @@ struct D3d9HostResource {
 
     rust::Box<recomp::d3d::D3d9Resource> value;
     std::map<uint64_t, D3d9Staging> staging;
+    d3d9_gl::NativeGuestBuffer native_guest_buffer;
     std::optional<rust::Box<recomp::d3d::GuestBuffer>> guest_buffer;
     std::optional<rust::Box<recomp::d3d::GuestTexture>> guest_texture;
     std::optional<d3d9_gl::NativeResourceDescriptor> native_descriptor;
@@ -3082,6 +3085,19 @@ struct D3d9HostResource {
         }
     }
 
+    void mark_native_buffer_shadow_clean(uint32_t id) const {
+        const auto entry = native_shadow_entries.find(id);
+        d3d9_gl::NativeResourceDescriptor descriptor;
+        if (!native_shadow_resources || entry == native_shadow_entries.end() ||
+            !entry->second.view || !native_shadow_resources->descriptor(id, descriptor) ||
+            (descriptor.kind != d3d9_gl::NativeResourceKind::vertex_buffer &&
+             descriptor.kind != d3d9_gl::NativeResourceKind::index_buffer) ||
+            !native_shadow_resources->buffer_snapshot(id))
+            return;
+        for (auto &[resource_id, resource_entry] : native_shadow_entries)
+            resource_entry.buffer_dirty = resource_id != id;
+    }
+
     bool write_native_buffer_shadow(uint32_t id, const uint8_t *bytes, size_t size) const {
         auto entry = native_shadow_entries.find(id);
         d3d9_gl::NativeResourceDescriptor descriptor;
@@ -3093,9 +3109,7 @@ struct D3d9HostResource {
             descriptor.byte_size != size ||
             !native_shadow_resources->update_buffer(id, 0, bytes, size))
             return false;
-        for (auto &[resource_id, resource_entry] : native_shadow_entries) {
-            resource_entry.buffer_dirty = resource_id != id;
-        }
+        mark_native_buffer_shadow_clean(id);
         return true;
     }
 
