@@ -5432,15 +5432,25 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
         const char *value = os_getenv("RECOMP_D3D9_GL_VALIDATE_GEOMETRY");
         return value && strcmp(value, "1") == 0;
     }();
-    if (!enabled)
+    static const bool trace_inputs = [] {
+        const char *value = os_getenv("RECOMP_D3D9_GL_TRACE_VERTEX_INPUTS");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (!enabled && !trace_inputs)
+        return;
+    if (!dev || !dev->d3d9_device)
+        return;
+    const bool trace_selected =
+        trace_inputs && recomp::d3d::d3d9_gl_draw_readback_requested(*dev->d3d9_device->value);
+    if (!enabled && !trace_selected)
         return;
     static std::atomic<uint32_t> attempts{0};
     uint32_t attempt = attempts.load(std::memory_order_relaxed);
     do {
-        if (attempt >= 65)
+        if (attempt >= (trace_selected ? 8u : 65u))
             return;
     } while (!attempts.compare_exchange_weak(attempt, attempt + 1, std::memory_order_relaxed));
-    if (attempt == 64) {
+    if (!trace_selected && attempt == 64) {
         LOGW("d3d9: GL bound geometry diagnostic capped at 64 attempted draws");
         return;
     }
@@ -5490,6 +5500,70 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
              result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected",
              shader.value, unsigned(request.indexed), unsigned(result.status),
              plan.shader.vertices.count, plan.primitive.count);
+        if (trace_selected && result.status == d3d9_gl::BoundGeometryStatus::ok) {
+            const auto constants = device.shader_constants_f(false, 0, 14);
+            if (constants.status.code == recomp::d3d::StatusCode::Ok &&
+                constants.values.size() >= 56) {
+                for (uint32_t reg = 0; reg < 14; ++reg) {
+                    const size_t offset = size_t(reg) * 4;
+                    LOGW("[d3d9-gl-vertex-trace] c%u=%.8g,%.8g,%.8g,%.8g", reg,
+                         constants.values[offset], constants.values[offset + 1],
+                         constants.values[offset + 2], constants.values[offset + 3]);
+                }
+            } else {
+                LOGW("[d3d9-gl-vertex-trace] vertex constants unavailable status=%u count=%zu",
+                     unsigned(constants.status.code), constants.values.size());
+            }
+            const uint32_t samples = request.indexed ? 0u : std::min(plan.primitive.count, 6u);
+            for (size_t attribute_index = 0; attribute_index < plan.shader.vertices.count;
+                 ++attribute_index) {
+                const auto &attribute = plan.shader.vertices.attributes[attribute_index];
+                const auto binding = device.stream_source(attribute.stream);
+                const auto *resource =
+                    binding.status.code == recomp::d3d::StatusCode::Ok
+                        ? lookup(binding.buffer, d3d9_gl::BufferSnapshotKind::vertex)
+                        : nullptr;
+                LOGW("[d3d9-gl-vertex-trace] attr=%zu reg=%u semantic=%u/%u stream=%u "
+                     "buffer=%u offset=%u stride=%u format_size=%u samples=%u",
+                     attribute_index, plan.shader.locations[attribute_index], attribute.usage,
+                     attribute.usage_index, attribute.stream, binding.buffer,
+                     static_cast<uint32_t>(attribute.offset), attribute.stride,
+                     attribute.format.size, samples);
+                if (!resource || binding.status.code != recomp::d3d::StatusCode::Ok) {
+                    LOGW("[d3d9-gl-vertex-trace] attr=%zu source unavailable", attribute_index);
+                    continue;
+                }
+                const auto bytes = resource->buffer_bytes();
+                for (uint32_t sample = 0; sample < samples; ++sample) {
+                    const uint64_t offset = uint64_t(attribute.offset) +
+                                            (uint64_t(request.start) + sample) * attribute.stride;
+                    if (offset > bytes.size() || attribute.format.size > bytes.size() - offset ||
+                        attribute.format.size > 16) {
+                        LOGW("[d3d9-gl-vertex-trace] attr=%zu vertex=%u out of bounds",
+                             attribute_index, request.start + sample);
+                        continue;
+                    }
+                    const auto *source = bytes.data() + offset;
+                    if (attribute.format.gl_type == 0x1406) {
+                        float value[4]{};
+                        std::memcpy(value, source, attribute.format.size);
+                        LOGW("[d3d9-gl-vertex-trace] attr=%zu vertex=%u value=%.8g,%.8g,%.8g,%.8g",
+                             attribute_index, request.start + sample, value[0], value[1], value[2],
+                             value[3]);
+                    } else {
+                        uint32_t words[4]{};
+                        std::memcpy(words, source, attribute.format.size);
+                        LOGW("[d3d9-gl-vertex-trace] attr=%zu vertex=%u raw=%08x,%08x,%08x,%08x",
+                             attribute_index, request.start + sample, words[0], words[1], words[2],
+                             words[3]);
+                    }
+                }
+                if (request.indexed)
+                    LOGW("[d3d9-gl-vertex-trace] indexed attribute values omitted; index "
+                         "range=%u-%u",
+                         plan.index.first, plan.index.last);
+            }
+        }
     } catch (const std::exception &exception) {
         log_once("d3d9.gl-geometry.exception", "d3d9: GL geometry diagnostic exception: %s",
                  exception.what());
