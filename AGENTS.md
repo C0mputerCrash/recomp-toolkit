@@ -33,6 +33,19 @@ explains guest memory, threads and frames.
   `tools/format.py --write`; leave `third_party/` as vendored.
 - Never commit game files, generated code, binaries or logs.
 
+## Switch renderer policy
+
+- All Switch targets, including games, renderer builds and diagnostic probes, must be
+  Rust-free: do not invoke Cargo/rustc, compile Rust crates, link Rust libraries, or
+  depend on Rust `std`, `core` or `alloc`.
+- Implement the Switch renderer and its runtime integration in C++ with the supported
+  devkitA64/libnx/SDL2/Mesa OpenGL toolchain. Keep Rust/wgpu available for desktop
+  reference builds and offline development, but never make it a Switch build dependency.
+- Do not add a Rust-to-GL bridge to the Switch target. Move needed shader and D3D9
+  behavior into the native path or specify it with backend-neutral fixtures.
+- Existing Rust Switch probe results are historical evidence only. Do not rebuild or
+  extend those probes; implement future Switch diagnostics in C++ as well.
+
 ## Translator cases
 
 `tools/test.py --translator [--case NAME]` assembles `tests/translator/cases/*.s` into a
