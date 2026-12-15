@@ -224,7 +224,7 @@ struct NativeDeviceSnapshot {
     std::map<std::uint32_t, std::array<float, 4>> clip_planes;
     std::map<std::uint32_t, std::array<float, 16>> transforms;
     std::uint32_t indices = 0, fvf = 0, vertex_shader = 0, pixel_shader = 0, declaration = 0;
-    std::array<float, 256 * 4> vertex_float_constants{};
+    std::array<float, 512 * 4> vertex_float_constants{};
     std::array<float, 224 * 4> pixel_float_constants{};
     std::array<std::int32_t, 16 * 4> vertex_int_constants{};
     std::array<std::int32_t, 16 * 4> pixel_int_constants{};

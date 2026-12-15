@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <new>
 
@@ -187,6 +188,237 @@ bool render_state_default(std::uint32_t state, std::uint32_t &value) {
         }
     }
     return false;
+}
+
+bool value_in(std::uint32_t value, std::initializer_list<std::uint32_t> valid_values) {
+    return std::find(valid_values.begin(), valid_values.end(), value) != valid_values.end();
+}
+
+bool value_in_range(std::uint32_t value, std::uint32_t first, std::uint32_t last) {
+    return value >= first && value <= last;
+}
+
+bool render_state_value_valid(std::uint32_t state, std::uint32_t value) {
+    switch (state) {
+    case 7:
+        return value_in_range(value, 0, 2);
+    case 8:
+    case 9:
+    case 22:
+        return value_in_range(value, 1, 3);
+    case 19:
+    case 20:
+    case 207:
+    case 208:
+        return value_in_range(value, 1, 17);
+    case 23:
+    case 25:
+    case 53:
+    case 54:
+    case 55:
+    case 56:
+    case 189:
+        return value_in_range(value, 1, 8);
+    case 35:
+    case 140:
+        return value_in_range(value, 0, 3);
+    case 145:
+    case 146:
+    case 147:
+    case 148:
+        return value_in_range(value, 0, 2);
+    case 151:
+        return value_in(value, {0, 1, 2, 3, 255, 256});
+    case 163:
+        return value_in_range(value, 0, 1);
+    case 171:
+        return value_in_range(value, 1, 5);
+    case 172:
+    case 173:
+        return value_in(value, {1, 2, 3, 5});
+    case 186:
+    case 187:
+    case 188:
+        return value_in_range(value, 1, 8);
+    case 209:
+        return value_in_range(value, 1, 5);
+    default:
+        break;
+    }
+
+    switch (state) {
+    case 7:
+    case 8:
+    case 9:
+    case 14:
+    case 15:
+    case 16:
+    case 19:
+    case 20:
+    case 22:
+    case 23:
+    case 24:
+    case 25:
+    case 26:
+    case 27:
+    case 28:
+    case 29:
+    case 34:
+    case 35:
+    case 36:
+    case 37:
+    case 38:
+    case 48:
+    case 52:
+    case 53:
+    case 54:
+    case 55:
+    case 56:
+    case 57:
+    case 58:
+    case 59:
+    case 60:
+    case 128:
+    case 129:
+    case 130:
+    case 131:
+    case 132:
+    case 133:
+    case 134:
+    case 135:
+    case 136:
+    case 137:
+    case 139:
+    case 140:
+    case 141:
+    case 142:
+    case 143:
+    case 145:
+    case 146:
+    case 147:
+    case 148:
+    case 151:
+    case 152:
+    case 154:
+    case 155:
+    case 156:
+    case 157:
+    case 158:
+    case 159:
+    case 160:
+    case 161:
+    case 162:
+    case 163:
+    case 165:
+    case 166:
+    case 167:
+    case 168:
+    case 170:
+    case 171:
+    case 172:
+    case 173:
+    case 174:
+    case 175:
+    case 176:
+    case 178:
+    case 179:
+    case 180:
+    case 181:
+    case 182:
+    case 183:
+    case 184:
+    case 185:
+    case 186:
+    case 187:
+    case 188:
+    case 189:
+    case 190:
+    case 191:
+    case 192:
+    case 193:
+    case 194:
+    case 195:
+    case 198:
+    case 199:
+    case 200:
+    case 201:
+    case 202:
+    case 203:
+    case 204:
+    case 205:
+    case 206:
+    case 207:
+    case 208:
+    case 209:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool texture_stage_state_value_valid(std::uint32_t state, std::uint32_t value) {
+    switch (state) {
+    case 1:
+    case 4:
+        return value_in_range(value, 1, 26);
+    case 2:
+    case 3:
+    case 5:
+    case 6:
+    case 26:
+    case 27:
+        return (value & ~0x3fu) == 0 && (value & 0x0fu) <= 6;
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+    case 22:
+    case 23:
+    case 32:
+        return true;
+    case 11: {
+        const auto generation = value & 0xffff0000u;
+        return (value & 0xffffu) <= 7 &&
+               value_in(generation, {0u, 0x00010000u, 0x00020000u, 0x00030000u, 0x00040000u});
+    }
+    case 24:
+        return value_in(value, {0u, 1u, 2u, 3u, 4u, 0x100u, 0x102u, 0x103u, 0x104u});
+    case 28:
+        return value_in(value, {1u, 5u});
+    default:
+        return false;
+    }
+}
+
+bool sampler_state_value_valid(std::uint32_t state, std::uint32_t value) {
+    switch (state) {
+    case 1:
+    case 2:
+    case 3:
+        return value_in_range(value, 1, 5);
+    case 4:
+    case 8:
+    case 9:
+    case 12:
+    case 13:
+        return true;
+    case 5:
+    case 6:
+        return value_in(value, {1u, 2u, 3u});
+    case 7:
+        return value_in_range(value, 0, 2);
+    case 10:
+        return value_in_range(value, 1, 16);
+    case 11:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool transform_state_valid(std::uint32_t state) {
+    return state == 2 || state == 3 || (state >= 16 && state <= 23) ||
+           (state >= 256 && state <= 511);
 }
 
 std::uint32_t mip_dimension(std::uint32_t value, std::uint32_t level) {
@@ -566,7 +798,7 @@ NativeByteSnapshot NativeD3d9ResourceView::level_bytes(std::uint32_t face,
 }
 
 bool NativeDeviceState::set_render_state(std::uint32_t state, std::uint32_t value) {
-    if (state >= state_.render_states.size())
+    if (state >= state_.render_states.size() || !render_state_value_valid(state, value))
         return false;
     if (!state_.render_state_valid.test(state) || state_.render_states[state] != value) {
         state_.render_states[state] = value;
@@ -577,7 +809,9 @@ bool NativeDeviceState::set_render_state(std::uint32_t state, std::uint32_t valu
 }
 
 bool NativeDeviceState::get_render_state(std::uint32_t state, std::uint32_t &value) const {
-    if (state >= state_.render_states.size() || !state_.render_state_valid.test(state))
+    if (state >= state_.render_states.size() ||
+        !render_state_value_valid(state, state_.render_states[state]) ||
+        !state_.render_state_valid.test(state))
         return false;
     value = state_.render_states[state];
     return true;
@@ -585,7 +819,8 @@ bool NativeDeviceState::get_render_state(std::uint32_t state, std::uint32_t &val
 
 bool NativeDeviceState::set_sampler_state(std::uint32_t stage, std::uint32_t state,
                                           std::uint32_t value) {
-    if (stage >= state_.sampler_states.size() || state >= state_.sampler_states[stage].size())
+    if (stage >= state_.sampler_states.size() || state >= state_.sampler_states[stage].size() ||
+        !sampler_state_value_valid(state, value))
         return false;
     if (!state_.sampler_state_valid[stage].test(state) ||
         state_.sampler_states[stage][state] != value) {
@@ -599,6 +834,7 @@ bool NativeDeviceState::set_sampler_state(std::uint32_t stage, std::uint32_t sta
 bool NativeDeviceState::get_sampler_state(std::uint32_t stage, std::uint32_t state,
                                           std::uint32_t &value) const {
     if (stage >= state_.sampler_states.size() || state >= state_.sampler_states[stage].size() ||
+        !sampler_state_value_valid(state, state_.sampler_states[stage][state]) ||
         !state_.sampler_state_valid[stage].test(state))
         return false;
     value = state_.sampler_states[stage][state];
@@ -608,7 +844,8 @@ bool NativeDeviceState::get_sampler_state(std::uint32_t stage, std::uint32_t sta
 bool NativeDeviceState::set_texture_stage_state(std::uint32_t stage, std::uint32_t state,
                                                 std::uint32_t value) {
     if (stage >= state_.texture_stage_states.size() ||
-        state >= state_.texture_stage_states[stage].size())
+        state >= state_.texture_stage_states[stage].size() ||
+        !texture_stage_state_value_valid(state, value))
         return false;
     if (!state_.texture_stage_state_valid[stage].test(state) ||
         state_.texture_stage_states[stage][state] != value) {
@@ -623,6 +860,7 @@ bool NativeDeviceState::get_texture_stage_state(std::uint32_t stage, std::uint32
                                                 std::uint32_t &value) const {
     if (stage >= state_.texture_stage_states.size() ||
         state >= state_.texture_stage_states[stage].size() ||
+        !texture_stage_state_value_valid(state, state_.texture_stage_states[stage][state]) ||
         !state_.texture_stage_state_valid[stage].test(state))
         return false;
     value = state_.texture_stage_states[stage][state];
@@ -722,7 +960,7 @@ NativeScissor NativeDeviceState::get_scissor() const {
 }
 
 bool NativeDeviceState::set_transform(std::uint32_t state, const float *matrix, std::size_t count) {
-    if (!matrix || count != 16)
+    if (!transform_state_valid(state) || !matrix || count != 16)
         return false;
     std::array<float, 16> value{};
     std::copy(matrix, matrix + count, value.begin());
@@ -735,6 +973,8 @@ bool NativeDeviceState::set_transform(std::uint32_t state, const float *matrix, 
 }
 
 bool NativeDeviceState::get_transform(std::uint32_t state, std::array<float, 16> &matrix) const {
+    if (!transform_state_valid(state))
+        return false;
     const auto it = state_.transforms.find(state);
     if (it == state_.transforms.end())
         return false;
@@ -1051,7 +1291,7 @@ NativeDrawDeviceView::shader_constants_f(bool pixel, std::uint32_t start,
                                          std::uint32_t register_count) const {
     if (register_count > std::numeric_limits<std::size_t>::max() / 4)
         return {};
-    const std::uint32_t register_limit = pixel ? 224u : 256u;
+    const std::uint32_t register_limit = pixel ? 224u : 512u;
     if (start > register_limit)
         return {};
     NativeFloatValuesResult result;

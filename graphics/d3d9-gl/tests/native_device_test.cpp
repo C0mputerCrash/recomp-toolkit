@@ -294,14 +294,19 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     assert(bool_view.status.code == NativeStatusCode::Ok && bool_view.values.size() == 2 &&
            bool_view.values[0] == 1 && bool_view.values[1] == 0);
     assert(!state.set_render_state(256, 1));
+    assert(!state.set_render_state(6, 0));
+    assert(!state.set_render_state(7, 3));
     assert(!state.set_sampler_state(16, 0, 0));
+    assert(!state.set_sampler_state(0, 5, 4));
     assert(!state.set_texture_stage_state(8, 0, 0));
+    assert(!state.set_texture_stage_state(0, 2, 7));
     assert(!state.set_stream_source(16, {}));
     assert(!state.set_transform(2, transform.data(), 15));
+    assert(!state.set_transform(4, transform.data(), transform.size()));
 
     const auto saved_revision = state.revision();
     assert(device.create_state_block(1));
-    assert(device.state().set_render_state(7, 99));
+    assert(device.state().set_render_state(7, 2));
     assert(device.state().set_texture(3, 99));
     const std::array<float, 17> changed_material{};
     assert(device.state().set_material(changed_material.data(), changed_material.size()));
@@ -519,8 +524,10 @@ void native_device_state_feeds_uniform_capture() {
     assert(state.set_render_state(194, 1));
     assert(state.set_sampler_state(3, 8, 0x3f800000));
     const std::array<float, 4> vs{1.0f, 2.0f, 3.0f, 4.0f};
+    const std::array<float, 4> vs_high{9.0f, 10.0f, 11.0f, 12.0f};
     const std::array<float, 4> ps{5.0f, 6.0f, 7.0f, 8.0f};
     assert(state.set_float_constants(false, 0, vs.data(), 1));
+    assert(state.set_float_constants(false, 300, vs_high.data(), 1));
     assert(state.set_float_constants(true, 223, ps.data(), 1));
     assert(state.set_int_constants(false, 15, std::array<int32_t, 4>{-1, 2, 3, 4}.data(), 1));
     assert(state.set_bool_constants(true, 15, std::array<uint32_t, 1>{1}.data(), 1));
@@ -531,7 +538,7 @@ void native_device_state_feeds_uniform_capture() {
     assert(snapshot.target_height == 480 && snapshot.alpha_test_enable == 1);
     assert(snapshot.alpha_test_ref == 0x40 && snapshot.alpha_test_func == 5);
     assert(snapshot.vs_float[0] == 1.0f && snapshot.vs_float[3] == 4.0f);
-    assert(snapshot.vs_float[256 * 4] == 0.0f);
+    assert(snapshot.vs_float[300 * 4] == 9.0f && snapshot.vs_float[300 * 4 + 3] == 12.0f);
     assert(snapshot.ps_float[223 * 4] == 5.0f && snapshot.ps_float[223 * 4 + 3] == 8.0f);
     assert(snapshot.vs_int[15 * 4] == 0xffffffffu && snapshot.vs_int[15 * 4 + 3] == 4);
     assert(snapshot.ps_bool[15] == 1);

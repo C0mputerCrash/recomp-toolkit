@@ -14,7 +14,7 @@ Bridge-backed D3D9 guest adapter.
 | Buffer snapshots | Clean native buffers are consumed through `NativeD3d9ResourceView`. The GL guest Lock/Unlock and draw-time sync paths now use C++ `NativeGuestBuffer`, C++ guest-memory callbacks, and a per-device retained-staging budget. | The first/invalidated snapshot fallback calls Bridge buffer descriptor/byte getters; buffer resource creation and other resource operations remain Bridge-backed. Windows WGPU continues to use Bridge guest-buffer staging. |
 | Texture snapshots | Clean native textures resolve from `CpuShadowResources`; unlock paths preserve pitch and slice pitch. | A dirty fallback queries Bridge texture metadata, requests stale-level readback, then obtains CPU level metadata and bytes through Bridge getters. Update, render-target readback, mip generation and D3DX stores still originate in the Bridge-backed resource. |
 | Render targets | `NativeDeviceState` holds target bindings; `RenderTargetCache` and GL `StretchRect` use native resource views first when registered. | `SetRenderTarget`/`GetRenderTarget`, depth binding, implicit backbuffer/depth registration, reset and present still call Bridge APIs. Native target bindings are mirrors after Bridge validation. |
-| Device state | `NativeDeviceState` stores render/sampler/texture-stage state, viewport/scissor, transforms, material, lights, clip planes, shader constants, stream bindings, indices, declarations and shader bindings. The GL bound-draw and UP-draw sessions now consume `NativeDrawDeviceView`; stream/index/declaration setters mirror successful Bridge mutations, and state-block application refreshes geometry bindings too. | Setters still call Bridge for validation and mutation. Most guest getters, device setup/reset, resource/shader/declaration handles and state-block capture/apply remain Bridge-backed. |
+| Device state | `NativeDeviceState` stores render/sampler/texture-stage state, viewport/scissor, transforms, material, lights, clip planes, shader constants, stream bindings, indices, declarations and shader bindings. The GL bound-draw and UP-draw sessions now consume `NativeDrawDeviceView`; stream/index/declaration setters mirror successful Bridge mutations, and state-block application refreshes geometry bindings too. It now stores and exposes the full 512-register vertex float bank used by uniform capture. | Setters still call Bridge for validation and mutation. Most guest getters, device setup/reset, resource/shader/declaration handles and state-block capture/apply remain Bridge-backed. |
 | Guest COM adapter | C++ guest callbacks and GL draw submission live in `dx/d3d9.cpp`. For an active GL device, buffer Lock/Unlock and draw-time locked-buffer sync use the native C++ staging path; WGPU keeps the Bridge path. | The callbacks still use Bridge-owned `D3d9HostDevice`/`D3d9HostResource` and Bridge result/request types for device, resource, shader, query, D3DX, texture-lock, and guest-memory operations. The adapter has not been compiled without generated Bridge headers. |
 | CMake selection | Standalone `graphics/d3d9-gl` builds the renderer, translator, resource/state core, guest-buffer staging, and CPU tests without Cargo or CXX. The `switch-gl-probe` also cross-compiles `guest_buffer_shadow.cpp` with devkitA64. | `dx/CMakeLists.txt` still compiles `dx/d3d9.cpp`, generates/includes the D3D bridge headers, builds the `d3d8-wgpu` Rust library, and links it into `recomp_dx`. `RECOMP_D3D9_GL_NATIVE_ONLY` remains isolated to the renderer subproject and does not select a native guest adapter. |
 
@@ -77,3 +77,19 @@ Bridge-backed path.
 The requested rust-free `recomp_dx` configure/build/link remains open. Resource
 creation and several dirty-snapshot fallbacks, D3DX/COM services, and most
 device lifecycle APIs still depend on the Bridge; see the dependency rows above.
+
+## 2026-12-15 — Native vertex constant bank parity
+
+`NativeDeviceState` now retains all 512 vertex float registers exposed by the
+existing D3D9 state implementation, and `NativeDrawDeviceView` returns the full
+bank consumed by the GL uniform snapshot. This lets native setter/getter paths
+preserve values written above c255 instead of rejecting them or zero-filling
+their later reads. The pixel float bank remains 224 registers. This is a parity
+fix inside the C++ state core; the guest adapter still uses Bridge validation
+and mutation for these calls.
+
+Windows CTests pass **32/32** and the devkitA64 `switch-gl-probe` crossbuild
+passes **14/14** after the change. The probe compiles `native_device.cpp`; its
+NRO is only a graphics smoke-test artifact and does not link `dx/d3d9.cpp` or
+the Anno guest adapter. See the latest AD1404 handoff entry for the exact build
+root, NRO size and hash.
