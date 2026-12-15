@@ -135,12 +135,13 @@ static void d3d9_validate_gl_program(ComObj *dev) {
         if (result.pixel && sampler_attempts.load(std::memory_order_relaxed) < 64 &&
             sampler_attempts.fetch_add(1, std::memory_order_relaxed) < 64) {
             const auto &device = *dev->d3d9_device;
-            const auto code = device.shader_function(true, result.pixel);
-            if (code.status.code == recomp::d3d::StatusCode::Ok) {
+            std::vector<uint32_t> code;
+            if (device.native_shader_state_valid &&
+                device.native_device.state().shader_bytecode(true, code)) {
                 d3d9_gl::shader_ir::GlslShaderSource shader;
                 std::string translation_error;
-                if (d3d9_gl_translate_native(true, code.values.data(), code.values.size(),
-                                             recomp::d3d::D3d9GlslVariant{}, shader,
+                if (d3d9_gl_translate_native(true, code.data(), code.size(),
+                                             d3d9_gl::shader_ir::GlslShaderVariant{}, shader,
                                              translation_error)) {
                     const auto lookup = [dev](uint32_t id) -> const D3d9HostResource * {
                         const auto *r = com_get(id);
@@ -5484,20 +5485,21 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
                  unsigned(raster_result.status), raster_result.state, raster_result.value);
         else
             LOGW("d3d9: GL raster state planned");
-        const auto shader = device.shader(false);
-        if (shader.status.code != recomp::d3d::StatusCode::Ok || !shader.value) {
+        const auto &native_state = device.native_device.state();
+        const uint32_t shader = native_state.get_shader(false);
+        if (!device.native_shader_state_valid || !shader) {
             LOGW("d3d9: GL bound geometry skipped: no programmable vertex shader");
             return;
         }
-        const auto code = device.shader_function(false, shader.value);
-        if (code.status.code != recomp::d3d::StatusCode::Ok) {
+        std::vector<uint32_t> code;
+        if (!native_state.shader_bytecode(false, code)) {
             LOGW("d3d9: GL bound geometry skipped: vertex shader bytecode unavailable");
             return;
         }
         d3d9_gl::shader_ir::GlslShaderSource translated;
         std::string translation_error;
-        if (!d3d9_gl_translate_native(false, code.values.data(), code.values.size(),
-                                      recomp::d3d::D3d9GlslVariant{}, translated,
+        if (!d3d9_gl_translate_native(false, code.data(), code.size(),
+                                      d3d9_gl::shader_ir::GlslShaderVariant{}, translated,
                                       translation_error)) {
             LOGW("d3d9: GL bound geometry skipped: vertex shader translation failed");
             return;
@@ -5516,9 +5518,9 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
             d3d9_gl::prepare_bound_geometry(device, lookup, request, translated.inputs.data(),
                                             translated.inputs.size(), nullptr, plan);
         LOGW("d3d9: GL bound geometry %s vs=%u indexed=%u status=%u attributes=%zu count=%u",
-             result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected",
-             shader.value, unsigned(request.indexed), unsigned(result.status),
-             plan.shader.vertices.count, plan.primitive.count);
+             result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected", shader,
+             unsigned(request.indexed), unsigned(result.status), plan.shader.vertices.count,
+             plan.primitive.count);
         if (emit_trace && result.status == d3d9_gl::BoundGeometryStatus::ok) {
             const auto constants = device.shader_constants_f(false, 0, 14);
             if (constants.status.code == recomp::d3d::StatusCode::Ok &&
