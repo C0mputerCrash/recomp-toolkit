@@ -102,6 +102,17 @@ fn gl_draw_readback_effect_filter() -> Option<&'static [String]> {
         .as_deref()
 }
 
+fn gl_force_flat_fragment_effect_filter() -> Option<&'static [String]> {
+    static FILTER: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    FILTER
+        .get_or_init(|| {
+            let filters = std::env::var("RECOMP_D3D9_GL_FORCE_FLAT_FRAGMENT_EFFECTS").ok()?;
+            let filters = parse_effect_filter(&filters);
+            (!filters.is_empty()).then_some(filters)
+        })
+        .as_deref()
+}
+
 fn parse_effect_filter(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -137,12 +148,18 @@ fn active_effect_pass() -> Option<EffectPass> {
 fn effect_requests_readback(pass: Option<&EffectPass>, filters: Option<&[String]>) -> bool {
     pass.is_some_and(|pass| {
         pass.succeeded
-            && filters
-                .is_some_and(|filters| effect_readback_filter_matches(filters, &pass.technique))
+            && filters.is_some_and(|filters| effect_exact_filter_matches(filters, &pass.technique))
     })
 }
 
-fn effect_readback_filter_matches(filters: &[String], technique: &str) -> bool {
+fn effect_requests_flat_fragment(pass: Option<&EffectPass>, filters: Option<&[String]>) -> bool {
+    pass.is_some_and(|pass| {
+        pass.succeeded
+            && filters.is_some_and(|filters| effect_exact_filter_matches(filters, &pass.technique))
+    })
+}
+
+fn effect_exact_filter_matches(filters: &[String], technique: &str) -> bool {
     let technique = technique.to_ascii_lowercase();
     filters
         .iter()
@@ -196,8 +213,44 @@ pub(super) fn begin_effect_pass(
         } else {
             None
         };
-    let readback_context = gl_draw_readback_effect_filter()
-        .filter(|filters| effect_readback_filter_matches(filters, technique))
+    let readback_context = exact_effect_pass_context(
+        gl_draw_readback_effect_filter(),
+        effect_id,
+        source_hash,
+        technique,
+        pass,
+        pass_name,
+        frame,
+        succeeded,
+    );
+    let flat_fragment_context = exact_effect_pass_context(
+        gl_force_flat_fragment_effect_filter(),
+        effect_id,
+        source_hash,
+        technique,
+        pass,
+        pass_name,
+        frame,
+        succeeded,
+    );
+    let context = correlation_context
+        .or(readback_context)
+        .or(flat_fragment_context);
+    ACTIVE_EFFECT_PASS.with(|active| *active.borrow_mut() = context);
+}
+
+fn exact_effect_pass_context(
+    filters: Option<&[String]>,
+    effect_id: u32,
+    source_hash: u64,
+    technique: &str,
+    pass: u32,
+    pass_name: &str,
+    frame: u64,
+    succeeded: bool,
+) -> Option<EffectPass> {
+    filters
+        .filter(|filters| effect_exact_filter_matches(filters, technique))
         .map(|_| EffectPass {
             effect_id,
             source_hash,
@@ -206,15 +259,20 @@ pub(super) fn begin_effect_pass(
             pass_name: pass_name.to_owned(),
             frame,
             succeeded,
-        });
-    let context = correlation_context.or(readback_context);
-    ACTIVE_EFFECT_PASS.with(|active| *active.borrow_mut() = context);
+        })
 }
 
 pub(super) fn gl_draw_readback_requested() -> bool {
     effect_requests_readback(
         active_effect_pass().as_ref(),
         gl_draw_readback_effect_filter(),
+    )
+}
+
+pub(super) fn gl_force_flat_fragment_requested() -> bool {
+    effect_requests_flat_fragment(
+        active_effect_pass().as_ref(),
+        gl_force_flat_fragment_effect_filter(),
     )
 }
 
@@ -567,5 +625,35 @@ mod tests {
             Some(&filters)
         ));
         assert!(!effect_requests_readback(None, Some(&filters)));
+    }
+
+    #[test]
+    fn flat_fragment_effect_selection_is_exact_and_requires_success() {
+        let filters = parse_effect_filter("Water");
+        let water =
+            exact_effect_pass_context(Some(&filters), 4, 0x5678, "Water", 0, "p0", 99, true)
+                .unwrap();
+        assert!(effect_requests_flat_fragment(Some(&water), Some(&filters)));
+
+        let water_shadow = exact_effect_pass_context(
+            Some(&filters),
+            4,
+            0x5678,
+            "StandardShadow_ConstWaterDepth",
+            0,
+            "p0",
+            99,
+            true,
+        );
+        assert!(water_shadow.is_none());
+
+        let failed_water = EffectPass {
+            succeeded: false,
+            ..water
+        };
+        assert!(!effect_requests_flat_fragment(
+            Some(&failed_water),
+            Some(&filters)
+        ));
     }
 }

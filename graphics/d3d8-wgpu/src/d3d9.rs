@@ -4777,6 +4777,10 @@ pub fn d3d9_gl_draw_readback_requested(_device: &D3d9Device) -> bool {
     draw_correlation::gl_draw_readback_requested()
 }
 
+pub fn d3d9_gl_force_flat_fragment_requested(_device: &D3d9Device) -> bool {
+    draw_correlation::gl_force_flat_fragment_requested()
+}
+
 pub fn d3d9_note_binding_refresh(unchanged: bool, effect_pass: bool) {
     stats::record(|s| {
         s.binding_refreshes += 1;

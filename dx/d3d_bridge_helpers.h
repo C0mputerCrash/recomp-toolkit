@@ -1040,7 +1040,8 @@ struct D3d9HostDevice {
         }
         std::string_view pixel_source(pixel.source.data(), pixel.source.size());
         bool pixel_uses_vpos = pixel.uses_vpos;
-        if (gl_force_flat_fragment_shaders().contains({vs.value, ps.value})) {
+        if (gl_force_flat_fragment_shaders().contains({vs.value, ps.value}) ||
+            recomp::d3d::d3d9_gl_force_flat_fragment_requested(*value)) {
             static constexpr std::string_view flat_fragment =
                 "#version 430 core\n"
                 "layout(location = 0) out vec4 d9_debug_color;\n"
@@ -1233,11 +1234,12 @@ struct D3d9HostDevice {
     }
     static void dump_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
                                        std::string_view vertex_source,
-                                       std::string_view pixel_source) {
+                                       std::string_view pixel_source,
+                                       bool effect_readback_selected = false) {
         static std::mutex mutex;
         static std::set<std::pair<uint32_t, uint32_t>> dumped;
         const auto pair = std::pair{vertex_shader, pixel_shader};
-        if (!gl_draw_readback_shaders().contains(pair))
+        if (!gl_draw_readback_shaders().contains(pair) && !effect_readback_selected)
             return;
         std::lock_guard lock(mutex);
         if (dumped.contains(pair))
@@ -1690,7 +1692,8 @@ struct D3d9HostDevice {
                 trace.program = program;
                 dump_gl_shader_sources(vs.value, ps.value,
                                        std::string_view(vertex.source.data(), vertex.source.size()),
-                                       std::string_view(pixel.source.data(), pixel.source.size()));
+                                       std::string_view(pixel.source.data(), pixel.source.size()),
+                                       recomp::d3d::d3d9_gl_draw_readback_requested(*value));
                 if (!program || (vertex.bound_stages | pixel.bound_stages) != samplers.bound) {
                     state_error = "translated shader sampler mask does not match live bindings";
                     state_unsupported = true;
