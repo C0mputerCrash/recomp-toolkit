@@ -1,5 +1,8 @@
 if(WIN32)
   set(RECOMP_OS_SOURCE os_win32.cpp)
+elseif(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  set(RECOMP_OS_SOURCE os_switch.cpp os_switch_io.c os_switch_paths.c os_switch_thread.c
+    os_switch_host.c)
 else()
   set(RECOMP_OS_SOURCE os_posix.cpp)
 endif()
@@ -30,11 +33,13 @@ recomp_optimize(recomp_platform 2)
 if(ANDROID)
   # Bionic provides pthread functions in libc, without a separate libpthread.
   target_link_libraries(recomp_platform PUBLIC dl log)
+elseif(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  target_link_libraries(recomp_platform PUBLIC nx)
 elseif(NOT WIN32 AND NOT APPLE)
   target_link_libraries(recomp_platform PUBLIC dl pthread)
 endif()
 
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT NINTENDO_SWITCH AND NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
 add_executable(platform_tests tests/platform_tests.cpp)
 target_link_libraries(platform_tests PRIVATE recomp_platform)
 target_compile_options(platform_tests PRIVATE ${RECOMP_WARN_STRICT})
