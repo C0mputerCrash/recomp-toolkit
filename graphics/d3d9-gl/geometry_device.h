@@ -1,9 +1,11 @@
 #pragma once
 
 #include "bound_geometry.h"
+#include "up_draw_stager.h"
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace d3d9_gl {
 
@@ -242,24 +244,44 @@ class GeometryDevice {
         if (!plan.primitive.count)
             return result;
 
+        const auto staged =
+            request.indexed
+                ? stage_draw_indexed_primitive_up(
+                      *arena_, request.type, request.min_vertex, request.num_vertices,
+                      request.primitive_count, indices, request.index_format, index_bytes, vertices,
+                      request.stride, vertex_bytes, index_scratch_)
+                : stage_draw_primitive_up(*arena_, request.type, request.primitive_count, vertices,
+                                          request.stride, vertex_bytes);
+        if (staged.status != UpDrawStatus::ok) {
+            result.status = Status::prepare_failed;
+            if (staged.status == UpDrawStatus::arena_error) {
+                result.preparation = {BoundGeometryStatus::upload_failed,
+                                      {staged.arena_status, staged.gl_error}};
+                result.draw.arena = {staged.arena_status, staged.gl_error};
+                result.gl_error = staged.gl_error;
+            } else {
+                result.preparation = {request.indexed ? BoundGeometryStatus::invalid_index
+                                                      : BoundGeometryStatus::invalid_stream};
+            }
+            return result;
+        }
+
         const bool uses_stream_zero = plan.shader.vertices.count != 0;
         if (uses_stream_zero) {
-            result.draw.arena = arena_->upload(vertices, vertex_bytes, plan.streams[0]);
+            plan.streams[0] = staged.vertex_slice;
+        } else {
+            result.draw.arena = arena_->retire(staged.vertex_slice);
             if (result.draw.arena.status != BufferArenaStatus::ok) {
+                if (request.indexed)
+                    arena_->retire(staged.index_slice);
                 result.status = Status::prepare_failed;
                 result.preparation = {BoundGeometryStatus::upload_failed, result.draw.arena};
                 return result;
             }
         }
         if (request.indexed) {
-            result.draw.arena = arena_->upload(indices, index_bytes, plan.index_slice);
-            if (result.draw.arena.status != BufferArenaStatus::ok) {
-                result.status = Status::prepare_failed;
-                result.preparation = {BoundGeometryStatus::upload_failed, result.draw.arena};
-                if (uses_stream_zero)
-                    arena_->retire(plan.streams[0]);
-                return result;
-            }
+            plan.index = staged.index_range;
+            plan.index_slice = staged.index_slice;
         }
         plan.uploaded = true;
         result.draw = submit_bound_geometry(api_, *arena_, plan, vao_, draw_state_);
@@ -376,6 +398,7 @@ class GeometryDevice {
     void *context_;
     std::unique_ptr<GlBufferArena> arena_;
     std::unique_ptr<BufferGenerationCache> cache_;
+    std::vector<uint8_t> index_scratch_;
     uint32_t vao_ = 0;
     DrawSubmissionState draw_state_{};
     bool faulted_ = false;

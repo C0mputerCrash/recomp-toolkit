@@ -125,8 +125,12 @@ inline UpDrawResult stage_draw_indexed_primitive_up(
     BufferSlice index_slice{};
     const BufferArenaResult i_upload =
         arena.upload(staged_indices, index_upload_bytes, index_slice);
-    if (i_upload.status != BufferArenaStatus::ok)
+    if (i_upload.status != BufferArenaStatus::ok) {
+        const BufferArenaResult retired = arena.retire(vertex_slice);
+        if (retired.status != BufferArenaStatus::ok)
+            return {UpDrawStatus::arena_error, retired.status, retired.gl_error};
         return {UpDrawStatus::arena_error, i_upload.status, i_upload.gl_error};
+    }
 
     UpDrawResult out{};
     out.status = UpDrawStatus::ok;
