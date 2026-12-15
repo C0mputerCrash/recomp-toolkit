@@ -1,5 +1,6 @@
 #include "../native_device.h"
 #include "../bound_geometry.h"
+#include "../native_render_target.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -348,6 +349,55 @@ void native_resource_and_state_views_feed_bound_geometry() {
     assert(index_view.buffer_bytes().data()[2] == 1);
 }
 
+void native_render_target_bindings_make_backend_views() {
+    CpuShadowResources resources;
+    NativeResourceDescriptor color;
+    color.kind = NativeResourceKind::texture_2d;
+    color.width = 8;
+    color.height = 4;
+    color.depth = 1;
+    color.levels = 4;
+    color.format = 21;
+    color.usage = 1;
+    assert(resources.create(20, color));
+
+    D3d9ColorView color_view;
+    assert(native_color_target_view(resources, {120, 20, 0, 2, false}, color_view));
+    assert(color_view.view_id == 120 && color_view.resource_id == 20 &&
+           color_view.resource_type == 3 && color_view.width == 2 && color_view.height == 1 &&
+           color_view.format == 21 && color_view.usage == 1 && color_view.levels == 4);
+    assert(!native_color_target_view(resources, {120, 20, 0, 4, false}, color_view));
+    assert(!native_color_target_view(resources, {120, 20, 0, 0, true}, color_view));
+
+    NativeResourceDescriptor cube;
+    cube.kind = NativeResourceKind::cube;
+    cube.width = cube.height = 4;
+    cube.depth = 1;
+    cube.levels = 3;
+    cube.format = 21;
+    cube.usage = 1;
+    assert(resources.create(21, cube));
+    assert(native_color_target_view(resources, {121, 21, 5, 2, false}, color_view));
+    assert(color_view.resource_type == 5 && color_view.face == 5 && color_view.width == 1 &&
+           color_view.height == 1);
+    assert(!native_color_target_view(resources, {121, 21, 6, 0, false}, color_view));
+
+    NativeResourceDescriptor depth;
+    depth.kind = NativeResourceKind::surface;
+    depth.width = 640;
+    depth.height = 480;
+    depth.depth = 1;
+    depth.levels = 1;
+    depth.format = 75;
+    depth.usage = 2;
+    assert(resources.create(22, depth));
+    D3d9DepthView depth_view;
+    assert(native_depth_target_view(resources, {122, 22, 0, 0, false}, depth_view));
+    assert(depth_view.view_id == 122 && depth_view.resource_id == 22 && depth_view.format == 75 &&
+           depth_view.width == 640 && depth_view.height == 480 && !depth_view.texture_backed);
+    assert(native_depth_target_view(resources, {}, depth_view) && !depth_view.view_id);
+}
+
 int main() {
     buffer_snapshots_are_immutable_and_bounded();
     texture_subresources_keep_versions_and_validate_layouts();
@@ -355,5 +405,6 @@ int main() {
     device_state_starts_with_d3d9_defaults();
     device_state_tracks_bindings_constants_and_state_blocks();
     native_resource_and_state_views_feed_bound_geometry();
+    native_render_target_bindings_make_backend_views();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }
