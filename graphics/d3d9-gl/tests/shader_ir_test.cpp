@@ -52,6 +52,9 @@ int main() {
     const std::vector<std::uint32_t> ps3 = {0xffff0300,  inst(31, 2), (2u << 27), dst(10, 0),
                                             inst(31, 2), 0,           dst(1, 0),  inst(1, 2),
                                             dst(8, 0),   src(1, 0),   kEnd};
+    const std::vector<std::uint32_t> ps2_sampler = {0xffff0200, inst(31, 2), (2u << 27),
+                                                    dst(10, 3), inst(66, 3), dst(8, 0),
+                                                    src(1, 0),  src(10, 3),  kEnd};
     expect_ok(vs2, false);
     expect_ok(vs3, false);
     expect_ok(ps2, true);
@@ -63,6 +66,8 @@ int main() {
     assert(p.samplers.count(0) == 1 && p.samplers.at(0) == 2);
     assert(p.inputs.size() == 1 && p.inputs[0].index == 0);
     assert(p.code.size() == 1 && p.code[0].destination.type == d3d9_gl::shader_ir::kColorOut);
+    assert(d3d9_gl::shader_ir::decode(ps2_sampler, true, &p, &error));
+    assert(p.version() == "ps_2_0" && p.samples(3) && p.sampled_samplers().size() == 1);
 
     expect_bad({}, false);
     expect_bad({0xffff0300, kEnd}, false);                  // Wrong stage.

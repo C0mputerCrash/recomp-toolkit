@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace d3d9_gl::shader_ir {
@@ -126,6 +127,11 @@ struct Program {
     std::map<std::uint32_t, std::array<std::int32_t, 4>> int_definitions;
     std::map<std::uint32_t, bool> bool_definitions;
     std::uint16_t sampled_slots = 0;
+
+    std::string version() const;
+    std::uint32_t const_limit() const;
+    bool samples(std::uint32_t slot) const;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> sampled_samplers() const;
 };
 
 // Returns false and leaves output empty for every malformed or unsupported stream.

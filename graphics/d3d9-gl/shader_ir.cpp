@@ -302,6 +302,31 @@ bool uniform_component(std::uint32_t swizzle, std::uint32_t *component) {
 
 } // namespace
 
+std::string Program::version() const {
+    std::ostringstream result;
+    result << (pixel ? "ps" : "vs") << '_' << major << '_' << minor;
+    return result.str();
+}
+
+std::uint32_t Program::const_limit() const {
+    if (relative_constants)
+        return pixel ? 32 : 256;
+    return std::max(max_constant, 1u);
+}
+
+bool Program::samples(std::uint32_t slot) const {
+    return slot < 16 && (sampled_slots & (std::uint16_t{1} << slot)) != 0;
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> Program::sampled_samplers() const {
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> result;
+    for (const auto &sampler : samplers) {
+        if (samples(sampler.first))
+            result.push_back(sampler);
+    }
+    return result;
+}
+
 bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *output,
             std::string *error) {
     if (output)
