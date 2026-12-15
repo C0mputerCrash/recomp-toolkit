@@ -5565,9 +5565,9 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
             return resource->d3d9_resource.get();
         };
         d3d9_gl::BoundGeometry plan;
-        const auto result =
-            d3d9_gl::prepare_bound_geometry(device, lookup, request, translated.inputs.data(),
-                                            translated.inputs.size(), nullptr, plan);
+        const auto result = d3d9_gl::prepare_bound_geometry(
+            device.native_device.draw_view(), lookup, request, translated.inputs.data(),
+            translated.inputs.size(), nullptr, plan);
         LOGW("d3d9: GL bound geometry %s vs=%u indexed=%u status=%u attributes=%zu count=%u",
              result.status == d3d9_gl::BoundGeometryStatus::ok ? "planned" : "rejected", shader,
              unsigned(request.indexed), unsigned(result.status), plan.shader.vertices.count,

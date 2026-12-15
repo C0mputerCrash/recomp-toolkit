@@ -209,11 +209,19 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     std::uint32_t declaration = 0;
     assert(state.create_vertex_declaration(elements.data(), elements.size(), declaration));
     assert(declaration != 0 && state.set_fvf_declaration(declaration, 0x112));
+    constexpr std::uint32_t guest_declaration = 0x80001234;
+    assert(state.register_vertex_declaration(guest_declaration, elements.data(), elements.size()));
+    assert(state.set_fvf_declaration(guest_declaration, 0));
     std::vector<NativeVertexElement> declaration_elements;
     assert(state.vertex_declaration(declaration, declaration_elements));
     assert(declaration_elements.size() == elements.size());
     assert(declaration_elements[1].offset == elements[1].offset &&
            declaration_elements[1].usage == elements[1].usage);
+    assert(state.vertex_declaration(guest_declaration, declaration_elements));
+    assert(declaration_elements.size() == elements.size());
+    assert(declaration_elements[0].stream == elements[0].stream &&
+           declaration_elements[1].usage_index == elements[1].usage_index);
+    assert(state.set_fvf_declaration(declaration, 0x112));
     assert(state.get_declaration() == declaration && state.get_fvf() == 0x112);
     std::array<float, 16> transform{};
     transform[0] = transform[5] = transform[10] = transform[15] = 1.0f;
@@ -337,9 +345,9 @@ void native_resource_and_state_views_feed_bound_geometry() {
     assert(state.set_stream_source(0, {11, 0, 12, 1}));
     assert(state.set_indices(12));
     const std::array<NativeVertexElement, 2> elements{{{0, 0, 2, 0, 0, 0}, {0xff, 0, 17, 0, 0, 0}}};
-    std::uint32_t declaration = 0;
-    assert(state.create_vertex_declaration(elements.data(), elements.size(), declaration));
-    assert(state.set_declaration(declaration));
+    constexpr std::uint32_t guest_declaration = 0x80000012;
+    assert(state.register_vertex_declaration(guest_declaration, elements.data(), elements.size()));
+    assert(state.set_fvf_declaration(guest_declaration, 0));
 
     const auto draw_device = device.draw_view();
     auto vertex_view = device.resource_view(11);

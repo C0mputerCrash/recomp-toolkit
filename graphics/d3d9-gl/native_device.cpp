@@ -897,11 +897,30 @@ bool NativeDeviceState::create_vertex_declaration(const NativeVertexElement *ele
                                                   std::size_t count, std::uint32_t &handle) {
     if (!elements || count == 0 || count > 64 || next_declaration_ == 0)
         return false;
+    while (next_declaration_ != 0 && declarations_.find(next_declaration_) != declarations_.end())
+        ++next_declaration_;
+    if (next_declaration_ == 0)
+        return false;
     try {
         std::vector<NativeVertexElement> declaration(elements, elements + count);
         const auto id = next_declaration_++;
         declarations_.emplace(id, std::move(declaration));
         handle = id;
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+bool NativeDeviceState::register_vertex_declaration(std::uint32_t handle,
+                                                    const NativeVertexElement *elements,
+                                                    std::size_t count) {
+    if (handle == 0 || !elements || count == 0 || count > 64)
+        return false;
+    try {
+        std::vector<NativeVertexElement> declaration(elements, elements + count);
+        declarations_.insert_or_assign(handle, std::move(declaration));
+        changed();
         return true;
     } catch (const std::bad_alloc &) {
         return false;

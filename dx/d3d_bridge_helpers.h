@@ -99,6 +99,7 @@ struct D3d9HostDevice {
     d3d9_gl::NativeD3d9Device native_device;
     bool native_uniform_state_valid = true;
     bool native_shader_state_valid = true;
+    bool native_geometry_state_valid = true;
     bool native_target_state_valid = true;
     bool native_present_available = true;
     bool gl_renderer = false;
@@ -1282,7 +1283,7 @@ struct D3d9HostDevice {
             vertex.inputs.size(),
             vertex.uses_viewport_size,
             pixel_uses_vpos};
-        return session.draw(*this, lookup, request, sources,
+        return session.draw(native_device.draw_view(), lookup, request, sources,
                             [&](d3d9_gl::RenderTarget &target, uint32_t program) {
                                 return prepare_state(target, program, vertex, pixel);
                             });
@@ -1334,8 +1335,8 @@ struct D3d9HostDevice {
             vertex.inputs.size(),
             vertex.uses_viewport_size,
             pixel.uses_vpos};
-        return session.draw_inline(*this, request, vertices.data(), vertices.size(), indices.data(),
-                                   indices.size(), sources,
+        return session.draw_inline(native_device.draw_view(), request, vertices.data(),
+                                   vertices.size(), indices.data(), indices.size(), sources,
                                    [&](d3d9_gl::RenderTarget &target, uint32_t program) {
                                        return prepare_state(target, program, vertex, pixel);
                                    });
@@ -1791,6 +1792,8 @@ struct D3d9HostDevice {
                               "D3D9 GL Draw requested without a complete GL device");
         if (!native_uniform_state_valid)
             return gl_failure(Code::Backend, "D3D9 GL Draw native device state is out of sync");
+        if (!native_geometry_state_valid)
+            return gl_failure(Code::Backend, "D3D9 GL Draw native geometry state is out of sync");
         if (!in_scene())
             return gl_failure(Code::InvalidArgument, "D3D9 Draw requires BeginScene");
         if (!request.primitive_count)
@@ -2254,6 +2257,7 @@ struct D3d9HostDevice {
             native_device.state().set_target_size(request.present.width, request.present.height);
             native_uniform_state_valid = true;
             native_shader_state_valid = true;
+            native_geometry_state_valid = true;
             native_target_state_valid = true;
         }
         return result;
@@ -2465,19 +2469,46 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_stream_source(uint32_t stream, uint32_t buffer, uint32_t offset,
                                           uint32_t stride) {
-        return recomp::d3d::d3d9_set_stream_source(*value, stream, buffer, offset, stride);
+        auto result = recomp::d3d::d3d9_set_stream_source(*value, stream, buffer, offset, stride);
+        if (result.code == recomp::d3d::StatusCode::Ok) {
+            d3d9_gl::NativeStreamBinding binding;
+            if (!native_device.state().get_stream_source(stream, binding)) {
+                native_geometry_state_valid = false;
+            } else {
+                binding.resource = buffer;
+                binding.offset = offset;
+                binding.stride = stride;
+                if (!native_device.state().set_stream_source(stream, binding))
+                    native_geometry_state_valid = false;
+            }
+        }
+        return result;
     }
     recomp::d3d::D3d9StreamResult stream_source(uint32_t stream) const {
         return recomp::d3d::d3d9_get_stream_source(*value, stream);
     }
     recomp::d3d::Status set_stream_freq(uint32_t stream, uint32_t divider) {
-        return recomp::d3d::d3d9_set_stream_freq(*value, stream, divider);
+        auto result = recomp::d3d::d3d9_set_stream_freq(*value, stream, divider);
+        if (result.code == recomp::d3d::StatusCode::Ok) {
+            d3d9_gl::NativeStreamBinding binding;
+            if (!native_device.state().get_stream_source(stream, binding)) {
+                native_geometry_state_valid = false;
+            } else {
+                binding.frequency = divider;
+                if (!native_device.state().set_stream_source(stream, binding))
+                    native_geometry_state_valid = false;
+            }
+        }
+        return result;
     }
     recomp::d3d::ValueResult stream_freq(uint32_t stream) const {
         return recomp::d3d::d3d9_get_stream_freq(*value, stream);
     }
     recomp::d3d::Status set_indices(uint32_t id) {
-        return recomp::d3d::d3d9_set_indices(*value, id);
+        auto result = recomp::d3d::d3d9_set_indices(*value, id);
+        if (result.code == recomp::d3d::StatusCode::Ok && !native_device.state().set_indices(id))
+            native_geometry_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult indices() const {
         return recomp::d3d::d3d9_get_indices(*value);
@@ -2486,23 +2517,66 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_create_fvf_declaration(*value, fvf);
     }
     recomp::d3d::Status set_fvf_binding(uint32_t handle, uint32_t fvf) {
-        return recomp::d3d::d3d9_set_fvf_binding(*value, handle, fvf);
+        auto result = recomp::d3d::d3d9_set_fvf_binding(*value, handle, fvf);
+        if (result.code != recomp::d3d::StatusCode::Ok)
+            return result;
+        const auto elements = recomp::d3d::d3d9_declaration_elements(*value, handle);
+        std::vector<d3d9_gl::NativeVertexElement> native_elements;
+        try {
+            native_elements.reserve(elements.elements.size());
+            for (const auto &element : elements.elements)
+                native_elements.push_back({element.stream, element.offset, element.element_type,
+                                           element.method, element.usage, element.usage_index});
+        } catch (const std::bad_alloc &) {
+            native_geometry_state_valid = false;
+            return result;
+        }
+        if (elements.status.code != recomp::d3d::StatusCode::Ok ||
+            !native_device.state().register_vertex_declaration(handle, native_elements.data(),
+                                                               native_elements.size()) ||
+            !native_device.state().set_fvf_declaration(handle, fvf))
+            native_geometry_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult fvf() const {
         return recomp::d3d::d3d9_get_fvf(*value);
     }
     recomp::d3d::ValueResult
     create_vertex_declaration(rust::Slice<const recomp::d3d::D3d9VertexElement> elements) {
-        return recomp::d3d::d3d9_create_vertex_declaration(*value, elements);
+        auto result = recomp::d3d::d3d9_create_vertex_declaration(*value, elements);
+        if (result.status.code != recomp::d3d::StatusCode::Ok || !result.value)
+            return result;
+        std::vector<d3d9_gl::NativeVertexElement> native_elements;
+        try {
+            native_elements.reserve(elements.size());
+            for (const auto &element : elements)
+                native_elements.push_back({element.stream, element.offset, element.element_type,
+                                           element.method, element.usage, element.usage_index});
+        } catch (const std::bad_alloc &) {
+            native_geometry_state_valid = false;
+            return result;
+        }
+        if (!native_device.state().register_vertex_declaration(result.value, native_elements.data(),
+                                                               native_elements.size()))
+            native_geometry_state_valid = false;
+        return result;
     }
     recomp::d3d::Status destroy_declaration(uint32_t handle) {
-        return recomp::d3d::d3d9_destroy_declaration(*value, handle);
+        auto result = recomp::d3d::d3d9_destroy_declaration(*value, handle);
+        if (result.code == recomp::d3d::StatusCode::Ok && handle &&
+            !native_device.state().destroy_vertex_declaration(handle))
+            native_geometry_state_valid = false;
+        return result;
     }
     recomp::d3d::D3d9DeclarationResult declaration_elements(uint32_t handle) const {
         return recomp::d3d::d3d9_declaration_elements(*value, handle);
     }
     recomp::d3d::Status set_vertex_declaration(uint32_t handle) {
-        return recomp::d3d::d3d9_set_vertex_declaration(*value, handle);
+        auto result = recomp::d3d::d3d9_set_vertex_declaration(*value, handle);
+        if (result.code == recomp::d3d::StatusCode::Ok &&
+            !native_device.state().set_fvf_declaration(handle, 0))
+            native_geometry_state_valid = false;
+        return result;
     }
     recomp::d3d::ValueResult vertex_declaration() const {
         return recomp::d3d::d3d9_get_vertex_declaration(*value);
@@ -2612,6 +2686,7 @@ struct D3d9HostDevice {
         if (result.code == recomp::d3d::StatusCode::Ok) {
             native_uniform_state_valid = sync_native_uniform_state_from_bridge();
             native_shader_state_valid = sync_native_shader_state_from_bridge();
+            native_geometry_state_valid = sync_native_geometry_state_from_bridge();
         }
         return result;
     }
@@ -2643,6 +2718,44 @@ struct D3d9HostDevice {
                 return false;
         }
         return true;
+    }
+
+    bool sync_native_geometry_state_from_bridge() {
+        for (uint32_t stream = 0; stream < 16; ++stream) {
+            const auto binding = recomp::d3d::d3d9_get_stream_source(*value, stream);
+            const auto frequency = recomp::d3d::d3d9_get_stream_freq(*value, stream);
+            if (binding.status.code != recomp::d3d::StatusCode::Ok ||
+                frequency.status.code != recomp::d3d::StatusCode::Ok ||
+                !native_device.state().set_stream_source(
+                    stream, {binding.buffer, binding.offset, binding.stride, frequency.value}))
+                return false;
+        }
+        const auto indices = recomp::d3d::d3d9_get_indices(*value);
+        const auto declaration = recomp::d3d::d3d9_get_vertex_declaration(*value);
+        const auto fvf = recomp::d3d::d3d9_get_fvf(*value);
+        if (indices.status.code != recomp::d3d::StatusCode::Ok ||
+            declaration.status.code != recomp::d3d::StatusCode::Ok ||
+            fvf.status.code != recomp::d3d::StatusCode::Ok ||
+            !native_device.state().set_indices(indices.value))
+            return false;
+        if (declaration.value) {
+            const auto elements = recomp::d3d::d3d9_declaration_elements(*value, declaration.value);
+            if (elements.status.code != recomp::d3d::StatusCode::Ok || elements.elements.empty())
+                return false;
+            std::vector<d3d9_gl::NativeVertexElement> native_elements;
+            try {
+                native_elements.reserve(elements.elements.size());
+                for (const auto &element : elements.elements)
+                    native_elements.push_back({element.stream, element.offset, element.element_type,
+                                               element.method, element.usage, element.usage_index});
+            } catch (const std::bad_alloc &) {
+                return false;
+            }
+            if (!native_device.state().register_vertex_declaration(
+                    declaration.value, native_elements.data(), native_elements.size()))
+                return false;
+        }
+        return native_device.state().set_fvf_declaration(declaration.value, fvf.value);
     }
 
     bool sync_native_uniform_state_from_bridge() {

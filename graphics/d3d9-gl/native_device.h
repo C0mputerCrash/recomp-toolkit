@@ -272,6 +272,8 @@ class NativeDeviceState {
     std::uint32_t get_indices() const;
     bool set_declaration(std::uint32_t declaration);
     std::uint32_t get_declaration() const;
+    bool register_vertex_declaration(std::uint32_t handle, const NativeVertexElement *elements,
+                                     std::size_t count);
     bool create_vertex_declaration(const NativeVertexElement *elements, std::size_t count,
                                    std::uint32_t &handle);
     bool destroy_vertex_declaration(std::uint32_t handle);
