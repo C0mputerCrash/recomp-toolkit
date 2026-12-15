@@ -1454,6 +1454,7 @@ pub mod ffi {
             face: u32,
             level: u32,
             volume: bool,
+            multiple_render_targets: bool,
         ) -> Status;
         fn d3d9_set_depth_stencil(
             device: &mut D3d9Device,
@@ -1462,7 +1463,7 @@ pub mod ffi {
             level: u32,
             volume: bool,
         ) -> Status;
-        fn d3d9_get_render_target(device: &D3d9Device) -> ValueResult;
+        fn d3d9_get_render_target(device: &D3d9Device, index: u32) -> ValueResult;
         fn d3d9_get_depth_stencil(device: &D3d9Device) -> ValueResult;
         fn d3d9_clear(
             device: &mut D3d9Device,

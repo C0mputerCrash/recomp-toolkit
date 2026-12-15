@@ -22,6 +22,7 @@ constexpr unsigned int gl_no_error = 0;
 constexpr unsigned int gl_texture_2d = 0x0de1;
 constexpr unsigned int gl_rgba8 = 0x8058;
 constexpr unsigned int gl_color_attachment1 = 0x8ce1;
+constexpr unsigned int gl_color_attachment7 = 0x8ce7;
 
 } // namespace
 
@@ -82,6 +83,32 @@ int main() {
                      second_pixel[1], second_pixel[2], second_pixel[3]);
         return 5;
     }
+    std::array<d3d9_gl::RtUInt, 6> additional_colors{};
+    api.gen_textures(static_cast<d3d9_gl::RtSize>(additional_colors.size()),
+                     additional_colors.data());
+    for (size_t offset = 0; offset < additional_colors.size(); ++offset) {
+        api.bind_texture(gl_texture_2d, additional_colors[offset]);
+        api.tex_image_2d(gl_texture_2d, 0, gl_rgba8, 16, 8, 0, gl_rgba, gl_unsigned_byte, nullptr);
+        if (target.attach_color(static_cast<uint32_t>(offset + 2), additional_colors[offset], 16, 8,
+                                21) != d3d9_gl::RenderTargetStatus::ok) {
+            std::fprintf(stderr, "OpenGL MRT attachment %zu failed\n", offset + 2);
+            return 6;
+        }
+    }
+    if (target.color_attachment_count() != 8 || target.bind() != d3d9_gl::RenderTargetStatus::ok ||
+        target.clear(1, 0xff336699, 0.5f, 3, 0xf, true, 0xff) != d3d9_gl::RenderTargetStatus::ok) {
+        std::fprintf(stderr, "OpenGL eight-target MRT clear failed\n");
+        return 6;
+    }
+    read_buffer(gl_color_attachment7);
+    unsigned char last_pixel[4]{};
+    read_pixels(0, 0, 1, 1, gl_rgba, gl_unsigned_byte, last_pixel);
+    if (last_pixel[0] != 0x33 || last_pixel[1] != 0x66 || last_pixel[2] != 0x99 ||
+        last_pixel[3] != 0xff || get_error() != gl_no_error) {
+        std::fprintf(stderr, "OpenGL attachment 7 clear/readback mismatch: %u,%u,%u,%u\n",
+                     last_pixel[0], last_pixel[1], last_pixel[2], last_pixel[3]);
+        return 6;
+    }
     // Deliberately install draw state that would suppress/clamp a raw glClear.
     // D3D9 clear must ignore it and clip against its own viewport and rectangles.
     api.color_mask_i(0, 0, 1, 0, 1);
@@ -114,7 +141,8 @@ int main() {
         return pixel_matches(3, 6, true, x8) && pixel_matches(3, 1, false, x8) &&
                pixel_matches(0, 6, false, x8) && pixel_matches(5, 6, false, x8);
     };
-    if (!check_attachment(0x8ce0, false) || !check_attachment(0x8ce1, true)) {
+    if (!check_attachment(0x8ce0, false) || !check_attachment(0x8ce1, true) ||
+        !check_attachment(gl_color_attachment7, false)) {
         std::fprintf(stderr, "D3D9 rectangle clear pixel/depth/stencil mismatch\n");
         return 8;
     }
@@ -144,10 +172,19 @@ int main() {
     }
     d3d9_gl::RtInt previous_read = 0;
     api.get_integer_v(0x0c02, &previous_read);
-    if (previous_read != int(gl_color_attachment1) || get_error() != gl_no_error) {
+    if (previous_read != int(gl_color_attachment7) || get_error() != gl_no_error) {
         std::fprintf(stderr, "Blit did not restore MRT read-buffer selection\n");
         return 10;
     }
+    read_buffer(0x8ce0);
+    for (uint32_t index = 1; index < 8; ++index)
+        if (target.attach_color(index, 0, 16, 8, 21) != d3d9_gl::RenderTargetStatus::ok) {
+            std::fprintf(stderr, "OpenGL MRT detach %u failed\n", index);
+            return 6;
+        }
+    api.delete_textures(1, &second_color);
+    api.delete_textures(static_cast<d3d9_gl::RtSize>(additional_colors.size()),
+                        additional_colors.data());
     d3d9_gl::RenderTarget destination(api);
     const d3d9_gl::ClearViewport source_viewport{0, 0, 16, 8};
     const d3d9_gl::ClearViewport destination_viewport{0, 0, 32, 16};

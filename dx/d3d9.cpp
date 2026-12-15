@@ -5104,23 +5104,24 @@ void Dev_GetDepthStencilSurface(X86 *c) {
     return_surface_handle(c, s, out);
 }
 
-// (this, iSwapChain, ppRenderTarget). The surface bound as target 0, or the
-// implicit back buffer when none was set; the returned handle is a new
-// external reference, like GetBackBuffer's.
+// (this, iRenderTargetIndex, ppRenderTarget). Target 0 resolves to the
+// implicit back buffer when none was set; unset additional slots return NULL.
 void Dev_GetRenderTarget(X86 *c) {
     ComObj *dev = this_device9(c);
+    uint32_t index = arg(c, 1);
     uint32_t out = arg(c, 2);
-    if (!dev || !dev->d3d9_device || arg(c, 1) != 0 || !out || !gm_valid(out, 4)) {
+    if (!dev || !dev->d3d9_device || !out || !gm_valid(out, 4)) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
     com_out_ptr(out, 0);
-    recomp::d3d::ValueResult result = dev->d3d9_device->render_target();
+    recomp::d3d::ValueResult result = dev->d3d9_device->render_target(index);
     if (result.status.code != recomp::d3d::StatusCode::Ok) {
         com_ret(c, bridge_result(c, result.status));
         return;
     }
-    ComObj *s = result.value == 0 ? device_backbuffer(dev) : com_get(result.value);
+    ComObj *s =
+        result.value == 0 ? (index == 0 ? device_backbuffer(dev) : nullptr) : com_get(result.value);
     return_surface_handle(c, s, out);
 }
 

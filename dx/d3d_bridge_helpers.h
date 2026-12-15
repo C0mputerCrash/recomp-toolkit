@@ -102,7 +102,7 @@ struct D3d9HostDevice {
     std::unique_ptr<d3d9_gl::LiveSamplerBindings> gl_sampler_bindings;
     std::unique_ptr<d3d9_gl::GlQueryDevice> gl_query_device;
     std::unique_ptr<d3d9_gl::RenderTargetCache> gl_render_target_cache;
-    GlTargetBinding gl_color_target_binding;
+    std::array<GlTargetBinding, 8> gl_color_target_bindings{};
     GlTargetBinding gl_depth_target_binding;
     d3d9_gl::RasterApi gl_raster_api{};
     d3d9_gl::SamplerCaps gl_sampler_caps{};
@@ -389,7 +389,7 @@ struct D3d9HostDevice {
         gl_texture_flush_pending = false;
         gl_pending_buffer_release.clear();
         gl_buffer_flush_pending = false;
-        gl_color_target_binding = {};
+        gl_color_target_bindings = {};
         gl_depth_target_binding = {};
         if (current && !gl_context->release_current(error))
             LOGW("d3d9: GL renderer context release failed during shutdown: %s", error.c_str());
@@ -459,30 +459,23 @@ struct D3d9HostDevice {
     }
 
     template <class Lookup>
-    d3d9_gl::RenderTarget *resolve_gl_render_target(Lookup lookup, uint32_t id,
-                                                    std::string &error) {
+    bool resolve_gl_color_view(Lookup lookup, const GlTargetBinding &binding,
+                               d3d9_gl::D3d9ColorView &color, std::string &error) {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
-        if (!id)
-            return gl_frame_device ? gl_frame_device->render_target() : nullptr;
-        if (!gl_render_target_cache) {
-            error = "D3D9 GL render-target cache is not initialized";
-            return nullptr;
+        if (!binding.view_id) {
+            error = "D3D9 GL MRT slot has no bound color view";
+            return false;
         }
-        if (gl_color_target_binding.view_id != id) {
-            error = "D3D9 GL render-target view does not match the live D3D9 binding";
-            return nullptr;
-        }
-        const auto *resource = lookup(id);
+        const auto *resource = lookup(binding.view_id);
         if (!resource) {
             error = "D3D9 GL render target has no owner-checked resource";
-            return nullptr;
+            return false;
         }
-        d3d9_gl::D3d9ColorView color;
-        color.view_id = id;
-        color.resource_id = gl_color_target_binding.resource_id;
-        color.face = gl_color_target_binding.face;
-        color.level = gl_color_target_binding.level;
-        color.volume = gl_color_target_binding.volume;
+        color.view_id = binding.view_id;
+        color.resource_id = binding.resource_id;
+        color.face = binding.face;
+        color.level = binding.level;
+        color.volume = binding.volume;
         const auto surface = resource->surface_descriptor();
         if (surface.status.code == recomp::d3d::StatusCode::Ok) {
             color.resource_type = surface.descriptor.resource_type;
@@ -493,27 +486,130 @@ struct D3d9HostDevice {
             color.levels = 1;
             color.multisample = surface.descriptor.multisample_type;
             if (!color.resource_id)
-                color.resource_id = id;
-        } else {
-            const auto texture = resource->texture_descriptor();
-            if (texture.status.code != recomp::d3d::StatusCode::Ok) {
-                error = "D3D9 GL render target is neither a surface nor a texture view";
-                return nullptr;
-            }
-            const auto level = resource->texture_level_descriptor(color.face, color.level);
-            if (level.status.code != recomp::d3d::StatusCode::Ok) {
-                error = "D3D9 GL render-target texture level is unavailable";
-                return nullptr;
-            }
-            color.resource_type = texture.descriptor.resource_type;
-            color.format = level.descriptor.format;
-            color.width = texture.descriptor.width;
-            color.height = texture.descriptor.height;
-            color.usage = texture.descriptor.usage;
-            color.levels = texture.descriptor.levels;
-            if (!color.resource_id)
-                color.resource_id = id;
+                color.resource_id = binding.view_id;
+            return true;
         }
+        const auto texture = resource->texture_descriptor();
+        if (texture.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "D3D9 GL render target is neither a surface nor a texture view";
+            return false;
+        }
+        const auto level = resource->texture_level_descriptor(binding.face, binding.level);
+        if (level.status.code != recomp::d3d::StatusCode::Ok) {
+            error = "D3D9 GL render-target texture level is unavailable";
+            return false;
+        }
+        color.resource_type = texture.descriptor.resource_type;
+        color.format = level.descriptor.format;
+        color.width = level.descriptor.width;
+        color.height = level.descriptor.height;
+        color.usage = texture.descriptor.usage;
+        color.levels = texture.descriptor.levels;
+        if (!color.resource_id)
+            color.resource_id = binding.view_id;
+        return true;
+#else
+        (void)lookup;
+        (void)binding;
+        (void)color;
+        error = "D3D9 GL offscreen targets are unavailable on this platform";
+        return false;
+#endif
+    }
+
+    template <class Lookup>
+    d3d9_gl::RenderTarget *attach_gl_mrt_targets(Lookup lookup, d3d9_gl::RenderTarget *target,
+                                                 uint32_t primary_id, std::string &error) {
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        if (!target)
+            return nullptr;
+        bool has_secondary_target = false;
+        for (size_t index = 1; index < gl_color_target_bindings.size(); ++index)
+            has_secondary_target |= gl_color_target_bindings[index].view_id != 0;
+        if (has_secondary_target && !gl_render_target_cache) {
+            error = "D3D9 GL render-target cache is not initialized for MRT";
+            return nullptr;
+        }
+        std::set<uint32_t> attached_views;
+        if (primary_id)
+            attached_views.insert(primary_id);
+        for (size_t index = 1; index < gl_color_target_bindings.size(); ++index) {
+            const auto &binding = gl_color_target_bindings[index];
+            if (!binding.view_id) {
+                const auto detached =
+                    target->attach_color(static_cast<uint32_t>(index), 0, target->width(),
+                                         target->height(), target->color_format());
+                if (detached != d3d9_gl::RenderTargetStatus::ok) {
+                    error = "D3D9 GL could not clear stale MRT attachment " +
+                            std::to_string(index) +
+                            " (status=" + std::to_string(unsigned(detached)) + ")";
+                    return nullptr;
+                }
+                continue;
+            }
+            if (binding.view_id == primary_id) {
+                error = "the same surface cannot occupy multiple D3D9 GL render-target slots";
+                return nullptr;
+            }
+            if (!attached_views.insert(binding.view_id).second) {
+                error = "the same surface cannot occupy multiple D3D9 GL render-target slots";
+                return nullptr;
+            }
+            d3d9_gl::D3d9ColorView color;
+            if (!resolve_gl_color_view(lookup, binding, color, error))
+                return nullptr;
+            if (color.width != target->width() || color.height != target->height()) {
+                error = "D3D9 GL MRT attachment dimensions do not match target 0";
+                return nullptr;
+            }
+            const auto resolved = gl_render_target_cache->resolve(color, {});
+            if (resolved.status != d3d9_gl::RenderTargetCacheStatus::ok || !resolved.texture) {
+                error = "D3D9 GL MRT attachment resolution failed (status=" +
+                        std::to_string(unsigned(resolved.status)) +
+                        ", GL error=" + std::to_string(resolved.gl_error) + ")";
+                return nullptr;
+            }
+            const auto attached =
+                target->attach_color(static_cast<uint32_t>(index), resolved.texture, color.width,
+                                     color.height, color.format);
+            if (attached != d3d9_gl::RenderTargetStatus::ok) {
+                error = "D3D9 GL could not attach MRT slot " + std::to_string(index) +
+                        " (status=" + std::to_string(unsigned(attached)) + ")";
+                return nullptr;
+            }
+        }
+        return target;
+#else
+        (void)lookup;
+        (void)target;
+        (void)primary_id;
+        error = "D3D9 GL offscreen targets are unavailable on this platform";
+        return nullptr;
+#endif
+    }
+
+    template <class Lookup>
+    d3d9_gl::RenderTarget *resolve_gl_render_target(Lookup lookup, uint32_t id,
+                                                    std::string &error) {
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        if (!id) {
+            if (!gl_frame_device || !gl_frame_device->render_target()) {
+                error = "D3D9 GL implicit back buffer is unavailable";
+                return nullptr;
+            }
+            return attach_gl_mrt_targets(lookup, gl_frame_device->render_target(), 0, error);
+        }
+        if (!gl_render_target_cache) {
+            error = "D3D9 GL render-target cache is not initialized";
+            return nullptr;
+        }
+        if (gl_color_target_bindings[0].view_id != id) {
+            error = "D3D9 GL render-target view does not match the live D3D9 binding";
+            return nullptr;
+        }
+        d3d9_gl::D3d9ColorView color;
+        if (!resolve_gl_color_view(lookup, gl_color_target_bindings[0], color, error))
+            return nullptr;
         const auto depth = depth_stencil();
         if (depth.status.code != recomp::d3d::StatusCode::Ok) {
             error = "D3D9 GL could not read the active depth-stencil binding";
@@ -596,7 +692,7 @@ struct D3d9HostDevice {
                     std::to_string(depth_view.height) + ")";
             return nullptr;
         }
-        return result.target;
+        return attach_gl_mrt_targets(lookup, result.target, id, error);
 #else
         (void)lookup;
         (void)id;
@@ -1016,6 +1112,11 @@ struct D3d9HostDevice {
     void unregister_resource(uint32_t id) {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
+        for (auto &binding : gl_color_target_bindings)
+            if (binding.view_id == id || binding.resource_id == id)
+                binding = {};
+        if (gl_depth_target_binding.view_id == id || gl_depth_target_binding.resource_id == id)
+            gl_depth_target_binding = {};
 #endif
         recomp::d3d::d3d9_unregister_resource(*value, id);
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
@@ -1042,11 +1143,15 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_render_target(uint32_t index, uint32_t id, uint32_t face,
                                           uint32_t level, bool volume, uint32_t resource_id) {
-        const auto result =
-            recomp::d3d::d3d9_set_render_target(*value, index, id, face, level, volume);
+        const bool multiple_render_targets = gl_renderer_enabled();
+        const auto result = recomp::d3d::d3d9_set_render_target(*value, index, id, face, level,
+                                                                volume, multiple_render_targets);
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
-        if (result.code == recomp::d3d::StatusCode::Ok && index == 0)
-            gl_color_target_binding = {id, resource_id, face, level, volume};
+        if (result.code == recomp::d3d::StatusCode::Ok && index < gl_color_target_bindings.size()) {
+            std::lock_guard<std::mutex> lock(gl_device_mutex);
+            if (multiple_render_targets)
+                gl_color_target_bindings[index] = {id, resource_id, face, level, volume};
+        }
 #else
         (void)resource_id;
 #endif
@@ -1063,8 +1168,8 @@ struct D3d9HostDevice {
 #endif
         return result;
     }
-    recomp::d3d::ValueResult render_target() const {
-        return recomp::d3d::d3d9_get_render_target(*value);
+    recomp::d3d::ValueResult render_target(uint32_t index = 0) const {
+        return recomp::d3d::d3d9_get_render_target(*value, index);
     }
     recomp::d3d::ValueResult depth_stencil() const {
         return recomp::d3d::d3d9_get_depth_stencil(*value);
@@ -1702,9 +1807,9 @@ struct D3d9HostDevice {
         trace.depth_object =
             target->depth_texture() ? target->depth_texture() : target->depth_renderbuffer();
         if (active_target.value) {
-            trace.color_resource = gl_color_target_binding.resource_id;
-            trace.color_face = gl_color_target_binding.face;
-            trace.color_level = gl_color_target_binding.level;
+            trace.color_resource = gl_color_target_bindings[0].resource_id;
+            trace.color_face = gl_color_target_bindings[0].face;
+            trace.color_level = gl_color_target_bindings[0].level;
         }
         trace.depth_format = target->depth_format();
         trace.format = target->color_format();

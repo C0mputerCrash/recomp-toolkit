@@ -307,6 +307,15 @@ int main() {
     assert(target.attach_color(2, 0, 1280, 720, 21) == RenderTargetStatus::ok);
     assert(target.color_texture(2) == 0 && target.color_attachment_count() == 1);
 
+    for (uint32_t index = 1; index < 8; ++index)
+        assert(target.attach_color(index, 900 + index, 1280, 720, 21) == RenderTargetStatus::ok);
+    assert(target.color_attachment_count() == 8 && calls.draw_buffer_count == 8);
+    for (uint32_t index = 0; index < 8; ++index)
+        assert(calls.draw_buffer_values[index] == 0x8ce0 + index);
+    for (uint32_t index = 7; index > 0; --index)
+        assert(target.attach_color(index, 0, 1280, 720, 21) == RenderTargetStatus::ok);
+    assert(target.color_attachment_count() == 1);
+
     assert(target.clear(7, 0x80402010, 0.25f, 0x7f, 5, true, 0x55aa) == RenderTargetStatus::ok);
     assert(calls.clear_mask == (0x00004000 | 0x00000100 | 0x00000400));
     assert(std::fabs(calls.clear_rgba[0] - 64.f / 255.f) < 0.0001f);

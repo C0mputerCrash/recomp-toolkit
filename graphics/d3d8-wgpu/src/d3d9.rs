@@ -491,10 +491,19 @@ pub struct D3d9Device {
     present_ring: Option<present::PresentRing>,
     queries: query::D3d9Queries,
     render_target_id: u32,
+    render_target_bindings: [D3d9RenderTargetBinding; 8],
     depth_target_id: u32,
     in_scene: bool,
     implicit_backbuffer_id: u32,
     implicit_depthbuffer_id: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct D3d9RenderTargetBinding {
+    id: u32,
+    face: u32,
+    level: u32,
+    volume: bool,
 }
 
 impl Drop for D3d9Device {
@@ -1468,6 +1477,7 @@ impl Default for D3d9Device {
             present_ring: None,
             queries: query::D3d9Queries::new(),
             render_target_id: 0,
+            render_target_bindings: [D3d9RenderTargetBinding::default(); 8],
             depth_target_id: 0,
             in_scene: false,
             implicit_backbuffer_id: 0,
@@ -2211,8 +2221,13 @@ pub fn d3d9_unregister_resource(device: &mut D3d9Device, id: u32) -> Status {
         }
     });
     device.draw_textures = None;
-    if device.render_target_id == id {
-        device.render_target_id = 0;
+    for (index, target) in device.render_target_bindings.iter_mut().enumerate() {
+        if target.id == id {
+            *target = D3d9RenderTargetBinding::default();
+            if index == 0 {
+                device.render_target_id = 0;
+            }
+        }
     }
     if device.depth_target_id == id {
         device.depth_target_id = 0;
@@ -2610,6 +2625,7 @@ pub fn d3d9_finish_reset(device: &mut D3d9Device) -> D3d9ResetResult {
     device.draw.reset();
     device.view_cache.borrow_mut().clear();
     device.render_target_id = 0;
+    device.render_target_bindings = [D3d9RenderTargetBinding::default(); 8];
     device.depth_target_id = 0;
     device.implicit_backbuffer_id = 0;
     device.implicit_depthbuffer_id = 0;
@@ -5932,8 +5948,15 @@ pub fn d3d9_set_render_target(
     face: u32,
     level: u32,
     volume: bool,
+    multiple_render_targets: bool,
 ) -> Status {
-    if index != 0 {
+    if index >= device.render_target_bindings.len() as u32 {
+        return status(
+            StatusCode::InvalidArgument,
+            "render target index is out of range",
+        );
+    }
+    if index != 0 && !multiple_render_targets {
         return status(
             StatusCode::Unsupported,
             "multiple render targets are not implemented",
@@ -5949,13 +5972,89 @@ pub fn d3d9_set_render_target(
     }
     match resolve_target_view(device, id, face, level, volume) {
         Ok(view) => {
-            device.render_target_id = if id == device.implicit_backbuffer_id {
+            let normalized_id = if id == device.implicit_backbuffer_id {
                 0
             } else {
                 id
             };
-            device.state.set_target_size(view.width, view.height);
-            device.state.reset_viewport();
+            if index == 0 {
+                for binding in device.render_target_bindings.iter().skip(1) {
+                    if binding.id == 0 {
+                        continue;
+                    }
+                    if normalized_id != 0 && binding.id == normalized_id {
+                        return status(
+                            StatusCode::InvalidArgument,
+                            "the same surface cannot occupy multiple render-target slots",
+                        );
+                    }
+                    let other = match resolve_target_view(
+                        device,
+                        binding.id,
+                        binding.face,
+                        binding.level,
+                        binding.volume,
+                    ) {
+                        Ok(other) => other,
+                        Err(error) => return bridge_error(error),
+                    };
+                    if other.width != view.width || other.height != view.height {
+                        return status(
+                            StatusCode::InvalidArgument,
+                            "all active render targets must have matching dimensions",
+                        );
+                    }
+                }
+                device.render_target_bindings[0] = D3d9RenderTargetBinding {
+                    id: normalized_id,
+                    face,
+                    level,
+                    volume,
+                };
+                device.render_target_id = normalized_id;
+                device.state.set_target_size(view.width, view.height);
+                device.state.reset_viewport();
+            } else {
+                if normalized_id != 0 {
+                    let base = device.render_target_bindings[0];
+                    let base_view = match resolve_target_view(
+                        device,
+                        base.id,
+                        base.face,
+                        base.level,
+                        base.volume,
+                    ) {
+                        Ok(base_view) => base_view,
+                        Err(error) => return bridge_error(error),
+                    };
+                    if view.width != base_view.width || view.height != base_view.height {
+                        return status(
+                            StatusCode::InvalidArgument,
+                            "all active render targets must have matching dimensions",
+                        );
+                    }
+                    if normalized_id == base.id
+                        || device
+                            .render_target_bindings
+                            .iter()
+                            .enumerate()
+                            .any(|(slot, target)| {
+                                slot != index as usize && target.id == normalized_id
+                            })
+                    {
+                        return status(
+                            StatusCode::InvalidArgument,
+                            "the same surface cannot occupy multiple render-target slots",
+                        );
+                    }
+                }
+                device.render_target_bindings[index as usize] = D3d9RenderTargetBinding {
+                    id: normalized_id,
+                    face,
+                    level,
+                    volume,
+                };
+            }
             status(StatusCode::Ok, "")
         }
         Err(error) => bridge_error(error),
@@ -5994,10 +6093,19 @@ pub fn d3d9_set_depth_stencil(
     }
 }
 
-pub fn d3d9_get_render_target(device: &D3d9Device) -> ValueResult {
+pub fn d3d9_get_render_target(device: &D3d9Device, index: u32) -> ValueResult {
+    if index >= device.render_target_bindings.len() as u32 {
+        return ValueResult {
+            status: status(
+                StatusCode::InvalidArgument,
+                "render target index is out of range",
+            ),
+            value: 0,
+        };
+    }
     ValueResult {
         status: status(StatusCode::Ok, ""),
-        value: device.render_target_id,
+        value: device.render_target_bindings[index as usize].id,
     }
 }
 
@@ -6796,5 +6904,106 @@ pub fn d3d9_query_get_data(
             status: bridge_error(error),
             value: 0,
         },
+    }
+}
+
+#[cfg(test)]
+mod render_target_binding_tests {
+    use super::*;
+
+    fn device() -> D3d9Device {
+        let request = DeviceRequest {
+            adapter: 0,
+            device_type: D3DDEVTYPE_HAL,
+            behavior_flags: D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+            full_detail_mips: false,
+            present: PresentParams {
+                width: 4,
+                height: 4,
+                format: D3DFMT_A8R8G8B8,
+                count: 1,
+                swap_effect: D3DSWAPEFFECT_DISCARD,
+                windowed: 1,
+                ..Default::default()
+            },
+            display_mode: DisplayMode {
+                width: 4,
+                height: 4,
+                format: D3DFMT_X8R8G8B8,
+                ..Default::default()
+            },
+        };
+        D3d9Device::new_owned(&request)
+            .expect("headless D3D9 device")
+            .0
+    }
+
+    fn render_target(device: &mut D3d9Device, id: u32, width: u32) -> Box<D3d9Resource> {
+        let mut resource = new_d3d9_resource();
+        let request = D3d9SurfaceRequest {
+            width,
+            height: 4,
+            format: D3DFMT_A8R8G8B8,
+            pool: resource::D3DPOOL_DEFAULT,
+            usage: resource::D3DUSAGE_RENDERTARGET,
+            multisample_type: 0,
+            multisample_quality: 0,
+            shared_handle: false,
+            lockable: false,
+            discard: false,
+        };
+        assert_eq!(
+            d3d9_create_surface(device, &mut resource, &request).code,
+            StatusCode::Ok
+        );
+        assert_eq!(
+            d3d9_register_resource(device, id, &resource).code,
+            StatusCode::Ok
+        );
+        resource
+    }
+
+    #[test]
+    fn mrt_slots_validate_dimensions_uniqueness_and_backend_support() {
+        let mut device = device();
+        let _primary = render_target(&mut device, 100, 4);
+        let _secondary = render_target(&mut device, 101, 4);
+        let _mismatched = render_target(&mut device, 102, 8);
+
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 0, 100, 0, 0, false, true).code,
+            StatusCode::Ok
+        );
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 1, 101, 0, 0, false, true).code,
+            StatusCode::Ok
+        );
+        assert_eq!(d3d9_get_render_target(&device, 1).value, 101);
+
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 2, 101, 0, 0, false, true).code,
+            StatusCode::InvalidArgument
+        );
+        assert_eq!(d3d9_get_render_target(&device, 2).value, 0);
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 2, 102, 0, 0, false, true).code,
+            StatusCode::InvalidArgument
+        );
+        assert_eq!(d3d9_get_render_target(&device, 2).value, 0);
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 8, 102, 0, 0, false, true).code,
+            StatusCode::InvalidArgument
+        );
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 1, 0, 0, 0, false, false).code,
+            StatusCode::Unsupported
+        );
+        assert_eq!(d3d9_get_render_target(&device, 1).value, 101);
+
+        assert_eq!(
+            d3d9_set_render_target(&mut device, 1, 0, 0, 0, false, true).code,
+            StatusCode::Ok
+        );
+        assert_eq!(d3d9_get_render_target(&device, 1).value, 0);
     }
 }
