@@ -2732,13 +2732,16 @@ struct D3dxEffectHost {
 struct D3d9Staging {
     uint32_t addr = 0;
     uint32_t size = 0;
+    uint32_t pitch = 0;
+    uint32_t slice_pitch = 0;
 };
 
 struct D3d9HostResource {
     struct NativeShadowEntry {
         std::optional<d3d9_gl::NativeD3d9ResourceView> view;
-        uint64_t buffer_generation = UINT64_MAX;
         std::map<uint64_t, uint64_t> texture_generations;
+        bool buffer_dirty = true;
+        bool texture_dirty = true;
         bool lod_valid = true;
     };
 
@@ -2878,6 +2881,46 @@ struct D3d9HostResource {
             native_shadow_resources = nullptr;
     }
 
+    void mark_native_buffer_shadow_dirty() const {
+        for (auto &[id, entry] : native_shadow_entries) {
+            (void)id;
+            entry.buffer_dirty = true;
+        }
+    }
+
+    void mark_native_texture_shadow_dirty() const {
+        for (auto &[id, entry] : native_shadow_entries) {
+            (void)id;
+            entry.texture_dirty = true;
+            entry.texture_generations.clear();
+        }
+    }
+
+    bool write_native_texture_shadow(uint32_t id, uint32_t face, uint32_t level, uint32_t pitch,
+                                     uint32_t slice_pitch, const uint8_t *bytes,
+                                     size_t size) const {
+        auto entry = native_shadow_entries.find(id);
+        if (!native_shadow_resources || entry == native_shadow_entries.end() ||
+            !entry->second.view || !pitch || !slice_pitch || !bytes || !size)
+            return false;
+        const auto shape = entry->second.view->texture_level_descriptor(face, level);
+        if (shape.status.code != d3d9_gl::NativeStatusCode::Ok || !shape.descriptor.width ||
+            !shape.descriptor.height || !shape.descriptor.depth)
+            return false;
+        const d3d9_gl::NativeSubresourceDescriptor subresource{face,
+                                                               level,
+                                                               shape.descriptor.width,
+                                                               shape.descriptor.height,
+                                                               shape.descriptor.depth,
+                                                               pitch,
+                                                               slice_pitch};
+        if (!native_shadow_resources->write_subresource(id, subresource, bytes, size))
+            return false;
+        entry->second.texture_generations.clear();
+        entry->second.texture_dirty = false;
+        return true;
+    }
+
     rust::Slice<const uint8_t> buffer_bytes() const {
         return recomp::d3d::d3d9_buffer_bytes(*value);
     }
@@ -2915,26 +2958,29 @@ struct D3d9HostResource {
         auto entry = native_shadow_entries.find(id);
         if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
             return {SnapshotStatus::readback_failed};
-        const auto texture = texture_descriptor();
-        if (texture.status.code != recomp::d3d::StatusCode::Ok)
-            return {SnapshotStatus::invalid_resource};
-        const auto &descriptor = texture.descriptor;
-        const uint32_t faces = descriptor.resource_type == 5 ? 6u : 1u;
-        if ((descriptor.resource_type == 3 || descriptor.resource_type == 4 ||
-             descriptor.resource_type == 5) &&
-            descriptor.levels > 0) {
-            for (uint32_t face = 0; face < faces; ++face) {
-                for (uint32_t level = 0; level < descriptor.levels; ++level) {
-                    const auto status =
-                        recomp::d3d::d3d9_readback_level_if_stale(*value, face, level);
-                    if (status.code != recomp::d3d::StatusCode::Ok)
-                        return {SnapshotStatus::readback_failed, 0,
-                                static_cast<uint32_t>(status.code), level};
+        if (entry->second.texture_dirty) {
+            const auto texture = texture_descriptor();
+            if (texture.status.code != recomp::d3d::StatusCode::Ok)
+                return {SnapshotStatus::invalid_resource};
+            const auto &descriptor = texture.descriptor;
+            const uint32_t faces = descriptor.resource_type == 5 ? 6u : 1u;
+            if ((descriptor.resource_type == 3 || descriptor.resource_type == 4 ||
+                 descriptor.resource_type == 5) &&
+                descriptor.levels > 0) {
+                for (uint32_t face = 0; face < faces; ++face) {
+                    for (uint32_t level = 0; level < descriptor.levels; ++level) {
+                        const auto status =
+                            recomp::d3d::d3d9_readback_level_if_stale(*value, face, level);
+                        if (status.code != recomp::d3d::StatusCode::Ok)
+                            return {SnapshotStatus::readback_failed, 0,
+                                    static_cast<uint32_t>(status.code), level};
+                    }
                 }
             }
+            if (!sync_native_texture_shadow(id, entry->second))
+                return {SnapshotStatus::readback_failed};
+            entry->second.texture_dirty = false;
         }
-        if (!sync_native_texture_shadow(id, entry->second))
-            return {SnapshotStatus::readback_failed};
         return cache.resolve(id, *entry->second.view);
     }
 
@@ -2942,15 +2988,15 @@ struct D3d9HostResource {
         auto entry = native_shadow_entries.find(id);
         if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
             return nullptr;
-        const auto descriptor = buffer_descriptor();
-        if (descriptor.status.code != recomp::d3d::StatusCode::Ok)
-            return nullptr;
-        if (entry->second.buffer_generation != descriptor.descriptor.generation) {
+        if (entry->second.buffer_dirty) {
+            const auto descriptor = buffer_descriptor();
+            if (descriptor.status.code != recomp::d3d::StatusCode::Ok)
+                return nullptr;
             const auto bytes = buffer_bytes();
             if (bytes.size() != descriptor.descriptor.size ||
                 !native_shadow_resources->update_buffer(id, 0, bytes.data(), bytes.size()))
                 return nullptr;
-            entry->second.buffer_generation = descriptor.descriptor.generation;
+            entry->second.buffer_dirty = false;
         }
         return &*entry->second.view;
     }
@@ -3028,7 +3074,10 @@ struct D3d9HostResource {
 
     recomp::d3d::D3d9BufferUnlockResult level_unlock(uint32_t face, uint32_t level,
                                                      rust::Slice<const uint8_t> bytes) {
-        return recomp::d3d::d3d9_level_unlock(*value, face, level, bytes);
+        const auto result = recomp::d3d::d3d9_level_unlock(*value, face, level, bytes);
+        if (result.status.code == recomp::d3d::StatusCode::Ok)
+            mark_native_texture_shadow_dirty();
+        return result;
     }
 
     recomp::d3d::ValueResult set_priority(uint32_t priority) {
@@ -3087,7 +3136,10 @@ struct D3d9HostResource {
         return recomp::d3d::d3d9_get_autogen_filter(*value);
     }
     recomp::d3d::Status generate_mips() {
-        return recomp::d3d::d3d9_generate_mips(*value);
+        const auto result = recomp::d3d::d3d9_generate_mips(*value);
+        if (result.code == recomp::d3d::StatusCode::Ok)
+            mark_native_texture_shadow_dirty();
+        return result;
     }
     recomp::d3d::Status upload_buffer() {
         return recomp::d3d::d3d9_upload_buffer(*value);
@@ -3096,7 +3148,10 @@ struct D3d9HostResource {
         return recomp::d3d::d3d9_upload_level(*value, face, level);
     }
     recomp::d3d::Status readback_level(uint32_t face, uint32_t level) {
-        return recomp::d3d::d3d9_readback_level(*value, face, level);
+        const auto result = recomp::d3d::d3d9_readback_level(*value, face, level);
+        if (result.code == recomp::d3d::StatusCode::Ok)
+            mark_native_texture_shadow_dirty();
+        return result;
     }
 };
 
@@ -3163,21 +3218,31 @@ D3d9HostDevice::update_surface(D3d9HostResource &source, uint32_t src_face, uint
                                rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
                                D3d9HostResource &destination, uint32_t dst_face, uint32_t dst_level,
                                int32_t dst_x, int32_t dst_y) {
-    return recomp::d3d::d3d9_update_surface(*value, *source.value, src_face, src_level, src_rect,
-                                            *destination.value, dst_face, dst_level, dst_x, dst_y);
+    const auto result =
+        recomp::d3d::d3d9_update_surface(*value, *source.value, src_face, src_level, src_rect,
+                                         *destination.value, dst_face, dst_level, dst_x, dst_y);
+    if (result.code == recomp::d3d::StatusCode::Ok)
+        destination.mark_native_texture_shadow_dirty();
+    return result;
 }
 
 inline recomp::d3d::Status D3d9HostDevice::update_texture(D3d9HostResource &source,
                                                           D3d9HostResource &destination) {
-    return recomp::d3d::d3d9_update_texture(*value, *source.value, *destination.value);
+    const auto result = recomp::d3d::d3d9_update_texture(*value, *source.value, *destination.value);
+    if (result.code == recomp::d3d::StatusCode::Ok)
+        destination.mark_native_texture_shadow_dirty();
+    return result;
 }
 
 inline recomp::d3d::Status D3d9HostDevice::get_render_target_data(uint32_t src,
                                                                   D3d9HostResource &destination,
                                                                   uint32_t dst_face,
                                                                   uint32_t dst_level) {
-    return recomp::d3d::d3d9_get_render_target_data(*value, src, *destination.value, dst_face,
-                                                    dst_level);
+    const auto result = recomp::d3d::d3d9_get_render_target_data(*value, src, *destination.value,
+                                                                 dst_face, dst_level);
+    if (result.code == recomp::d3d::StatusCode::Ok)
+        destination.mark_native_texture_shadow_dirty();
+    return result;
 }
 
 inline recomp::d3d::D3dxSurfaceReadResult
@@ -3192,8 +3257,11 @@ inline recomp::d3d::Status
 D3d9HostDevice::d3dx_surface_store(D3d9HostResource &resource, uint32_t face, uint32_t level,
                                    const recomp::d3d::D3d9Rect &rect, bool rect_present,
                                    const recomp::d3d::D3dxSurfaceData &snapshot, uint32_t filter) {
-    return recomp::d3d::d3d9_d3dx_surface_store(*value, *resource.value, face, level, rect,
-                                                rect_present, snapshot, filter);
+    const auto result = recomp::d3d::d3d9_d3dx_surface_store(*value, *resource.value, face, level,
+                                                             rect, rect_present, snapshot, filter);
+    if (result.code == recomp::d3d::StatusCode::Ok)
+        resource.mark_native_texture_shadow_dirty();
+    return result;
 }
 
 inline recomp::d3d::D3dxBytesResult

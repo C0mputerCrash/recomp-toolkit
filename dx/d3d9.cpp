@@ -4652,6 +4652,8 @@ static void level_lock_wgpu(X86 *c, ComObj *o, uint32_t face, uint32_t level, bo
         memcpy(gm_ptr(stage), bytes.data(), prepared.total);
         staging.addr = stage;
         staging.size = prepared.total;
+        staging.pitch = prepared.pitch;
+        staging.slice_pitch = prepared.slice_pitch;
     }
     recomp::d3d::D3d9LevelLockResult committed = h->level_lock_commit(request);
     if (committed.status.code != recomp::d3d::StatusCode::Ok) {
@@ -4659,6 +4661,8 @@ static void level_lock_wgpu(X86 *c, ComObj *o, uint32_t face, uint32_t level, bo
             heap_free(staging.addr);
             staging.addr = 0;
             staging.size = 0;
+            staging.pitch = 0;
+            staging.slice_pitch = 0;
         }
         com_ret(c, bridge_result(c, committed.status));
         return;
@@ -4703,6 +4707,8 @@ static void level_unlock_wgpu(X86 *c, ComObj *o, uint32_t face, uint32_t level) 
             return;
         status = recomp::d3d::guest_rect_unlock(**h->guest_texture, *h->value,
                                                 reinterpret_cast<uintptr_t>(&callbacks), level);
+        if (status.code == recomp::d3d::StatusCode::Ok)
+            h->mark_native_texture_shadow_dirty();
         com_ret(c, bridge_result(c, status));
         return;
     }
@@ -4713,16 +4719,28 @@ static void level_unlock_wgpu(X86 *c, ComObj *o, uint32_t face, uint32_t level) 
         return;
     }
     rust::Slice<const uint8_t> bytes(gm_ptr(it->second.addr), it->second.size);
+    const uint32_t pitch = it->second.pitch;
+    const uint32_t slice_pitch = it->second.slice_pitch;
     if (!d3d9_flush_resource_owner(c, owner))
         return;
     recomp::d3d::D3d9BufferUnlockResult result = h->level_unlock(face, level, bytes);
+    if (result.status.code != recomp::d3d::StatusCode::Ok) {
+        if (result.closed) {
+            heap_free(it->second.addr);
+            h->staging.erase(it);
+        }
+        com_ret(c, bridge_result(c, result.status));
+        return;
+    }
+    if (result.closed && h->native_shadow_resources &&
+        !h->write_native_texture_shadow(owner->id, face, level, pitch, slice_pitch, bytes.data(),
+                                        bytes.size()))
+        LOGW("d3d9: could not mirror unlocked texture level into native GL shadow id=%u face=%u "
+             "level=%u",
+             owner->id, face, level);
     if (result.closed) {
         heap_free(it->second.addr);
         h->staging.erase(it);
-    }
-    if (result.status.code != recomp::d3d::StatusCode::Ok) {
-        com_ret(c, bridge_result(c, result.status));
-        return;
     }
     com_ret(c, D3D_OK9);
 }
@@ -6080,6 +6098,8 @@ static void buffer_unlock_wgpu(X86 *c) {
     auto status =
         recomp::d3d::guest_buffer_unlock(**resource.guest_buffer, d3d9_buffer_budget(),
                                          *resource.value, reinterpret_cast<uintptr_t>(&callbacks));
+    if (status.code == recomp::d3d::StatusCode::Ok)
+        resource.mark_native_buffer_shadow_dirty();
     com_ret(c, bridge_result(c, status));
 }
 
