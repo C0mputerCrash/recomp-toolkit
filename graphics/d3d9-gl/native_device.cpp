@@ -421,6 +421,20 @@ bool transform_state_valid(std::uint32_t state) {
            (state >= 256 && state <= 511);
 }
 
+bool stream_frequency_valid(std::uint32_t stream, std::uint32_t frequency) {
+    constexpr std::uint32_t indexed_data = 0x40000000u;
+    constexpr std::uint32_t instance_data = 0x80000000u;
+    constexpr std::uint32_t flags_mask = indexed_data | instance_data;
+    if (!frequency)
+        return false;
+    const auto flags = frequency & flags_mask;
+    const auto count = frequency & ~flags_mask;
+    if (!count || flags == flags_mask || (flags == indexed_data && stream != 0) ||
+        (flags == instance_data && stream == 0))
+        return false;
+    return flags != 0 || frequency == 1;
+}
+
 std::uint32_t mip_dimension(std::uint32_t value, std::uint32_t level) {
     return std::max(1u, level >= 32 ? 0u : (value >> level));
 }
@@ -921,7 +935,7 @@ NativeTargetBinding NativeDeviceState::get_depth_stencil() const {
 
 bool NativeDeviceState::set_viewport(const NativeViewport &viewport) {
     if (!viewport.width || !viewport.height || !std::isfinite(viewport.min_z) ||
-        !std::isfinite(viewport.max_z) || viewport.min_z > viewport.max_z)
+        !std::isfinite(viewport.max_z))
         return false;
     const auto &current = state_.viewport;
     const bool changed_value = !state_.viewport_explicit || current.x != viewport.x ||
@@ -1090,7 +1104,8 @@ bool NativeDeviceState::get_clip_plane(std::uint32_t index, std::array<float, 4>
 
 bool NativeDeviceState::set_stream_source(std::uint32_t stream,
                                           const NativeStreamBinding &binding) {
-    if (stream >= state_.streams.size())
+    if (stream >= state_.streams.size() || binding.stride > 0xffffu ||
+        !stream_frequency_valid(stream, binding.frequency))
         return false;
     const auto &current = state_.streams[stream];
     if (current.resource != binding.resource || current.offset != binding.offset ||

@@ -93,3 +93,9 @@ passes **14/14** after the change. The probe compiles `native_device.cpp`; its
 NRO is only a graphics smoke-test artifact and does not link `dx/d3d9.cpp` or
 the Anno guest adapter. See the latest AD1404 handoff entry for the exact build
 root, NRO size and hash.
+
+Native viewport validation now follows the reference behavior for finite depth
+endpoints, including reversed ranges. Stream bindings enforce the 16-bit stride
+limit and the D3D9 indexed/instance frequency flag restrictions; tests cover
+valid and rejected combinations. These checks also remain inside the C++ state
+core and do not bypass the Bridge in the current Guest adapter.

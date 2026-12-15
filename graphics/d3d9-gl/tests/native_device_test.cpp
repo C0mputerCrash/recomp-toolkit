@@ -171,7 +171,8 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     assert(state.set_depth_stencil({102, 100, 0, 0, false}));
     assert(state.set_viewport({1, 2, 640, 480, 0.1f, 0.9f}));
     assert(!state.set_viewport({0, 0, 0, 480, 0.0f, 1.0f}));
-    assert(!state.set_viewport({0, 0, 640, 480, 0.9f, 0.1f}));
+    // The D3D9 reference accepts any finite depth endpoints, including a reversed range.
+    assert(state.set_viewport({0, 0, 640, 480, 0.9f, 0.1f}));
     assert(state.set_scissor({2, 3, 500, 400}));
     assert(!state.set_scissor({2, 3, 1, 4}));
     std::array<float, 17> material{};
@@ -204,6 +205,14 @@ void device_state_tracks_bindings_constants_and_state_blocks() {
     assert(!state.set_clip_plane(6, clip.data(), clip.size()));
     assert(!state.get_clip_plane(6, clip_out));
     assert(state.set_stream_source(1, {55, 12, 32, 1}));
+    NativeDeviceState stream_validation;
+    assert(!stream_validation.set_stream_source(1, {55, 12, 0x10000, 1}));
+    assert(!stream_validation.set_stream_source(0, {55, 12, 32, 0}));
+    assert(!stream_validation.set_stream_source(1, {55, 12, 32, 0x40000002u}));
+    assert(!stream_validation.set_stream_source(0, {55, 12, 32, 0x80000001u}));
+    assert(!stream_validation.set_stream_source(1, {55, 12, 32, 3}));
+    assert(stream_validation.set_stream_source(0, {55, 12, 32, 0x40000002u}));
+    assert(stream_validation.set_stream_source(1, {55, 12, 32, 0x80000001u}));
     assert(state.set_indices(56));
     const std::array<NativeVertexElement, 2> elements{{{0, 0, 2, 0, 0, 0}, {0, 12, 2, 0, 3, 0}}};
     std::uint32_t declaration = 0;
