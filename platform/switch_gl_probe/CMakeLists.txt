@@ -102,7 +102,9 @@ add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_sdl_context)
 # Separate target; the original graphics-only NRO does not link the VM/OS
 # implementation or inherit the large arena allocation.
 add_executable(recomp_switch_host_probe ../switch_host_probe/main.cpp
-  ../os_switch.cpp ../os_switch_thread.c ../os_switch_io.c)
+  ../os_switch.cpp ../os_switch_io.c ../os_switch_paths.c ../os_switch_thread.c
+  ../os_switch_host.c ../env.cpp ../profile_markers.cpp)
+target_include_directories(recomp_switch_host_probe PRIVATE ../..)
 configure_switch_gl(recomp_switch_host_probe)
 
 find_program(NACPTOOL nacptool HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH REQUIRED)

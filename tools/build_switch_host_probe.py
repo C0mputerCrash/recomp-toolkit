@@ -12,8 +12,9 @@ from build_switch_probe import ROOT, gl_commands, _cmake_path, _msys2_bin, _swit
 SOURCES = ("platform/switch_gl_probe/CMakeLists.txt",
            "platform/switch_host_probe/main.cpp",
            "platform/switch_host_probe/page_markers.h",
-           "platform/os.h", "platform/os_switch.cpp",
-           "platform/os_switch_io.c", "platform/os_switch_thread.c")
+           "platform/os.h", "platform/os_switch.cpp", "platform/os_switch_io.c",
+           "platform/os_switch_paths.c", "platform/os_switch_thread.c",
+           "platform/os_switch_host.c", "platform/env.cpp", "platform/profile_markers.cpp")
 
 
 def host_commands(sdk, work, cmake, jobs):
