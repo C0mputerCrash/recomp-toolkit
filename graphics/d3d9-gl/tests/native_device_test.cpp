@@ -1,5 +1,6 @@
 #include "../native_device.h"
 #include "../bound_geometry.h"
+#include "../live_sampler_bindings.h"
 #include "../native_render_target.h"
 
 #ifdef NDEBUG
@@ -398,6 +399,62 @@ void native_render_target_bindings_make_backend_views() {
     assert(native_depth_target_view(resources, {}, depth_view) && !depth_view.view_id);
 }
 
+void native_device_views_feed_live_sampler_planner() {
+    NativeD3d9Device device;
+    auto &state = device.state();
+    NativeResourceDescriptor descriptor;
+    descriptor.kind = NativeResourceKind::texture_2d;
+    descriptor.width = descriptor.height = 4;
+    descriptor.levels = 3;
+    descriptor.format = 21;
+    descriptor.pool = 1;
+    assert(device.resources().create(30, descriptor));
+    assert(state.set_texture(0, 30));
+    assert(state.set_texture(7, 30));
+    assert(state.set_sampler_state(7, 5, 2)); // Linear MAG filter on one stage only.
+    const auto draw = device.draw_view();
+    const auto texture = device.resource_view(30);
+    const auto lookup = [&](uint32_t id) -> const NativeD3d9ResourceView * {
+        return id == 30 ? &texture : nullptr;
+    };
+    struct Shader {
+        uint16_t sampled_stages = 0x85, bound_stages = 0x85;
+        uint16_t cube_stages = 0, volume_stages = 0, depth_stages = 0;
+    } shader;
+    const SamplerCaps caps{false, false, 1.f, 4.f};
+    LiveSamplerPlan plan;
+    using S = LiveSamplerStatus;
+    for (uint32_t stage = 0; stage < 16; ++stage) {
+        for (uint32_t sampler = 1; sampler <= 13; ++sampler)
+            assert(draw.sampler_state(stage, sampler).status.code == NativeStatusCode::Ok);
+    }
+    assert(draw.sampler_state(16, 1).status.code == NativeStatusCode::Invalid);
+    assert(draw.sampler_state(0, 0).status.code == NativeStatusCode::Invalid);
+    assert(capture_live_samplers(draw, lookup, shader, caps, plan).status == S::ok);
+    assert(plan.bound == 0x81 && plan.unbound == 4 && plan.sampled == 0x85);
+    assert(plan.stages[0].sampler.mag == 0x2600 && plan.stages[7].sampler.mag == 0x2601);
+    assert(plan.stages[0].target == 0x0de1);
+    uint32_t previous = 99;
+    assert(device.resources().set_texture_lod(30, 99, previous) && previous == 0);
+    assert(texture.lod().value == 2);
+    assert(capture_live_samplers(draw, lookup, shader, caps, plan).status == S::unsupported_view);
+    assert(device.resources().set_texture_lod(30, 0, previous) && previous == 2);
+    assert(state.set_sampler_state(0, 12, 1));
+    assert(capture_live_samplers(draw, lookup, shader, caps, plan).status == S::unsupported_state);
+    assert(state.set_sampler_state(0, 12, 0));
+    assert(capture_live_samplers(draw, lookup, shader, caps, plan).status == S::ok);
+    assert(state.set_texture(7, 999));
+    assert(capture_live_samplers(draw, lookup, shader, caps, plan).status == S::missing_resource);
+    assert(plan.bound == 0x81); // Failure does not publish a partial plan.
+
+    descriptor.pool = 0;
+    assert(device.resources().create(31, descriptor));
+    assert(device.resources().set_texture_lod(31, 2, previous) && previous == 0);
+    assert(device.resource_view(31).lod().value == 0);
+    assert(device.resource_view(999).lod().status.code == NativeStatusCode::Invalid);
+    assert(!device.resources().set_texture_lod(999, 0, previous));
+}
+
 int main() {
     buffer_snapshots_are_immutable_and_bounded();
     texture_subresources_keep_versions_and_validate_layouts();
@@ -406,5 +463,6 @@ int main() {
     device_state_tracks_bindings_constants_and_state_blocks();
     native_resource_and_state_views_feed_bound_geometry();
     native_render_target_bindings_make_backend_views();
+    native_device_views_feed_live_sampler_planner();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }
