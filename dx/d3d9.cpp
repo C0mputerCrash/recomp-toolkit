@@ -153,7 +153,7 @@ static void d3d9_validate_gl_program(ComObj *dev) {
                     };
                     const auto native_lookup = [&](uint32_t id) {
                         const auto *resource = lookup(id);
-                        return resource ? resource->native_texture_view() : nullptr;
+                        return resource ? resource->native_texture_view(id) : nullptr;
                     };
                     d3d9_gl::LiveSamplerPlan plan;
                     const auto sampled = d3d9_gl::capture_live_samplers(
@@ -1562,7 +1562,7 @@ static void d3d9_resource_destroy(ComObj *o) {
     if (o->d3d9_resource && o->dev_d3d) {
         if (ComObj *dev = com_get(o->dev_d3d)) {
             if (dev->d3d9_device)
-                dev->d3d9_device->unregister_resource(o->id);
+                dev->d3d9_device->unregister_resource(o->id, *o->d3d9_resource);
         }
     }
     if (!o->d3d9_parent && o->d3d9_resource)

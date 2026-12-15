@@ -1122,22 +1122,7 @@ struct D3d9HostDevice {
 #endif
 
     recomp::d3d::Status register_resource(uint32_t id, const D3d9HostResource &resource);
-    void unregister_resource(uint32_t id) {
-#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
-        std::lock_guard<std::mutex> lock(gl_device_mutex);
-        for (auto &binding : gl_color_target_bindings)
-            if (binding.view_id == id || binding.resource_id == id)
-                binding = {};
-        if (gl_depth_target_binding.view_id == id || gl_depth_target_binding.resource_id == id)
-            gl_depth_target_binding = {};
-#endif
-        recomp::d3d::d3d9_unregister_resource(*value, id);
-        native_device.resources().erase(id);
-#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
-        queue_gl_texture_release_unlocked(id);
-        queue_gl_buffer_release_unlocked(id);
-#endif
-    }
+    void unregister_resource(uint32_t id, D3d9HostResource &resource);
     recomp::d3d::Status register_resource_view(uint32_t id, const D3d9HostResource &resource,
                                                uint32_t face, uint32_t level, bool volume);
     recomp::d3d::Status register_implicit_targets(uint32_t backbuffer, uint32_t depth) {
@@ -1915,7 +1900,7 @@ struct D3d9HostDevice {
             d3d9_gl::LiveSamplerPlan samplers;
             const auto native_texture_lookup = [&](uint32_t id) {
                 const auto *resource = lookup(id);
-                return resource ? resource->native_texture_view() : nullptr;
+                return resource ? resource->native_texture_view(id) : nullptr;
             };
             const auto captured =
                 d3d9_gl::capture_live_samplers(native_device.draw_view(), native_texture_lookup,
@@ -2059,7 +2044,7 @@ struct D3d9HostDevice {
             };
             const auto geometry_lookup = [&](uint32_t id, d3d9_gl::BufferSnapshotKind) {
                 const auto *resource = lookup(id);
-                return resource ? resource->native_buffer_view() : nullptr;
+                return resource ? resource->native_buffer_view(id) : nullptr;
             };
             const auto result =
                 submit(geometry_lookup, request, vertex_variant, pixel_variant, prepare_state);
@@ -2750,16 +2735,19 @@ struct D3d9Staging {
 };
 
 struct D3d9HostResource {
+    struct NativeShadowEntry {
+        std::optional<d3d9_gl::NativeD3d9ResourceView> view;
+        uint64_t buffer_generation = UINT64_MAX;
+        std::map<uint64_t, uint64_t> texture_generations;
+        bool lod_valid = true;
+    };
+
     rust::Box<recomp::d3d::D3d9Resource> value;
     std::map<uint64_t, D3d9Staging> staging;
     std::optional<rust::Box<recomp::d3d::GuestBuffer>> guest_buffer;
     std::optional<rust::Box<recomp::d3d::GuestTexture>> guest_texture;
     mutable d3d9_gl::CpuShadowResources *native_shadow_resources = nullptr;
-    mutable uint32_t native_shadow_id = 0;
-    mutable std::optional<d3d9_gl::NativeD3d9ResourceView> native_view;
-    mutable uint64_t native_buffer_generation = UINT64_MAX;
-    mutable std::map<uint64_t, uint64_t> native_texture_generations;
-    mutable bool native_lod_valid = true;
+    mutable std::map<uint32_t, NativeShadowEntry> native_shadow_entries;
 
     D3d9HostResource() : value(recomp::d3d::new_d3d9_resource()) {}
 
@@ -2848,12 +2836,46 @@ struct D3d9HostResource {
             !resources.create(id, native))
             return false;
         native_shadow_resources = &resources;
-        native_shadow_id = id;
-        native_view.emplace(resources, id);
-        native_buffer_generation = UINT64_MAX;
-        native_texture_generations.clear();
-        native_lod_valid = true;
+        native_shadow_entries.erase(id);
+        auto &entry = native_shadow_entries[id];
+        entry.view.emplace(resources, id);
+        if (native.kind == d3d9_gl::NativeResourceKind::texture_2d ||
+            native.kind == d3d9_gl::NativeResourceKind::cube ||
+            native.kind == d3d9_gl::NativeResourceKind::volume) {
+            const auto current_lod = recomp::d3d::d3d9_lod(*value);
+            uint32_t previous = 0;
+            if (current_lod.status.code != recomp::d3d::StatusCode::Ok ||
+                !resources.set_texture_lod(id, current_lod.value, previous)) {
+                entry.lod_valid = false;
+                LOGW("d3d9: could not initialize native texture LOD shadow for resource %u", id);
+            }
+        }
         return true;
+    }
+
+    bool refresh_native_shadows(d3d9_gl::CpuShadowResources &resources, uint32_t id) const {
+        if (native_shadow_resources && native_shadow_resources != &resources)
+            return false;
+        std::vector<uint32_t> ids;
+        try {
+            ids.reserve(native_shadow_entries.size() + 1);
+            for (const auto &entry : native_shadow_entries)
+                ids.push_back(entry.first);
+            if (std::find(ids.begin(), ids.end(), id) == ids.end())
+                ids.push_back(id);
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        for (const uint32_t resource_id : ids)
+            if (!initialize_native_shadow(resources, resource_id))
+                return false;
+        return true;
+    }
+
+    void forget_native_shadow(uint32_t id) const {
+        native_shadow_entries.erase(id);
+        if (native_shadow_entries.empty())
+            native_shadow_resources = nullptr;
     }
 
     rust::Slice<const uint8_t> buffer_bytes() const {
@@ -2890,6 +2912,9 @@ struct D3d9HostResource {
     d3d9_gl::TextureSnapshotResult resolve_gl_texture(d3d9_gl::TextureSnapshotCache &cache,
                                                       uint32_t id) {
         using SnapshotStatus = d3d9_gl::TextureSnapshotStatus;
+        auto entry = native_shadow_entries.find(id);
+        if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
+            return {SnapshotStatus::readback_failed};
         const auto texture = texture_descriptor();
         if (texture.status.code != recomp::d3d::StatusCode::Ok)
             return {SnapshotStatus::invalid_resource};
@@ -2908,43 +2933,44 @@ struct D3d9HostResource {
                 }
             }
         }
-        if (!native_shadow_resources || native_shadow_id != id || !native_view ||
-            !sync_native_texture_shadow())
+        if (!sync_native_texture_shadow(id, entry->second))
             return {SnapshotStatus::readback_failed};
-        return cache.resolve(id, *native_view);
+        return cache.resolve(id, *entry->second.view);
     }
 
-    const d3d9_gl::NativeD3d9ResourceView *native_buffer_view() const {
-        if (!native_shadow_resources || !native_view || !native_shadow_id)
+    const d3d9_gl::NativeD3d9ResourceView *native_buffer_view(uint32_t id) const {
+        auto entry = native_shadow_entries.find(id);
+        if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
             return nullptr;
         const auto descriptor = buffer_descriptor();
         if (descriptor.status.code != recomp::d3d::StatusCode::Ok)
             return nullptr;
-        if (native_buffer_generation != descriptor.descriptor.generation) {
+        if (entry->second.buffer_generation != descriptor.descriptor.generation) {
             const auto bytes = buffer_bytes();
             if (bytes.size() != descriptor.descriptor.size ||
-                !native_shadow_resources->update_buffer(native_shadow_id, 0, bytes.data(),
-                                                        bytes.size()))
+                !native_shadow_resources->update_buffer(id, 0, bytes.data(), bytes.size()))
                 return nullptr;
-            native_buffer_generation = descriptor.descriptor.generation;
+            entry->second.buffer_generation = descriptor.descriptor.generation;
         }
-        return &*native_view;
+        return &*entry->second.view;
     }
 
-    const d3d9_gl::NativeD3d9ResourceView *native_texture_view() const {
-        if (!native_shadow_resources || !native_view || !native_shadow_id || !native_lod_valid)
+    const d3d9_gl::NativeD3d9ResourceView *native_texture_view(uint32_t id) const {
+        auto entry = native_shadow_entries.find(id);
+        if (!native_shadow_resources || entry == native_shadow_entries.end() ||
+            !entry->second.view || !entry->second.lod_valid)
             return nullptr;
         d3d9_gl::NativeResourceDescriptor descriptor;
-        if (!native_shadow_resources->descriptor(native_shadow_id, descriptor) ||
+        if (!native_shadow_resources->descriptor(id, descriptor) ||
             descriptor.kind == d3d9_gl::NativeResourceKind::vertex_buffer ||
             descriptor.kind == d3d9_gl::NativeResourceKind::index_buffer ||
             descriptor.kind == d3d9_gl::NativeResourceKind::surface)
             return nullptr;
-        return &*native_view;
+        return &*entry->second.view;
     }
 
-    bool sync_native_texture_shadow() const {
-        if (!native_shadow_resources || !native_view || !native_shadow_id)
+    bool sync_native_texture_shadow(uint32_t id, NativeShadowEntry &entry) const {
+        if (!native_shadow_resources || !entry.view)
             return false;
         const auto texture = texture_descriptor();
         if (texture.status.code != recomp::d3d::StatusCode::Ok)
@@ -2958,8 +2984,8 @@ struct D3d9HostResource {
                 if (cpu.status.code != recomp::d3d::StatusCode::Ok || !cpu.pitch || !cpu.size)
                     return false;
                 const uint64_t key = (uint64_t(face) << 32) | level;
-                const auto previous = native_texture_generations.find(key);
-                if (previous != native_texture_generations.end() &&
+                const auto previous = entry.texture_generations.find(key);
+                if (previous != entry.texture_generations.end() &&
                     previous->second == cpu.generation)
                     continue;
                 const auto shape = texture.descriptor.resource_type == 4
@@ -2978,10 +3004,10 @@ struct D3d9HostResource {
                     cpu.pitch,
                     cpu.size / shape.descriptor.depth,
                 };
-                if (!native_shadow_resources->write_subresource(native_shadow_id, subresource,
-                                                                bytes.data(), bytes.size()))
+                if (!native_shadow_resources->write_subresource(id, subresource, bytes.data(),
+                                                                bytes.size()))
                     return false;
-                native_texture_generations[key] = cpu.generation;
+                entry.texture_generations[key] = cpu.generation;
             }
         }
         return true;
@@ -3013,18 +3039,18 @@ struct D3d9HostResource {
     }
     recomp::d3d::ValueResult set_lod(uint32_t lod) {
         auto result = recomp::d3d::d3d9_set_lod(*value, lod);
-        if (result.status.code == recomp::d3d::StatusCode::Ok && native_shadow_resources &&
-            native_shadow_id) {
-            d3d9_gl::NativeResourceDescriptor descriptor;
-            uint32_t previous = 0;
-            if (native_shadow_resources->descriptor(native_shadow_id, descriptor) &&
-                descriptor.kind != d3d9_gl::NativeResourceKind::surface &&
-                descriptor.kind != d3d9_gl::NativeResourceKind::vertex_buffer &&
-                descriptor.kind != d3d9_gl::NativeResourceKind::index_buffer &&
-                !native_shadow_resources->set_texture_lod(native_shadow_id, lod, previous)) {
-                native_lod_valid = false;
-                LOGW("d3d9: native texture LOD shadow update failed for resource %u",
-                     native_shadow_id);
+        if (result.status.code == recomp::d3d::StatusCode::Ok && native_shadow_resources) {
+            for (auto &[id, entry] : native_shadow_entries) {
+                d3d9_gl::NativeResourceDescriptor descriptor;
+                uint32_t previous = 0;
+                if (native_shadow_resources->descriptor(id, descriptor) &&
+                    descriptor.kind != d3d9_gl::NativeResourceKind::surface &&
+                    descriptor.kind != d3d9_gl::NativeResourceKind::vertex_buffer &&
+                    descriptor.kind != d3d9_gl::NativeResourceKind::index_buffer &&
+                    !native_shadow_resources->set_texture_lod(id, lod, previous)) {
+                    entry.lod_valid = false;
+                    LOGW("d3d9: native texture LOD shadow update failed for resource %u", id);
+                }
             }
         }
         return result;
@@ -3084,6 +3110,24 @@ inline recomp::d3d::Status D3d9HostDevice::register_resource(uint32_t id,
     return result;
 }
 
+inline void D3d9HostDevice::unregister_resource(uint32_t id, D3d9HostResource &resource) {
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+    std::lock_guard<std::mutex> lock(gl_device_mutex);
+    for (auto &binding : gl_color_target_bindings)
+        if (binding.view_id == id || binding.resource_id == id)
+            binding = {};
+    if (gl_depth_target_binding.view_id == id || gl_depth_target_binding.resource_id == id)
+        gl_depth_target_binding = {};
+#endif
+    recomp::d3d::d3d9_unregister_resource(*value, id);
+    native_device.resources().erase(id);
+    resource.forget_native_shadow(id);
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+    queue_gl_texture_release_unlocked(id);
+    queue_gl_buffer_release_unlocked(id);
+#endif
+}
+
 inline recomp::d3d::Status
 D3d9HostDevice::prepare_resource_reset(uint32_t id, const D3d9HostResource &resource) {
     return recomp::d3d::d3d9_prepare_resource_reset(*value, id, *resource.value);
@@ -3095,7 +3139,7 @@ inline void D3d9HostDevice::commit_resource_reset(uint32_t id, D3d9HostResource 
 #endif
     recomp::d3d::d3d9_commit_resource_reset(*value, id, *resource.value);
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
-    if (gl_renderer && !resource.initialize_native_shadow(native_device.resources(), id))
+    if (gl_renderer && !resource.refresh_native_shadows(native_device.resources(), id))
         LOGW("d3d9: could not refresh native GL CPU shadow after resource reset id=%u", id);
     queue_gl_texture_release_unlocked(id);
 #endif
