@@ -12,6 +12,11 @@ target_include_directories(shader_ir_test PRIVATE ..)
 target_compile_features(shader_ir_test PRIVATE cxx_std_17)
 add_test(NAME shader_ir_test COMMAND shader_ir_test)
 
+add_executable(glsl_translator_test glsl_translator_test.cpp ../shader_ir.cpp ../glsl_translator.cpp)
+target_include_directories(glsl_translator_test PRIVATE ..)
+target_compile_features(glsl_translator_test PRIVATE cxx_std_17)
+add_test(NAME glsl_translator_test COMMAND glsl_translator_test)
+
 add_executable(program_cache_test program_cache_test.cpp ../gl_program_cache.cpp)
 target_include_directories(program_cache_test PRIVATE ..)
 set_target_properties(program_cache_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES)

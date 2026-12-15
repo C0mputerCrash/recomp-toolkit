@@ -3,8 +3,10 @@
 #include <GL/gl.h>
 
 #include "../gl_program_cache.h"
+#include "../glsl_translator.h"
 #include "../gl_shader_diagnostics.h"
 #include "../render_target.h"
+#include "../shader_ir.h"
 #include "../uniform_buffers.h"
 
 #include <array>
@@ -12,6 +14,8 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -40,6 +44,126 @@ std::string read_source(const char *path) {
     if (!input)
         return {};
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+std::uint32_t token_dst(std::uint32_t type, std::uint32_t index) {
+    constexpr std::uint32_t parameter = 0x80000000u;
+    return parameter | index | ((type & 7) << 28) | ((type & 0x18) << 8) | (15u << 16);
+}
+std::uint32_t token_src(std::uint32_t type, std::uint32_t index) {
+    constexpr std::uint32_t parameter = 0x80000000u;
+    constexpr std::uint32_t identity = 0x00e40000u;
+    return parameter | index | ((type & 7) << 28) | ((type & 0x18) << 8) | identity;
+}
+std::uint32_t instruction(std::uint32_t opcode, std::uint32_t operands) {
+    return (operands << 24) | opcode;
+}
+
+bool compile_generated_shader_pairs(d3d9_gl::ProgramApi api, std::string &error) {
+    using namespace d3d9_gl::shader_ir;
+    constexpr std::uint32_t end_token = 0xffff;
+    const std::vector<std::uint32_t> vs2 = {0xfffe0200,      instruction(31, 2), 0,
+                                            token_dst(1, 0), instruction(1, 2),  token_dst(4, 0),
+                                            token_src(1, 0), end_token};
+    const std::vector<std::uint32_t> vs3 = {0xfffe0300,      instruction(31, 2), 0,
+                                            token_dst(1, 0), instruction(31, 2), 0,
+                                            token_dst(6, 0), instruction(31, 2), (5u << 16) | 5u,
+                                            token_dst(6, 1), instruction(1, 2),  token_dst(6, 0),
+                                            token_src(1, 0), instruction(1, 2),  token_dst(6, 1),
+                                            token_src(1, 0), end_token};
+    const std::vector<std::uint32_t> ps2 = {0xffff0200, instruction(1, 2), token_dst(8, 0),
+                                            token_src(2, 0), end_token};
+    const std::vector<std::uint32_t> ps3 = {0xffff0300,       instruction(31, 2), (2u << 27),
+                                            token_dst(10, 0), instruction(31, 2), (5u << 16) | 5u,
+                                            token_dst(1, 0),  instruction(66, 3), token_dst(8, 0),
+                                            token_src(1, 0),  token_src(10, 0),   end_token};
+
+    Program vertex2, pixel2, vertex3, pixel3;
+    if (!decode(vs2.data(), vs2.size(), false, &vertex2, &error) ||
+        !decode(ps2.data(), ps2.size(), true, &pixel2, &error) ||
+        !decode(vs3.data(), vs3.size(), false, &vertex3, &error) ||
+        !decode(ps3.data(), ps3.size(), true, &pixel3, &error))
+        return false;
+    GlslShaderSource source_vs2, source_ps2, source_vs3, source_ps3;
+    const GlslShaderVariant variant{};
+    if (!translate_glsl_430(vertex2, variant, &source_vs2, &error) ||
+        !translate_glsl_430(pixel2, variant, &source_ps2, &error) ||
+        !translate_glsl_430(vertex3, variant, &source_vs3, &error) ||
+        !translate_glsl_430(pixel3, variant, &source_ps3, &error))
+        return false;
+    d3d9_gl::ProgramCache cache(api, 4);
+    const auto pair2 = cache.get_or_create(source_vs2.source, source_ps2.source);
+    if (!pair2) {
+        error = "generated SM2 pair: " + pair2.error;
+        return false;
+    }
+    const auto pair3 = cache.get_or_create(source_vs3.source, source_ps3.source);
+    if (!pair3) {
+        error = "generated SM3 pair: " + pair3.error;
+        return false;
+    }
+    GlslShaderVariant wrappers;
+    wrappers.fog = true;
+    wrappers.srgb_write = true;
+    GlslShaderSource wrapped_pixel3;
+    if (!translate_glsl_430(pixel3, wrappers, &wrapped_pixel3, &error))
+        return false;
+    const auto wrapped_pair3 = cache.get_or_create(source_vs3.source, wrapped_pixel3.source);
+    if (!wrapped_pair3) {
+        error = "generated fog/sRGB SM3 pair: " + wrapped_pair3.error;
+        return false;
+    }
+    auto projected_words = ps3;
+    projected_words[7] |= 1u << 16;
+    Program projected_pixel3;
+    GlslShaderSource projected_source;
+    if (!decode(projected_words.data(), projected_words.size(), true, &projected_pixel3, &error) ||
+        !translate_glsl_430(projected_pixel3, variant, &projected_source, &error))
+        return false;
+    const auto projected_pair3 = cache.get_or_create(source_vs3.source, projected_source.source);
+    if (!projected_pair3) {
+        error = "generated projected SM3 pair: " + projected_pair3.error;
+        return false;
+    }
+    for (const auto &sampler_case :
+         std::array<std::pair<std::uint32_t, const char *>, 2>{{{3, "cube"}, {4, "volume"}}}) {
+        auto sampler_words = ps3;
+        sampler_words[2] = sampler_case.first << 27;
+        Program sampler_pixel;
+        GlslShaderSource sampler_source;
+        if (!decode(sampler_words.data(), sampler_words.size(), true, &sampler_pixel, &error) ||
+            !translate_glsl_430(sampler_pixel, variant, &sampler_source, &error))
+            return false;
+        const auto sampler_pair = cache.get_or_create(source_vs3.source, sampler_source.source);
+        if (!sampler_pair) {
+            error = std::string("generated ") + sampler_case.second +
+                    " SM3 pair: " + sampler_pair.error;
+            return false;
+        }
+    }
+    GlslShaderVariant shadow_variant;
+    shadow_variant.depth = 1;
+    GlslShaderSource shadow_source;
+    if (!translate_glsl_430(pixel3, shadow_variant, &shadow_source, &error))
+        return false;
+    const auto shadow_pair = cache.get_or_create(source_vs3.source, shadow_source.source);
+    if (!shadow_pair) {
+        error = "generated shadow SM3 pair: " + shadow_pair.error;
+        return false;
+    }
+    const std::vector<std::uint32_t> ps2_depth = {0xffff0200, instruction(1, 2), token_dst(9, 0),
+                                                  token_src(2, 0), end_token};
+    Program pixel_depth;
+    GlslShaderSource source_ps2_depth;
+    if (!decode(ps2_depth.data(), ps2_depth.size(), true, &pixel_depth, &error) ||
+        !translate_glsl_430(pixel_depth, variant, &source_ps2_depth, &error))
+        return false;
+    const auto depth_pair = cache.get_or_create(source_vs2.source, source_ps2_depth.source);
+    if (!depth_pair) {
+        error = "generated depth-output SM2 pair: " + depth_pair.error;
+        return false;
+    }
+    return true;
 }
 
 // Execute the actual translated D3D9 SM2/SM3 fixture, rather than only
@@ -287,6 +411,11 @@ void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
 )glsl";
 
     int result = 0;
+    if (!compile_generated_shader_pairs(api, load_error)) {
+        std::fprintf(stderr, "generated D3D9 GLSL failed WGL compile/link: %s\n",
+                     load_error.c_str());
+        result = 12;
+    }
     {
         d3d9_gl::ProgramCache cache(api, 3);
         const std::string translated_vertex_sm2 = read_source("d3d9_vs2_passthrough.glsl");

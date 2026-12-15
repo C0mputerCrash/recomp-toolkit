@@ -5,7 +5,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(RECOMP_D3D9_GL_BUILD_TESTS ON)
 endif()
 
-add_library(recomp_d3d9_gl STATIC frame_device.cpp gl_program_cache.cpp gl_shader_diagnostics.cpp shader_ir.cpp
+add_library(recomp_d3d9_gl STATIC frame_device.cpp gl_program_cache.cpp gl_shader_diagnostics.cpp shader_ir.cpp glsl_translator.cpp
                                    render_target.cpp render_target_cache.cpp sdl_gl_context.cpp)
 target_include_directories(recomp_d3d9_gl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(recomp_d3d9_gl PUBLIC cxx_std_17)

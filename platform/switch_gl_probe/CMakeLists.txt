@@ -52,6 +52,12 @@ target_compile_features(recomp_switch_d3d9_gl_shader_ir PRIVATE cxx_std_17)
 target_compile_options(recomp_switch_d3d9_gl_shader_ir PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
 add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_gl_shader_ir)
 
+add_library(recomp_switch_d3d9_glsl_translator OBJECT ../../graphics/d3d9-gl/glsl_translator.cpp)
+target_include_directories(recomp_switch_d3d9_glsl_translator PRIVATE ../../graphics/d3d9-gl)
+target_compile_features(recomp_switch_d3d9_glsl_translator PRIVATE cxx_std_17)
+target_compile_options(recomp_switch_d3d9_glsl_translator PRIVATE -O2 -Wall -Wextra -mtune=cortex-a57)
+add_dependencies(recomp_switch_gl_probe recomp_switch_d3d9_glsl_translator)
+
 # Compile the framebuffer-view cache with devkitA64 as well. It is not linked
 # into the standalone probe, but remains part of the portable renderer slice.
 add_library(recomp_switch_d3d9_gl_targets OBJECT
