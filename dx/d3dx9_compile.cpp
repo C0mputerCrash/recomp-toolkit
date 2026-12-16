@@ -718,10 +718,18 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompil
         if (key)
             cache_effect_result(cache, disk, *key, native_blob_data(bytecode.get()),
                                 native_blob_size(bytecode.get()), diagnostics.c_str());
-        if (const auto *port = portable_fxo_export_disk(); port && !fx.portable_source.empty()) {
-            const EffectCompileKey port_key{fx.portable_source, flags, true};
-            port->store(port_key, native_blob_data(bytecode.get()),
-                        native_blob_size(bytecode.get()), diagnostics.c_str());
+        if (const auto *port = portable_fxo_export_disk(); port && !fx.portable_source.empty() &&
+            fx.source == fx.portable_source) {
+            const EffectCompileKey port_key{fx.source, flags, true};
+            const bool stored = port->store(port_key, native_blob_data(bytecode.get()),
+                                            native_blob_size(bytecode.get()), diagnostics.c_str());
+            std::fprintf(stderr,
+                         "[d3dx-portable-fxo] %s source=%016llx flags=%08x source_bytes=%zu "
+                         "bytecode_bytes=%u slot=%s\n",
+                         stored ? "stored" : "store-failed",
+                         (unsigned long long)source_fingerprint(fx.source.data(), fx.source.size()),
+                         flags, fx.source.size(), native_blob_size(bytecode.get()),
+                         port->slot_path(port_key).c_str());
         }
         write_effect_bytecode(c, out, errors, native_blob_data(bytecode.get()),
                               native_blob_size(bytecode.get()), diagnostics.c_str());
@@ -984,15 +992,24 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
 
     compiler->source.assign(static_cast<const char *>(preprocessed.code.code),
                             preprocessed.code.size);
-    if (portable_fxo_export_disk()) {
+    const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
+    if (portable_fxo_export_disk() || (replay_option && std::strcmp(replay_option, "1") == 0)) {
         EffectIncludes port_inc{c, arg(c, 3), source, include.open, include.close, id};
         std::string port_err;
         initialize_include_trace(port_inc, size);
         const bool port_ok = preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
                                                         compiler->portable_source, port_err);
         finish_include_trace(port_inc, port_ok ? 0 : -1);
-        if (!port_ok)
+        if (!port_ok) {
             compiler->portable_source.clear();
+            LOGW("D3DX portable FXO preprocessing failed: %s", port_err.c_str());
+        } else if (trace) {
+            std::fprintf(stderr, "[d3dx-portable-fxo] raw=%016llx source=%016llx source_bytes=%zu\n",
+                         (unsigned long long)id,
+                         (unsigned long long)source_fingerprint(compiler->portable_source.data(),
+                                                                compiler->portable_source.size()),
+                         compiler->portable_source.size());
+        }
     }
     if (preprocessed.messages && *preprocessed.messages)
         error_buffer(errors, preprocessed.messages);
@@ -1046,7 +1063,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
     (void)force_vkd3d;
     const auto *replay_disk = native_fxo_replay_disk();
     if (replay_disk) {
-        auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags);
+        auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags, true);
         if (trace_shader_sources() || !hit)
             std::fprintf(stderr,
                          "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu\n",
@@ -1075,7 +1092,13 @@ void EfxCompiler_CompileEffect(X86 *c) {
             fail(c, kEInvalidArg, errors, "D3DX native FXO replay: invalid directory or identity");
             return;
         }
-        auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags);
+        const std::string_view replay_source =
+            compiler.portable_source.empty() ? std::string_view(compiler.source)
+                                             : std::string_view(compiler.portable_source);
+        auto hit = find_native_fxo_replay(*replay_disk, replay_source, flags, true);
+        // Keep exact-key compatibility with existing desktop-only caches.
+        if (!hit && replay_source != compiler.source)
+            hit = find_native_fxo_replay(*replay_disk, compiler.source, flags, true);
         if (trace_shader_sources() || !hit)
             std::fprintf(stderr,
                          "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu\n",
@@ -1090,6 +1113,18 @@ void EfxCompiler_CompileEffect(X86 *c) {
         }
     }
     const auto create = (force_vkd3d || replay) ? NativeFxCreate{} : native_effect_compiler();
+    // An export is compiled from exactly the portable source used by replay,
+    // never from a cached result for a different preprocessing implementation.
+    if (create && portable_fxo_export_disk()) {
+        if (compiler.portable_source.empty()) {
+            fail(c, kEFail, errors, "D3DX portable FXO export requires portable preprocessing");
+            return;
+        }
+        auto portable = compiler;
+        portable.source = portable.portable_source;
+        compile_native_effect(create, c, portable, flags, out, errors, nullptr, nullptr, nullptr);
+        return;
+    }
     auto *cache = create && !effect_recovery_enabled() ? nullptr : effect_cache();
     const auto *disk = cache && !replay ? effect_disk_cache() : nullptr;
     // Never cache unprocessed source or bypass guest macro/include callbacks.
