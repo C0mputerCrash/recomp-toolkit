@@ -232,9 +232,9 @@ void apply_switch_defaults() {
     if (!os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE") && file_exists(present_trace_flag)) {
         os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE", "1");
         if (!os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE"))
-            os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE", "60");
+            os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE", "120");
         if (!os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT"))
-            os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", "16");
+            os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", "40");
         log_line("[switch] bounded GL present readback trace enabled");
     }
     os_setenv("RECOMP_EXE", g_exe_path.c_str());

@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1833,9 +1834,14 @@ struct D3d9HostDevice {
             }
         }
         const size_t center = (size_t(height / 2) * width + width / 2) * 4;
-        LOGW("[d3d9-gl-present-readback] frame=%llu size=%ux%u non_black=%llu center=%u,%u,%u,%u "
-             "fnv=%016llx",
-             static_cast<unsigned long long>(frame), width, height,
+        // Seconds since the first traced present, to relate frames to wall time.
+        static const auto first_readback = std::chrono::steady_clock::now();
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - first_readback)
+                .count();
+        LOGW("[d3d9-gl-present-readback] frame=%llu t=%.1fs size=%ux%u non_black=%llu "
+             "center=%u,%u,%u,%u fnv=%016llx",
+             static_cast<unsigned long long>(frame), seconds, width, height,
              static_cast<unsigned long long>(non_black), pixels[center], pixels[center + 1],
              pixels[center + 2], pixels[center + 3], static_cast<unsigned long long>(hash));
 #else
