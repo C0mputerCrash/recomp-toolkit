@@ -1,4 +1,5 @@
 #include "render_target.h"
+#include "color_target_format.h"
 
 #include <algorithm>
 #include <cmath>
@@ -249,7 +250,7 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
                                              RtEnum color_texture_target, uint32_t color_level,
                                              RtUInt depth_attachment, bool depth_texture) {
     if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu || !color_texture ||
-        (color_format != 21 && color_format != 22 && color_format != 23 && color_format != 111) ||
+        !color_target_format(color_format) ||
         (color_texture_target != gl_texture_2d &&
          (color_texture_target < gl_cube_face_first || color_texture_target > gl_cube_face_last)) ||
         color_level > 31)
@@ -317,7 +318,7 @@ RenderTargetStatus RenderTarget::attach_color(uint32_t index, RtUInt texture, ui
                                               uint32_t height, uint32_t color_format) {
     if (!framebuffer_ || index >= color_textures_.size() || (index == 0 && !texture) ||
         width != width_ || height != height_ ||
-        (color_format != 21 && color_format != 22 && color_format != 23 && color_format != 111))
+        !color_target_format(color_format))
         return RenderTargetStatus::invalid_request;
     if (!api_.bind_framebuffer || !api_.framebuffer_texture_2d || !api_.draw_buffers ||
         !api_.check_framebuffer_status)
@@ -520,10 +521,9 @@ RenderTargetStatus RenderTarget::clear_d3d9(uint32_t flags, uint32_t argb, float
                     float((argb >> 16) & 0xff) / 255.f,
                     float((argb >> 8) & 0xff) / 255.f,
                     float(argb & 0xff) / 255.f,
-                    color_formats_[slot] == 22 || color_formats_[slot] == 23 ||
-                            color_formats_[slot] == 111
-                        ? 1.f
-                        : float((argb >> 24) & 0xff) / 255.f,
+                    color_target_format(color_formats_[slot]).alpha
+                        ? float((argb >> 24) & 0xff) / 255.f
+                        : 1.f,
                 };
                 api_.clear_buffer_fv(gl_color, static_cast<RtInt>(slot), rgba);
                 ok = api_.get_error() == 0;
