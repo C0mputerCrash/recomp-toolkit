@@ -6,6 +6,9 @@
 
 #include <csignal>
 #include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
 #if defined(_WIN32)
 #include <crtdbg.h>
 #include <cstdlib>
@@ -53,7 +56,7 @@ static void native_include_open(X86 *c) {
     check(arg(c, 0) == sc(0x900), "include this");
     check(arg(c, 1) == 0, "include local type");
     check(rd32(arg(c, 4)) == 0 && rd32(arg(c, 5)) == 0, "include outputs initialized");
-    const auto name = gm_str(arg(c, 2));
+    const std::string name = gm_str(arg(c, 2));
     if (name == "outer.fxh") {
         check(arg(c, 3) == 0, "root include parent");
         if (include_mode == 1) {
@@ -96,7 +99,7 @@ static void native_include_failure_fixture() {
                                           0, sc(0x900), 0, sc(0x9c0), sc(0x9c4)});
         const auto compiler = rd32(sc(0x9c0)), errors = rd32(sc(0x9c4));
         if (include_mode == 1) {
-            check(hr == 0 && compiler != 0 && !errors, "owned empty include accepted");
+            check(hr == 0 && compiler != 0 && compiler != 0xffffffffu && !errors, "owned empty include accepted");
         } else {
             check(hr == 0x80004005u && !compiler && errors != 0 && errors != 0xffffffffu,
                   "null include fails without compiler output");
@@ -104,7 +107,7 @@ static void native_include_failure_fixture() {
                 const auto message = call_method(errors, 3);
                 check(message != 0, "native include diagnostic buffer");
                 if (message) {
-                    const auto text = gm_str(message);
+                    const std::string text = gm_str(message);
                     check(text.find(include_mode == 0 ? "outer.fxh" : "inner.fxh") !=
                                   std::string::npos &&
                               text.find("guest Open succeeded without data") != std::string::npos,
