@@ -1,0 +1,49 @@
+#pragma once
+
+#include <cstdint>
+
+namespace d3d9_gl {
+
+struct ColorTargetFormat {
+    uint32_t internal = 0, external = 0, type = 0, bytes = 0;
+    bool alpha = false;
+
+    constexpr explicit operator bool() const {
+        return internal != 0;
+    }
+};
+
+// D3D9 float formats store R, G, B, A in increasing memory order.
+constexpr ColorTargetFormat float_color_format(uint32_t format) {
+    switch (format) {
+    case 111: // R16F
+        return {0x822d, 0x1903, 0x140b, 2, false};
+    case 112: // G16R16F
+        return {0x822f, 0x8227, 0x140b, 4, false};
+    case 113: // A16B16G16R16F
+        return {0x881a, 0x1908, 0x140b, 8, true};
+    case 114: // R32F
+        return {0x822e, 0x1903, 0x1406, 4, false};
+    case 115: // G32R32F
+        return {0x8230, 0x8227, 0x1406, 8, false};
+    case 116: // A32B32G32R32F
+        return {0x8814, 0x1908, 0x1406, 16, true};
+    default:
+        return {};
+    }
+}
+
+constexpr ColorTargetFormat color_target_format(uint32_t format) {
+    switch (format) {
+    case 21: // A8R8G8B8
+        return {0x8058, 0x1908, 0x1401, 4, true};
+    case 22: // X8R8G8B8
+        return {0x8051, 0x1908, 0x1401, 4, false};
+    case 23: // R5G6B5
+        return {0x8d62, 0x1907, 0x8363, 2, false};
+    default:
+        return float_color_format(format);
+    }
+}
+
+} // namespace d3d9_gl
