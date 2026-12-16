@@ -1,6 +1,7 @@
 #include "d3d_bridge_native_internal.h"
 #include "guest_memory.h"
 
+#include "../graphics/d3d9-gl/color_target_format.h"
 #include "../graphics/d3d9-gl/glsl_translator.h"
 #include "../graphics/d3d9-gl/guest_buffer_shadow.h"
 #include "../graphics/d3d9-gl/guest_texture_shadow.h"
@@ -3564,11 +3565,12 @@ bool adapter_display_format_ok(uint32_t fmt) {
 
 bool gl_texture_format_ok(uint32_t fmt) {
     return fmt == kFmtA8R8G8B8 || fmt == kFmtX8R8G8B8 || fmt == kFmtR5G6B5 || fmt == kFmtA8 ||
-           fmt == kFmtDxt1 || fmt == kFmtDxt3 || fmt == kFmtDxt5;
+           fmt == kFmtDxt1 || fmt == kFmtDxt3 || fmt == kFmtDxt5 ||
+           bool(d3d9_gl::float_color_format(fmt));
 }
 
 bool gl_render_target_format_ok(uint32_t fmt) {
-    return fmt == kFmtA8R8G8B8 || fmt == kFmtX8R8G8B8 || fmt == kFmtR5G6B5 || fmt == kFmtR16F;
+    return bool(d3d9_gl::color_target_format(fmt));
 }
 
 } // namespace
@@ -3636,7 +3638,7 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
         if (want_ds)
             return err_status(StatusCode::NotAvailable, "color format cannot be DS");
         if (want_rt && !gl_render_target_format_ok(fmt))
-            return err_status(StatusCode::NotAvailable, "unsupported RT texture format");
+            return err_status(StatusCode::NotAvailable,\n                              "unsupported RT texture format " + std::to_string(fmt) +\n                                  " (usage=" + std::to_string(req.usage) +\n                                  ", resource type=" + std::to_string(req.resource_type) + ")");
         if (!want_rt && !gl_texture_format_ok(fmt))
             return err_status(StatusCode::NotAvailable, "unsupported texture format");
         if (want_autogen && (fmt != kFmtA8R8G8B8 && fmt != kFmtX8R8G8B8))
