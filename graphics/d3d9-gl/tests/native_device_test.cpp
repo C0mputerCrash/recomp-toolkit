@@ -521,14 +521,21 @@ void native_render_target_bindings_make_backend_views() {
     NativeResourceDescriptor implicit_depth = depth;
     implicit_depth.width = 1280;
     implicit_depth.height = 720;
+    assert(!native_implicit_depth_target_view(resources, 17, depth_view));
     assert(resources.create(native_implicit_depth_descriptor_id, implicit_depth));
-    assert(native_depth_target_view(
-        resources,
-        {native_implicit_depth_descriptor_id, native_implicit_depth_descriptor_id, 0, 0, false},
-        depth_view));
-    assert(depth_view.format == 75 && depth_view.width == 1280 && depth_view.height == 720 &&
-           !depth_view.texture_backed);
-    assert(native_depth_target_view(resources, {}, depth_view) && !depth_view.view_id);
+    assert(!native_implicit_depth_target_view(resources, 0, depth_view));
+    assert(native_implicit_depth_target_view(resources, 17, depth_view));
+    assert(depth_view.view_id == native_implicit_depth_descriptor_id &&
+           depth_view.resource_id == native_implicit_depth_descriptor_id &&
+           depth_view.format == 75 && depth_view.width == 1280 && depth_view.height == 720 &&
+           depth_view.external_renderbuffer == 17 && !depth_view.texture_backed);
+    assert(native_depth_target_view(resources, {}, depth_view) && !depth_view.view_id &&
+           !depth_view.resource_id && !depth_view.format && !depth_view.external_renderbuffer);
+
+    resources.erase(native_implicit_depth_descriptor_id);
+    implicit_depth.kind = NativeResourceKind::texture_2d;
+    assert(resources.create(native_implicit_depth_descriptor_id, implicit_depth));
+    assert(!native_implicit_depth_target_view(resources, 17, depth_view));
 }
 
 void native_device_views_feed_live_sampler_planner() {
