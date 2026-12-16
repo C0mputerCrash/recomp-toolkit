@@ -204,6 +204,8 @@ class TextureSnapshotCache {
                 height = std::max(1u, height / 2);
                 depth = std::max(1u, depth / 2);
             }
+            const bool logical_packed =
+                float_color_format(desc.format) || (native_dxt_ && desc.format != 28);
             size_t logical_face = 0;
             if (volume) {
                 VolumeMipChain chain;
@@ -211,18 +213,14 @@ class TextureSnapshotCache {
                                            face_sources[face].data(), desc.levels, face_sizes[face],
                                            std::numeric_limits<size_t>::max(), chain))
                     return {Status::invalid_layout};
-                logical_face = float_color_format(desc.format) ? chain.packed_bytes
-                               : desc.format == 28 || !native_dxt_ ? chain.rgba8_bytes
-                                                                   : chain.packed_bytes;
+                logical_face = logical_packed ? chain.packed_bytes : chain.rgba8_bytes;
             } else {
                 MipChain chain;
                 if (!plan_mip_chain(desc.format, desc.width, desc.height, face_sources[face].data(),
                                     desc.levels, face_sizes[face],
                                     std::numeric_limits<size_t>::max(), chain))
                     return {Status::invalid_layout};
-                logical_face = float_color_format(desc.format) ? chain.packed_bytes
-                               : desc.format == 28 || !native_dxt_ ? chain.rgba8_bytes
-                                                                   : chain.packed_bytes;
+                logical_face = logical_packed ? chain.packed_bytes : chain.rgba8_bytes;
             }
             if (logical_face > std::numeric_limits<size_t>::max() - logical_bytes_total)
                 return {Status::invalid_layout};
