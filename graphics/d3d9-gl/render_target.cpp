@@ -146,6 +146,8 @@ bool load_render_target_api(RenderTargetProcResolver resolver, void *context, Re
     D3D9_GL_LOAD(clear_buffer_fv, "ClearBufferfv")
     D3D9_GL_LOAD(read_buffer, "ReadBuffer")
     D3D9_GL_LOAD(get_error, "GetError")
+    api.framebuffer_parameter_i = reinterpret_cast<decltype(api.framebuffer_parameter_i)>(
+        resolver(context, "glFramebufferParameteri"));
 #undef D3D9_GL_LOAD
     error.clear();
     return true;
@@ -249,8 +251,9 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
                                              uint32_t depth_format, RtUInt color_texture,
                                              RtEnum color_texture_target, uint32_t color_level,
                                              RtUInt depth_attachment, bool depth_texture) {
-    if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu || !color_texture ||
-        !color_target_format(color_format) ||
+    const bool null_color = color_format == null_render_target_format;
+    if (!width || !height || width > 0x7fffffffu || height > 0x7fffffffu ||
+        (null_color ? color_texture != 0 : (!color_texture || !color_target_format(color_format))) ||
         (color_texture_target != gl_texture_2d &&
          (color_texture_target < gl_cube_face_first || color_texture_target > gl_cube_face_last)) ||
         color_level > 31)
@@ -261,7 +264,8 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
         return RenderTargetStatus::unsupported_depth_format;
     if (depth_format && !depth_attachment)
         return RenderTargetStatus::invalid_request;
-    if (!complete_api())
+    if (!complete_api() ||
+        (null_color && (!api_.read_buffer || (!depth_format && !api_.framebuffer_parameter_i))))
         return RenderTargetStatus::missing_entrypoint;
 
     RtUInt framebuffer = 0;
@@ -270,9 +274,17 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
     if (!framebuffer)
         return RenderTargetStatus::object_creation_failed;
     api_.bind_framebuffer(gl_framebuffer, framebuffer);
-    api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0, color_texture_target,
-                                color_texture, static_cast<RtInt>(color_level));
-    const RtEnum draw_buffer = gl_color_attachment0;
+    if (!null_color)
+        api_.framebuffer_texture_2d(gl_framebuffer, gl_color_attachment0, color_texture_target,
+                                    color_texture, static_cast<RtInt>(color_level));
+    else {
+        api_.read_buffer(gl_none);
+        if (!depth_format) {
+            api_.framebuffer_parameter_i(gl_framebuffer, 0x9310, static_cast<RtInt>(width));
+            api_.framebuffer_parameter_i(gl_framebuffer, 0x9311, static_cast<RtInt>(height));
+        }
+    }
+    const RtEnum draw_buffer = null_color ? gl_none : gl_color_attachment0;
     api_.draw_buffers(1, &draw_buffer);
     if (depth_format) {
         const RtEnum depth_attachment_point =
@@ -294,7 +306,7 @@ RenderTargetStatus RenderTarget::create_view(uint32_t width, uint32_t height, ui
     release();
     framebuffer_ = framebuffer;
     color_textures_[0] = color_texture;
-    color_attachment_count_ = 1;
+    color_attachment_count_ = null_color ? 0u : 1u;
     depth_renderbuffer_ = depth_texture ? 0 : depth_attachment;
     depth_texture_ = depth_texture ? depth_attachment : 0;
     owned_depth_renderbuffer_ = owned_renderbuffer;
@@ -318,7 +330,7 @@ RenderTargetStatus RenderTarget::attach_color(uint32_t index, RtUInt texture, ui
                                               uint32_t height, uint32_t color_format) {
     if (!framebuffer_ || index >= color_textures_.size() || (index == 0 && !texture) ||
         width != width_ || height != height_ ||
-        !color_target_format(color_format))
+        (texture && !color_target_format(color_format)))
         return RenderTargetStatus::invalid_request;
     if (!api_.bind_framebuffer || !api_.framebuffer_texture_2d || !api_.draw_buffers ||
         !api_.check_framebuffer_status)
@@ -567,8 +579,8 @@ RenderTargetStatus RenderTarget::color_fill(uint32_t argb, const ClearRect *rect
 
 RenderTargetStatus RenderTarget::blit_to(RenderTarget &destination, const ClearRect *source_rect,
                                          const ClearRect *destination_rect, bool linear_filter) {
-    if (!framebuffer_ || !destination.framebuffer_ || !color_attachment_count_ ||
-        !destination.color_attachment_count_ || width_ > 0x7fffffffu || height_ > 0x7fffffffu ||
+    if (!framebuffer_ || !destination.framebuffer_ || !color_texture() ||
+        !destination.color_texture() || width_ > 0x7fffffffu || height_ > 0x7fffffffu ||
         destination.width_ > 0x7fffffffu || destination.height_ > 0x7fffffffu)
         return RenderTargetStatus::invalid_request;
     if (!api_.bind_framebuffer || !api_.blit_framebuffer || !api_.draw_buffers ||
@@ -655,7 +667,8 @@ RenderTargetStatus RenderTarget::blit_to(RenderTarget &destination, const ClearR
 }
 
 RenderTargetStatus RenderTarget::blit_to_default(uint32_t width, uint32_t height) {
-    if (!framebuffer_ || !width || !height || width > 0x7fffffffu || height > 0x7fffffffu)
+    if (!framebuffer_ || !color_texture() || !width || !height ||
+        width > 0x7fffffffu || height > 0x7fffffffu)
         return RenderTargetStatus::invalid_request;
     if (!api_.bind_framebuffer || !api_.blit_framebuffer || !api_.is_enabled || !api_.enable ||
         !api_.disable || !api_.get_integer_v || !api_.read_buffer || !api_.get_error)
