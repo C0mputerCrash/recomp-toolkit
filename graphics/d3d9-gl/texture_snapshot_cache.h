@@ -211,14 +211,18 @@ class TextureSnapshotCache {
                                            face_sources[face].data(), desc.levels, face_sizes[face],
                                            std::numeric_limits<size_t>::max(), chain))
                     return {Status::invalid_layout};
-                logical_face = native_dxt_ ? chain.packed_bytes : chain.rgba8_bytes;
+                logical_face = float_color_format(desc.format) ? chain.packed_bytes
+                               : desc.format == 28 || !native_dxt_ ? chain.rgba8_bytes
+                                                                   : chain.packed_bytes;
             } else {
                 MipChain chain;
                 if (!plan_mip_chain(desc.format, desc.width, desc.height, face_sources[face].data(),
                                     desc.levels, face_sizes[face],
                                     std::numeric_limits<size_t>::max(), chain))
                     return {Status::invalid_layout};
-                logical_face = native_dxt_ ? chain.packed_bytes : chain.rgba8_bytes;
+                logical_face = float_color_format(desc.format) ? chain.packed_bytes
+                               : desc.format == 28 || !native_dxt_ ? chain.rgba8_bytes
+                                                                   : chain.packed_bytes;
             }
             if (logical_face > std::numeric_limits<size_t>::max() - logical_bytes_total)
                 return {Status::invalid_layout};
