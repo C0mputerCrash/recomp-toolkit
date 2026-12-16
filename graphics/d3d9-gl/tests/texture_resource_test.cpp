@@ -57,7 +57,10 @@ void tex_image_2d(uint32_t, int32_t level, int32_t format, int32_t width, int32_
     upload.level = level;
     upload.width = width;
     upload.height = height;
-    const size_t unit = type == 0x8363 ? 2 : 4;
+    const size_t channels = external_format == 0x1903 ? 1 : external_format == 0x8227 ? 2 : 4;
+    const size_t unit = type == 0x8363 ? 2 : type == 0x140b ? 2 * channels
+                                        : type == 0x1406 ? 4 * channels
+                                                         : 4;
     const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) * unit;
     const auto *bytes = static_cast<const uint8_t *>(pixels);
     upload.bytes.assign(bytes, bytes + size);
@@ -77,7 +80,10 @@ void tex_image_3d(uint32_t, int32_t level, int32_t format, int32_t width, int32_
     upload.width = width;
     upload.height = height;
     upload.depth = depth;
-    const size_t unit = type == 0x8363 ? 2 : 4;
+    const size_t channels = external_format == 0x1903 ? 1 : external_format == 0x8227 ? 2 : 4;
+    const size_t unit = type == 0x8363 ? 2 : type == 0x140b ? 2 * channels
+                                        : type == 0x1406 ? 4 * channels
+                                                         : 4;
     const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) *
                         static_cast<size_t>(depth) * unit;
     const auto *bytes = static_cast<const uint8_t *>(pixels);
@@ -174,8 +180,8 @@ bool padded_bgra_mips() {
                            "BGRA padded rows packed"))
                     return false;
     }
-    return check(fake.parameters.size() == 3 && fake.parameters[1][1] == 2 &&
-                     fake.parameters[2][1] == 0x1906,
+    return check(fake.parameters.size() == 5 && fake.parameters[1][1] == 2 &&
+                     fake.parameters[4][1] == 0x1906,
                  "BGRA chain and alpha swizzle configured");
 }
 
@@ -190,8 +196,8 @@ bool x8_alpha_is_forced_opaque() {
                "X8 upload status"))
         return false;
     return check(fake.uploads.size() == 1 && fake.uploads[0].bytes.size() == 4 &&
-                     fake.uploads[0].bytes[3] == 0 && fake.parameters.size() == 3 &&
-                     fake.parameters[2][0] == 0x8e45 && fake.parameters[2][1] == 1,
+                     fake.uploads[0].bytes[3] == 0 && fake.parameters.size() == 5 &&
+                     fake.parameters[4][0] == 0x8e45 && fake.parameters[4][1] == 1,
                  "X8 alpha uses GL_ONE without changing source bytes");
 }
 
@@ -283,6 +289,51 @@ bool rgb565_upload_uses_two_byte_unpack_rows() {
                                    false, scratch) == TextureUploadStatus::missing_entrypoint &&
                      fake.bound_texture == 0 && fake.uploads.empty(),
                  "RGB565 upload refuses missing pixel-store entrypoint");
+}
+
+bool float_texture_uploads() {
+    using namespace d3d9_gl;
+    struct Format {
+        uint32_t d3d, internal, external, type, bytes;
+        uint32_t green, blue, alpha;
+    };
+    const Format formats[] = {
+        {111, 0x822d, 0x1903, 0x140b, 2, 1, 1, 1},
+        {112, 0x822f, 0x8227, 0x140b, 4, 0x1904, 1, 1},
+        {113, 0x881a, 0x1908, 0x140b, 8, 0x1904, 0x1905, 0x1906},
+        {114, 0x822e, 0x1903, 0x1406, 4, 1, 1, 1},
+        {115, 0x8230, 0x8227, 0x1406, 8, 0x1904, 1, 1},
+        {116, 0x8814, 0x1908, 0x1406, 16, 0x1904, 0x1905, 0x1906},
+    };
+    for (const auto &f : formats) {
+        reset();
+        const size_t row = 3 * f.bytes, pitch = row + 4;
+        std::vector<uint8_t> source(pitch + row, 0xee), expected;
+        for (size_t y = 0; y < 2; ++y)
+            for (size_t x = 0; x < row; ++x) {
+                source[y * pitch + x] = static_cast<uint8_t>(x + y * row);
+                expected.push_back(source[y * pitch + x]);
+            }
+        const MipSource level[] = {{0, pitch}};
+        std::vector<uint8_t> scratch;
+        if (!check(upload_texture_2d(api, 7, f.d3d, 3, 2, level, 1, source.data(), source.size(),
+                                     false, scratch) == TextureUploadStatus::ok,
+                   "float texture upload status") ||
+            !check(fake.uploads.size() == 1 && fake.uploads[0].format == f.internal &&
+                       fake.uploads[0].external_format == f.external && fake.uploads[0].type == f.type &&
+                       fake.uploads[0].bytes == expected,
+                   "float texture upload layout") ||
+            !check(fake.parameters.size() == 5 && fake.parameters[2][0] == 0x8e43 &&
+                       fake.parameters[2][1] == f.green && fake.parameters[3][0] == 0x8e44 &&
+                       fake.parameters[3][1] == f.blue && fake.parameters[4][0] == 0x8e45 &&
+                       fake.parameters[4][1] == f.alpha,
+                   "float texture sampling swizzle") ||
+            !check(fake.unpack_alignment == 4 &&
+                       (f.d3d != 111 || fake.unpack_history == std::vector<uint32_t>({2, 4})),
+                   "float texture unpack alignment"))
+            return false;
+    }
+    return true;
 }
 
 bool volume_texture_upload_packs_slices() {
@@ -424,6 +475,7 @@ struct SnapshotResource {
     std::array<std::vector<uint8_t>, 2> data = {std::vector<uint8_t>(32, 0x22),
                                                 std::vector<uint8_t>(8, 0x77)};
     std::array<uint64_t, 2> generations{};
+    std::array<uint32_t, 2> pitches{16, 8};
     int stale = -1;
     DescResult texture_descriptor() const {
         return {{}, desc};
@@ -435,7 +487,7 @@ struct SnapshotResource {
     Snapshot cpu_texture_snapshot_level(uint32_t level) const {
         assert(level < 2);
         return {{int(level) == stale ? SnapshotCode::Failed : SnapshotCode::Ok},
-                16u >> level,
+                pitches[level],
                 uint32_t(data[level].size()),
                 generations[level]};
     }
@@ -609,6 +661,28 @@ void snapshot_cache() {
     assert(cache.resolve(1, resource).status == S::ok);
     assert(cache.shutdown().status == S::ok && cache.logical_bytes() == 0 && !cache.size());
     assert(cache.shutdown().status == S::ok);
+}
+
+void float_snapshot_budget() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = true;
+    SnapshotResource resource;
+    resource.desc.format = 116;
+    resource.pitches = {64, 32};
+    resource.data[0].resize(128);
+    resource.data[1].resize(32);
+    TextureSnapshotCache small(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 1, 159);
+    assert(small.resolve(1, resource).status == S::retained_capacity && fake.uploads.empty());
+    TextureSnapshotCache exact(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 1, 160);
+    assert(exact.resolve(1, resource).status == S::ok && exact.logical_bytes() == 160);
+    assert(fake.uploads.size() == 2 && fake.uploads[0].bytes.size() == 128 &&
+           fake.uploads[1].bytes.size() == 32);
+    assert(exact.shutdown().status == S::ok);
 }
 
 void cube_a8_snapshot_cache() {
@@ -817,9 +891,10 @@ void lru_eviction_policy() {
 int main() {
     if (!padded_bgra_mips() || !x8_alpha_is_forced_opaque() || !dxt5_upload_paths() ||
         !invalid_requests_do_not_mutate_gl() || !rgb565_upload_uses_two_byte_unpack_rows() ||
-        !volume_texture_upload_packs_slices() || !texture_store_lifecycle())
+        !float_texture_uploads() || !volume_texture_upload_packs_slices() || !texture_store_lifecycle())
         return 1;
     snapshot_cache();
+    float_snapshot_budget();
     cube_a8_snapshot_cache();
     volume_snapshot_cache();
     native_cpu_shadow_feeds_texture_snapshot_cache();
