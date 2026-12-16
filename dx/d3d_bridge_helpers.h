@@ -116,6 +116,7 @@ struct D3d9HostDevice {
     bool gl_renderer = false;
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
     uint64_t gl_present_trace_frame = 0;
+    uint32_t gl_present_trace_captures = 0;
     uint32_t gl_mutation_samples = 0;
     bool gl_mutation_have_previous = false;
     uint64_t gl_mutation_previous_hash = 0;
@@ -828,10 +829,16 @@ struct D3d9HostDevice {
         std::vector<uint8_t> pixels;
         const uint64_t present_frame = gl_present_trace_frame;
         if (gl_context->direct_present()) {
-            if (gl_present_trace_window().enabled) {
+            if (gl_present_trace_due(present_frame)) {
                 const auto trace_readback = gl_frame_device->readback(pixels);
-                if (trace_readback.status == d3d9_gl::FrameDeviceStatus::ok)
+                if (trace_readback.status == d3d9_gl::FrameDeviceStatus::ok) {
                     trace_gl_present_readback(present_frame, pixels);
+                } else {
+                    ++gl_present_trace_captures;
+                    LOGW("[d3d9-gl-present-readback] frame=%llu status=%u gl_error=0x%x",
+                         static_cast<unsigned long long>(present_frame),
+                         unsigned(trace_readback.status), trace_readback.gl_error);
+                }
             }
             int dst_w = int(gl_frame_device->width());
             int dst_h = int(gl_frame_device->height());
@@ -845,7 +852,7 @@ struct D3d9HostDevice {
             }
             const auto selected = gl_session
                                       ? gl_session->select_target(nullptr)
-                                      : d3d9_gl::SessionResult{d3d9_gl::SessionStatus::not_ready};
+                                      : d3d9_gl::session_result(d3d9_gl::SessionStatus::not_ready);
             const auto blit = gl_session && selected
                                   ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
                                   : selected;
@@ -1649,6 +1656,7 @@ struct D3d9HostDevice {
         bool enabled = false;
         uint64_t first = 0;
         uint64_t last = UINT64_MAX;
+        uint64_t stride = 1;
         uint32_t limit = 16;
     };
     static uint64_t gl_trace_env_u64(const char *name, uint64_t fallback) {
@@ -1675,11 +1683,14 @@ struct D3d9HostDevice {
                 return result;
             result.first = gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_START_FRAME", 0);
             result.last = gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_END_FRAME", UINT64_MAX);
+            result.stride = std::max<uint64_t>(
+                1, gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE", 1));
             result.limit = static_cast<uint32_t>(std::min<uint64_t>(
                 gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", 16), UINT32_MAX));
-            LOGW("[d3d9-gl-present-readback] enabled frames=%llu-%llu limit=%u",
+            LOGW("[d3d9-gl-present-readback] enabled frames=%llu-%llu stride=%llu limit=%u",
                  static_cast<unsigned long long>(result.first),
-                 static_cast<unsigned long long>(result.last), result.limit);
+                 static_cast<unsigned long long>(result.last),
+                 static_cast<unsigned long long>(result.stride), result.limit);
             return result;
         }();
         return window;
@@ -1779,13 +1790,23 @@ struct D3d9HostDevice {
         return 0;
 #endif
     }
-    void trace_gl_present_readback(uint64_t frame, const std::vector<uint8_t> &pixels) {
+    bool gl_present_trace_due(uint64_t frame) const {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         const auto &window = gl_present_trace_window();
-        static uint32_t captures = 0;
-        if (!window.enabled || frame < window.first || frame > window.last ||
-            captures >= window.limit || !gl_frame_device)
+        return window.enabled && frame >= window.first && frame <= window.last &&
+               (frame - window.first) % window.stride == 0 &&
+               gl_present_trace_captures < window.limit && gl_frame_device;
+#else
+        (void)frame;
+        return false;
+#endif
+    }
+
+    void trace_gl_present_readback(uint64_t frame, const std::vector<uint8_t> &pixels) {
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        if (!gl_present_trace_due(frame))
             return;
+        ++gl_present_trace_captures;
         const uint32_t width = gl_frame_device->width();
         const uint32_t height = gl_frame_device->height();
         if (pixels.size() != size_t(width) * height * 4) {
@@ -1796,7 +1817,6 @@ struct D3d9HostDevice {
                  static_cast<unsigned long long>(size_t(width) * height * 4));
             return;
         }
-        ++captures;
         uint64_t non_black = 0;
         uint64_t hash = 14695981039346656037ull;
         for (size_t offset = 0; offset < pixels.size(); offset += 4) {
