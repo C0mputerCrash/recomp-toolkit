@@ -123,6 +123,10 @@ using Str = std::string_view;
 
 } // namespace rust
 
+namespace d3d9_gl {
+class NativeD3d9Device;
+}
+
 namespace recomp::d3d {
 
 struct Device;
@@ -1409,5 +1413,6 @@ ValueResult d3d9_check_device_multisample_type(const D3d9CheckMultiSampleRequest
 Status d3d9_check_depth_stencil_match(const D3d9CheckDepthStencilRequest &request);
 Status d3d9_check_device_format_conversion(const D3d9CheckFormatConversionRequest &request);
 AdapterInfoResult adapter_info();
+void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &dst);
 
 } // namespace recomp::d3d

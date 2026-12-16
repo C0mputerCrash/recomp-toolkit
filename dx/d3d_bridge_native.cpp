@@ -1,4 +1,4 @@
-#include "d3d_bridge_native.h"
+#include "d3d_bridge_native_internal.h"
 #include "guest_memory.h"
 
 #include "../graphics/d3d9-gl/glsl_translator.h"
@@ -65,19 +65,6 @@ constexpr uint32_t kFmtDxt4 = 0x34545844u;
 constexpr uint32_t kFmtDxt5 = 0x35545844u;
 constexpr uint32_t kFmtIndex16 = 101u;
 constexpr uint32_t kFmtIndex32 = 102u;
-
-Status ok_status() {
-    return {StatusCode::Ok, {}, StateBlockError::None};
-}
-
-Status err_status(StatusCode code, const char *msg, StateBlockError sbe = StateBlockError::None) {
-    return {code, rust::String(msg ? msg : ""), sbe};
-}
-
-Status err_status(StatusCode code, const std::string &msg,
-                  StateBlockError sbe = StateBlockError::None) {
-    return {code, rust::String(msg), sbe};
-}
 
 bool is_depth_format(uint32_t fmt) {
     return fmt == kFmtD16 || fmt == kFmtD24S8 || fmt == kFmtD24X8 || fmt == kFmtD32;
@@ -223,52 +210,6 @@ struct D3dxSurfaceData {
     uint32_t format = 0;
     std::vector<uint8_t> argb;
 };
-struct D3dxConstantTable {};
-struct D3dxEffect {};
-struct D3dxEffectPool {};
-
-struct D3d9Resource {
-    uint32_t resource_type =
-        0; // 1=surface, 2=volume, 3=texture, 4=volume_tex, 5=cube_tex, 6=vb, 7=ib
-    D3d9BufferDescriptor buffer_desc{};
-    D3d9TextureDescriptor texture_desc{};
-    D3d9SurfaceDescriptor surface_desc{};
-    std::vector<uint8_t> buffer_bytes;
-
-    struct SubLevel {
-        uint32_t width = 0;
-        uint32_t height = 0;
-        uint32_t depth = 1;
-        uint32_t pitch = 0;
-        uint32_t slice_pitch = 0;
-        uint64_t generation = 1;
-        bool locked = false;
-        bool lock_readonly = false;
-        bool lock_full = true;
-        uint32_t lock_offset = 0;
-        uint32_t lock_size = 0;
-        d3d9_gl::NativeTextureBox lock_box{};
-        std::vector<uint8_t> bytes;
-    };
-    std::map<uint64_t, SubLevel> levels;
-    uint32_t priority = 0;
-    uint32_t lod = 0;
-    uint32_t autogen_filter = 2;
-    std::map<std::pair<uint32_t, std::string>, std::vector<uint8_t>> private_data;
-
-    static uint64_t level_key(uint32_t face, uint32_t level) {
-        return (uint64_t(face) << 32) | level;
-    }
-
-    SubLevel *find_level(uint32_t face, uint32_t level) {
-        auto it = levels.find(level_key(face, level));
-        return it == levels.end() ? nullptr : &it->second;
-    }
-    const SubLevel *find_level(uint32_t face, uint32_t level) const {
-        auto it = levels.find(level_key(face, level));
-        return it == levels.end() ? nullptr : &it->second;
-    }
-};
 
 struct GuestBufferBudget {
     d3d9_gl::NativeGuestBufferBudget native;
@@ -354,41 +295,6 @@ struct GuestTexture {
     }
 };
 
-struct D3d9Device {
-    d3d9_gl::NativeD3d9Device native;
-    bool created = false;
-    bool in_scene = false;
-    uint32_t adapter = 0;
-    uint32_t device_type = 1;
-    uint32_t focus_window = 0;
-    uint32_t behavior_flags = 0;
-    D3d9PresentParams present_params{};
-    D3d9SurfaceDescriptor backbuffer_desc{};
-    D3d9SurfaceDescriptor depthbuffer_desc{};
-    uint32_t implicit_backbuffer_id = 0;
-    uint32_t implicit_depth_id = 0;
-    std::array<uint32_t, 4> render_targets{};
-    uint32_t depth_stencil = 0;
-
-    uint32_t next_shader_handle = 1;
-    std::unordered_map<uint32_t, std::vector<uint32_t>> vs_code;
-    std::unordered_map<uint32_t, std::vector<uint32_t>> ps_code;
-    std::unordered_map<uint32_t, uint32_t> fvf_cache;
-
-    uint32_t next_state_block = 1;
-    std::unordered_map<uint32_t, d3d9_gl::NativeStateBlock> state_blocks;
-
-    struct Query {
-        uint32_t kind = 0;
-        bool issued = false;
-    };
-    uint32_t next_query_handle = 1;
-    std::unordered_map<uint32_t, Query> queries;
-
-    std::unordered_map<uint32_t, const D3d9Resource *> registered_resources;
-    std::unordered_map<uint32_t, const D3d9Resource *> registered_views;
-};
-
 } // namespace recomp::d3d
 
 namespace rust {
@@ -410,16 +316,6 @@ template <> void box_delete<recomp::d3d::GuestTexture>(recomp::d3d::GuestTexture
 }
 template <>
 void box_delete<recomp::d3d::D3dxSurfaceData>(recomp::d3d::D3dxSurfaceData *p) noexcept {
-    delete p;
-}
-template <>
-void box_delete<recomp::d3d::D3dxConstantTable>(recomp::d3d::D3dxConstantTable *p) noexcept {
-    delete p;
-}
-template <> void box_delete<recomp::d3d::D3dxEffect>(recomp::d3d::D3dxEffect *p) noexcept {
-    delete p;
-}
-template <> void box_delete<recomp::d3d::D3dxEffectPool>(recomp::d3d::D3dxEffectPool *p) noexcept {
     delete p;
 }
 template <> void box_delete<recomp::d3d::Device>(recomp::d3d::Device *p) noexcept {
@@ -1095,29 +991,6 @@ ValueResult d3d9_end_state_block(D3d9Device &device) {
     device.state_blocks.emplace(handle, std::move(block));
     return {ok_status(), handle};
 }
-
-namespace {
-
-D3d9Bindings bindings_from_state_block(const d3d9_gl::NativeStateBlock &block) {
-    D3d9Bindings out{};
-    for (uint32_t s = 0; s < 16; ++s)
-        if (block.textures.test(s))
-            out.textures[s] = block.values.textures[s];
-    for (uint32_t i = 0; i < 16; ++i)
-        if (block.streams.test(i))
-            out.streams[i] = block.values.streams[i].resource;
-    if (block.indices)
-        out.indices = block.values.indices;
-    if (block.declaration)
-        out.declaration = block.values.declaration;
-    if (block.vertex_shader)
-        out.vertex_shader = block.values.vertex_shader;
-    if (block.pixel_shader)
-        out.pixel_shader = block.values.pixel_shader;
-    return out;
-}
-
-} // namespace
 
 Status d3d9_capture_state_block(D3d9Device &device, uint32_t handle) {
     if (device.native.state().recording_state_block())
@@ -2799,48 +2672,6 @@ D3dxBytesResult d3d9_d3dx_save_texture(D3d9Device &, D3d9Resource &, uint32_t) {
         {}};
 }
 
-rust::Box<D3dxConstantTable> new_d3dx_constant_table() {
-    return rust::Box<D3dxConstantTable>(new D3dxConstantTable());
-}
-D3dxConstantTableDesc d3dx_constant_table_info(const D3dxConstantTable &) {
-    return {};
-}
-D3dxConstantTableResult d3dx_constant_table_create(D3dxConstantTable &,
-                                                   rust::Slice<const uint32_t>) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX constant table unsupported in native-only build"),
-        {}};
-}
-D3dxConstantDescResult d3dx_constant_table_desc(const D3dxConstantTable &, uint32_t) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX constant table unsupported in native-only build"),
-        {}};
-}
-int32_t d3dx_constant_table_find(const D3dxConstantTable &, uint32_t, rust::Slice<const uint8_t>) {
-    return -1;
-}
-int32_t d3dx_constant_table_constant(const D3dxConstantTable &, uint32_t, uint32_t) {
-    return -1;
-}
-int32_t d3dx_constant_table_element(const D3dxConstantTable &, uint32_t, uint32_t) {
-    return -1;
-}
-uint32_t d3dx_constant_table_sampler(const D3dxConstantTable &, uint32_t) {
-    return 0xffffffffu;
-}
-Status d3dx_constant_table_apply(D3d9Device &, const D3dxConstantTable &, uint32_t, uint32_t,
-                                 rust::Slice<const uint8_t>) {
-    return err_status(StatusCode::Unsupported,
-                      "D3DX constant table unsupported in native-only build");
-}
-Status d3dx_constant_table_defaults(D3d9Device &, const D3dxConstantTable &) {
-    return err_status(StatusCode::Unsupported,
-                      "D3DX constant table unsupported in native-only build");
-}
-uint64_t d3dx_constant_table_input_size(const D3dxConstantTable &, uint32_t, uint32_t, uint64_t) {
-    return 0;
-}
-
 uint32_t d3dx_shader_version(rust::Slice<const uint32_t> code) {
     return code.empty() ? 0u : code[0];
 }
@@ -2948,160 +2779,6 @@ D3dxMatrixInverseResult d3dx_matrix_inverse(rust::Slice<const float> a) {
             out.values[size_t(r * 4 + c)] = float(m[r][4 + c]);
     return out;
 }
-
-rust::Box<D3dxEffect> new_d3dx_effect() {
-    return rust::Box<D3dxEffect>(new D3dxEffect());
-}
-rust::Box<D3dxEffectPool> new_d3dx_effect_pool() {
-    return rust::Box<D3dxEffectPool>(new D3dxEffectPool());
-}
-uint32_t d3dx_effect_pool_id(const D3dxEffectPool &) {
-    return 0;
-}
-D3dxEffectCreateResult d3dx_effect_create(D3dxEffect &, D3d9Device &, rust::Slice<const uint8_t>,
-                                          uint32_t) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"), 0, {}};
-}
-Status d3dx_effect_join_pool(D3dxEffect &, const D3dxEffectPool &, uint32_t) {
-    return err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build");
-}
-D3dxEffectDescResult d3dx_effect_desc(const D3dxEffect &) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxEffectParamDescResult d3dx_effect_param_desc(const D3dxEffect &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxBytesResult d3dx_effect_param_name(const D3dxEffect &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxBytesResult d3dx_effect_param_semantic(const D3dxEffect &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxEffectTechniqueDescResult d3dx_effect_technique_desc(const D3dxEffect &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxEffectPassDescResult d3dx_effect_pass_desc(const D3dxEffect &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxBytesResult d3dx_effect_pass_shader(const D3dxEffect &, uint32_t, bool) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-uint32_t d3dx_effect_find(const D3dxEffect &, uint32_t, rust::Slice<const uint8_t>, uint32_t) {
-    return 0;
-}
-uint32_t d3dx_effect_enum(const D3dxEffect &, uint32_t, uint32_t, uint32_t) {
-    return 0;
-}
-Status d3dx_effect_set(D3dxEffect &, uint32_t, uint32_t, rust::Slice<const uint8_t>) {
-    return err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build");
-}
-Status d3dx_effect_set_raw(D3dxEffect &, uint32_t, uint32_t, rust::Slice<const uint8_t>) {
-    return err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build");
-}
-D3dxBytesResult d3dx_effect_get(const D3dxEffect &, uint32_t, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {}};
-}
-D3dxEffectTextureSetResult d3dx_effect_set_texture(D3dxEffect &, uint32_t, uint32_t) {
-    D3dxEffectTextureSetResult out{};
-    out.status =
-        err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build");
-    return out;
-}
-ValueResult d3dx_effect_texture(const D3dxEffect &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"), 0};
-}
-D3dxTextureRefCounts d3dx_effect_texture_ref_counts(const D3dxEffect &, uint32_t, uint32_t) {
-    return {};
-}
-D3dxTextureRefCounts d3dx_effect_pool_texture_ref_counts(const D3dxEffectPool &, uint32_t,
-                                                         uint32_t) {
-    return {};
-}
-Status d3dx_effect_set_technique(D3dxEffect &, uint32_t) {
-    return err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build");
-}
-uint32_t d3dx_effect_current_technique(const D3dxEffect &) {
-    return 0;
-}
-Status d3dx_effect_validate_technique(const D3dxEffect &, uint32_t) {
-    return err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build");
-}
-uint32_t d3dx_effect_find_next_valid(const D3dxEffect &, uint32_t) {
-    return 0;
-}
-bool d3dx_effect_is_parameter_used(const D3dxEffect &, uint32_t, uint32_t) {
-    return false;
-}
-uint32_t d3dx_effect_flags(const D3dxEffect &, uint32_t) {
-    return 0;
-}
-uint32_t d3dx_effect_pool_id_of(const D3dxEffect &) {
-    return 0;
-}
-D3dxEffectShadersResult d3dx_effect_prepare_shaders(D3dxEffect &, D3d9Device &) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {},
-            {}};
-}
-ValueResult d3dx_effect_begin(D3dxEffect &, D3d9Device &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"), 0};
-}
-D3dxEffectRunResult d3dx_effect_begin_pass(D3dxEffect &, D3d9Device &, uint32_t) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {},
-            {},
-            false,
-            false};
-}
-D3dxEffectRunResult d3dx_effect_commit(D3dxEffect &, D3d9Device &) {
-    return {err_status(StatusCode::Unsupported, "D3DX effect unsupported in native-only build"),
-            {},
-            {},
-            false,
-            false};
-}
-Status d3dx_effect_batch_finish(D3dxEffect &, bool) {
-    return ok_status();
-}
-void d3dx_effect_recycle(D3dxEffect &, rust::Vec<D3dxEffectCommand>, rust::Vec<float>) {}
-bool d3dx_effect_batch_active(const D3dxEffect &) {
-    return false;
-}
-Status d3dx_effect_set_state_manager(D3dxEffect &, bool) {
-    return ok_status();
-}
-Status d3dx_effect_end_pass(D3dxEffect &) {
-    return ok_status();
-}
-Status d3dx_effect_end(D3dxEffect &, D3d9Device &) {
-    return ok_status();
-}
-Status d3dx_effect_on_lost(D3dxEffect &, D3d9Device &) {
-    return ok_status();
-}
-Status d3dx_effect_on_reset(D3dxEffect &, D3d9Device &) {
-    return ok_status();
-}
-void d3dx_effect_release(D3dxEffect &) {}
-rust::Vec<uint32_t> d3dx_effect_texture_refs(const D3dxEffect &) {
-    return {};
-}
-rust::Vec<uint32_t> d3dx_effect_pool_texture_refs(const D3dxEffectPool &) {
-    return {};
-}
-D3d9BindingsResult d3dx_effect_saved_bindings(const D3dxEffect &) {
-    return {ok_status(), {}};
-}
-void d3dx_effect_shutdown(D3dxEffect &, D3d9Device &) {}
 
 ValueResult d3d9_resource_type(const D3d9Resource &resource) {
     if (!resource.resource_type)
@@ -4003,6 +3680,30 @@ Status d3d9_check_device_format_conversion(const D3d9CheckFormatConversionReques
 
 AdapterInfoResult adapter_info() {
     return {ok_status(), {rust::String("Native OpenGL 4.3"), 0x10deu, 1u, 8192u, 16u, 16u, 16u}};
+}
+
+void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &dst) {
+    auto snap = src.native.state().snapshot();
+    const auto &cur = dst.state().snapshot();
+    snap.render_targets = cur.render_targets;
+    snap.depth_stencil = cur.depth_stencil;
+    dst.state().restore_snapshot(snap);
+    for (const bool pixel : {false, true}) {
+        const uint32_t handle = src.native.state().get_shader(pixel);
+        if (handle != 0) {
+            const auto &map = pixel ? src.ps_code : src.vs_code;
+            if (const auto it = map.find(handle); it != map.end())
+                dst.state().set_shader(pixel, handle, it->second.data(), it->second.size());
+        }
+        dst.state().bind_shader(pixel, handle);
+    }
+    const uint32_t decl = src.native.state().get_declaration();
+    if (decl != 0) {
+        std::vector<d3d9_gl::NativeVertexElement> elems;
+        if (src.native.state().vertex_declaration(decl, elems) && !elems.empty())
+            dst.state().register_vertex_declaration(decl, elems.data(), elems.size());
+    }
+    dst.state().set_fvf_declaration(decl, src.native.state().get_fvf());
 }
 
 } // namespace recomp::d3d

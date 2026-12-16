@@ -2775,6 +2775,19 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_current_bindings(*value);
     }
 
+    void sync_native_state_from_bridge() {
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+        recomp::d3d::d3d9_native_sync_state(*value, native_device);
+        native_uniform_state_valid = true;
+        native_shader_state_valid = true;
+        native_geometry_state_valid = true;
+#else
+        native_uniform_state_valid = sync_native_uniform_state_from_bridge();
+        native_shader_state_valid = sync_native_shader_state_from_bridge();
+        native_geometry_state_valid = sync_native_geometry_state_from_bridge();
+#endif
+    }
+
     bool sync_native_shader_state_from_bridge() {
         for (const bool pixel : {false, true}) {
             const auto active = recomp::d3d::d3d9_get_shader(*value, pixel);

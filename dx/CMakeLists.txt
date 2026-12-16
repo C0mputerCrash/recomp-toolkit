@@ -11,7 +11,8 @@ set(RECOMP_DX_SOURCES
   mss32.cpp redbook.cpp avi.cpp waveout.cpp fmod.cpp soundlib.cpp galaxy_stub.cpp riff.cpp wav_source.cpp bink.cpp video_frame.cpp mf_media.cpp
   mf.cpp weanetr.cpp dplayx.cpp d3d9.cpp d3dx9_compile.cpp d3dx9.cpp)
 if(RECOMP_D3D9_GL_NATIVE_ONLY)
-  list(APPEND RECOMP_DX_SOURCES d3d_bridge_native.cpp d3d_legacy_native_stubs.cpp)
+  list(APPEND RECOMP_DX_SOURCES d3d_bridge_native.cpp d3dx_constant_table_native.cpp
+       d3dx_effect_native.cpp d3d_legacy_native_stubs.cpp)
 else()
   list(APPEND RECOMP_DX_SOURCES d3d7.cpp d3d8.cpp)
 endif()

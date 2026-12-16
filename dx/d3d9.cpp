@@ -2593,6 +2593,8 @@ static void d3dx_ctab_apply_to(X86 *c, uint32_t device_addr, uint32_t handle, ui
     recomp::d3d::Status status = recomp::d3d::d3dx_constant_table_apply(
         *dev->d3d9_device->value, *o->d3dx_ctab->value, (uint32_t)node, setter,
         rust::Slice<const uint8_t>(data, size));
+    if (status.code == recomp::d3d::StatusCode::Ok)
+        dev->d3d9_device->sync_native_state_from_bridge();
     com_ret(c, status.code == recomp::d3d::StatusCode::Ok ? D3D_OK9 : bridge_result(c, status));
 }
 
@@ -2770,6 +2772,8 @@ void D3DXConstantTable_SetDefaults(X86 *c) {
     }
     recomp::d3d::Status status =
         recomp::d3d::d3dx_constant_table_defaults(*dev->d3d9_device->value, *o->d3dx_ctab->value);
+    if (status.code == recomp::d3d::StatusCode::Ok)
+        dev->d3d9_device->sync_native_state_from_bridge();
     com_ret(c, status.code == recomp::d3d::StatusCode::Ok ? D3D_OK9 : bridge_result(c, status));
 }
 
@@ -4301,8 +4305,11 @@ static uint32_t efx_run(X86 *c, ComObj *fx, ComObj *dev, recomp::d3d::D3dxEffect
         hr = efx_dispatch_commands(c, fx, dev, result.commands, result.values);
         if (result.reserved)
             recomp::d3d::d3dx_effect_batch_finish(*host->value, !efx_hr_failed(hr));
-        else if (result.bindings_changed)
-            d3d9_refresh_bindings(dev, true);
+        else {
+            dev->d3d9_device->sync_native_state_from_bridge();
+            if (result.bindings_changed)
+                d3d9_refresh_bindings(dev, true);
+        }
     }
     recomp::d3d::d3dx_effect_recycle(*host->value, std::move(result.commands),
                                      std::move(result.values));
@@ -4388,8 +4395,10 @@ void Efx_End(X86 *c) {
     D3dxEffectHost *host = efx_host(fx);
     recomp::d3d::Status result =
         recomp::d3d::d3dx_effect_end(*host->value, *dev->d3d9_device->value);
-    if (host->restores_state)
+    if (host->restores_state) {
+        dev->d3d9_device->sync_native_state_from_bridge();
         d3d9_refresh_bindings(dev);
+    }
     host->restores_state = false;
     if (result.code == recomp::d3d::StatusCode::Ok)
         efx_drop_saved(fx);
