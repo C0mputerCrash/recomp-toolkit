@@ -104,6 +104,10 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
         return {error ? Status::driver_error : Status::object_creation_failed, nullptr, 0, error};
     }
     api_.bind_texture(target, record.object);
+    const auto swizzle = texture_sampling_swizzle(color.format);
+    api_.tex_parameter_i(target, 0x8e43, swizzle.green); // GL_TEXTURE_SWIZZLE_G
+    api_.tex_parameter_i(target, 0x8e44, swizzle.blue);  // GL_TEXTURE_SWIZZLE_B
+    api_.tex_parameter_i(target, 0x8e45, swizzle.alpha); // GL_TEXTURE_SWIZZLE_A
     api_.tex_parameter_i(target, gl_texture_min_filter, gl_nearest);
     api_.tex_parameter_i(target, gl_texture_mag_filter, gl_nearest);
     api_.tex_parameter_i(target, gl_texture_base_level, 0);
