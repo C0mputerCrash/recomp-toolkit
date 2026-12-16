@@ -9219,16 +9219,16 @@ static void test_bink_smack_stubs() {
     CHECK(bink != 0);
     CHECK_EQ(rd32(bink + 0x00), 640u);
     CHECK_EQ(rd32(bink + 0x04), 480u);
-    CHECK_EQ(rd32(bink + 0x10), 0u); // frame count: a finished video
-    CHECK_EQ(rd32(bink + 0x14), 0u); // current frame
-    CHECK_EQ(rd32(bink + 0x08), 0u);
+    CHECK_EQ(rd32(bink + 0x10), 1u);  // LastFrameNum == Frames: finished
+    CHECK_EQ(rd32(bink + 0x14), 30u); // FrameRate
+    CHECK_EQ(rd32(bink + 0x08), 1u);  // Frames
     CHECK_EQ(call_shim(tramp("binkw32.dll", "_BinkGetRects@8"), {bink, 0}), 0u);
     CHECK_EQ(rd32(bink + 0xb4), 0u);
     CHECK_EQ(call_shim(tramp("binkw32.dll", "_BinkPause@8"), {bink, 1}), 0u);
     CHECK_EQ(call_shim(tramp("binkw32.dll", "_BinkWait@4"), {bink}), 0u);
     CHECK_EQ(call_shim(tramp("binkw32.dll", "_BinkDoFrame@4"), {bink}), 0u);
     call_shim(tramp("binkw32.dll", "_BinkNextFrame@4"), {bink});
-    CHECK_EQ(rd32(bink + 0x14), 0u); // still finished
+    CHECK_EQ(rd32(bink + 0x14), 30u); // still finished
     call_shim(tramp("binkw32.dll", "_BinkClose@4"), {bink});
     CHECK(!heap_owns(bink));
 #endif

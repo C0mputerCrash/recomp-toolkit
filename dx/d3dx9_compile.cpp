@@ -8,6 +8,7 @@
 #include "d3dx9_effect_disk_cache.h"
 #include "d3dx9_effect_failure_capture.h"
 #include "d3dx9_effect_recovery.h"
+#include "d3dx9_hlsl_preproc.h"
 #if !defined(RECOMP_NULL_HOST) && !defined(RECOMP_NO_VKD3D)
 #include <vkd3d_shader.h>
 #endif
@@ -41,7 +42,7 @@ uint32_t d3dx_make_buffer(const void *data, uint32_t size) {
     return view;
 }
 
-#if defined(RECOMP_NULL_HOST) || defined(RECOMP_NO_VKD3D)
+#if defined(RECOMP_NULL_HOST)
 void X_D3DXCompileShader(X86 *c) {
     LOGW("D3DXCompileShader: unavailable on the null host");
     com_ret(c, 0x80004001);
@@ -55,6 +56,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
 #else
 struct D3dxEffectCompilerHost {
     std::string source;
+    std::string portable_source;
     uint32_t flags = 0;
     uint64_t source_id = 0;
     bool source_id_known = false;
@@ -233,27 +235,27 @@ bool trace_include(EffectIncludes &include) {
     return true;
 }
 
-int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
-                        vkd3d_shader_code *out) {
+int effect_include_open_span(const char *filename, bool local, const char *parent, void *opaque,
+                             const void *&out_code, size_t &out_size) {
     auto *include = static_cast<EffectIncludes *>(opaque);
-    if (out)
-        *out = {};
-    if (!include || !include->open || !out) {
+    out_code = nullptr;
+    out_size = 0;
+    if (!include || !include->open) {
         if (include)
             ++include->failed_opens;
         LOGW("D3DX include: no guest include handler for %s", filename);
-        return VKD3D_ERROR_INVALID_ARGUMENT;
+        return -2;
     }
     const unsigned sequence = ++include->open_sequence;
     size_t length = std::strlen(filename);
     if (length >= std::numeric_limits<uint32_t>::max() - 9) {
         ++include->failed_opens;
-        return VKD3D_ERROR_INVALID_ARGUMENT;
+        return -2;
     }
     uint32_t scratch = heap_alloc(8 + uint32_t(length) + 1, true);
     if (!scratch) {
         ++include->failed_opens;
-        return VKD3D_ERROR_OUT_OF_MEMORY;
+        return -3;
     }
     wr32(scratch, 0);
     wr32(scratch + 4, 0);
@@ -266,7 +268,7 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
             heap_free(scratch);
             ++include->failed_opens;
             LOGW("D3DX effect include: parent is outside guest memory: %s", filename);
-            return VKD3D_ERROR_INVALID_ARGUMENT;
+            return -2;
         }
         parent_address = uint32_t(address - base);
         if (parent_address == include->source)
@@ -308,7 +310,7 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
         ++include->failed_opens;
         LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
              parent_address, hr);
-        return VKD3D_ERROR;
+        return -1;
     }
     if (!valid) {
         ++include->failed_opens;
@@ -333,22 +335,71 @@ int effect_include_open(const char *filename, bool local, const char *parent, vo
                          (unsigned long long)include->trace_id, sequence,
                          aliases_scratch ? "scratch_alias" : "null_data");
         }
-        return VKD3D_ERROR_INVALID_ARGUMENT;
+        return -2;
     }
-    out->code = gm_ptr(data);
-    out->size = size;
-    return VKD3D_OK;
+    out_code = gm_ptr(data);
+    out_size = size;
+    return 0;
 }
 
-void effect_include_close(const vkd3d_shader_code *code, void *opaque) {
+void effect_include_close_span(const void *code, size_t size, void *opaque) {
     auto *include = static_cast<EffectIncludes *>(opaque);
-    uint32_t data = uint32_t(static_cast<const uint8_t *>(code->code) - g_mem);
+    uint32_t data = uint32_t(static_cast<const uint8_t *>(code) - g_mem);
     const uint32_t result = guest_call(include->cpu, include->close, include->object, data);
     if (trace_include(*include))
         std::fprintf(stderr,
                      "[d3dx-include] close call=%llu raw=%016llx data=%08x size=%zu hr=%08x\n",
                      (unsigned long long)include->trace_id, (unsigned long long)include->source_id,
-                     data, code->size, result);
+                     data, size, result);
+}
+
+bool preprocess_portable_effect(const void *src, size_t size,
+                                const std::vector<MacroDefinition> &definitions,
+                                EffectIncludes &include, std::string &out, std::string &err) {
+    std::vector<HlslMacroDefinition> macros;
+    macros.reserve(definitions.size());
+    for (const auto &d : definitions)
+        macros.push_back({d.name, d.definition});
+    auto open_fn = [&](const std::string &filename, bool local, const char *parent,
+                       std::string &out_text, const char *&out_parent_ptr,
+                       uint32_t &out_guest_data) -> bool {
+        const void *code = nullptr;
+        size_t inc_size = 0;
+        if (effect_include_open_span(filename.c_str(), local, parent, &include, code, inc_size) !=
+            0)
+            return false;
+        out_text.assign(static_cast<const char *>(code), inc_size);
+        out_parent_ptr = static_cast<const char *>(code);
+        out_guest_data = uint32_t(static_cast<const uint8_t *>(code) - g_mem);
+        return true;
+    };
+    auto close_fn = [&](uint32_t guest_data) {
+        if (guest_data)
+            effect_include_close_span(g_mem + guest_data, 0, &include);
+    };
+    return preprocess_hlsl_portable(std::string_view(static_cast<const char *>(src), size),
+                                    static_cast<const char *>(src), macros, open_fn, close_fn, out,
+                                    err);
+}
+
+#if !defined(RECOMP_NO_VKD3D)
+int effect_include_open(const char *filename, bool local, const char *parent, void *opaque,
+                        vkd3d_shader_code *out) {
+    if (!out)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    *out = {};
+    const int rc = effect_include_open_span(filename, local, parent, opaque, out->code, out->size);
+    if (rc == 0)
+        return VKD3D_OK;
+    if (rc == -3)
+        return VKD3D_ERROR_OUT_OF_MEMORY;
+    if (rc == -2)
+        return VKD3D_ERROR_INVALID_ARGUMENT;
+    return VKD3D_ERROR;
+}
+
+void effect_include_close(const vkd3d_shader_code *code, void *opaque) {
+    effect_include_close_span(code->code, code->size, opaque);
 }
 
 struct ShaderOutput {
@@ -360,6 +411,7 @@ struct ShaderOutput {
         vkd3d_shader_free_messages(messages);
     }
 };
+#endif
 
 bool compiler_outputs(X86 *c, uint32_t out, uint32_t errors) {
     if (errors && gm_valid(errors, 4))
@@ -378,6 +430,7 @@ bool valid_compiler_flags(uint32_t flags) {
     return !(flags & ~kD3dxCompileFlags) && (flags & matrix_order) != matrix_order;
 }
 
+#if !defined(RECOMP_NO_VKD3D)
 template <typename Method> Method d3dx_native_method(void *object, unsigned slot) {
     return reinterpret_cast<Method>((*static_cast<void ***>(object))[slot]);
 }
@@ -471,6 +524,7 @@ void trace_native_source_error(uint64_t source_id, const std::string &source,
         position = end;
     }
 }
+#endif
 
 // Opt-in for A/B tests. The compiler backend is fixed within a process.
 // Thread-local ownership avoids sharing mutable cache state between callers.
@@ -545,6 +599,20 @@ const EffectCompileDiskCache *native_fxo_replay_disk() {
     return disk ? &*disk : nullptr;
 }
 
+const EffectCompileDiskCache *portable_fxo_export_disk() {
+    static const auto disk = []() -> std::optional<EffectCompileDiskCache> {
+        const char *dir = recomp_env("D3DX_PORTABLE_FXO_DIR");
+        OsStat st{};
+        if (!dir || !*dir || os_lstat(dir, &st) || !st.is_dir || st.is_symlink)
+            return std::nullopt;
+        const char *id = recomp_env("D3DX_PORTABLE_FXO_ID");
+        const char *identity = (id && *id && std::strlen(id) <= 256) ? id : "anno-fxo-v1";
+        return EffectCompileDiskCache(dir, identity);
+    }();
+    return disk ? &*disk : nullptr;
+}
+
+#if !defined(RECOMP_NO_VKD3D)
 void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompilerHost &fx,
                            uint32_t flags, uint32_t out, uint32_t errors, EffectCompileCache *cache,
                            const EffectCompileDiskCache *disk, const EffectCompileKey *key) {
@@ -617,13 +685,25 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompil
         if (key)
             cache_effect_result(cache, disk, *key, native_blob_data(bytecode.get()),
                                 native_blob_size(bytecode.get()), diagnostics.c_str());
+        if (const auto *port = portable_fxo_export_disk(); port && !fx.portable_source.empty()) {
+            const EffectCompileKey port_key{fx.portable_source, flags, true};
+            port->store(port_key, native_blob_data(bytecode.get()),
+                        native_blob_size(bytecode.get()), diagnostics.c_str());
+        }
         write_effect_bytecode(c, out, errors, native_blob_data(bytecode.get()),
                               native_blob_size(bytecode.get()), diagnostics.c_str());
         return;
     }
 }
+#endif
 } // namespace
 
+#if defined(RECOMP_NO_VKD3D)
+void X_D3DXCompileShader(X86 *c) {
+    LOGW("D3DXCompileShader: unavailable without vkd3d-shader");
+    com_ret(c, 0x80004001);
+}
+#else
 void X_D3DXCompileShader(X86 *c) {
     uint32_t shader_output = arg(c, 7), errors_output = arg(c, 8), table_output = arg(c, 9);
     if (shader_output && gm_valid(shader_output, 4))
@@ -783,6 +863,7 @@ void X_D3DXCompileShader(X86 *c) {
     vkd3d_shader_free_shader_code(&bytecode);
     vkd3d_shader_free_messages(messages);
 }
+#endif
 
 void X_D3DXCreateEffectCompiler(X86 *c) {
     uint32_t source = arg(c, 0), size = arg(c, 1), flags = arg(c, 4);
@@ -805,10 +886,6 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
         fail(c, kEInvalidArg, errors, "D3DXCreateEffectCompiler: invalid macro table");
         return;
     }
-    std::vector<vkd3d_shader_macro> macros;
-    macros.reserve(definitions.size());
-    for (const auto &macro : definitions)
-        macros.push_back({macro.name.c_str(), macro.definition.c_str()});
 
     EffectIncludes include{c, arg(c, 3), source, 0, 0, id};
     if (include.object) {
@@ -819,6 +896,31 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
             return;
         }
     }
+
+    auto compiler = std::make_shared<D3dxEffectCompilerHost>();
+    compiler->flags = flags;
+    compiler->source_id = id;
+    compiler->source_id_known = identify;
+
+#if defined(RECOMP_NO_VKD3D)
+    initialize_include_trace(include, size);
+    std::string preproc_err;
+    const bool ok =
+        preprocess_portable_effect(gm_ptr(source), size, definitions, include, compiler->source,
+                                   preproc_err);
+    finish_include_trace(include, ok ? 0 : -1);
+    if (!ok) {
+        const char *message =
+            preproc_err.empty() ? "D3DXCreateEffectCompiler: preprocessing failed" : preproc_err.c_str();
+        LOGW("D3DXCreateEffectCompiler: %s", message);
+        fail(c, kEFail, errors, message);
+        return;
+    }
+#else
+    std::vector<vkd3d_shader_macro> macros;
+    macros.reserve(definitions.size());
+    for (const auto &macro : definitions)
+        macros.push_back({macro.name.c_str(), macro.definition.c_str()});
 
     initialize_include_trace(include, size);
     vkd3d_shader_preprocess_info preprocess{};
@@ -847,12 +949,18 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
         return;
     }
 
-    auto compiler = std::make_shared<D3dxEffectCompilerHost>();
     compiler->source.assign(static_cast<const char *>(preprocessed.code.code),
                             preprocessed.code.size);
-    compiler->flags = flags;
-    compiler->source_id = id;
-    compiler->source_id_known = identify;
+    if (portable_fxo_export_disk()) {
+        EffectIncludes port_inc{c, arg(c, 3), source, include.open, include.close, id};
+        std::string port_err;
+        if (!preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
+                                        compiler->portable_source, port_err))
+            compiler->portable_source.clear();
+    }
+    if (preprocessed.messages && *preprocessed.messages)
+        error_buffer(errors, preprocessed.messages);
+#endif
     if (trace)
         std::fprintf(stderr, "d3dx source: fx raw=%016llx preprocessed=%016llx bytes=%zu\n",
                      (unsigned long long)id,
@@ -871,8 +979,6 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
         com_ret(c, kEOutOfMemory);
         return;
     }
-    if (preprocessed.messages && *preprocessed.messages)
-        error_buffer(errors, preprocessed.messages);
     wr32(out, view);
     com_ret(c, 0);
 }
@@ -900,6 +1006,29 @@ void EfxCompiler_CompileEffect(X86 *c) {
     }
     const char *force = recomp_env("D3DX_FORCE_VKD3D");
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
+#if defined(RECOMP_NO_VKD3D)
+    (void)force_vkd3d;
+    const auto *replay_disk = native_fxo_replay_disk();
+    if (replay_disk) {
+        auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags);
+        if (trace_shader_sources() || !hit)
+            std::fprintf(stderr,
+                         "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu\n",
+                         hit ? "hit" : "miss",
+                         (unsigned long long)source_fingerprint(compiler.source.data(),
+                                                                compiler.source.size()),
+                         flags, hit ? hit->bytes.size() : size_t(0));
+        if (hit) {
+            write_effect_bytecode(c, out, errors, hit->bytes.data(), uint32_t(hit->bytes.size()),
+                                  hit->diagnostics.c_str());
+            return;
+        }
+    }
+    LOGW("ID3DXEffectCompiler::CompileEffect: no FXO replay hit (dir=%s)",
+         recomp_env("D3DX_NATIVE_FXO_REPLAY_DIR") ? recomp_env("D3DX_NATIVE_FXO_REPLAY_DIR") : "");
+    fail(c, kEFail, errors, "ID3DXEffectCompiler::CompileEffect: no precompiled FXO in replay cache");
+}
+#else
     const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
     const bool replay =
         native_fxo_replay_enabled(replay_option && std::strcmp(replay_option, "1") == 0,
@@ -1017,4 +1146,5 @@ void EfxCompiler_CompileEffect(X86 *c) {
     write_effect_bytecode(c, out, errors, compiled.code.code, uint32_t(compiled.code.size),
                           compiled.messages);
 }
+#endif
 #endif

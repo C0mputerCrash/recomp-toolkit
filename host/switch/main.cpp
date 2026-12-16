@@ -205,6 +205,11 @@ void apply_switch_defaults() {
     os_setenv("RECOMP_PROFILE_DIR", (g_app_dir + "/profile").c_str());
     os_setenv("RECOMP_RESOURCES_DIR", g_app_dir.c_str());
     os_setenv("RECOMP_D3D9_GL_PROGRAM_CACHE_DIR", (g_app_dir + "/shader-cache").c_str());
+    const std::string fxo_dir = g_app_dir + "/fxo_cache";
+    if (!os_getenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_DIR") && dir_exists(fxo_dir))
+        os_setenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_DIR", fxo_dir.c_str());
+    if (!os_getenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_ID"))
+        os_setenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_ID", "anno-fxo-v1");
     os_setenv("RECOMP_EXE", g_exe_path.c_str());
     log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_D3D9_BACKEND=%s",
              os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));
