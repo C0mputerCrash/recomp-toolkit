@@ -65,6 +65,14 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
         color.levels > 32 || color.level >= color.levels || color.volume ||
         !(color.usage & 1u) || color.multisample)
         return {Status::invalid_view};
+    if (color.format == null_render_target_format) {
+        if ((color.resource_type != 1 && color.resource_type != 3) || color.face ||
+            color.level || color.levels != 1 || color.usage != 1u)
+            return {Status::unsupported_color};
+        object = 0;
+        target = gl_texture_2d;
+        return {};
+    }
     const auto format = color_target_format(color.format);
     if (!format)
         return {Status::unsupported_color};
