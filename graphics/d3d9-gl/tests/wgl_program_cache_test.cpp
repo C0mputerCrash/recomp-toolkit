@@ -102,6 +102,17 @@ bool compile_generated_shader_pairs(d3d9_gl::ProgramApi api, std::string &error)
         error = "generated SM3 pair: " + pair3.error;
         return false;
     }
+    GlslShaderVariant dynamic_constants;
+    dynamic_constants.dynamic_int = dynamic_constants.dynamic_bool = true;
+    GlslShaderSource dynamic_vs2, dynamic_ps2;
+    if (!translate_glsl_430(vertex2, dynamic_constants, &dynamic_vs2, &error) ||
+        !translate_glsl_430(pixel2, dynamic_constants, &dynamic_ps2, &error))
+        return false;
+    const auto dynamic_pair = cache.get_or_create(dynamic_vs2.source, dynamic_ps2.source);
+    if (!dynamic_pair) {
+        error = "generated SM2 pair with dynamic constant declarations: " + dynamic_pair.error;
+        return false;
+    }
     GlslShaderVariant wrappers;
     wrappers.fog = true;
     wrappers.srgb_write = true;
@@ -166,10 +177,48 @@ bool compile_generated_shader_pairs(d3d9_gl::ProgramApi api, std::string &error)
     return true;
 }
 
+d3d9_gl::ProgramResult compile_dynamic_constants_pair(d3d9_gl::ProgramCache &cache) {
+    using namespace d3d9_gl::shader_ir;
+    const std::vector<std::uint32_t> vs = {
+        0xfffe0300,
+        instruction(kDcl, 2), 0, token_dst(kInput, 0),
+        instruction(kDcl, 2), 0, token_dst(kTexcoordOut, 0),
+        instruction(kDcl, 2), 5, token_dst(kTexcoordOut, 1),
+        instruction(kMov, 2), token_dst(kTexcoordOut, 0), token_src(kInput, 0),
+        instruction(kMov, 2), token_dst(kTemp, 0), token_src(kConst, 0),
+        instruction(kIf, 1), token_src(kConstBool, 5),
+        instruction(kRep, 1), token_src(kConstInt, 3),
+        instruction(kAdd, 3), token_dst(kTemp, 0), token_src(kTemp, 0), token_src(kConst, 1),
+        instruction(kEndrep, 0),
+        instruction(kEndif, 0),
+        instruction(kMov, 2), token_dst(kTexcoordOut, 1), token_src(kTemp, 0),
+        0xffff};
+    const std::vector<std::uint32_t> ps = {
+        0xffff0300,
+        instruction(kDcl, 2), 5, token_dst(kInput, 0),
+        instruction(kMov, 2), token_dst(kTemp, 0), token_src(kInput, 0),
+        instruction(kIf, 1), token_src(kConstBool, 5),
+        instruction(kRep, 1), token_src(kConstInt, 3),
+        instruction(kAdd, 3), token_dst(kTemp, 0), token_src(kTemp, 0), token_src(kConst, 0),
+        instruction(kEndrep, 0),
+        instruction(kEndif, 0),
+        instruction(kMov, 2), token_dst(kColorOut, 0), token_src(kTemp, 0),
+        0xffff};
+    GlslShaderVariant variant;
+    variant.dynamic_int = variant.dynamic_bool = true;
+    GlslShaderSource vertex, pixel;
+    std::string error;
+    if (!translate_glsl_430(vs.data(), vs.size(), false, variant, &vertex, &error) ||
+        !translate_glsl_430(ps.data(), ps.size(), true, variant, &pixel, &error))
+        return {0, false, error};
+    return cache.get_or_create(vertex.source, pixel.source);
+}
+
 // Execute the actual translated D3D9 SM2/SM3 fixture, rather than only
 // compiling it. The VSP scale, pixel constant bank and viewport uniform
 // must all be installed correctly for a covered pixel to appear.
-bool exercise_uniforms(uint32_t sm2, uint32_t sm3, uint32_t mrt, std::string &error) {
+bool exercise_uniforms(uint32_t sm2, uint32_t sm3, uint32_t mrt, uint32_t dynamic,
+                       std::string &error) {
     using namespace d3d9_gl;
     constexpr uint32_t gl_color_attachment0 = 0x8ce0;
     UniformApi api{};
@@ -248,6 +297,44 @@ bool exercise_uniforms(uint32_t sm2, uint32_t sm3, uint32_t mrt, std::string &er
     };
     bool ok = vao && vb && glGetError() == GL_NO_ERROR && draw(sm2, false) && draw(sm3, true) &&
               draw(sm2, true);
+    snapshot.vs_float[3] = 1.f;
+    snapshot.vs_float[4] = 0.25f;
+    snapshot.ps_float[0] = 0.f;
+    snapshot.ps_float[1] = 0.25f;
+    snapshot.ps_float[2] = snapshot.ps_float[3] = 0.f;
+    const auto draw_dynamic = [&](uint32_t vi, uint32_t pi, bool vb_enabled, bool pb_enabled,
+                                  int red, int green) {
+        snapshot.vs_int[3 * 4] = vi;
+        snapshot.ps_int[3 * 4] = pi;
+        snapshot.vs_bool[5] = vb_enabled;
+        snapshot.ps_bool[5] = pb_enabled;
+        if (target.clear_d3d9(1, 0xff000000, 1, 0, {0, 0, 16, 16}, nullptr, 0) !=
+                RenderTargetStatus::ok ||
+            uniforms.bind(dynamic, snapshot, true, false, true).status != UniformStatus::ok)
+            return false;
+        use(dynamic);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        unsigned char pixel[4]{};
+        glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        const auto gl_error = glGetError();
+        const bool passed = gl_error == GL_NO_ERROR && int(pixel[0]) >= red - 1 &&
+                            int(pixel[0]) <= red + 1 && int(pixel[1]) >= green - 1 &&
+                            int(pixel[1]) <= green + 1 && pixel[2] == 0 && pixel[3] == 255;
+        if (!passed)
+            std::fprintf(stderr,
+                         "dynamic constants readback: VS i3=%u b5=%d PS i3=%u b5=%d "
+                         "rgba=%u,%u,%u,%u expected=%d,%d,0,255 gl=%u\n",
+                         vi, vb_enabled, pi, pb_enabled, pixel[0], pixel[1], pixel[2], pixel[3],
+                         red, green, gl_error);
+        return passed;
+    };
+    if (ok && !(draw_dynamic(2, 3, true, true, 128, 191) &&
+                draw_dynamic(2, 3, false, true, 0, 191) &&
+                draw_dynamic(1, 3, true, false, 64, 0) &&
+                draw_dynamic(3, 1, true, true, 191, 64))) {
+        error = "translated dynamic integer/boolean uniform draw/readback mismatch";
+        ok = false;
+    }
     std::array<uint32_t, 3> additional_colors{};
     if (ok) {
         constexpr uint32_t gl_texture_2d = 0x0de1;
@@ -417,7 +504,7 @@ void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
         result = 12;
     }
     {
-        d3d9_gl::ProgramCache cache(api, 3);
+        d3d9_gl::ProgramCache cache(api, 4);
         const std::string translated_vertex_sm2 = read_source("d3d9_vs2_passthrough.glsl");
         const std::string translated_vertex_sm3 = read_source("d3d9_vs3_passthrough.glsl");
         const std::string translated_pixel_sm2 = read_source("d3d9_ps2_mov_constant.glsl");
@@ -435,6 +522,7 @@ void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
                 cache.get_or_create(translated_vertex_sm3, translated_pixel_sm3);
             const auto translated_mrt =
                 cache.get_or_create(translated_vertex_sm3, translated_pixel_mrt);
+            const auto translated_dynamic = compile_dynamic_constants_pair(cache);
             if (!translated_sm2 || !translated_sm3 || !translated_mrt) {
                 const auto &error = !translated_sm2   ? translated_sm2.error
                                     : !translated_sm3 ? translated_sm3.error
@@ -442,8 +530,13 @@ void main() { color = vec4(d9_linear_to_srgb(vec3(0.25)), 1.0); }
                 std::fprintf(stderr, "D3D9 SM2/SM3-translated GLSL failed to compile: %s\n",
                              error.c_str());
                 result = 6;
+            } else if (!translated_dynamic) {
+                std::fprintf(stderr, "dynamic constants GLSL failed to link: %s\n",
+                             translated_dynamic.error.c_str());
+                result = 13;
             } else if (!exercise_uniforms(translated_sm2.program, translated_sm3.program,
-                                          translated_mrt.program, load_error)) {
+                                          translated_mrt.program, translated_dynamic.program,
+                                          load_error)) {
                 std::fprintf(stderr, "OpenGL uniform fixture: %s\n", load_error.c_str());
                 result = 10;
             }
