@@ -563,8 +563,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     log_memory_info("after-boot_load");
+    host_input_set_notify(dinput_host_input_changed);
+    log_line("[switch] DirectInput notifier installed");
     log_line("[switch] calling boot_run");
     boot_run();
+    host_input_set_notify(nullptr);
     log_line("[switch] boot_run returned");
 
     d3d9_gl::set_shared_sdl_gl_context(nullptr);
