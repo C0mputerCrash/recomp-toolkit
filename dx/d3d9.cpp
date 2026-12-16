@@ -1504,12 +1504,18 @@ void Dev_Present(X86 *c) {
     const auto present_params = dev->d3d9_device->effective_present();
     const bool fullscreen = present_params.windowed == 0;
     if (dev->d3d9_device->gl_renderer_enabled()) {
-        auto result = dev->d3d9_device->present(srs, drs);
+        bool direct_presented = false;
+        auto result = dev->d3d9_device->present(srs, drs, &direct_presented);
         if (result.status.code != recomp::d3d::StatusCode::Ok) {
             com_ret(c, bridge_result(c, result.status));
             return;
         }
-        if (!result.width || !result.height ||
+        if (direct_presented && result.width && result.height && result.bytes.empty()) {
+            host_display_note_d3d9_present(int(result.width), int(result.height));
+            com_ret(c, D3D_OK9);
+            return;
+        }
+        if (!result.width || !result.height || direct_presented ||
             result.bytes.size() != size_t(result.width) * result.height * 4u) {
             com_ret(c,
                     bridge_result(
