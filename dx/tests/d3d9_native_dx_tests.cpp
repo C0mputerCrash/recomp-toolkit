@@ -1,5 +1,6 @@
 #include "../dx.h"
 #include "../d3d_bridge_helpers.h"
+#include "../d3dx9_fxo_source_capture.h"
 #include "../../runtime/memory.h"
 #include "../../runtime/win32.h"
 #include "guest_abi.h"
@@ -7,6 +8,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 #if defined(_WIN32)
@@ -85,8 +87,7 @@ static void native_include_failure_fixture() {
     if (!create)
         return;
     wr32(sc(0x900), sc(0x910));
-    wr32(sc(0x910),
-         imports_alloc_trampoline("TEST", "NativeIncludeOpen", native_include_open, 6));
+    wr32(sc(0x910), imports_alloc_trampoline("TEST", "NativeIncludeOpen", native_include_open, 6));
     wr32(sc(0x914),
          imports_alloc_trampoline("TEST", "NativeIncludeClose", native_include_close, 2));
     const char *source = "#include \"outer.fxh\"\nfloat4 color;\n";
@@ -95,11 +96,12 @@ static void native_include_failure_fixture() {
         include_closes.clear();
         wr32(sc(0x9c0), 0xffffffffu);
         wr32(sc(0x9c4), 0xffffffffu);
-        const auto hr = call_shim(create, {sc(0x940), static_cast<uint32_t>(std::strlen(source)),
-                                          0, sc(0x900), 0, sc(0x9c0), sc(0x9c4)});
+        const auto hr = call_shim(create, {sc(0x940), static_cast<uint32_t>(std::strlen(source)), 0,
+                                           sc(0x900), 0, sc(0x9c0), sc(0x9c4)});
         const auto compiler = rd32(sc(0x9c0)), errors = rd32(sc(0x9c4));
         if (include_mode == 1) {
-            check(hr == 0 && compiler != 0 && compiler != 0xffffffffu && !errors, "owned empty include accepted");
+            check(hr == 0 && compiler != 0 && compiler != 0xffffffffu && !errors,
+                  "owned empty include accepted");
         } else {
             check(hr == 0x80004005u && !compiler && errors != 0 && errors != 0xffffffffu,
                   "null include fails without compiler output");
@@ -115,8 +117,8 @@ static void native_include_failure_fixture() {
                 }
             }
         }
-        check(include_closes == (include_mode == 0 ? std::vector<uint32_t>{}
-                                                  : std::vector<uint32_t>{sc(0xa00)}),
+        check(include_closes ==
+                  (include_mode == 0 ? std::vector<uint32_t>{} : std::vector<uint32_t>{sc(0xa00)}),
               "close only owned include data");
         if (compiler && compiler != 0xffffffffu)
             call_method(compiler, 2);
@@ -183,8 +185,7 @@ int main() {
     if (backbuffer && null_texture) {
         gm_zero(sc(0xb20), 32);
         check(call_method(null_texture, 17, {0, sc(0xb20)}) == 0 &&
-                  rd32(sc(0xb20)) == null_format && rd32(sc(0xb38)) == 8 &&
-                  rd32(sc(0xb3c)) == 4,
+                  rd32(sc(0xb20)) == null_format && rd32(sc(0xb38)) == 8 && rd32(sc(0xb3c)) == 4,
               "NULL texture retains surface descriptor");
         check(call_method(null_texture, 19, {0, sc(0xb40), 0, 0}) == 0x8876086cu,
               "NULL texture cannot be locked");
@@ -196,14 +197,13 @@ int main() {
         if (surface) {
             check(call_method(dev, 37, {0, surface}) == 0, "bind NULL RT0");
             wr32(sc(0xb0c), 0);
-            check(call_method(dev, 38, {0, sc(0xb0c)}) == 0 &&
-                      rd32(sc(0xb0c)) == surface,
+            check(call_method(dev, 38, {0, sc(0xb0c)}) == 0 && rd32(sc(0xb0c)) == surface,
                   "explicit RT0 survives bridge binding");
             if (rd32(sc(0xb0c)))
                 call_method(rd32(sc(0xb0c)), 2);
             gm_zero(sc(0xb50), 24);
-            check(call_method(dev, 48, {sc(0xb50)}) == 0 &&
-                      rd32(sc(0xb58)) == 8 && rd32(sc(0xb5c)) == 4,
+            check(call_method(dev, 48, {sc(0xb50)}) == 0 && rd32(sc(0xb58)) == 8 &&
+                      rd32(sc(0xb5c)) == 4,
                   "RT0 resets viewport to resource dimensions");
             check(call_method(dev, 37, {0, backbuffer}) == 0, "restore implicit RT0");
             call_method(surface, 2);
@@ -312,6 +312,19 @@ int main() {
 #if defined(RECOMP_NO_VKD3D)
     native_include_failure_fixture();
 #endif
+    {
+        const auto tmp = std::filesystem::temp_directory_path() / "recomp_fxo_src_test";
+        std::filesystem::remove_all(tmp);
+        std::filesystem::create_directories(tmp);
+        FxoSourceCapture cap(tmp.string().c_str());
+        const auto saved = cap.save(0x123456789abcdef0ull, 0x10u, "technique T0 { pass P0 {} }\n");
+        check(saved.has_value(), "FxoSourceCapture::save");
+        const auto loaded = saved ? FxoSourceCapture::load(*saved) : std::nullopt;
+        check(loaded.has_value() && loaded->flags == 0x10u &&
+                  loaded->source == "technique T0 { pass P0 {} }\n",
+              "FxoSourceCapture::load round-trip");
+        std::filesystem::remove_all(tmp);
+    }
     call_method(dev, 2, {});
     call_method(factory, 2, {});
     dx_reset();

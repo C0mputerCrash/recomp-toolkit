@@ -215,6 +215,11 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_D3DX_FAILURE_DIR", fx_failure_dir.c_str());
         log_line("[switch] bounded D3DX failure capture enabled: %s", fx_failure_dir.c_str());
     }
+    const std::string fx_source_dir = g_app_dir + "/fxo-sources";
+    if (!os_getenv("RECOMP_D3DX_FXO_SOURCE_DIR") && dir_exists(fx_source_dir)) {
+        os_setenv("RECOMP_D3DX_FXO_SOURCE_DIR", fx_source_dir.c_str());
+        log_line("[switch] bounded FXO source capture enabled: %s", fx_source_dir.c_str());
+    }
     const std::string fx_trace_flag = g_app_dir + "/d3dx-trace.flag";
     if (!os_getenv("RECOMP_D3DX_TRACE_SOURCE") && file_exists(fx_trace_flag)) {
         os_setenv("RECOMP_D3DX_TRACE_SOURCE", "1");

@@ -7,6 +7,7 @@
 #include "d3dx9_effect_cache.h"
 #include "d3dx9_effect_disk_cache.h"
 #include "d3dx9_effect_failure_capture.h"
+#include "d3dx9_fxo_source_capture.h"
 #include "d3dx9_effect_recovery.h"
 #include "d3dx9_hlsl_preproc.h"
 #if !defined(RECOMP_NULL_HOST) && !defined(RECOMP_NO_VKD3D)
@@ -95,6 +96,11 @@ uint64_t source_fingerprint(const void *data, size_t size) {
 
 EffectFailureCapture &effect_failure_capture() {
     static EffectFailureCapture capture(recomp_env("D3DX_FAILURE_DIR"));
+    return capture;
+}
+
+FxoSourceCapture &fxo_source_capture() {
+    static FxoSourceCapture capture(recomp_env("D3DX_FXO_SOURCE_DIR"));
     return capture;
 }
 
@@ -329,8 +335,8 @@ int effect_include_open_span(const char *filename, bool local, const char *paren
         identify_failed_include(*include);
         LOGW("D3DX effect include: Open failed for %.240s (parent %08x, HRESULT %08x, "
              "raw=%016llx, caller=%08x, object=%08x, callback=%08x)",
-             filename, parent_address, hr, (unsigned long long)include->source_id,
-             include->caller, include->object, include->open);
+             filename, parent_address, hr, (unsigned long long)include->source_id, include->caller,
+             include->object, include->open);
         return -1;
     }
     if (!valid) {
@@ -406,10 +412,9 @@ bool preprocess_portable_effect(const void *src, size_t size,
         if (guest_data)
             effect_include_close_span(g_mem + guest_data, 0, &include);
     };
-    const bool ok =
-        preprocess_hlsl_portable(std::string_view(static_cast<const char *>(src), size),
-                                 static_cast<const char *>(src), macros, open_fn, close_fn, out,
-                                 err);
+    const bool ok = preprocess_hlsl_portable(std::string_view(static_cast<const char *>(src), size),
+                                             static_cast<const char *>(src), macros, open_fn,
+                                             close_fn, out, err);
     if (!ok && include.last_open_failure)
         err += std::string(": ") + include.last_open_failure;
     return ok;
@@ -627,8 +632,8 @@ const EffectCompileDiskCache *native_fxo_replay_disk() {
         if (!dir || !*dir || !identity || !*identity || std::strlen(identity) > 256 ||
             os_lstat(dir, &st) || !st.is_dir || st.is_symlink) {
             if (dir && *dir)
-                LOGW("D3DX FXO replay directory or identity rejected: dir=%s identity=%s",
-                     dir, identity ? identity : "(unset)");
+                LOGW("D3DX FXO replay directory or identity rejected: dir=%s identity=%s", dir,
+                     identity ? identity : "(unset)");
             return std::nullopt;
         }
         LOGW("D3DX FXO replay enabled: dir=%s identity=%s", dir, identity);
@@ -723,8 +728,8 @@ void compile_native_effect(NativeFxCreate create, X86 *c, const D3dxEffectCompil
         if (key)
             cache_effect_result(cache, disk, *key, native_blob_data(bytecode.get()),
                                 native_blob_size(bytecode.get()), diagnostics.c_str());
-        if (const auto *port = portable_fxo_export_disk(); port && !fx.portable_source.empty() &&
-            fx.source == fx.portable_source) {
+        if (const auto *port = portable_fxo_export_disk();
+            port && !fx.portable_source.empty() && fx.source == fx.portable_source) {
             const EffectCompileKey port_key{fx.source, flags, true};
             const bool stored = port->store(port_key, native_blob_data(bytecode.get()),
                                             native_blob_size(bytecode.get()), diagnostics.c_str());
@@ -961,13 +966,13 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     if (portable_only) {
         initialize_include_trace(include, size);
         std::string preproc_err;
-        const bool ok =
-            preprocess_portable_effect(gm_ptr(source), size, definitions, include, compiler->source,
-                                       preproc_err);
+        const bool ok = preprocess_portable_effect(gm_ptr(source), size, definitions, include,
+                                                   compiler->source, preproc_err);
         finish_include_trace(include, ok ? 0 : -1);
         if (!ok) {
-            const char *message =
-                preproc_err.empty() ? "D3DXCreateEffectCompiler: preprocessing failed" : preproc_err.c_str();
+            const char *message = preproc_err.empty()
+                                      ? "D3DXCreateEffectCompiler: preprocessing failed"
+                                      : preproc_err.c_str();
             LOGW("D3DXCreateEffectCompiler: %s", message);
             fail(c, kEFail, errors, message);
             return;
@@ -1017,18 +1022,19 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
             EffectIncludes port_inc{c, arg(c, 3), source, include.open, include.close, id};
             std::string port_err;
             initialize_include_trace(port_inc, size);
-            const bool port_ok = preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
-                                                            compiler->portable_source, port_err);
+            const bool port_ok = preprocess_portable_effect(
+                gm_ptr(source), size, definitions, port_inc, compiler->portable_source, port_err);
             finish_include_trace(port_inc, port_ok ? 0 : -1);
             if (!port_ok) {
                 compiler->portable_source.clear();
                 LOGW("D3DX portable FXO preprocessing failed: %s", port_err.c_str());
             } else if (trace) {
-                std::fprintf(stderr, "[d3dx-portable-fxo] raw=%016llx source=%016llx source_bytes=%zu\n",
-                             (unsigned long long)id,
-                             (unsigned long long)source_fingerprint(compiler->portable_source.data(),
-                                                                    compiler->portable_source.size()),
-                             compiler->portable_source.size());
+                std::fprintf(
+                    stderr, "[d3dx-portable-fxo] raw=%016llx source=%016llx source_bytes=%zu\n",
+                    (unsigned long long)id,
+                    (unsigned long long)source_fingerprint(compiler->portable_source.data(),
+                                                           compiler->portable_source.size()),
+                    compiler->portable_source.size());
             }
         }
         if (preprocessed.messages && *preprocessed.messages)
@@ -1082,6 +1088,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
 #if defined(RECOMP_NO_VKD3D)
     (void)force_vkd3d;
+    const uint64_t source_fnv = source_fingerprint(compiler.source.data(), compiler.source.size());
     const auto *replay_disk = native_fxo_replay_disk();
     if (replay_disk) {
         auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags, true);
@@ -1090,10 +1097,8 @@ void EfxCompiler_CompileEffect(X86 *c) {
             std::fprintf(stderr,
                          "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu "
                          "source_bytes=%zu\n",
-                         hit ? "hit" : "miss",
-                         (unsigned long long)source_fingerprint(compiler.source.data(),
-                                                                compiler.source.size()),
-                         flags, hit ? hit->bytes.size() : size_t(0), compiler.source.size());
+                         hit ? "hit" : "miss", (unsigned long long)source_fnv, flags,
+                         hit ? hit->bytes.size() : size_t(0), compiler.source.size());
         if (lookups < 128)
             ++lookups;
         if (hit) {
@@ -1102,9 +1107,14 @@ void EfxCompiler_CompileEffect(X86 *c) {
             return;
         }
     }
+    if (auto saved = fxo_source_capture().save(source_fnv, flags, compiler.source))
+        std::fprintf(stderr,
+                     "[d3dx-fxo-source] saved source=%016llx flags=%08x bytes=%zu path=%s\n",
+                     (unsigned long long)source_fnv, flags, compiler.source.size(), saved->c_str());
     LOGW("ID3DXEffectCompiler::CompileEffect: no FXO replay hit (dir=%s)",
          recomp_env("D3DX_NATIVE_FXO_REPLAY_DIR") ? recomp_env("D3DX_NATIVE_FXO_REPLAY_DIR") : "");
-    fail(c, kEFail, errors, "ID3DXEffectCompiler::CompileEffect: no precompiled FXO in replay cache");
+    fail(c, kEFail, errors,
+         "ID3DXEffectCompiler::CompileEffect: no precompiled FXO in replay cache");
 }
 #else
     const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
@@ -1117,9 +1127,9 @@ void EfxCompiler_CompileEffect(X86 *c) {
             fail(c, kEInvalidArg, errors, "D3DX native FXO replay: invalid directory or identity");
             return;
         }
-        const std::string_view replay_source =
-            compiler.portable_source.empty() ? std::string_view(compiler.source)
-                                             : std::string_view(compiler.portable_source);
+        const std::string_view replay_source = compiler.portable_source.empty()
+                                                   ? std::string_view(compiler.source)
+                                                   : std::string_view(compiler.portable_source);
         auto hit = find_native_fxo_replay(*replay_disk, replay_source, flags, true);
         // Keep exact-key compatibility with existing desktop-only caches.
         if (!hit && replay_source != compiler.source)

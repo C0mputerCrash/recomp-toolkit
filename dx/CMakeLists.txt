@@ -277,6 +277,12 @@ endif()
 
 
 if(NOT IOS AND NOT ANDROID AND NOT RECOMP_SWITCH)
+if(WIN32)
+  add_executable(fxo_offline_compile tools/fxo_offline_compile.cpp)
+  target_link_libraries(fxo_offline_compile PRIVATE recomp_platform)
+  target_compile_options(fxo_offline_compile PRIVATE ${RECOMP_WARN_HOST})
+  recomp_optimize(fxo_offline_compile 1)
+endif()
 if(NOT RECOMP_D3D9_GL_NATIVE_ONLY)
 # Descriptor/lifetime tests use CPU resources and GPU-backed render-target fixtures.
 add_executable(d3d8_surface_tests tests/d3d8_surface_tests.cpp
