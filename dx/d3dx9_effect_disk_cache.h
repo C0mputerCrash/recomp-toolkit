@@ -66,7 +66,9 @@ class EffectCompileDiskCache {
     unsigned bucket_for(const EffectCompileKey &key) const {
         uint64_t h = hash(identity_.data(), identity_.size());
         h = hash(key.source.data(), key.source.size(), h);
-        h = hash(&key.flags, sizeof key.flags, h);
+        const uint8_t flags[] = {uint8_t(key.flags), uint8_t(key.flags >> 8),
+                                 uint8_t(key.flags >> 16), uint8_t(key.flags >> 24)};
+        h = hash(flags, sizeof flags, h);
         const uint8_t native = key.native;
         h = hash(&native, sizeof native, h);
         return unsigned(h % slots);
@@ -81,45 +83,63 @@ class EffectCompileDiskCache {
     }
 
     std::optional<EffectCompileResult> find_at(const EffectCompileKey &key, const std::string &path,
-                                               bool *valid = nullptr) const {
+                                               bool *valid = nullptr,
+                                               bool diagnose = false) const {
+        const auto miss = [&](const char *reason) -> std::optional<EffectCompileResult> {
+            if (diagnose)
+                std::fprintf(stderr, "[d3dx-fxo-slot] path=%s reason=%s\n", path.c_str(), reason);
+            return std::nullopt;
+        };
         if (valid)
             *valid = false;
         OsStat st{};
-        if (os_lstat(path.c_str(), &st) || !st.is_regular || st.is_symlink ||
-            st.size < header_size + 8 || st.size > max_file)
-            return std::nullopt;
+        if (os_lstat(path.c_str(), &st))
+            return miss("lstat failed");
+        if (!st.is_regular || st.is_symlink || st.size < header_size + 8 || st.size > max_file)
+            return miss("invalid file type or size");
         const int fd = os_fd_open(path.c_str(), OS_O_RDONLY);
         if (fd < 0)
-            return std::nullopt;
+            return miss("open failed");
         if (os_fd_stat(fd, &st) || !st.is_regular || st.size < header_size + 8 ||
             st.size > max_file) {
             os_fd_close(fd);
-            return std::nullopt;
+            return miss("fstat failed or invalid file type/size");
         }
         std::vector<uint8_t> file(size_t(st.size));
         uint8_t extra;
         const bool ok = read_all(fd, file.data(), file.size()) && os_fd_read(fd, &extra, 1) == 0;
         os_fd_close(fd);
-        if (!ok || std::memcmp(file.data(), magic.data(), magic.size()) ||
-            hash(file.data(), file.size() - 8) != read_int(file.data() + file.size() - 8, 8))
-            return std::nullopt;
+        if (!ok)
+            return miss("read failed or file changed size");
+        if (std::memcmp(file.data(), magic.data(), magic.size()))
+            return miss("invalid magic");
+        if (hash(file.data(), file.size() - 8) != read_int(file.data() + file.size() - 8, 8))
+            return miss("checksum mismatch");
         const auto *p = file.data() + magic.size();
         const uint64_t flags = read_int(p, 4), backend = read_int(p + 4, 4);
         const uint64_t identity = read_int(p + 8, 4), source = read_int(p + 12, 4);
         const uint64_t bytes = read_int(p + 16, 4), diagnostics = read_int(p + 20, 4);
         if (!bytes || identity + source + bytes + diagnostics != file.size() - header_size - 8)
-            return std::nullopt;
+            return miss("invalid header lengths");
         if (valid)
             *valid = true;
-        if (flags != key.flags || backend != uint64_t(key.native) || identity != identity_.size() ||
-            source != key.source.size())
-            return std::nullopt;
         p = file.data() + header_size;
+        if (diagnose)
+            std::fprintf(stderr,
+                         "[d3dx-fxo-slot] candidate=%s flags=%08x native=%u identity_bytes=%zu "
+                         "source=%016llx source_bytes=%zu bytecode_bytes=%zu\n",
+                         path.c_str(), unsigned(flags), unsigned(backend), size_t(identity),
+                         (unsigned long long)hash(p + identity, size_t(source)), size_t(source),
+                         size_t(bytes));
+        if (flags != key.flags)
+            return miss("flags mismatch");
+        if (backend != uint64_t(key.native))
+            return miss("backend mismatch");
         if (std::string_view(reinterpret_cast<const char *>(p), size_t(identity)) != identity_)
-            return std::nullopt;
+            return miss("producer identity mismatch");
         p += identity;
         if (std::string_view(reinterpret_cast<const char *>(p), size_t(source)) != key.source)
-            return std::nullopt;
+            return miss("source mismatch");
         p += source;
         return EffectCompileResult{
             {p, p + bytes},
@@ -134,13 +154,17 @@ class EffectCompileDiskCache {
         return path_for(bucket_for(key), way);
     }
 
-    std::optional<EffectCompileResult> find(const EffectCompileKey &key) const {
+    std::optional<EffectCompileResult> find(const EffectCompileKey &key,
+                                            bool diagnose_miss = false) const {
         if (!eligible(key))
             return std::nullopt;
         const unsigned bucket = bucket_for(key);
         for (unsigned way = 0; way < ways; ++way)
             if (auto hit = find_at(key, path_for(bucket, way)))
                 return hit;
+        if (diagnose_miss)
+            for (unsigned way = 0; way < ways; ++way)
+                find_at(key, path_for(bucket, way), nullptr, true);
         return std::nullopt;
     }
 
@@ -202,6 +226,7 @@ inline bool native_fxo_replay_enabled(bool requested, bool force_vkd3d, bool rec
 
 inline std::optional<EffectCompileResult> find_native_fxo_replay(const EffectCompileDiskCache &disk,
                                                                  std::string_view source,
-                                                                 uint32_t flags) {
-    return disk.find({source, flags, true});
+                                                                 uint32_t flags,
+                                                                 bool diagnose_miss = false) {
+    return disk.find({source, flags, true}, diagnose_miss);
 }
