@@ -1545,9 +1545,12 @@ void w_gethostname(X86 *c) {
     // RECOMP_GAME_ID, a name no resolver can answer, so that chain always
     // failed; the host's name is what the original would have returned.
     if (os_hostname((char *)gm_ptr(buf), len) != 0) {
-        g_wsa_last_error = WSAHOST_NOT_FOUND_;
-        set_eax(c, (uint32_t)-1); // SOCKET_ERROR
-        return;
+        if (len < sizeof("localhost")) {
+            g_wsa_last_error = WSAEFAULT_;
+            set_eax(c, (uint32_t)-1); // SOCKET_ERROR
+            return;
+        }
+        gm_put_str(buf, "localhost", len);
     }
     set_eax(c, 0);
 }
@@ -1575,10 +1578,22 @@ void w_gethostbyname(X86 *c) {
     std::string name = namep ? gm_str(namep, 256) : std::string();
     unsigned char addr[4];
     char host[256];
-    bool own = RECOMP_NETWORK_SOCKETS && os_hostname(host, sizeof host) == 0 &&
-               os_strcasecmp(host, name.c_str()) == 0;
-    if (!name.empty() &&
-        ((own && os_primary_ipv4(addr) == 0) || os_resolve_ipv4(name.c_str(), addr) == 0)) {
+    bool own = os_hostname(host, sizeof host) == 0 && os_strcasecmp(host, name.c_str()) == 0;
+    bool local = own || os_strcasecmp("localhost", name.c_str()) == 0;
+    bool resolved = false;
+    if (!name.empty()) {
+        if ((RECOMP_NETWORK_SOCKETS && own && os_primary_ipv4(addr) == 0) ||
+            os_resolve_ipv4(name.c_str(), addr) == 0) {
+            resolved = true;
+        } else if (local) {
+            addr[0] = 127;
+            addr[1] = 0;
+            addr[2] = 0;
+            addr[3] = 1;
+            resolved = true;
+        }
+    }
+    if (resolved) {
         if (!gethost_cache_live()) {
             GethostCache fresh;
             fresh.hostent = heap_alloc(16, true);
