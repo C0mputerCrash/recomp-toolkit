@@ -255,7 +255,10 @@ RenderTargetCacheStatus RenderTargetCache::ensure_depth(const D3d9DepthView &dep
 RenderTargetCacheResult RenderTargetCache::resolve(const D3d9ColorView &color,
                                                    const D3d9DepthView &depth) {
     using Status = RenderTargetCacheStatus;
-    if (!color.view_id)
+    if (!color.view_id ||
+        (!depth.view_id && (depth.resource_id || depth.format || depth.width || depth.height ||
+                            depth.external_renderbuffer || depth.texture_backed)) ||
+        (depth.external_renderbuffer && depth.texture_backed))
         return {Status::invalid_view};
     const TargetKey key{color.view_id, color.resource_id, color.face,
                         color.level,   color.volume,      depth.view_id};
