@@ -3250,8 +3250,9 @@ Status d3d9_update_surface(D3d9Device &, D3d9Resource &source, uint32_t src_face
         source.resource_type == 1u ? source.surface_desc.format : source.texture_desc.format;
     const uint32_t dfmt = destination.resource_type == 1u ? destination.surface_desc.format
                                                           : destination.texture_desc.format;
-    if (sfmt != dfmt)
-        return err_status(StatusCode::InvalidArgument, "UpdateSurface format mismatch");
+    if (sfmt == d3d9_gl::null_render_target_format ||
+        dfmt == d3d9_gl::null_render_target_format || sfmt != dfmt)
+        return err_status(StatusCode::InvalidArgument, "UpdateSurface incompatible formats");
     int32_t left = 0, top = 0, right = int32_t(src->width), bottom = int32_t(src->height);
     if (!src_rects.empty()) {
         left = src_rects[0].left;
@@ -3334,7 +3335,19 @@ Status d3d9_update_texture(D3d9Device &, D3d9Resource &source, D3d9Resource &des
     return ok_status();
 }
 
-Status d3d9_get_render_target_data(D3d9Device &, uint32_t, D3d9Resource &, uint32_t, uint32_t) {
+Status d3d9_get_render_target_data(D3d9Device &device, uint32_t id, D3d9Resource &destination,
+                                   uint32_t, uint32_t) {
+    const auto is_null = [](const D3d9Resource &resource) {
+        return (resource.resource_type == 1u ? resource.surface_desc.format
+                                              : resource.texture_desc.format) ==
+               d3d9_gl::null_render_target_format;
+    };
+    const auto view = device.registered_views.find(id);
+    const auto resource = device.registered_resources.find(id);
+    if (is_null(destination) ||
+        (view != device.registered_views.end() && is_null(*view->second)) ||
+        (resource != device.registered_resources.end() && is_null(*resource->second)))
+        return err_status(StatusCode::InvalidArgument, "NULL render targets have no readback data");
     return ok_status();
 }
 Status d3d9_color_fill(D3d9Device &, uint32_t, rust::Slice<const D3d9Rect>, uint32_t) {
