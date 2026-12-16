@@ -62,6 +62,7 @@ struct RenderTargetApi {
     void(D3D9_GL_RT_APIENTRY *clear_buffer_fv)(RtEnum, RtInt, const float *) = nullptr;
     void(D3D9_GL_RT_APIENTRY *read_buffer)(RtEnum) = nullptr;
     RtEnum(D3D9_GL_RT_APIENTRY *get_error)() = nullptr;
+    void(D3D9_GL_RT_APIENTRY *framebuffer_parameter_i)(RtEnum, RtEnum, RtInt) = nullptr;
 };
 
 using RenderTargetProcResolver = void *(*)(void *context, const char *name);
