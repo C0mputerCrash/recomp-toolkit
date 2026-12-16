@@ -1808,6 +1808,15 @@ struct D3d9HostDevice {
 #endif
     }
 
+    // Draw outcomes for the bounded present readback trace.
+    uint64_t diag_draws = 0, diag_draw_failures = 0;
+    uint64_t diag_traced_draws = 0, diag_traced_failures = 0;
+    void note_draw_status(bool ok) {
+        ++diag_draws;
+        if (!ok)
+            ++diag_draw_failures;
+    }
+
     void trace_gl_present_readback(uint64_t frame, const std::vector<uint8_t> &pixels) {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         if (!gl_present_trace_due(frame))
@@ -1839,9 +1848,17 @@ struct D3d9HostDevice {
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - first_readback)
                 .count();
-        LOGW("[d3d9-gl-present-readback] frame=%llu t=%.1fs size=%ux%u non_black=%llu "
-             "center=%u,%u,%u,%u fnv=%016llx",
-             static_cast<unsigned long long>(frame), seconds, width, height,
+        const uint64_t new_draws = diag_draws - diag_traced_draws;
+        const uint64_t new_failures = diag_draw_failures - diag_traced_failures;
+        diag_traced_draws = diag_draws;
+        diag_traced_failures = diag_draw_failures;
+        LOGW("[d3d9-gl-present-readback] frame=%llu t=%.1fs draws=%llu(+%llu) "
+             "failed=%llu(+%llu) size=%ux%u non_black=%llu center=%u,%u,%u,%u fnv=%016llx",
+             static_cast<unsigned long long>(frame), seconds,
+             static_cast<unsigned long long>(diag_draws),
+             static_cast<unsigned long long>(new_draws),
+             static_cast<unsigned long long>(diag_draw_failures),
+             static_cast<unsigned long long>(new_failures), width, height,
              static_cast<unsigned long long>(non_black), pixels[center], pixels[center + 1],
              pixels[center + 2], pixels[center + 3], static_cast<unsigned long long>(hash));
 #else

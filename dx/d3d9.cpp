@@ -5777,6 +5777,7 @@ void Dev_DrawPrimitive(X86 *c) {
             : dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
     if (status.code == recomp::d3d::StatusCode::Ok)
         d3d9_refresh_bindings(dev);
+    dev->d3d9_device->note_draw_status(status.code == recomp::d3d::StatusCode::Ok);
     com_ret(c, bridge_result(c, status));
 }
 
@@ -5814,6 +5815,7 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
             ? dev->d3d9_device->draw_gl_bound(lookup, request)
             : dev->d3d9_device->draw_indexed_primitive(arg(c, 1), (int32_t)arg(c, 2), arg(c, 3),
                                                        arg(c, 4), arg(c, 5), prim_count);
+    dev->d3d9_device->note_draw_status(status.code == recomp::d3d::StatusCode::Ok);
     com_ret(c, bridge_result(c, status));
 }
 
@@ -5867,6 +5869,7 @@ void Dev_DrawPrimitiveUP(X86 *c) {
             dev->d3d9_device->draw_primitive_up(arg(c, 1), prim_count, vertex_bytes, arg(c, 4));
     }
     d3d9_refresh_bindings(dev);
+    dev->d3d9_device->note_draw_status(status.code == recomp::d3d::StatusCode::Ok);
     com_ret(c, bridge_result(c, status));
 }
 
@@ -5928,6 +5931,7 @@ void Dev_DrawIndexedPrimitiveUP(X86 *c) {
                                                              vertex_bytes, arg(c, 8));
     }
     d3d9_refresh_bindings(dev);
+    dev->d3d9_device->note_draw_status(status.code == recomp::d3d::StatusCode::Ok);
     com_ret(c, bridge_result(c, status));
 }
 
