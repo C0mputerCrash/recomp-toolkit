@@ -82,11 +82,33 @@ int main() {
     dynamic_constants.dynamic_bool = true;
     const auto v2_dynamic = translate(decode(vs2, false), dynamic_constants);
     const auto p2_dynamic = translate(decode(ps2, true), dynamic_constants);
-    assert(v2_dynamic.source.find("binding=2") != std::string::npos &&
-           v2_dynamic.source.find("binding=3") != std::string::npos);
-    assert(p2_dynamic.source.find("binding=5") != std::string::npos &&
-           p2_dynamic.source.find("binding=6") != std::string::npos &&
-           p2_dynamic.source.find("binding=7") != std::string::npos);
+    assert(v2_dynamic.source.find("binding=2) uniform D9VertexIntConstants { ivec4 vs_icb[16]") !=
+           std::string::npos);
+    assert(v2_dynamic.source.find("binding=3) uniform D9VertexBoolConstants { uvec4 vs_bcb[4]") !=
+           std::string::npos);
+    assert(p2_dynamic.source.find("binding=5") != std::string::npos);
+    assert(p2_dynamic.source.find("binding=6) uniform D9PixelIntConstants { ivec4 ps_icb[16]") !=
+           std::string::npos);
+    assert(p2_dynamic.source.find("binding=7) uniform D9PixelBoolConstants { uvec4 ps_bcb[4]") !=
+           std::string::npos);
+
+    const auto with_dynamic_reads = [&](std::vector<std::uint32_t> words, bool pixel) {
+        words.pop_back();
+        words.insert(words.end(), {inst(kIf, 1), src(kConstBool, 5), inst(kRep, 1),
+                                   src(kConstInt, 3), inst(kMov, 2), dst(kTemp, 0), src(kConst, 0),
+                                   inst(kEndrep, 0), inst(kEndif, 0), kEndToken});
+        return translate(decode(words, pixel), dynamic_constants);
+    };
+    const auto v3_reads = with_dynamic_reads(vs3, false);
+    const auto p3_reads = with_dynamic_reads(ps3, true);
+    assert(v3_reads.source.find("vec4(vs_icb[3])") != std::string::npos &&
+           v3_reads.source.find("vec4(vs_bcb[1][1] != 0u)") != std::string::npos);
+    assert(p3_reads.source.find("vec4(ps_icb[3])") != std::string::npos &&
+           p3_reads.source.find("vec4(ps_bcb[1][1] != 0u)") != std::string::npos);
+    assert(v3_reads.source.find("ps_icb") == std::string::npos &&
+           v3_reads.source.find("ps_bcb") == std::string::npos &&
+           p3_reads.source.find("vs_icb") == std::string::npos &&
+           p3_reads.source.find("vs_bcb") == std::string::npos);
     auto mrt_words = ps3;
     mrt_words.pop_back();
     mrt_words.insert(mrt_words.end(), {inst(1, 2), dst(8, 2), src(2, 0), inst(1, 2), dst(8, 3),
