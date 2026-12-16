@@ -108,8 +108,6 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
     constexpr TextureGlEnum texture_base_level = 0x813c;
     constexpr TextureGlEnum texture_max_level = 0x813d;
     constexpr TextureGlEnum unpack_alignment = 0x0cf5;
-    constexpr TextureGlInt one = 1;
-    constexpr TextureGlInt alpha = 0x1906;
     api.bind_texture(texture_target, texture);
     if (format == 23 || format == 111)
         api.pixel_store_i(unpack_alignment, 2);
@@ -177,8 +175,10 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
     api.tex_parameter_i(texture_target, texture_base_level, 0);
     api.tex_parameter_i(texture_target, texture_max_level,
                         static_cast<TextureGlInt>(chain.count - 1));
-    api.tex_parameter_i(texture_target, texture_swizzle_a,
-                        format == 22 || format == 23 ? one : alpha);
+    const auto swizzle = texture_sampling_swizzle(format);
+    api.tex_parameter_i(texture_target, 0x8e43, swizzle.green);
+    api.tex_parameter_i(texture_target, 0x8e44, swizzle.blue);
+    api.tex_parameter_i(texture_target, texture_swizzle_a, swizzle.alpha);
     return TextureUploadStatus::ok;
 }
 
@@ -235,8 +235,6 @@ inline TextureUploadStatus upload_texture_3d(const TextureUploadApi &api, Textur
     constexpr TextureGlEnum texture_swizzle_a = 0x8e45;
     constexpr TextureGlEnum texture_base_level = 0x813c;
     constexpr TextureGlEnum texture_max_level = 0x813d;
-    constexpr TextureGlInt one = 1;
-    constexpr TextureGlInt alpha = 0x1906;
     size_t scratch_bytes = 0;
     std::array<DxtDecode, 32> decoded_levels{};
     for (size_t i = 0; i < chain.count; ++i) {
@@ -357,7 +355,10 @@ inline TextureUploadStatus upload_texture_3d(const TextureUploadApi &api, Textur
     api.pixel_store_i(unpack_alignment, 4);
     api.tex_parameter_i(texture_3d, texture_base_level, 0);
     api.tex_parameter_i(texture_3d, texture_max_level, static_cast<TextureGlInt>(chain.count - 1));
-    api.tex_parameter_i(texture_3d, texture_swizzle_a, format == 22 || format == 23 ? one : alpha);
+    const auto swizzle = texture_sampling_swizzle(format);
+    api.tex_parameter_i(texture_3d, 0x8e43, swizzle.green);
+    api.tex_parameter_i(texture_3d, 0x8e44, swizzle.blue);
+    api.tex_parameter_i(texture_3d, texture_swizzle_a, swizzle.alpha);
     return TextureUploadStatus::ok;
 }
 
