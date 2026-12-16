@@ -625,8 +625,13 @@ const EffectCompileDiskCache *native_fxo_replay_disk() {
         const char *identity = recomp_env("D3DX_NATIVE_FXO_REPLAY_ID");
         OsStat st{};
         if (!dir || !*dir || !identity || !*identity || std::strlen(identity) > 256 ||
-            os_lstat(dir, &st) || !st.is_dir || st.is_symlink)
+            os_lstat(dir, &st) || !st.is_dir || st.is_symlink) {
+            if (dir && *dir)
+                LOGW("D3DX FXO replay directory or identity rejected: dir=%s identity=%s",
+                     dir, identity ? identity : "(unset)");
             return std::nullopt;
+        }
+        LOGW("D3DX FXO replay enabled: dir=%s identity=%s", dir, identity);
         return EffectCompileDiskCache(dir, identity);
     }();
     return disk ? &*disk : nullptr;
@@ -944,75 +949,91 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     compiler->source_id_known = identify;
 
 #if defined(RECOMP_NO_VKD3D)
-    initialize_include_trace(include, size);
-    std::string preproc_err;
-    const bool ok =
-        preprocess_portable_effect(gm_ptr(source), size, definitions, include, compiler->source,
-                                   preproc_err);
-    finish_include_trace(include, ok ? 0 : -1);
-    if (!ok) {
-        const char *message =
-            preproc_err.empty() ? "D3DXCreateEffectCompiler: preprocessing failed" : preproc_err.c_str();
-        LOGW("D3DXCreateEffectCompiler: %s", message);
-        fail(c, kEFail, errors, message);
-        return;
-    }
+    const bool portable_only = true;
 #else
-    std::vector<vkd3d_shader_macro> macros;
-    macros.reserve(definitions.size());
-    for (const auto &macro : definitions)
-        macros.push_back({macro.name.c_str(), macro.definition.c_str()});
-
-    initialize_include_trace(include, size);
-    vkd3d_shader_preprocess_info preprocess{};
-    preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
-    preprocess.macros = macros.data();
-    preprocess.macro_count = unsigned(macros.size());
-    preprocess.pfn_open_include = effect_include_open;
-    preprocess.pfn_close_include = effect_include_close;
-    preprocess.include_context = &include;
-    vkd3d_shader_compile_info info{};
-    info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
-    info.next = &preprocess;
-    info.source = {gm_ptr(source), size};
-    info.source_type = VKD3D_SHADER_SOURCE_HLSL;
-    info.target_type = VKD3D_SHADER_TARGET_FX;
-    info.log_level = VKD3D_SHADER_LOG_WARNING;
-    ShaderOutput preprocessed;
-    int result = vkd3d_shader_preprocess(&info, &preprocessed.code, &preprocessed.messages);
-    finish_include_trace(include, result);
-    if (result < 0 || !preprocessed.code.code) {
-        const char *message = preprocessed.messages && *preprocessed.messages
-                                  ? preprocessed.messages
-                                  : "D3DXCreateEffectCompiler: preprocessing failed";
-        LOGW("D3DXCreateEffectCompiler: %s", message);
-        fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
+    const char *export_dir = recomp_env("D3DX_PORTABLE_FXO_DIR");
+    const bool portable_only = export_dir && *export_dir;
+    if (portable_only && !portable_fxo_export_disk()) {
+        fail(c, kEInvalidArg, errors, "D3DX portable FXO export directory is invalid");
         return;
     }
-
-    compiler->source.assign(static_cast<const char *>(preprocessed.code.code),
-                            preprocessed.code.size);
-    const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
-    if (portable_fxo_export_disk() || (replay_option && std::strcmp(replay_option, "1") == 0)) {
-        EffectIncludes port_inc{c, arg(c, 3), source, include.open, include.close, id};
-        std::string port_err;
-        initialize_include_trace(port_inc, size);
-        const bool port_ok = preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
-                                                        compiler->portable_source, port_err);
-        finish_include_trace(port_inc, port_ok ? 0 : -1);
-        if (!port_ok) {
-            compiler->portable_source.clear();
-            LOGW("D3DX portable FXO preprocessing failed: %s", port_err.c_str());
-        } else if (trace) {
-            std::fprintf(stderr, "[d3dx-portable-fxo] raw=%016llx source=%016llx source_bytes=%zu\n",
-                         (unsigned long long)id,
-                         (unsigned long long)source_fingerprint(compiler->portable_source.data(),
-                                                                compiler->portable_source.size()),
-                         compiler->portable_source.size());
+#endif
+    if (portable_only) {
+        initialize_include_trace(include, size);
+        std::string preproc_err;
+        const bool ok =
+            preprocess_portable_effect(gm_ptr(source), size, definitions, include, compiler->source,
+                                       preproc_err);
+        finish_include_trace(include, ok ? 0 : -1);
+        if (!ok) {
+            const char *message =
+                preproc_err.empty() ? "D3DXCreateEffectCompiler: preprocessing failed" : preproc_err.c_str();
+            LOGW("D3DXCreateEffectCompiler: %s", message);
+            fail(c, kEFail, errors, message);
+            return;
         }
+#if !defined(RECOMP_NO_VKD3D)
+        compiler->portable_source = compiler->source;
+#endif
     }
-    if (preprocessed.messages && *preprocessed.messages)
-        error_buffer(errors, preprocessed.messages);
+#if !defined(RECOMP_NO_VKD3D)
+    else {
+        std::vector<vkd3d_shader_macro> macros;
+        macros.reserve(definitions.size());
+        for (const auto &macro : definitions)
+            macros.push_back({macro.name.c_str(), macro.definition.c_str()});
+
+        initialize_include_trace(include, size);
+        vkd3d_shader_preprocess_info preprocess{};
+        preprocess.type = VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO;
+        preprocess.macros = macros.data();
+        preprocess.macro_count = unsigned(macros.size());
+        preprocess.pfn_open_include = effect_include_open;
+        preprocess.pfn_close_include = effect_include_close;
+        preprocess.include_context = &include;
+        vkd3d_shader_compile_info info{};
+        info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
+        info.next = &preprocess;
+        info.source = {gm_ptr(source), size};
+        info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+        info.target_type = VKD3D_SHADER_TARGET_FX;
+        info.log_level = VKD3D_SHADER_LOG_WARNING;
+        ShaderOutput preprocessed;
+        int result = vkd3d_shader_preprocess(&info, &preprocessed.code, &preprocessed.messages);
+        finish_include_trace(include, result);
+        if (result < 0 || !preprocessed.code.code) {
+            const char *message = preprocessed.messages && *preprocessed.messages
+                                      ? preprocessed.messages
+                                      : "D3DXCreateEffectCompiler: preprocessing failed";
+            LOGW("D3DXCreateEffectCompiler: %s", message);
+            fail(c, result == VKD3D_ERROR_OUT_OF_MEMORY ? kEOutOfMemory : kEFail, errors, message);
+            return;
+        }
+
+        compiler->source.assign(static_cast<const char *>(preprocessed.code.code),
+                                preprocessed.code.size);
+        const char *replay_option = recomp_env("D3DX_NATIVE_FXO_REPLAY");
+        if (replay_option && std::strcmp(replay_option, "1") == 0) {
+            EffectIncludes port_inc{c, arg(c, 3), source, include.open, include.close, id};
+            std::string port_err;
+            initialize_include_trace(port_inc, size);
+            const bool port_ok = preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
+                                                            compiler->portable_source, port_err);
+            finish_include_trace(port_inc, port_ok ? 0 : -1);
+            if (!port_ok) {
+                compiler->portable_source.clear();
+                LOGW("D3DX portable FXO preprocessing failed: %s", port_err.c_str());
+            } else if (trace) {
+                std::fprintf(stderr, "[d3dx-portable-fxo] raw=%016llx source=%016llx source_bytes=%zu\n",
+                             (unsigned long long)id,
+                             (unsigned long long)source_fingerprint(compiler->portable_source.data(),
+                                                                    compiler->portable_source.size()),
+                             compiler->portable_source.size());
+            }
+        }
+        if (preprocessed.messages && *preprocessed.messages)
+            error_buffer(errors, preprocessed.messages);
+    }
 #endif
     if (trace)
         std::fprintf(stderr, "d3dx source: fx raw=%016llx preprocessed=%016llx bytes=%zu\n",
@@ -1064,13 +1085,17 @@ void EfxCompiler_CompileEffect(X86 *c) {
     const auto *replay_disk = native_fxo_replay_disk();
     if (replay_disk) {
         auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags, true);
-        if (trace_shader_sources() || !hit)
+        static unsigned lookups = 0;
+        if (trace_shader_sources() || !hit || lookups < 128)
             std::fprintf(stderr,
-                         "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu\n",
+                         "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu "
+                         "source_bytes=%zu\n",
                          hit ? "hit" : "miss",
                          (unsigned long long)source_fingerprint(compiler.source.data(),
                                                                 compiler.source.size()),
-                         flags, hit ? hit->bytes.size() : size_t(0));
+                         flags, hit ? hit->bytes.size() : size_t(0), compiler.source.size());
+        if (lookups < 128)
+            ++lookups;
         if (hit) {
             write_effect_bytecode(c, out, errors, hit->bytes.data(), uint32_t(hit->bytes.size()),
                                   hit->diagnostics.c_str());
@@ -1115,7 +1140,11 @@ void EfxCompiler_CompileEffect(X86 *c) {
     const auto create = (force_vkd3d || replay) ? NativeFxCreate{} : native_effect_compiler();
     // An export is compiled from exactly the portable source used by replay,
     // never from a cached result for a different preprocessing implementation.
-    if (create && portable_fxo_export_disk()) {
+    if (portable_fxo_export_disk()) {
+        if (!create) {
+            fail(c, kEFail, errors, "D3DX portable FXO export requires the native compiler");
+            return;
+        }
         if (compiler.portable_source.empty()) {
             fail(c, kEFail, errors, "D3DX portable FXO export requires portable preprocessing");
             return;
