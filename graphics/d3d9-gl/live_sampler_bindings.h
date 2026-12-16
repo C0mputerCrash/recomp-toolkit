@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sampler_state.h"
+#include "color_target_format.h"
 
 #include <string>
 #include <string_view>
@@ -171,7 +172,7 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
         const bool depth_texture = (d.usage & 2u) && depth_format && d.pool == 0 && d.levels == 1;
         if ((d.usage & 0x400u) || ((d.usage & 2u) && !depth_texture))
             return {LiveSamplerStatus::unsupported_texture, stage, 6, d.usage};
-        if (!(d.format == 21 || d.format == 22 || d.format == 23 || d.format == 111 ||
+        if (!(d.format == 21 || d.format == 22 || d.format == 23 || float_color_format(d.format) ||
               d.format == 0x31545844 || d.format == 0x33545844 || d.format == 0x35545844 ||
               d.format == 28 || depth_texture))
             return {LiveSamplerStatus::unsupported_texture, stage, 7, d.format};
