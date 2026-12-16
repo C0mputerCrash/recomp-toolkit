@@ -4,6 +4,8 @@
 
 namespace d3d9_gl {
 
+constexpr uint32_t null_render_target_format = 0x4c4c554eu; // FOURCC NULL
+
 struct ColorTargetFormat {
     uint32_t internal = 0, external = 0, type = 0, bytes = 0;
     bool alpha = false;
