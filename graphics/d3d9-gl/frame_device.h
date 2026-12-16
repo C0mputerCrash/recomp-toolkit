@@ -65,6 +65,9 @@ class FrameDevice {
     // Reads only RT0; preserves read/draw FBO, read selection and pixel-pack state.
     // On failure the output is unchanged.
     FrameDeviceResult readback(std::vector<uint8_t> &rgba);
+    // Same contract for another RT0-backed framebuffer of this context.
+    FrameDeviceResult readback_framebuffer(uint32_t framebuffer, uint32_t width, uint32_t height,
+                                           std::vector<uint8_t> &rgba);
     FrameDeviceResult shutdown();
     void abandon_context() noexcept;
 

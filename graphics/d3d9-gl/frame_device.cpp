@@ -119,10 +119,17 @@ FrameDeviceResult FrameDevice::clear(uint32_t flags, uint32_t argb, float depth,
 FrameDeviceResult FrameDevice::readback(std::vector<uint8_t> &rgba) {
     if (!target_ || !target_->framebuffer())
         return {FrameDeviceStatus::invalid_request};
+    return readback_framebuffer(target_->framebuffer(), target_->width(), target_->height(), rgba);
+}
+
+FrameDeviceResult FrameDevice::readback_framebuffer(uint32_t framebuffer, uint32_t width,
+                                                    uint32_t height, std::vector<uint8_t> &rgba) {
+    if (!target_ || !framebuffer)
+        return {FrameDeviceStatus::invalid_request};
     if (!is_current())
         return {FrameDeviceStatus::wrong_context};
     size_t bytes = 0;
-    if (!rgba_byte_count(target_->width(), target_->height(), bytes))
+    if (!rgba_byte_count(width, height, bytes))
         return {FrameDeviceStatus::invalid_request};
     const uint32_t initial_error = readback_api_.get_error();
     if (initial_error != gl_no_error)
@@ -148,7 +155,7 @@ FrameDeviceResult FrameDevice::readback(std::vector<uint8_t> &rgba) {
 
     // Never touch the draw FBO. Diagnostics may read the backbuffer while
     // an unrelated offscreen FBO is selected for drawing.
-    gl.bind_framebuffer(gl_read_framebuffer, target_->framebuffer());
+    gl.bind_framebuffer(gl_read_framebuffer, framebuffer);
     uint32_t error = gl.get_error();
     int32_t old_read_buffer = 0;
     bool read_known = false;
@@ -168,9 +175,8 @@ FrameDeviceResult FrameDevice::readback(std::vector<uint8_t> &rgba) {
         error = gl.get_error();
     }
     if (!error) {
-        gl.read_pixels(0, 0, static_cast<int32_t>(target_->width()),
-                       static_cast<int32_t>(target_->height()), gl_rgba, gl_unsigned_byte,
-                       pixels.data());
+        gl.read_pixels(0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height), gl_rgba,
+                       gl_unsigned_byte, pixels.data());
         error = gl.get_error();
     }
 
@@ -186,10 +192,10 @@ FrameDeviceResult FrameDevice::readback(std::vector<uint8_t> &rgba) {
     if (error || restore_error)
         return {FrameDeviceStatus::readback_failed, error ? error : restore_error};
 
-    const size_t row_bytes = size_t(target_->width()) * 4u;
-    for (uint32_t y = 0; y < target_->height() / 2; ++y) {
+    const size_t row_bytes = size_t(width) * 4u;
+    for (uint32_t y = 0; y < height / 2; ++y) {
         auto top = pixels.begin() + size_t(y) * row_bytes;
-        auto bottom = pixels.begin() + size_t(target_->height() - y - 1) * row_bytes;
+        auto bottom = pixels.begin() + size_t(height - y - 1) * row_bytes;
         std::swap_ranges(top, top + row_bytes, bottom);
     }
     rgba.swap(pixels);

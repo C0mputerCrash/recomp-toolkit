@@ -237,6 +237,21 @@ void apply_switch_defaults() {
             os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", "40");
         log_line("[switch] bounded GL present readback trace enabled");
     }
+    const std::string draw_trace_flag = g_app_dir + "/d3d9-draw-trace.flag";
+    if (!os_getenv("RECOMP_D3D9_GL_DRAW_TRACE") && file_exists(draw_trace_flag)) {
+        // One present frame: per-draw state and target pixels, backbuffer
+        // mutations, and the GLSL sources of its shader pairs.
+        os_setenv("RECOMP_D3D9_GL_DRAW_TRACE", "1");
+        if (!os_getenv("RECOMP_D3D9_GL_DRAW_TRACE_FRAME"))
+            os_setenv("RECOMP_D3D9_GL_DRAW_TRACE_FRAME", "600");
+        if (!os_getenv("RECOMP_D3D9_GL_MUTATION_TRACE")) {
+            os_setenv("RECOMP_D3D9_GL_MUTATION_TRACE", "1");
+            os_setenv("RECOMP_D3D9_GL_MUTATION_TRACE_FRAME",
+                      os_getenv("RECOMP_D3D9_GL_DRAW_TRACE_FRAME"));
+        }
+        log_line("[switch] single-frame GL draw trace enabled (frame %s)",
+                 os_getenv("RECOMP_D3D9_GL_DRAW_TRACE_FRAME"));
+    }
     os_setenv("RECOMP_EXE", g_exe_path.c_str());
     log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_D3D9_BACKEND=%s",
              os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));

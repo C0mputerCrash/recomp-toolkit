@@ -124,6 +124,7 @@ struct D3d9HostDevice {
     uint64_t gl_present_trace_frame = 0;
     uint32_t gl_present_trace_captures = 0;
     uint32_t gl_mutation_samples = 0;
+    uint32_t gl_draw_trace_samples = 0;
     bool gl_mutation_have_previous = false;
     uint64_t gl_mutation_previous_hash = 0;
     struct GlTargetBinding {
@@ -1701,6 +1702,99 @@ struct D3d9HostDevice {
         }();
         return window;
     }
+    struct GlDrawTraceWindow {
+        bool enabled = false;
+        uint64_t frame = 0;
+        uint32_t limit = 64;
+    };
+    static const GlDrawTraceWindow &gl_draw_trace_window() {
+        static const GlDrawTraceWindow window = [] {
+            GlDrawTraceWindow result{};
+            const char *enabled = os_getenv("RECOMP_D3D9_GL_DRAW_TRACE");
+            result.enabled = enabled && enabled[0] == '1' && enabled[1] == '\0';
+            if (!result.enabled)
+                return result;
+            result.frame = gl_trace_env_u64("RECOMP_D3D9_GL_DRAW_TRACE_FRAME", 600);
+            result.limit = static_cast<uint32_t>(std::min<uint64_t>(
+                gl_trace_env_u64("RECOMP_D3D9_GL_DRAW_TRACE_LIMIT", 64), UINT32_MAX));
+            LOGW("[d3d9-gl-draw-trace] enabled frame=%llu limit=%u",
+                 static_cast<unsigned long long>(result.frame), result.limit);
+            return result;
+        }();
+        return window;
+    }
+    bool gl_draw_trace_active() const {
+        const auto &window = gl_draw_trace_window();
+        return window.enabled && gl_present_trace_frame == window.frame &&
+               gl_draw_trace_samples < window.limit;
+    }
+    // One line per successful GL draw in the selected present frame, with the
+    // translated state and the pixel statistics of the draw's own target.
+    template <class Trace, class Plan>
+    void trace_gl_draw(const Trace &trace, const Plan &samplers, uint32_t view, uint32_t vs,
+                       uint32_t ps, d3d9_gl::RenderTarget &target) {
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        if (!gl_draw_trace_active() || !gl_frame_device)
+            return;
+        ++gl_draw_trace_samples;
+        std::vector<uint8_t> pixels;
+        const auto read = gl_frame_device->readback_framebuffer(
+            target.framebuffer(), target.width(), target.height(), pixels);
+        uint64_t non_black = 0, alpha = 0, hash = 14695981039346656037ull;
+        uint32_t center[4] = {};
+        if (read.status == d3d9_gl::FrameDeviceStatus::ok &&
+            pixels.size() == size_t(target.width()) * target.height() * 4) {
+            for (size_t offset = 0; offset < pixels.size(); offset += 4) {
+                if (pixels[offset] || pixels[offset + 1] || pixels[offset + 2])
+                    ++non_black;
+                if (pixels[offset + 3])
+                    ++alpha;
+                for (size_t channel = 0; channel < 4; ++channel) {
+                    hash ^= pixels[offset + channel];
+                    hash *= 1099511628211ull;
+                }
+            }
+            const size_t c =
+                (size_t(target.height() / 2) * target.width() + target.width() / 2) * 4;
+            for (size_t channel = 0; channel < 4; ++channel)
+                center[channel] = pixels[c + channel];
+        }
+        std::string textures;
+        for (uint32_t unit = 0; unit < d3d9_gl::live_sampler_units; ++unit)
+            if (samplers.bound & (1u << unit))
+                textures += (textures.empty() ? "" : ",") + std::to_string(unit) + ":" +
+                            std::to_string(samplers.stages[unit].id) + "/" +
+                            std::to_string(samplers.stages[unit].levels);
+        LOGW("[d3d9-gl-draw-trace] frame=%llu n=%u prim=%u count=%u indexed=%u inline=%u "
+             "view=%u fbo=%u res=%u fmt=%u size=%ux%u depth_fmt=%u vs=%u ps=%u prog=%u "
+             "sampled=0x%x unbound=0x%x tex=[%s] blend=%u(%u,%u,%u,%u op %u,%u) "
+             "mask=%u%u%u%u depth=%u/%u func=%u cull=%u scissor=%u(%u,%u,%u,%u) stencil=%u "
+             "read=%u non_black=%llu alpha=%llu center=%u,%u,%u,%u fnv=%016llx",
+             static_cast<unsigned long long>(gl_present_trace_frame), gl_draw_trace_samples,
+             trace.primitive, trace.primitives, unsigned(trace.indexed),
+             unsigned(trace.inline_geometry), view, trace.framebuffer, trace.color_resource,
+             trace.format, trace.width, trace.height, trace.depth_format, vs, ps, trace.program,
+             unsigned(samplers.sampled), unsigned(samplers.unbound), textures.c_str(),
+             unsigned(trace.gl_blend_enabled), trace.gl_blend_factors[0], trace.gl_blend_factors[1],
+             trace.gl_blend_factors[2], trace.gl_blend_factors[3], trace.gl_blend_ops[0],
+             trace.gl_blend_ops[1], unsigned(trace.gl_color_masks[0]),
+             unsigned(trace.gl_color_masks[1]), unsigned(trace.gl_color_masks[2]),
+             unsigned(trace.gl_color_masks[3]), unsigned(trace.gl_depth_enabled),
+             unsigned(trace.gl_depth_write), trace.gl_depth_func, unsigned(trace.gl_cull_enabled),
+             unsigned(trace.gl_scissor_enabled), trace.gl_scissor_rect[0], trace.gl_scissor_rect[1],
+             trace.gl_scissor_rect[2], trace.gl_scissor_rect[3], unsigned(trace.gl_stencil_enabled),
+             unsigned(read.status), static_cast<unsigned long long>(non_black),
+             static_cast<unsigned long long>(alpha), center[0], center[1], center[2], center[3],
+             static_cast<unsigned long long>(hash));
+#else
+        (void)trace;
+        (void)samplers;
+        (void)view;
+        (void)vs;
+        (void)ps;
+        (void)target;
+#endif
+    }
     struct GlMutationTrace {
         bool enabled = false;
         uint64_t frame = 0;
@@ -2069,10 +2163,10 @@ struct D3d9HostDevice {
             const auto prepare_state = [&](d3d9_gl::RenderTarget &target, uint32_t program,
                                            const auto &vertex, const auto &pixel) {
                 trace.program = program;
-                dump_gl_shader_sources(vs, ps,
-                                       std::string_view(vertex.source.data(), vertex.source.size()),
-                                       std::string_view(pixel.source.data(), pixel.source.size()),
-                                       recomp::d3d::d3d9_gl_draw_readback_requested(*value));
+                dump_gl_shader_sources(
+                    vs, ps, std::string_view(vertex.source.data(), vertex.source.size()),
+                    std::string_view(pixel.source.data(), pixel.source.size()),
+                    recomp::d3d::d3d9_gl_draw_readback_requested(*value) || gl_draw_trace_active());
                 if (!program || (vertex.bound_stages | pixel.bound_stages) != samplers.bound) {
                     state_error = "translated shader sampler mask does not match live bindings";
                     state_unsupported = true;
@@ -2201,6 +2295,7 @@ struct D3d9HostDevice {
                     trace.mutation_sample =
                         trace_gl_backbuffer_mutation("draw", active_target.view, vs, ps);
                 }
+                trace_gl_draw(trace, samplers, active_target.view, vs, ps, *target);
                 return finish(Code::Ok, {});
             }
             std::string message =
