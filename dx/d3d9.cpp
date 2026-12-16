@@ -194,8 +194,9 @@ static void d3d9_validate_gl_program(ComObj *dev) {
                         uint32_t texture_id = 0, descriptor_status = UINT32_MAX;
                         uint32_t resource_type = 0, format = 0, usage = 0, pool = 0;
                         uint32_t width = 0, height = 0, depth = 0, levels = 0;
-                        if (sampled.stage < 16) {
-                            const auto bound = device.texture(sampled.stage);
+                        if (sampled.stage < d3d9_gl::live_sampler_units) {
+                            const auto bound =
+                                device.texture(d3d9_gl::live_sampler_device_stage(sampled.stage));
                             texture_id = bound.value;
                             if (bound.status.code == recomp::d3d::StatusCode::Ok && bound.value) {
                                 const auto *resource = lookup(bound.value);
@@ -456,9 +457,9 @@ static void d3d9_ref_del(uint32_t id) {
     if (ComObj *o = com_get(id))
         com_release_internal(o);
 }
-static std::array<uint32_t, 41> d3d9_binding_ids(ComObj *dev,
-                                                 const recomp::d3d::D3d9Bindings &bindings) {
-    std::array<uint32_t, 41> out{};
+static std::array<uint32_t, kD3d9BindingSlots>
+d3d9_binding_ids(ComObj *dev, const recomp::d3d::D3d9Bindings &bindings) {
+    std::array<uint32_t, kD3d9BindingSlots> out{};
     std::copy(bindings.textures.begin(), bindings.textures.end(), out.begin());
     std::copy(bindings.streams.begin(), bindings.streams.end(), out.begin() + 16);
     out[32] = bindings.indices;
@@ -471,6 +472,10 @@ static std::array<uint32_t, 41> d3d9_binding_ids(ComObj *dev,
     out[33] = resolve(dev->d3d9_device->shader_views, bindings.vertex_shader);
     out[34] = resolve(dev->d3d9_device->shader_views, bindings.pixel_shader);
     out[35] = resolve(dev->d3d9_device->decl_views, bindings.declaration);
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    std::copy(bindings.vertex_textures.begin(), bindings.vertex_textures.end(),
+              out.begin() + kD3d9VertexTextureBindingSlot);
+#endif
     return out;
 }
 static std::set<uint32_t> d3d9_binding_set(ComObj *dev, const recomp::d3d::D3d9Bindings &bindings) {
@@ -489,11 +494,11 @@ static void d3d9_reconcile(std::set<uint32_t> &current, const std::set<uint32_t>
             d3d9_ref_add(id);
     current = desired;
 }
-static bool d3d9_reconcile_bindings(std::array<uint32_t, 41> &snapshot,
-                                    const std::array<uint32_t, 41> &ids) {
+static bool d3d9_reconcile_bindings(std::array<uint32_t, kD3d9BindingSlots> &snapshot,
+                                    const std::array<uint32_t, kD3d9BindingSlots> &ids) {
     if (snapshot == ids)
         return true;
-    std::array<uint32_t, 41> released;
+    std::array<uint32_t, kD3d9BindingSlots> released;
     size_t count = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         if (snapshot[i] == ids[i])
@@ -527,13 +532,12 @@ static void d3d9_refresh_bindings(ComObj *dev, bool effect_pass = false) {
     if (host->gl_renderer_enabled()) {
         for (uint32_t index = 1; index < 4; ++index) {
             const auto target = host->render_target(index);
-            if (target.status.code == recomp::d3d::StatusCode::Ok &&
-                target.value != 0xffffffffu)
+            if (target.status.code == recomp::d3d::StatusCode::Ok && target.value != 0xffffffffu)
                 live[37 + index] = target.value;
         }
     }
     auto recording = result.recording_active ? d3d9_binding_ids(dev, result.recording)
-                                             : std::array<uint32_t, 41>{};
+                                             : std::array<uint32_t, kD3d9BindingSlots>{};
     const bool live_unchanged = d3d9_reconcile_bindings(host->live_bindings, live);
     const bool recording_unchanged = d3d9_reconcile_bindings(host->recording_bindings, recording);
     static const bool count_refreshes = [] {
@@ -5514,7 +5518,13 @@ void Dev_SetTexture(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    if (stage >= 16) {
+    size_t binding_slot = stage;
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    if (stage >= D3DVERTEXTEXTURESAMPLER0 && stage <= D3DVERTEXTEXTURESAMPLER3)
+        binding_slot = kD3d9VertexTextureBindingSlot + (stage - D3DVERTEXTEXTURESAMPLER0);
+    else
+#endif
+        if (stage >= 16) {
         if (stage >= D3DDMAPSAMPLER && stage <= D3DVERTEXTEXTURESAMPLER3)
             imports_unsupported(c);
         com_ret(c, D3DERR_INVALIDCALL);
@@ -5530,7 +5540,7 @@ void Dev_SetTexture(X86 *c) {
     }
     recomp::d3d::Status status = dev->d3d9_device->set_texture(stage, tex ? tex->id : 0);
     if (d3d_bridge_ok(status))
-        d3d9_bind_slot(dev, stage, tex ? tex->id : 0);
+        d3d9_bind_slot(dev, binding_slot, tex ? tex->id : 0);
     com_ret(c, bridge_result(c, status));
 }
 
@@ -6984,7 +6994,11 @@ void Dev_SetSamplerState(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    if (!dev->d3d9_device || sampler >= 16) {
+    bool vertex_sampler = false;
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    vertex_sampler = sampler >= D3DVERTEXTEXTURESAMPLER0 && sampler <= D3DVERTEXTEXTURESAMPLER3;
+#endif
+    if (!dev->d3d9_device || (sampler >= 16 && !vertex_sampler)) {
         if (sampler >= D3DDMAPSAMPLER && sampler <= D3DVERTEXTEXTURESAMPLER3)
             imports_unsupported(c);
         com_ret(c, D3DERR_INVALIDCALL);

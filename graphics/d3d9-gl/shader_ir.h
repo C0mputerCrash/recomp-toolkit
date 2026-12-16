@@ -93,6 +93,7 @@ enum Opcode : std::uint32_t {
     kDp2add = 90,
     kDsx = 91,
     kDsy = 92,
+    kTexldl = 95,
     kPhase = 0xfffd,
     kComment = 0xfffe,
     kEnd = 0xffff,

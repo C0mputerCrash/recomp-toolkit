@@ -40,12 +40,10 @@ bool D3d9ProgramCache::SourceKey::operator==(const SourceKey &other) const noexc
 
 std::size_t D3d9ProgramCache::SourceKeyHash::operator()(const SourceKey &key) const noexcept {
     std::uint64_t h = key.pixel ? 0x100000001b3ull : 0xcbf29ce484222325ull;
-    h = mix_hash(h, (std::uint64_t(key.variant.unbound) << 48) |
-                        (std::uint64_t(key.variant.cube) << 32) |
-                        (std::uint64_t(key.variant.volume) << 16) | key.variant.projected);
-    h = mix_hash(h, (std::uint64_t(key.variant.depth) << 48) |
-                        (std::uint64_t(key.variant.alpha) << 32) |
-                        (std::uint64_t(key.variant.raw_inputs) << 16) |
+    h = mix_hash(h, (std::uint64_t(key.variant.unbound) << 32) | key.variant.cube);
+    h = mix_hash(h, (std::uint64_t(key.variant.volume) << 32) | key.variant.projected);
+    h = mix_hash(h, (std::uint64_t(key.variant.depth) << 32) | key.variant.alpha);
+    h = mix_hash(h, (std::uint64_t(key.variant.raw_inputs) << 16) |
                         (key.variant.dynamic_int ? 1u : 0u) | (key.variant.dynamic_bool ? 2u : 0u) |
                         (key.variant.mrt ? 4u : 0u) | (key.variant.fog ? 8u : 0u) |
                         (key.variant.srgb_write ? 16u : 0u));

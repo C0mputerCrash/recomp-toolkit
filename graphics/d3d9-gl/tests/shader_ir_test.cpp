@@ -89,5 +89,14 @@ int main() {
     assert(d3d9_gl::shader_ir::decode(defs, true, &p, &error));
     assert(p.float_definitions.at(3)[0] == 1.0f && p.int_definitions.at(2)[3] == 4 &&
            p.bool_definitions.at(1));
+    // vs_3_0 vertex texture fetch: dcl_2d s0..s3 and texldl.
+    const std::vector<std::uint32_t> vs3_texldl = {
+        0xfffe0300, inst(31, 2), 0,          dst(1, 0),  inst(31, 2), 0,
+        dst(6, 0),  inst(31, 2), (2u << 27), dst(10, 3), inst(95, 3), dst(0, 0),
+        src(1, 0),  src(10, 3),  inst(1, 2), dst(6, 0),  src(0, 0),   kEnd};
+    assert(d3d9_gl::shader_ir::decode(vs3_texldl, false, &p, &error));
+    assert(p.samples(3) && p.samplers.at(3) == 2 && p.sampled_samplers().size() == 1);
+    expect_bad({0xfffe0300, inst(31, 2), (2u << 27), dst(10, 4), kEnd}, false);
+    expect_bad({0xfffe0200, inst(31, 2), (2u << 27), dst(10, 0), kEnd}, false);
     std::cout << "shader_ir_test: valid VS2/VS3/PS2/PS3 and fail-closed streams passed\n";
 }

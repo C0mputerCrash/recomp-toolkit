@@ -29,7 +29,7 @@ struct Emitter {
     GlslShaderSource result;
     std::string body, failure;
     std::set<std::uint32_t> bound;
-    std::uint16_t sampled = 0;
+    std::uint32_t sampled = 0;
     unsigned serial = 0;
     std::vector<std::pair<std::uint32_t, std::string>> texm_rows;
 
@@ -39,16 +39,22 @@ struct Emitter {
         if (failure.empty())
             failure = std::move(message);
     }
-    bool bit(std::uint16_t bits, std::uint32_t i) const {
-        return i < 16 && (bits & (1u << i));
+    bool bit(std::uint32_t bits, std::uint32_t i) const {
+        return i < 32 && (bits & (1u << i));
+    }
+    std::uint32_t unit(std::uint32_t stage) const {
+        return p.pixel ? stage : kGlslVertexSamplerUnit + stage;
+    }
+    std::string sampler_name(std::uint32_t stage) const {
+        return "tx" + std::to_string(unit(stage));
     }
     std::uint32_t kind(std::uint32_t stage) const {
         const auto it = p.samplers.find(stage);
         if (it != p.samplers.end())
             return it->second;
-        if (bit(v.cube, stage))
+        if (bit(v.cube, unit(stage)))
             return kCube;
-        if (bit(v.volume, stage))
+        if (bit(v.volume, unit(stage)))
             return kVolume;
         return 2;
     }
@@ -100,10 +106,9 @@ struct Emitter {
                     return "d9_c" + std::to_string(s.index) + "()";
                 return bank() + '[' + std::to_string(s.index) + ']';
             }
-            const auto idx = "clamp(int(a0." +
-                             std::string(1, kComponent[s.relative_component & 3u]) + ") + " +
-                             std::to_string(s.index) + ", 0, " +
-                             std::to_string(p.const_limit() - 1) + ")";
+            const auto idx =
+                "clamp(int(a0." + std::string(1, kComponent[s.relative_component & 3u]) + ") + " +
+                std::to_string(s.index) + ", 0, " + std::to_string(p.const_limit() - 1) + ")";
             return p.float_definitions.empty() ? bank() + '[' + idx + ']' : "d9_const(" + idx + ')';
         }
         case kAddress:
@@ -229,37 +234,46 @@ struct Emitter {
             body += "}\n";
         }
     }
-    std::string sample(std::uint32_t n, const std::string &coord, bool projected, bool bias) {
-        if (n >= 16) {
+    // `lod` is TEXLDL: the level comes from coord.w and no pixel LOD bias or
+    // implicit derivative is applied.
+    std::string sample(std::uint32_t n, const std::string &coord, bool projected, bool bias,
+                       bool lod = false) {
+        if (n >= (p.pixel ? 16u : 4u)) {
             fail("sampler stage out of range");
             return "vec4(0.0)";
         }
-        sampled |= static_cast<std::uint16_t>(1u << n);
-        if (p.pixel && p.major >= 2 && !p.samplers.count(n)) {
-            fail("pixel shader samples an undeclared sampler");
+        const auto u = unit(n);
+        sampled |= 1u << u;
+        if ((!p.pixel || p.major >= 2) && !p.samplers.count(n)) {
+            fail(p.pixel ? "pixel shader samples an undeclared sampler"
+                         : "vertex shader samples an undeclared sampler");
             return "vec4(0.0)";
         }
-        if (bit(v.unbound, n))
+        if (bit(v.unbound, u))
             return "vec4(0.0, 0.0, 0.0, 1.0)";
         bound.insert(n);
-        const bool shadow = bit(v.depth, n), cube = kind(n) == kCube, volume = kind(n) == kVolume;
+        const bool shadow = bit(v.depth, u), cube = kind(n) == kCube, volume = kind(n) == kVolume;
         const std::string c = projected ? "((" + coord + ") / (" + coord + ").w)" : coord;
+        const std::string tx = sampler_name(n);
+        const std::string uv = cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy";
         std::string expr;
-        if (shadow)
-            expr = "vec4(vec3(textureGrad(tx" + stage(n) + ", vec3((" + c + ").xy, clamp((" + c +
-                   ").z, 0.0, 1.0)), vec2(0.0), vec2(0.0))), 1.0)";
+        if (shadow) {
+            const std::string depth_coord = "vec3((" + c + ").xy, clamp((" + c + ").z, 0.0, 1.0))";
+            expr = lod ? "vec4(vec3(textureLod(" + tx + ", " + depth_coord + ", (" + coord +
+                             ").w)), 1.0)"
+                       : "vec4(vec3(textureGrad(" + tx + ", " + depth_coord +
+                             ", vec2(0.0), vec2(0.0))), 1.0)";
+        } else if (lod)
+            expr = "textureLod(" + tx + ", " + uv + ", (" + coord + ").w)";
         else if (p.pixel && bias)
-            expr = "texture(tx" + stage(n) + ", " +
-                   std::string(cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy") +
-                   ", d9_lod_bias[" + stage(n / 4) + "][" + stage(n % 4) + "] + (" + coord + ").w)";
+            expr = "texture(" + tx + ", " + uv + ", d9_lod_bias[" + stage(n / 4) + "][" +
+                   stage(n % 4) + "] + (" + coord + ").w)";
         else if (p.pixel)
-            expr = "texture(tx" + stage(n) + ", " +
-                   std::string(cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy") +
-                   ", d9_lod_bias[" + stage(n / 4) + "][" + stage(n % 4) + "])";
+            expr = "texture(" + tx + ", " + uv + ", d9_lod_bias[" + stage(n / 4) + "][" +
+                   stage(n % 4) + "])";
         else
-            expr = "texture(tx" + stage(n) + ", " +
-                   std::string(cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy") + ')';
-        if (bit(v.alpha, n))
+            expr = "texture(" + tx + ", " + uv + ')';
+        if (bit(v.alpha, u))
             expr = "vec4(0.0, 0.0, 0.0, (" + expr + ").a)";
         return expr;
     }
@@ -395,6 +409,14 @@ struct Emitter {
                                ? "tc[" + stage(operand.index) + "]"
                                : base(operand);
             body += "if (any(lessThan((" + x + ").xyz, vec3(0.0)))) discard;\n";
+            return;
+        }
+        case kTexldl: {
+            const auto &sampler = i.sources[1];
+            if (sampler.type != kSampler || sampler.modifier != 0 || sampler.relative ||
+                sampler.swizzle != 0xe4)
+                fail("TEXLDL sampler operand is not canonical");
+            write(i.destination, sample(sampler.index, src(i.sources[0]), false, false, true));
             return;
         }
         case kTex: {
@@ -653,13 +675,13 @@ float d9_pow(float x,float y){float a=abs(x);return a==0.0?(y==0.0?1.0:0.0):pow(
     }
     void emit_samplers() {
         for (auto n : bound) {
-            const bool shadow = bit(v.depth, n);
+            const bool shadow = bit(v.depth, unit(n));
             const auto type =
                 shadow ? "sampler2DShadow"
                        : (kind(n) == kCube ? "samplerCube"
                                            : (kind(n) == kVolume ? "sampler3D" : "sampler2D"));
-            result.source +=
-                "layout(binding=" + stage(n) + ") uniform " + type + " tx" + stage(n) + ";\n";
+            result.source += "layout(binding=" + std::to_string(unit(n)) + ") uniform " + type +
+                             " " + sampler_name(n) + ";\n";
         }
     }
     void emit_vertex() {
@@ -675,6 +697,7 @@ float d9_pow(float x,float y){float a=abs(x);return a==0.0?(y==0.0?1.0:0.0):pow(
                 if (d.type == kInput && d.index == i)
                     result.inputs.push_back({d.usage, d.usage_index, i});
         }
+        emit_samplers();
         for (unsigned i = 0; i < 12; ++i)
             result.source += "layout(location=" + stage(i) + ") smooth out " +
                              (i >= 10 ? "float" : "vec4") + " d9_v" + stage(i) + ";\n";
@@ -836,13 +859,9 @@ float d9_pow(float x,float y){float a=abs(x);return a==0.0?(y==0.0?1.0:0.0):pow(
         sequence(0, {}, 0);
         if (!failure.empty())
             return false;
-        if (!p.pixel && sampled) {
-            fail("vertex texture sampling is not implemented");
-            return false;
-        }
         result.sampled_stages = sampled;
         for (auto n : bound) {
-            const auto bit = static_cast<std::uint16_t>(1u << n);
+            const auto bit = 1u << unit(n);
             result.bound_stages |= bit;
             if (v.depth & bit)
                 result.depth_stages |= bit;

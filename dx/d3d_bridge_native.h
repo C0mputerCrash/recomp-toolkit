@@ -182,21 +182,21 @@ struct D3d9GlslSourceResult {
     bool uses_vpos{};
     bool uses_viewport_size{};
     rust::Vec<D3d9GlslInput> inputs{};
-    std::uint16_t sampled_stages{};
-    std::uint16_t bound_stages{};
-    std::uint16_t cube_stages{};
-    std::uint16_t volume_stages{};
-    std::uint16_t depth_stages{};
+    std::uint32_t sampled_stages{};
+    std::uint32_t bound_stages{};
+    std::uint32_t cube_stages{};
+    std::uint32_t volume_stages{};
+    std::uint32_t depth_stages{};
     rust::String source{};
 };
 
 struct D3d9GlslVariant {
-    std::uint16_t unbound{};
-    std::uint16_t cube{};
-    std::uint16_t volume{};
-    std::uint16_t projected{};
-    std::uint16_t depth{};
-    std::uint16_t alpha{};
+    std::uint32_t unbound{};
+    std::uint32_t cube{};
+    std::uint32_t volume{};
+    std::uint32_t projected{};
+    std::uint32_t depth{};
+    std::uint32_t alpha{};
     std::uint16_t raw_inputs{};
     bool dynamic_int{};
     bool dynamic_bool{};
@@ -971,13 +971,13 @@ struct D3d9GlDrawTrace {
     std::uint32_t color_face{};
     std::uint32_t color_level{};
     std::uint32_t depth_format{};
-    std::array<std::uint32_t, 16> resolved_textures{};
+    std::array<std::uint32_t, 20> resolved_textures{};
     std::uint32_t format{};
     std::uint32_t width{};
     std::uint32_t height{};
-    std::uint16_t sampled{};
-    std::uint16_t bound{};
-    std::uint16_t unbound{};
+    std::uint32_t sampled{};
+    std::uint32_t bound{};
+    std::uint32_t unbound{};
     std::uint32_t program{};
     StatusCode result{};
     std::uint32_t session{};
@@ -988,6 +988,7 @@ struct D3d9GlDrawTrace {
 
 struct D3d9Bindings {
     std::array<std::uint32_t, 16> textures{};
+    std::array<std::uint32_t, 4> vertex_textures{};
     std::array<std::uint32_t, 16> streams{};
     std::uint32_t indices{};
     std::uint32_t vertex_shader{};

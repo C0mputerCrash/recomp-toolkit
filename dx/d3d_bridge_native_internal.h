@@ -112,6 +112,12 @@ inline D3d9Bindings bindings_from_state_block(const d3d9_gl::NativeStateBlock &b
     for (uint32_t s = 0; s < 16; ++s)
         if (block.textures.test(s))
             out.textures[s] = block.values.textures[s];
+    for (uint32_t v = 0; v < out.vertex_textures.size(); ++v) {
+        uint32_t slot = 0;
+        if (d3d9_gl::native_sampler_slot(d3d9_gl::native_vertex_sampler_stage + v, slot) &&
+            block.textures.test(slot))
+            out.vertex_textures[v] = block.values.textures[slot];
+    }
     for (uint32_t i = 0; i < 16; ++i)
         if (block.streams.test(i))
             out.streams[i] = block.values.streams[i].resource;

@@ -104,6 +104,11 @@ struct D3dHostDevice {};
 
 struct D3d9HostResource;
 
+// Device binding references: 0..15 textures, 16..31 streams, 32 indices,
+// 33..35 shaders/declaration, 36..40 targets, 41..44 vertex textures.
+constexpr size_t kD3d9VertexTextureBindingSlot = 41;
+constexpr size_t kD3d9BindingSlots = 45;
+
 struct D3d9HostDevice {
     rust::Box<recomp::d3d::D3d9Device> value;
     d3d9_gl::NativeD3d9Device native_device;
@@ -843,8 +848,7 @@ struct D3d9HostDevice {
             int dst_w = int(gl_frame_device->width());
             int dst_h = int(gl_frame_device->height());
             std::string size_error;
-            if (!gl_context->drawable_size(dst_w, dst_h, size_error) || dst_w <= 0 ||
-                dst_h <= 0) {
+            if (!gl_context->drawable_size(dst_w, dst_h, size_error) || dst_w <= 0 || dst_h <= 0) {
                 gl_context->release_current(error);
                 frame.status = gl_failure(recomp::d3d::StatusCode::Backend,
                                           "D3D9 GL drawable size unavailable: " + size_error);
@@ -878,8 +882,8 @@ struct D3d9HostDevice {
             recomp::d3d::d3d9_note_gl_present(*value);
             ++gl_present_trace_frame;
             if (gl_present_trace_frame == 1)
-                LOGW("d3d9: first direct GL Present succeeded (%ux%u -> %dx%d)",
-                     frame.width, frame.height, dst_w, dst_h);
+                LOGW("d3d9: first direct GL Present succeeded (%ux%u -> %dx%d)", frame.width,
+                     frame.height, dst_w, dst_h);
             direct_presented = true;
             return frame;
         }
@@ -1248,15 +1252,17 @@ struct D3d9HostDevice {
                 gl_color_target_bindings[index] = {id, resource_id, face, level, volume};
         }
         if (result.code == recomp::d3d::StatusCode::Ok && index < 4) {
-            if (!native_device.state().set_render_target(index, {id, resource_id, face, level, volume}))
+            if (!native_device.state().set_render_target(index,
+                                                         {id, resource_id, face, level, volume}))
                 native_target_state_valid = false;
             if (index == 0) {
                 const auto vp = recomp::d3d::d3d9_get_viewport(*value);
                 if (vp.status.code != recomp::d3d::StatusCode::Ok ||
                     !native_device.state().set_target_size(vp.viewport.width, vp.viewport.height) ||
-                    !native_device.state().set_viewport(
-                        {static_cast<int32_t>(vp.viewport.x), static_cast<int32_t>(vp.viewport.y),
-                         vp.viewport.width, vp.viewport.height, vp.viewport.min_z, vp.viewport.max_z}))
+                    !native_device.state().set_viewport({static_cast<int32_t>(vp.viewport.x),
+                                                         static_cast<int32_t>(vp.viewport.y),
+                                                         vp.viewport.width, vp.viewport.height,
+                                                         vp.viewport.min_z, vp.viewport.max_z}))
                     native_target_state_valid = false;
             }
         }
@@ -1543,8 +1549,7 @@ struct D3d9HostDevice {
     static void dump_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
                                        std::string_view vertex_source,
                                        std::string_view pixel_source,
-                                       bool effect_readback_selected = false,
-                                       bool failed = false) {
+                                       bool effect_readback_selected = false, bool failed = false) {
         static std::mutex mutex;
         static std::set<std::pair<uint32_t, uint32_t>> dumped;
         const auto pair = std::pair{vertex_shader, pixel_shader};
@@ -1567,9 +1572,9 @@ struct D3d9HostDevice {
             return;
         }
         const auto write_source = [&](const char *stage, std::string_view source) {
-            const auto path = directory / (std::to_string(vertex_shader) + "-" +
-                                           std::to_string(pixel_shader) +
-                                           (failed ? ".failed." : ".") + stage + ".glsl");
+            const auto path =
+                directory / (std::to_string(vertex_shader) + "-" + std::to_string(pixel_shader) +
+                             (failed ? ".failed." : ".") + stage + ".glsl");
             std::ofstream file(path, std::ios::binary | std::ios::trunc);
             if (!file)
                 return false;
@@ -1584,8 +1589,8 @@ struct D3d9HostDevice {
         }
         if (!failed)
             dumped.insert(pair);
-        LOGW("[d3d9-gl-shader-dump] wrote %ssources for VS/PS %u/%u to %s",
-             failed ? "failed " : "", vertex_shader, pixel_shader, directory.string().c_str());
+        LOGW("[d3d9-gl-shader-dump] wrote %ssources for VS/PS %u/%u to %s", failed ? "failed " : "",
+             vertex_shader, pixel_shader, directory.string().c_str());
     }
     static void dump_failed_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
                                               std::string_view vertex_source,
@@ -1683,8 +1688,8 @@ struct D3d9HostDevice {
                 return result;
             result.first = gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_START_FRAME", 0);
             result.last = gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_END_FRAME", UINT64_MAX);
-            result.stride = std::max<uint64_t>(
-                1, gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE", 1));
+            result.stride =
+                std::max<uint64_t>(1, gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE", 1));
             result.limit = static_cast<uint32_t>(std::min<uint64_t>(
                 gl_trace_env_u64("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", 16), UINT32_MAX));
             LOGW("[d3d9-gl-present-readback] enabled frames=%llu-%llu stride=%llu limit=%u",
@@ -1997,15 +2002,15 @@ struct D3d9HostDevice {
                 return finish(Code::Unsupported,
                               "D3D9 GL Draw could not translate the bound shaders");
             struct SamplingMetadata {
-                uint16_t sampled_stages = 0;
-                uint16_t bound_stages = 0;
-                uint16_t cube_stages = 0;
-                uint16_t volume_stages = 0;
-                uint16_t depth_stages = 0;
+                uint32_t sampled_stages = 0;
+                uint32_t bound_stages = 0;
+                uint32_t cube_stages = 0;
+                uint32_t volume_stages = 0;
+                uint32_t depth_stages = 0;
             } sampling;
             sampling.sampled_stages = vertex_probe.sampled_stages | pixel_probe.sampled_stages;
             sampling.bound_stages = sampling.sampled_stages;
-            trace.sampled = sampling.sampled_stages;
+            trace.sampled = decltype(trace.sampled)(sampling.sampled_stages);
             sampling.cube_stages = vertex_probe.cube_stages | pixel_probe.cube_stages;
             sampling.volume_stages = vertex_probe.volume_stages | pixel_probe.volume_stages;
             sampling.depth_stages = vertex_probe.depth_stages | pixel_probe.depth_stages;
@@ -2031,8 +2036,8 @@ struct D3d9HostDevice {
                                   ", value=" + std::to_string(captured.value) + reason + ")");
             }
 
-            trace.bound = samplers.bound;
-            trace.unbound = samplers.unbound;
+            trace.bound = decltype(trace.bound)(samplers.bound);
+            trace.unbound = decltype(trace.unbound)(samplers.unbound);
             d3d9_gl::shader_ir::GlslShaderVariant vertex_variant{};
             d3d9_gl::shader_ir::GlslShaderVariant pixel_variant{};
             vertex_variant.unbound = pixel_variant.unbound = samplers.unbound;
@@ -2099,7 +2104,8 @@ struct D3d9HostDevice {
                 d3d9_gl::TextureSnapshotResult texture_error;
                 const auto remember_texture = [&](uint32_t id, uint32_t object) {
                     for (size_t stage = 0; stage < samplers.stages.size(); ++stage)
-                        if ((samplers.bound & (1u << stage)) && samplers.stages[stage].id == id)
+                        if ((samplers.bound & (1u << stage)) && samplers.stages[stage].id == id &&
+                            stage < trace.resolved_textures.size())
                             trace.resolved_textures[stage] = object;
                     return object;
                 };
@@ -2952,7 +2958,14 @@ struct D3d9HostDevice {
                     return false;
             }
         }
-        for (uint32_t stage = 0; stage < 16; ++stage) {
+        std::vector<uint32_t> sampler_stages(16);
+        for (uint32_t stage = 0; stage < 16; ++stage)
+            sampler_stages[stage] = stage;
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+        for (uint32_t index = 0; index < d3d9_gl::native_vertex_sampler_count; ++index)
+            sampler_stages.push_back(d3d9_gl::native_vertex_sampler_stage + index);
+#endif
+        for (const uint32_t stage : sampler_stages) {
             const auto texture = recomp::d3d::d3d9_get_texture(*value, stage);
             if (texture.status.code != recomp::d3d::StatusCode::Ok ||
                 !native_device.state().set_texture(stage, texture.value))
@@ -2995,8 +3008,8 @@ struct D3d9HostDevice {
     std::unordered_map<uint32_t, uint32_t> decl_views;
     std::set<uint32_t> fvf_decls;
     std::unordered_map<uint32_t, uint32_t> block_views;
-    std::array<uint32_t, 41> live_bindings{};
-    std::array<uint32_t, 41> recording_bindings{};
+    std::array<uint32_t, kD3d9BindingSlots> live_bindings{};
+    std::array<uint32_t, kD3d9BindingSlots> recording_bindings{};
     bool recording_block = false;
     std::map<uint32_t, std::set<uint32_t>> block_refs;
 };

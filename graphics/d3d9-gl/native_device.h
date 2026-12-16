@@ -14,6 +14,23 @@ namespace d3d9_gl {
 
 constexpr std::uint32_t native_implicit_depth_descriptor_id = 0xffffffffu;
 
+// D3D9 sampler stages 0..15 (pixel), 256 (D3DDMAPSAMPLER) and 257..260
+// (D3DVERTEXTEXTURESAMPLER0..3) map to dense slots 0..15, 16 and 17..20.
+constexpr std::uint32_t native_sampler_slot_count = 21;
+constexpr std::uint32_t native_vertex_sampler_stage = 257;
+constexpr std::uint32_t native_vertex_sampler_count = 4;
+inline bool native_sampler_slot(std::uint32_t stage, std::uint32_t &slot) {
+    if (stage < 16) {
+        slot = stage;
+        return true;
+    }
+    if (stage >= 256 && stage <= 260) {
+        slot = 16 + (stage - 256);
+        return true;
+    }
+    return false;
+}
+
 enum class NativeResourceKind : std::uint8_t {
     vertex_buffer,
     index_buffer,
@@ -208,11 +225,11 @@ struct NativeTargetBinding {
 struct NativeDeviceSnapshot {
     std::array<std::uint32_t, 256> render_states{};
     std::bitset<256> render_state_valid{};
-    std::array<std::array<std::uint32_t, 14>, 16> sampler_states{};
-    std::array<std::bitset<14>, 16> sampler_state_valid{};
+    std::array<std::array<std::uint32_t, 14>, native_sampler_slot_count> sampler_states{};
+    std::array<std::bitset<14>, native_sampler_slot_count> sampler_state_valid{};
     std::array<std::array<std::uint32_t, 33>, 8> texture_stage_states{};
     std::array<std::bitset<33>, 8> texture_stage_state_valid{};
-    std::array<std::uint32_t, 16> textures{};
+    std::array<std::uint32_t, native_sampler_slot_count> textures{};
     std::array<NativeStreamBinding, 16> streams{};
     std::array<NativeTargetBinding, 4> render_targets{};
     NativeTargetBinding depth_stencil{};
@@ -237,7 +254,7 @@ struct NativeDeviceSnapshot {
 struct NativeStateBlock {
     std::uint32_t type = 1;
     NativeDeviceSnapshot values{};
-    std::bitset<16> textures{};
+    std::bitset<native_sampler_slot_count> textures{};
     std::bitset<16> streams{};
     std::bitset<16> stream_frequencies{};
     std::bitset<512> vertex_float_constants{};
@@ -333,7 +350,8 @@ class NativeDeviceState {
     const NativeStateBlock *recording_block() const {
         return recording_block_ ? &*recording_block_ : nullptr;
     }
-    const std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> &declarations() const {
+    const std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> &
+    declarations() const {
         return declarations_;
     }
     std::uint64_t revision() const {

@@ -1059,6 +1059,11 @@ D3d9BindingSnapshot d3d9_current_bindings(const D3d9Device &device) {
         if (device.native.state().get_texture(s, tid))
             snap.live.textures[s] = tid;
     }
+    for (uint32_t v = 0; v < snap.live.vertex_textures.size(); ++v) {
+        uint32_t tid = 0;
+        if (device.native.state().get_texture(d3d9_gl::native_vertex_sampler_stage + v, tid))
+            snap.live.vertex_textures[v] = tid;
+    }
     if (const auto *rec = device.native.state().recording_block()) {
         snap.recording_active = true;
         snap.recording = bindings_from_state_block(*rec);
@@ -1181,8 +1186,9 @@ Status guest_rect_lock(GuestTexture &state, D3d9Resource &resource, std::size_t 
     const auto *cb = as_callbacks(callbacks);
     if (!cb)
         return err_status(StatusCode::InvalidArgument, "missing guest memory callbacks");
-    if ((resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format) ==
-        d3d9_gl::null_render_target_format)
+    if ((resource.resource_type == 1u
+             ? resource.surface_desc.format
+             : resource.texture_desc.format) == d3d9_gl::null_render_target_format)
         return err_status(StatusCode::InvalidArgument, "NULL render targets are not lockable");
     state.ensure_shadow(resource);
     d3d9_gl::NativeTextureBox box{};
@@ -1457,7 +1463,8 @@ Status d3d9_create_surface(const D3d9Device &, D3d9Resource &resource,
                     request.lockable || request.shared_handle))
         return err_status(StatusCode::InvalidArgument, "invalid NULL render-target surface");
     uint32_t pitch = 0, slice_pitch = 0;
-    if (!null_rt && !format_layout(request.format, request.width, request.height, pitch, slice_pitch))
+    if (!null_rt &&
+        !format_layout(request.format, request.width, request.height, pitch, slice_pitch))
         return err_status(StatusCode::Unsupported, "unsupported surface format");
     resource.resource_type = 1u;
     resource.surface_desc = {request.format,
@@ -2919,9 +2926,11 @@ bool resolve_level_lock_box(const D3d9Resource &resource, const D3d9Resource::Su
 D3d9LevelLockResult d3d9_level_lock_prepare(D3d9Resource &resource,
                                             const D3d9LevelLockRequest &request) {
     D3d9LevelLockResult out{};
-    if ((resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format) ==
-        d3d9_gl::null_render_target_format) {
-        out.status = err_status(StatusCode::InvalidArgument, "NULL render targets are not lockable");
+    if ((resource.resource_type == 1u
+             ? resource.surface_desc.format
+             : resource.texture_desc.format) == d3d9_gl::null_render_target_format) {
+        out.status =
+            err_status(StatusCode::InvalidArgument, "NULL render targets are not lockable");
         return out;
     }
     const auto *lvl = resource.find_level(request.face, request.level);
@@ -3250,8 +3259,8 @@ Status d3d9_update_surface(D3d9Device &, D3d9Resource &source, uint32_t src_face
         source.resource_type == 1u ? source.surface_desc.format : source.texture_desc.format;
     const uint32_t dfmt = destination.resource_type == 1u ? destination.surface_desc.format
                                                           : destination.texture_desc.format;
-    if (sfmt == d3d9_gl::null_render_target_format ||
-        dfmt == d3d9_gl::null_render_target_format || sfmt != dfmt)
+    if (sfmt == d3d9_gl::null_render_target_format || dfmt == d3d9_gl::null_render_target_format ||
+        sfmt != dfmt)
         return err_status(StatusCode::InvalidArgument, "UpdateSurface incompatible formats");
     int32_t left = 0, top = 0, right = int32_t(src->width), bottom = int32_t(src->height);
     if (!src_rects.empty()) {
@@ -3338,14 +3347,13 @@ Status d3d9_update_texture(D3d9Device &, D3d9Resource &source, D3d9Resource &des
 Status d3d9_get_render_target_data(D3d9Device &device, uint32_t id, D3d9Resource &destination,
                                    uint32_t, uint32_t) {
     const auto is_null = [](const D3d9Resource &resource) {
-        return (resource.resource_type == 1u ? resource.surface_desc.format
-                                              : resource.texture_desc.format) ==
-               d3d9_gl::null_render_target_format;
+        return (resource.resource_type == 1u
+                    ? resource.surface_desc.format
+                    : resource.texture_desc.format) == d3d9_gl::null_render_target_format;
     };
     const auto view = device.registered_views.find(id);
     const auto resource = device.registered_resources.find(id);
-    if (is_null(destination) ||
-        (view != device.registered_views.end() && is_null(*view->second)) ||
+    if (is_null(destination) || (view != device.registered_views.end() && is_null(*view->second)) ||
         (resource != device.registered_resources.end() && is_null(*resource->second)))
         return err_status(StatusCode::InvalidArgument, "NULL render targets have no readback data");
     return ok_status();
@@ -3641,7 +3649,8 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
     if (fmt == d3d9_gl::null_render_target_format) {
         return req.usage == 1u && (req.resource_type == 1u || req.resource_type == 3u)
                    ? ok_status()
-                   : err_status(StatusCode::NotAvailable, "NULL requires a render-target surface or texture");
+                   : err_status(StatusCode::NotAvailable,
+                                "NULL requires a render-target surface or texture");
     }
     if (req.resource_type == 6u) { // D3DRTYPE_VERTEXBUFFER
         return fmt == 100u ? ok_status()

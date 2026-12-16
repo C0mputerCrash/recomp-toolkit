@@ -117,10 +117,10 @@ struct CapabilityGl {
 #endif
 struct Gl {
     static inline uint32_t active = 0, error = 0, calls = 0, deleted = 0;
-    static inline std::array<uint32_t, 16> textures{}, samplers{}, mags{};
-    static inline std::array<uint32_t, 16> targets{};
+    static inline std::array<uint32_t, live_sampler_units> textures{}, samplers{}, mags{};
+    static inline std::array<uint32_t, live_sampler_units> targets{};
     static void TEST_CALL gen(int32_t n, uint32_t *p) {
-        assert(n == 16);
+        assert(n == int32_t(live_sampler_units));
         for (int32_t i = 0; i < n; ++i)
             p[i] = 100 + i;
     }
@@ -130,7 +130,7 @@ struct Gl {
                 ++deleted;
     }
     static void TEST_CALL active_texture(uint32_t unit) {
-        assert(unit >= 0x84c0 && unit < 0x84d0);
+        assert(unit >= 0x84c0 && unit < 0x84c0 + live_sampler_units);
         active = unit - 0x84c0;
         ++calls;
     }
@@ -276,7 +276,7 @@ void live_sampler_regression() {
     const auto stopped = owner.shutdown();
     std::fprintf(stderr, "live sampler shutdown status=%u deleted=%u\n", unsigned(stopped.status),
                  Gl::deleted);
-    assert(stopped.status == S::ok && Gl::deleted == 16);
+    assert(stopped.status == S::ok && Gl::deleted == live_sampler_units);
 }
 void sampler_capability_regression() {
     SamplerCaps caps{};

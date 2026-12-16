@@ -114,9 +114,17 @@ struct LiveSamplerStage {
     SamplerPlan sampler;
     uint32_t target = 0x0de1; // GL_TEXTURE_2D
 };
+// GL texture units: 0..15 are D3D9 pixel samplers, 16..19 are the vertex
+// samplers D3DVERTEXTEXTURESAMPLER0..3 (D3D9 stages 257..260).
+constexpr uint32_t live_sampler_units = 20;
+constexpr uint32_t live_vertex_sampler_unit = 16;
+inline uint32_t live_sampler_device_stage(uint32_t unit) {
+    return unit < live_vertex_sampler_unit ? unit : 257u + (unit - live_vertex_sampler_unit);
+}
+
 struct LiveSamplerPlan {
-    uint16_t sampled = 0, bound = 0, unbound = 0;
-    std::array<LiveSamplerStage, 16> stages{};
+    uint32_t sampled = 0, bound = 0, unbound = 0;
+    std::array<LiveSamplerStage, live_sampler_units> stages{};
 };
 
 // Lookup must return an owner-checked D3d9HostResource (or equivalent).
@@ -131,11 +139,14 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
     p.sampled = shader.sampled_stages;
     if (shader.bound_stages != shader.sampled_stages)
         return {LiveSamplerStatus::invalid_plan};
-    for (uint32_t stage = 0; stage < 16; ++stage) {
-        const uint16_t bit = uint16_t(1u << stage);
+    if (p.sampled >> live_sampler_units)
+        return {LiveSamplerStatus::invalid_plan};
+    for (uint32_t stage = 0; stage < live_sampler_units; ++stage) {
+        const uint32_t bit = 1u << stage;
         if (!(p.sampled & bit))
             continue;
-        const auto bound = device.texture(stage);
+        const uint32_t device_stage = live_sampler_device_stage(stage);
+        const auto bound = device.texture(device_stage);
         if (bound.status.code != decltype(bound.status.code)::Ok)
             return {LiveSamplerStatus::getter_failed, stage};
         if (!bound.value) {
@@ -180,12 +191,12 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             return {LiveSamplerStatus::unsupported_view, stage};
         SamplerState sampler;
         for (uint32_t state = 1; state <= 13; ++state) {
-            const auto v = device.sampler_state(stage, state);
+            const auto v = device.sampler_state(device_stage, state);
             if (v.status.code != decltype(v.status.code)::Ok)
                 return {LiveSamplerStatus::getter_failed, stage, state};
             // ELEMENTINDEX selects a multi-element texture, which this path
             // does not expose. DMAPOFFSET applies only to D3DDMAPSAMPLER,
-            // not the ordinary 0..15 texture samplers captured here.
+            // not the pixel or vertex texture samplers captured here.
             if (state == 12) {
                 if (v.value)
                     return {LiveSamplerStatus::unsupported_state, stage, state, v.value};
@@ -281,7 +292,7 @@ class LiveSamplerBindings {
             return {LiveSamplerStatus::missing_entrypoint};
         if (auto e = api_.GetError())
             return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
-        api_.GenSamplers(16, ids_.data());
+        api_.GenSamplers(int32_t(ids_.size()), ids_.data());
         auto e = api_.GetError();
         bool complete = true;
         for (auto id : ids_)
@@ -298,7 +309,7 @@ class LiveSamplerBindings {
     // bound_stages must equal plan.bound; check before touching GL.
     // Caller owns texture lifetime and context; no draw on any failure.
     template <class ResolveTexture>
-    LiveSamplerResult bind(const LiveSamplerPlan &p, uint16_t shader_bound,
+    LiveSamplerResult bind(const LiveSamplerPlan &p, uint32_t shader_bound,
                            ResolveTexture resolve_texture) {
         if (!is_current())
             return {LiveSamplerStatus::wrong_context};
@@ -307,8 +318,8 @@ class LiveSamplerBindings {
             return {LiveSamplerStatus::invalid_plan};
         if (auto e = api_.GetError())
             return {LiveSamplerStatus::driver_error, 0, 0, 0, e};
-        std::array<uint32_t, 16> objects{};
-        for (uint32_t stage = 0; stage < 16; ++stage) {
+        std::array<uint32_t, live_sampler_units> objects{};
+        for (uint32_t stage = 0; stage < live_sampler_units; ++stage) {
             if (!(p.bound & (1u << stage)))
                 continue;
             const auto &s = p.stages[stage];
@@ -326,7 +337,7 @@ class LiveSamplerBindings {
             if (!objects[stage])
                 return {LiveSamplerStatus::missing_resource, stage};
         }
-        for (uint32_t stage = 0; stage < 16; ++stage) {
+        for (uint32_t stage = 0; stage < live_sampler_units; ++stage) {
             api_.ActiveTexture(0x84c0 + stage);
             api_.BindTexture(p.stages[stage].target, objects[stage]);
             if (objects[stage])
@@ -347,7 +358,7 @@ class LiveSamplerBindings {
         if (!api_.DeleteSamplers || !api_.GetError)
             return {LiveSamplerStatus::missing_entrypoint};
         const auto initial_error = api_.GetError();
-        api_.DeleteSamplers(16, ids_.data());
+        api_.DeleteSamplers(int32_t(ids_.size()), ids_.data());
         ids_.fill(0);
         ready_ = false;
         const auto error = api_.GetError();
@@ -369,7 +380,7 @@ class LiveSamplerBindings {
     LiveSamplerApi api_;
     Current current_;
     void *context_;
-    std::array<uint32_t, 16> ids_{};
+    std::array<uint32_t, live_sampler_units> ids_{};
     bool ready_ = false;
 };
 

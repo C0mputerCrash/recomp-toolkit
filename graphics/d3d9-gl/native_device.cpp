@@ -36,10 +36,9 @@ make_native_texture_descriptor(NativeResourceKind kind, std::uint32_t width, std
     descriptor.depth = depth;
     const auto full = static_cast<std::uint32_t>(
         full_mip_count(width, height, kind == NativeResourceKind::volume ? depth : 1u));
-    descriptor.levels =
-        usage & (native_usage_depth_stencil | native_usage_autogen_mipmaps)
-            ? 1u
-            : (requested_levels ? std::min(requested_levels, full) : full);
+    descriptor.levels = usage & (native_usage_depth_stencil | native_usage_autogen_mipmaps)
+                            ? 1u
+                            : (requested_levels ? std::min(requested_levels, full) : full);
     descriptor.format = format;
     descriptor.usage = usage;
     descriptor.pool = pool;
@@ -607,10 +606,10 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
             descriptor.depth != 1 || descriptor.levels != 1)
             return false;
     } else if (!descriptor.width || !descriptor.height || !descriptor.depth || !descriptor.levels ||
-               descriptor.levels >
-                   full_mip_count(descriptor.width, descriptor.height,
-                                  descriptor.kind == NativeResourceKind::volume ? descriptor.depth
-                                                                                : 1u) ||
+               descriptor.levels > full_mip_count(descriptor.width, descriptor.height,
+                                                  descriptor.kind == NativeResourceKind::volume
+                                                      ? descriptor.depth
+                                                      : 1u) ||
                (descriptor.kind == NativeResourceKind::cube &&
                 (descriptor.width != descriptor.height || descriptor.depth != 1)) ||
                (descriptor.kind == NativeResourceKind::texture_2d && descriptor.depth != 1) ||
@@ -872,9 +871,10 @@ bool NativeDeviceState::get_render_state(std::uint32_t state, std::uint32_t &val
     return true;
 }
 
-bool NativeDeviceState::set_sampler_state(std::uint32_t stage, std::uint32_t state,
+bool NativeDeviceState::set_sampler_state(std::uint32_t sampler, std::uint32_t state,
                                           std::uint32_t value) {
-    if (stage >= state_.sampler_states.size() || state >= state_.sampler_states[stage].size() ||
+    std::uint32_t stage = 0;
+    if (!native_sampler_slot(sampler, stage) || state >= state_.sampler_states[stage].size() ||
         !sampler_state_value_valid(state, value))
         return false;
     if (recording_block_) {
@@ -891,9 +891,10 @@ bool NativeDeviceState::set_sampler_state(std::uint32_t stage, std::uint32_t sta
     return true;
 }
 
-bool NativeDeviceState::get_sampler_state(std::uint32_t stage, std::uint32_t state,
+bool NativeDeviceState::get_sampler_state(std::uint32_t sampler, std::uint32_t state,
                                           std::uint32_t &value) const {
-    if (stage >= state_.sampler_states.size() || state >= state_.sampler_states[stage].size() ||
+    std::uint32_t stage = 0;
+    if (!native_sampler_slot(sampler, stage) || state >= state_.sampler_states[stage].size() ||
         !sampler_state_value_valid(state, state_.sampler_states[stage][state]) ||
         !state_.sampler_state_valid[stage].test(state))
         return false;
@@ -932,8 +933,9 @@ bool NativeDeviceState::get_texture_stage_state(std::uint32_t stage, std::uint32
     return true;
 }
 
-bool NativeDeviceState::set_texture(std::uint32_t stage, std::uint32_t resource) {
-    if (stage >= state_.textures.size())
+bool NativeDeviceState::set_texture(std::uint32_t sampler, std::uint32_t resource) {
+    std::uint32_t stage = 0;
+    if (!native_sampler_slot(sampler, stage))
         return false;
     if (recording_block_) {
         recording_block_->values.textures[stage] = resource;
@@ -947,8 +949,9 @@ bool NativeDeviceState::set_texture(std::uint32_t stage, std::uint32_t resource)
     return true;
 }
 
-bool NativeDeviceState::get_texture(std::uint32_t stage, std::uint32_t &resource) const {
-    if (stage >= state_.textures.size())
+bool NativeDeviceState::get_texture(std::uint32_t sampler, std::uint32_t &resource) const {
+    std::uint32_t stage = 0;
+    if (!native_sampler_slot(sampler, stage))
         return false;
     resource = state_.textures[stage];
     return true;
@@ -1730,13 +1733,14 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
         if (type == native_state_block_all) {
             created.values.render_state_valid = state_.render_state_valid;
             created.values.texture_stage_state_valid = state_.texture_stage_state_valid;
-            for (std::uint32_t stage = 0; stage < 16; ++stage) {
-                for (std::uint32_t state = 1; state <= 12; ++state)
+            for (std::uint32_t stage = 0; stage < native_sampler_slot_count; ++stage) {
+                for (std::uint32_t state = 1; state <= 13; ++state)
                     created.values.sampler_state_valid[stage].set(state);
-                created.values.sampler_state_valid[stage].set(13);
                 created.textures.set(stage);
-                created.streams.set(stage);
-                created.stream_frequencies.set(stage);
+            }
+            for (std::uint32_t stream = 0; stream < 16; ++stream) {
+                created.streams.set(stream);
+                created.stream_frequencies.set(stream);
             }
             created.viewport = created.scissor = created.material = true;
             created.indices = created.fvf = created.declaration = true;
@@ -1768,7 +1772,7 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
                     for (const std::uint32_t state :
                          {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 22u, 23u, 26u, 27u, 28u, 32u})
                         created.values.texture_stage_state_valid[stage].set(state);
-                for (std::uint32_t sampler = 0; sampler < 16; ++sampler)
+                for (std::uint32_t sampler = 0; sampler < native_sampler_slot_count; ++sampler)
                     for (std::uint32_t state = 1; state <= 12; ++state)
                         created.values.sampler_state_valid[sampler].set(state);
                 created.textures.set();
@@ -1781,7 +1785,7 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
                     created.values.texture_stage_state_valid[stage].set(11);
                     created.values.texture_stage_state_valid[stage].set(24);
                 }
-                for (std::uint32_t sampler = 0; sampler < 16; ++sampler)
+                for (std::uint32_t sampler = 0; sampler < native_sampler_slot_count; ++sampler)
                     created.values.sampler_state_valid[sampler].set(13);
                 created.stream_frequencies.set();
                 created.vertex_shader = created.fvf = created.declaration = true;

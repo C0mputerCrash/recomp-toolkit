@@ -192,6 +192,32 @@ int main() {
     std::string error;
     assert(!translate_glsl_430(invalid, {}, &empty, &error) && !error.empty() &&
            empty.source.empty());
+    // Vertex samplers use GL units 16..19 and TEXLDL selects the LOD from w.
+    const std::vector<std::uint32_t> vs3_texldl = {
+        0xfffe0300, inst(31, 2), 0,          dst(1, 0),  inst(31, 2), 0,
+        dst(6, 0),  inst(31, 2), (2u << 27), dst(10, 1), inst(95, 3), dst(0, 0),
+        src(1, 0),  src(10, 1),  inst(1, 2), dst(6, 0),  src(0, 0),   kEndToken};
+    const auto vtf = translate(decode(vs3_texldl, false));
+    assert(vtf.sampled_stages == (1u << 17) && vtf.bound_stages == (1u << 17));
+    assert(vtf.source.find("layout(binding=17) uniform sampler2D tx17;") != std::string::npos);
+    assert(vtf.source.find("textureLod(tx17, ((vv[0]).xyzw).xy, ((vv[0]).xyzw).w)") !=
+           std::string::npos);
+    assert(vtf.source.find("tx1;") == std::string::npos);
+    GlslShaderVariant vtf_unbound;
+    vtf_unbound.unbound = 1u << 17;
+    const auto vtf_missing = translate(decode(vs3_texldl, false), vtf_unbound);
+    assert(vtf_missing.bound_stages == 0 && vtf_missing.sampled_stages == (1u << 17));
+    assert(vtf_missing.source.find("tx17") == std::string::npos);
+    const std::vector<std::uint32_t> ps3_texldl = {
+        0xffff0300, inst(31, 2), (2u << 27),  dst(10, 2), inst(31, 2),
+        5,          dst(1, 0),   inst(95, 3), dst(0, 0),  src(1, 0),
+        src(10, 2), inst(1, 2),  dst(8, 0),   src(0, 0),  kEndToken};
+    const auto ps_lod = translate(decode(ps3_texldl, true));
+    assert(ps_lod.sampled_stages == (1u << 2));
+    assert(ps_lod.source.find("textureLod(tx2, ((iv[0]).xyzw).xy, ((iv[0]).xyzw).w)") !=
+           std::string::npos);
+    assert(ps_lod.source.find("d9_lod_bias[0][2]") == std::string::npos);
+
     std::cout
         << "glsl_translator_test: VS2/VS3/PS2/PS3, bindings, wrappers and sampler metadata PASS\n";
 }

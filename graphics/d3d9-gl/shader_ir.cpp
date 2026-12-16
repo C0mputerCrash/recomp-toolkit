@@ -165,6 +165,7 @@ bool operand_count(std::uint32_t op, std::uint32_t major, std::uint32_t minor, b
         *count = 2;
         return true;
     case kTexm3x3spec:
+    case kTexldl:
         *count = 3;
         return true;
     case kTex:
@@ -277,7 +278,8 @@ bool check_register(std::uint32_t type, std::uint32_t index, bool pixel, std::ui
             return invalid("depthout");
         break;
     case kSampler:
-        if (!pixel || dest || index > (major >= 2 ? 15u : 3u))
+        // Vertex texture fetch: vs_3_0 exposes s0..s3.
+        if (dest || (pixel ? index > (major >= 2 ? 15u : 3u) : (major < 3 || index > 3)))
             return invalid("sampler");
         break;
     case kConstBool:
@@ -602,8 +604,7 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
             return fail("instruction operand stream is malformed");
         if ((op == kM4x4 || op == kM4x3 || op == kM3x4 || op == kM3x3 || op == kM3x2) &&
             inst.source_count > 1) {
-            const std::uint32_t rows =
-                (op == kM4x4 || op == kM3x4) ? 4u : (op == kM3x2 ? 2u : 3u);
+            const std::uint32_t rows = (op == kM4x4 || op == kM3x4) ? 4u : (op == kM3x2 ? 2u : 3u);
             const auto &mat = inst.sources[1];
             std::string why;
             for (std::uint32_t row = 1; row < rows; ++row) {
@@ -624,7 +625,8 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
         p.max_constant = pixel ? (p.major >= 3 ? 224u : 32u) : 512u;
     for (const auto &inst : p.code) {
         std::uint32_t stage = std::numeric_limits<std::uint32_t>::max();
-        if (inst.opcode == kTex && p.major >= 2 && inst.source_count > 1)
+        if ((inst.opcode == kTexldl || (inst.opcode == kTex && p.major >= 2)) &&
+            inst.source_count > 1)
             stage = inst.sources[1].index;
         else if (inst.opcode == kTex || inst.opcode == kTexreg2ar || inst.opcode == kTexreg2gb ||
                  inst.opcode == kTexreg2rgb || inst.opcode == kTexm3x2tex ||

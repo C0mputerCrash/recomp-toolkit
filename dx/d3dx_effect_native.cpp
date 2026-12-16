@@ -3178,6 +3178,24 @@ bool selector_index(const D3dxEffect &effect, const EfxState &state, size_t &idx
     return true;
 }
 
+// D3DX binds vertex shader sampler registers to D3DVERTEXTEXTURESAMPLER0 + n.
+bool shader_sampler_stage(bool pixel, uint32_t register_index, uint32_t &stage, FxError &err) {
+    if (pixel) {
+        if (register_index >= 16u) {
+            err = invalid_data("pixel shader sampler register is out of range");
+            return false;
+        }
+        stage = register_index;
+        return true;
+    }
+    if (register_index >= d3d9_gl::native_vertex_sampler_count) {
+        err = invalid_data("vertex shader sampler register is out of range");
+        return false;
+    }
+    stage = d3d9_gl::native_vertex_sampler_stage + register_index;
+    return true;
+}
+
 bool apply_sampler_state(const D3dxEffect &effect, StateSink &sink, const EfxState &state,
                          uint32_t stage, std::optional<uint64_t> since, FxError &err) {
     if (!state_dirty(effect, state, since))
@@ -3255,8 +3273,11 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
                 return false;
             }
             const auto since = changed.has_value() ? ctx.since : std::nullopt;
+            uint32_t stage = 0;
+            if (!shader_sampler_stage(pixel, c.register_index, stage, err))
+                return false;
             for (const auto &st : *states)
-                if (!apply_sampler_state(effect, sink, st, c.register_index, since, err))
+                if (!apply_sampler_state(effect, sink, st, stage, since, err))
                     return false;
         } else if (c.register_set == kD3dxrsBool || c.register_set == kD3dxrsInt4) {
             err = unsupported("BeginPass",
@@ -3516,7 +3537,9 @@ bool shader_constant_keys(const D3dxEffect &effect, EffectKeys &keys, bool pixel
         } else if (c.register_set == kD3dxrsSampler) {
             if (const auto idx = effect_find_param_index(effect, c.name); idx.has_value()) {
                 if (const auto *states = sampler_param_states(effect, *idx)) {
-                    if (!sampler_state_keys(keys, c.register_index, *states, err))
+                    uint32_t stage = 0;
+                    if (!shader_sampler_stage(pixel, c.register_index, stage, err) ||
+                        !sampler_state_keys(keys, stage, *states, err))
                         return false;
                 }
             }
@@ -3634,19 +3657,21 @@ bool capture_effect_snapshot(const D3d9Device &device, const EffectKeys &keys,
         block.values.texture_stage_state_valid[stage].set(tss);
     }
     for (const auto &[sampler, s] : keys.sampler) {
-        uint32_t tmp = 0;
-        if (sampler >= 16u || s >= 14u || !st.get_sampler_state(sampler, s, tmp)) {
+        uint32_t tmp = 0, slot = 0;
+        if (!d3d9_gl::native_sampler_slot(sampler, slot) || s >= 14u ||
+            !st.get_sampler_state(sampler, s, tmp)) {
             err = invalid_arg("sampler state is out of range for effect capture");
             return false;
         }
-        block.values.sampler_state_valid[sampler].set(s);
+        block.values.sampler_state_valid[slot].set(s);
     }
     for (uint32_t stage : keys.textures) {
-        if (stage >= 16u) {
+        uint32_t slot = 0;
+        if (!d3d9_gl::native_sampler_slot(stage, slot)) {
             err = invalid_arg("texture stage is out of range for effect capture");
             return false;
         }
-        block.textures.set(stage);
+        block.textures.set(slot);
     }
     for (uint32_t tr : keys.transform) {
         std::array<float, 16> tmp{};
