@@ -24,6 +24,7 @@ struct State {
     RtUInt renderbuffer = 0;
     std::vector<std::tuple<RtEnum, RtInt, RtSize, RtSize, RtInt, RtEnum, RtEnum>> images;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> color_attachments;
+    std::vector<std::tuple<RtEnum, RtEnum, RtInt>> parameters;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt>> depth_attachments;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> depth_texture_attachments;
     int texture_deletes = 0;
@@ -49,7 +50,9 @@ void TEST_APIENTRY tex_image_2d(RtEnum target, RtInt level, RtInt internal, RtSi
                                 RtSize height, RtInt, RtEnum external, RtEnum type, const void *) {
     state.images.emplace_back(target, level, width, height, internal, external, type);
 }
-void TEST_APIENTRY tex_parameter_i(RtEnum, RtEnum, RtInt) {}
+void TEST_APIENTRY tex_parameter_i(RtEnum target, RtEnum name, RtInt value) {
+    state.parameters.emplace_back(target, name, value);
+}
 void TEST_APIENTRY gen_framebuffers(RtSize n, RtUInt *out) {
     while (n--)
         *out++ = state.next++;
@@ -240,6 +243,63 @@ void shared_implicit_depth() {
            state.renderbuffer_deletes == 1 && state.deleted_renderbuffers.front() == shared);
 }
 
+void float_targets() {
+    struct Format {
+        uint32_t d3d, internal, external, type;
+        RtInt green, blue, alpha;
+    };
+    const Format formats[] = {
+        {111, 0x822d, 0x1903, 0x140b, 1, 1, 1},
+        {112, 0x822f, 0x8227, 0x140b, 0x1904, 1, 1},
+        {113, 0x881a, 0x1908, 0x140b, 0x1904, 0x1905, 0x1906},
+        {114, 0x822e, 0x1903, 0x1406, 1, 1, 1},
+        {115, 0x8230, 0x8227, 0x1406, 0x1904, 1, 1},
+        {116, 0x8814, 0x1908, 0x1406, 0x1904, 0x1905, 0x1906},
+    };
+    for (const auto &f : formats) {
+        state = {};
+        RenderTargetCache cache(make_api());
+        const D3d9ColorView color{100, 200, 3, 0, 0, f.d3d, 8, 4, 1, 2, 0, false};
+        const auto result = cache.resolve(color, {});
+        assert(result.status == RenderTargetCacheStatus::ok && result.target &&
+               cache.texture(color.resource_id) == result.texture);
+        assert(state.images.size() == 2);
+        for (const auto &image : state.images) {
+            assert(std::get<4>(image) == static_cast<RtInt>(f.internal) &&
+                   std::get<5>(image) == f.external && std::get<6>(image) == f.type);
+        }
+        const auto has_param = [&](RtEnum name, RtInt value) {
+            for (const auto &param : state.parameters)
+                if (param == std::make_tuple(RtEnum(0x0de1), name, value))
+                    return true;
+            return false;
+        };
+        assert(has_param(0x813c, 0) && has_param(0x813d, 1));
+        assert(has_param(0x8e43, f.green) && has_param(0x8e44, f.blue) &&
+               has_param(0x8e45, f.alpha));
+        assert(result.target->clear_d3d9(1, 0x0000ff00, 0.f, 0, {0, 0, 8, 4}, nullptr, 0) ==
+               RenderTargetStatus::ok);
+        const std::array<float, 4> expected{0.f, 1.f, 0.f, f.alpha == 1 ? 1.f : 0.f};
+        assert(state.color_clears.back() == expected);
+        auto mip = color;
+        mip.view_id = 101;
+        mip.level = 1;
+        const auto second = cache.resolve(mip, {});
+        assert(second.status == RenderTargetCacheStatus::ok && second.texture == result.texture &&
+               second.target->width() == 4 && second.target->height() == 2 &&
+               state.images.size() == 2);
+        RenderTarget primary(make_api());
+        assert(primary.create(8, 4, 21, 0) == RenderTargetStatus::ok);
+        assert(primary.attach_color(1, result.texture, 8, 4, f.d3d) == RenderTargetStatus::ok);
+        assert(primary.clear_d3d9(1, 0x0000ff00, 0.f, 0, {0, 0, 8, 4}, nullptr, 0) ==
+               RenderTargetStatus::ok);
+        assert(state.color_clears.back() == expected);
+        primary.release();
+        uint32_t error = 0;
+        assert(cache.shutdown(error) == RenderTargetCacheStatus::ok && !error);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -302,4 +362,5 @@ int main() {
     assert(state.texture_deletes == 5 && state.framebuffer_deletes == 6 &&
            state.renderbuffer_deletes == 1);
     shared_implicit_depth();
+    float_targets();
 }
