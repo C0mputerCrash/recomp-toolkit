@@ -3638,7 +3638,10 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
         if (want_ds)
             return err_status(StatusCode::NotAvailable, "color format cannot be DS");
         if (want_rt && !gl_render_target_format_ok(fmt))
-            return err_status(StatusCode::NotAvailable,\n                              "unsupported RT texture format " + std::to_string(fmt) +\n                                  " (usage=" + std::to_string(req.usage) +\n                                  ", resource type=" + std::to_string(req.resource_type) + ")");
+            return err_status(StatusCode::NotAvailable,
+                              "unsupported RT texture format " + std::to_string(fmt) +
+                                  " (usage=" + std::to_string(req.usage) +
+                                  ", resource type=" + std::to_string(req.resource_type) + ")");
         if (!want_rt && !gl_texture_format_ok(fmt))
             return err_status(StatusCode::NotAvailable, "unsupported texture format");
         if (want_autogen && (fmt != kFmtA8R8G8B8 && fmt != kFmtX8R8G8B8))
