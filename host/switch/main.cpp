@@ -210,6 +210,16 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_DIR", fxo_dir.c_str());
     if (!os_getenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_ID"))
         os_setenv("RECOMP_D3DX_NATIVE_FXO_REPLAY_ID", "anno-fxo-v1");
+    const std::string fx_failure_dir = g_app_dir + "/d3dx-failures";
+    if (!os_getenv("RECOMP_D3DX_FAILURE_DIR") && dir_exists(fx_failure_dir)) {
+        os_setenv("RECOMP_D3DX_FAILURE_DIR", fx_failure_dir.c_str());
+        log_line("[switch] bounded D3DX failure capture enabled: %s", fx_failure_dir.c_str());
+    }
+    const std::string fx_trace_flag = g_app_dir + "/d3dx-trace.flag";
+    if (!os_getenv("RECOMP_D3DX_TRACE_SOURCE") && file_exists(fx_trace_flag)) {
+        os_setenv("RECOMP_D3DX_TRACE_SOURCE", "1");
+        log_line("[switch] D3DX include/source tracing enabled");
+    }
     os_setenv("RECOMP_EXE", g_exe_path.c_str());
     log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_D3D9_BACKEND=%s",
              os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));
