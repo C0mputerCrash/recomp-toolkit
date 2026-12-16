@@ -8,6 +8,7 @@
 #include "../graphics/d3d9-gl/native_device.h"
 #include "../graphics/d3d9-gl/shader_ir.h"
 #include "../graphics/d3d9-gl/texture_upload.h"
+#include "../third_party/miniz/miniz.h"
 
 #include <algorithm>
 #include <array>
@@ -1441,16 +1442,592 @@ Status d3d9_create_surface(const D3d9Device &, D3d9Resource &resource,
     return ok_status();
 }
 
-D3dxImageInfoResult d3d9_d3dx_image_info(rust::Slice<const uint8_t>) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX image decode unsupported in native-only build"),
-        {}};
+namespace {
+
+constexpr uint32_t kD3dxDefault = 0xffffffffu;
+constexpr uint32_t kD3dxDefaultNonPow2 = 0xfffffffeu;
+constexpr uint32_t kD3dxFromFile = 0xfffffffdu;
+constexpr uint32_t kD3dxIffBmp = 0u;
+constexpr uint32_t kD3dxIffTga = 2u;
+constexpr uint32_t kD3dxIffPng = 3u;
+constexpr uint32_t kD3dxIffDds = 4u;
+
+uint32_t read_le32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
-D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &,
-                                          const D3dxCreateRequest &, rust::Slice<const uint8_t>) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX texture create unsupported in native-only build"),
-        {}};
+uint16_t read_le16(const uint8_t *p) {
+    return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
+}
+uint32_t read_be32(const uint8_t *p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+uint32_t next_pow2(uint32_t v) {
+    if (v <= 1u)
+        return 1u;
+    uint32_t p = 1u;
+    while (p < v && p <= (1u << 30))
+        p <<= 1u;
+    return p;
+}
+
+uint32_t classify_dds_fmt(uint32_t flags, uint32_t fourcc, uint32_t bpp, uint32_t r, uint32_t g,
+                          uint32_t b, uint32_t a) {
+    if (flags & 0x4u) {
+        switch (fourcc) {
+        case 0x31545844u:
+            return kFmtDxt1;
+        case 0x32545844u:
+            return 0x32545844u;
+        case 0x33545844u:
+            return kFmtDxt3;
+        case 0x34545844u:
+            return 0x34545844u;
+        case 0x35545844u:
+            return kFmtDxt5;
+        case 111u:
+        case 112u:
+        case 113u:
+        case 114u:
+        case 115u:
+        case 116u:
+            return fourcc;
+        default:
+            return 0u;
+        }
+    }
+    if (flags & 0x20000u) {
+        if (bpp == 8u && r == 0xffu && a == 0u)
+            return kFmtL8;
+        if (bpp == 16u && r == 0xffu && a == 0xff00u)
+            return kFmtA8L8;
+        return 0u;
+    }
+    if (flags & 0x40u) {
+        if (bpp == 32u && r == 0x00ff0000u && g == 0x0000ff00u && b == 0x000000ffu)
+            return a == 0xff000000u ? kFmtA8R8G8B8 : kFmtX8R8G8B8;
+        if (bpp == 32u && r == 0x000000ffu && g == 0x0000ff00u && b == 0x00ff0000u)
+            return a == 0xff000000u ? kFmtA8B8G8R8 : kFmtX8B8G8R8;
+        if (bpp == 24u && r == 0x00ff0000u && g == 0x0000ff00u && b == 0x000000ffu)
+            return kFmtR8G8B8;
+        if (bpp == 16u && r == 0xf800u && g == 0x07e0u && b == 0x001fu)
+            return kFmtR5G6B5;
+        if (bpp == 16u && r == 0x7c00u && g == 0x03e0u && b == 0x001fu)
+            return a == 0x8000u ? kFmtA1R5G5B5 : 24u;
+        if (bpp == 16u && r == 0x0f00u && g == 0x00f0u && b == 0x000fu && a == 0xf000u)
+            return kFmtA4R4G4B4;
+    }
+    if (bpp == 8u && a == 0xffu)
+        return kFmtA8;
+    return 0u;
+}
+
+struct DecodedImage {
+    D3dxImageInfo info{};
+    D3d9TextureKind kind = D3d9TextureKind::Texture2D;
+    // faces[face][level]
+    std::vector<std::vector<std::vector<uint8_t>>> faces;
+};
+
+bool decode_dds_image(const uint8_t *data, size_t size, DecodedImage &out, std::string &err) {
+    if (size < 128u || read_le32(data) != 0x20534444u) {
+        err = "invalid DDS header";
+        return false;
+    }
+    if (read_le32(data + 4) != 124u || read_le32(data + 76) != 32u) {
+        err = "invalid DDS header sizes";
+        return false;
+    }
+    const uint32_t height = read_le32(data + 12);
+    const uint32_t width = read_le32(data + 16);
+    const uint32_t caps2 = read_le32(data + 112);
+    const bool is_cube = (caps2 & 0x200u) != 0;
+    const bool is_volume = (caps2 & 0x200000u) != 0;
+    if (!width || !height || (is_cube && is_volume)) {
+        err = "invalid DDS dimensions";
+        return false;
+    }
+    const uint32_t depth = is_volume ? std::max(1u, read_le32(data + 24)) : 1u;
+    const uint32_t levels = std::max(1u, read_le32(data + 28));
+    const uint32_t pf_flags = read_le32(data + 80);
+    const uint32_t fourcc = read_le32(data + 84);
+    const uint32_t bpp = read_le32(data + 88);
+    const uint32_t fmt =
+        classify_dds_fmt(pf_flags, fourcc, bpp, read_le32(data + 92), read_le32(data + 96),
+                         read_le32(data + 100), read_le32(data + 104));
+    if (!fmt) {
+        err = "unsupported DDS pixel format";
+        return false;
+    }
+    out.kind = is_cube ? D3d9TextureKind::Cube
+                       : (is_volume ? D3d9TextureKind::Volume : D3d9TextureKind::Texture2D);
+    out.info.width = width;
+    out.info.height = height;
+    out.info.depth = depth;
+    out.info.mip_levels = levels;
+    out.info.format = fmt;
+    out.info.resource_type = is_cube ? 5u : (is_volume ? 4u : 3u);
+    out.info.image_file_format = kD3dxIffDds;
+
+    size_t offset = 128u;
+    const uint32_t face_count = is_cube ? 6u : 1u;
+    out.faces.resize(face_count);
+    for (uint32_t f = 0; f < face_count; ++f) {
+        out.faces[f].resize(levels);
+        for (uint32_t l = 0; l < levels; ++l) {
+            const uint32_t lw = std::max(1u, width >> l);
+            const uint32_t lh = std::max(1u, height >> l);
+            const uint32_t ld = std::max(1u, depth >> l);
+            uint32_t p = 0, sp = 0;
+            if (!format_layout(fmt, lw, lh, p, sp)) {
+                err = "unsupported DDS level layout";
+                return false;
+            }
+            const size_t bytes_needed = size_t(sp) * size_t(ld);
+            if (offset + bytes_needed > size) {
+                err = "truncated DDS payload";
+                return false;
+            }
+            out.faces[f][l].assign(data + offset, data + offset + bytes_needed);
+            offset += bytes_needed;
+        }
+    }
+    return true;
+}
+
+bool decode_png_image(const uint8_t *data, size_t size, DecodedImage &out, std::string &err) {
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    if (size < 33u || std::memcmp(data, sig, 8u) != 0) {
+        err = "not a PNG";
+        return false;
+    }
+    uint32_t w = 0, h = 0;
+    uint8_t bit_depth = 0, color_type = 0;
+    std::vector<uint8_t> idat;
+    std::vector<uint8_t> plte;
+    std::vector<uint8_t> trns;
+    size_t pos = 8u;
+    while (pos + 12u <= size) {
+        const uint32_t len = read_be32(data + pos);
+        const uint8_t *type = data + pos + 4u;
+        pos += 8u;
+        if (pos + len + 4u > size) {
+            err = "truncated PNG chunk";
+            return false;
+        }
+        if (std::memcmp(type, "IHDR", 4) == 0 && len >= 13u) {
+            w = read_be32(data + pos);
+            h = read_be32(data + pos + 4u);
+            bit_depth = data[pos + 8u];
+            color_type = data[pos + 9u];
+        } else if (std::memcmp(type, "PLTE", 4) == 0) {
+            plte.assign(data + pos, data + pos + len);
+        } else if (std::memcmp(type, "tRNS", 4) == 0) {
+            trns.assign(data + pos, data + pos + len);
+        } else if (std::memcmp(type, "IDAT", 4) == 0) {
+            idat.insert(idat.end(), data + pos, data + pos + len);
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        pos += len + 4u;
+    }
+    if (!w || !h || bit_depth != 8u || idat.empty()) {
+        err = "unsupported PNG parameters";
+        return false;
+    }
+    uint32_t bpp = 0;
+    if (color_type == 0u || color_type == 3u)
+        bpp = 1u;
+    else if (color_type == 2u)
+        bpp = 3u;
+    else if (color_type == 4u)
+        bpp = 2u;
+    else if (color_type == 6u)
+        bpp = 4u;
+    else {
+        err = "unsupported PNG color type";
+        return false;
+    }
+    size_t raw_len = 0;
+    void *raw_ptr = tinfl_decompress_mem_to_heap(idat.data(), idat.size(), &raw_len,
+                                                 TINFL_FLAG_PARSE_ZLIB_HEADER);
+    if (!raw_ptr) {
+        err = "PNG zlib decompression failed";
+        return false;
+    }
+    const size_t stride = size_t(w) * bpp;
+    if (raw_len < (stride + 1u) * size_t(h)) {
+        mz_free(raw_ptr);
+        err = "PNG decompressed size mismatch";
+        return false;
+    }
+    const auto *src = static_cast<const uint8_t *>(raw_ptr);
+    std::vector<uint8_t> recon(stride * size_t(h), 0u);
+    auto paeth = [](int a, int b, int c) -> uint8_t {
+        const int p = a + b - c;
+        const int pa = std::abs(p - a);
+        const int pb = std::abs(p - b);
+        const int pc = std::abs(p - c);
+        return uint8_t((pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c));
+    };
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t filter = src[y * (stride + 1u)];
+        const uint8_t *row_in = src + y * (stride + 1u) + 1u;
+        uint8_t *row_out = recon.data() + y * stride;
+        const uint8_t *prev = y ? (recon.data() + (y - 1u) * stride) : nullptr;
+        for (size_t x = 0; x < stride; ++x) {
+            const int a = x >= bpp ? row_out[x - bpp] : 0;
+            const int b = prev ? prev[x] : 0;
+            const int c = (prev && x >= bpp) ? prev[x - bpp] : 0;
+            uint8_t v = row_in[x];
+            if (filter == 1u)
+                v = uint8_t(v + a);
+            else if (filter == 2u)
+                v = uint8_t(v + b);
+            else if (filter == 3u)
+                v = uint8_t(v + ((a + b) >> 1));
+            else if (filter == 4u)
+                v = uint8_t(v + paeth(a, b, c));
+            row_out[x] = v;
+        }
+    }
+    mz_free(raw_ptr);
+
+    std::vector<uint8_t> argb(size_t(w) * size_t(h) * 4u);
+    for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
+        uint8_t r = 0, g = 0, b = 0, a = 255u;
+        if (color_type == 0u) {
+            r = g = b = recon[i];
+        } else if (color_type == 2u) {
+            r = recon[i * 3u];
+            g = recon[i * 3u + 1u];
+            b = recon[i * 3u + 2u];
+        } else if (color_type == 3u) {
+            const size_t idx = recon[i];
+            if (idx * 3u + 2u < plte.size()) {
+                r = plte[idx * 3u];
+                g = plte[idx * 3u + 1u];
+                b = plte[idx * 3u + 2u];
+            }
+            if (idx < trns.size())
+                a = trns[idx];
+        } else if (color_type == 4u) {
+            r = g = b = recon[i * 2u];
+            a = recon[i * 2u + 1u];
+        } else if (color_type == 6u) {
+            r = recon[i * 4u];
+            g = recon[i * 4u + 1u];
+            b = recon[i * 4u + 2u];
+            a = recon[i * 4u + 3u];
+        }
+        argb[i * 4u + 0u] = b;
+        argb[i * 4u + 1u] = g;
+        argb[i * 4u + 2u] = r;
+        argb[i * 4u + 3u] = a;
+    }
+    out.kind = D3d9TextureKind::Texture2D;
+    out.info = {w, h, 1u, 1u, kFmtA8R8G8B8, 3u, kD3dxIffPng};
+    out.faces = {{std::move(argb)}};
+    return true;
+}
+
+bool decode_bmp_image(const uint8_t *data, size_t size, DecodedImage &out, std::string &err) {
+    if (size < 54u || data[0] != 'B' || data[1] != 'M') {
+        err = "not a BMP";
+        return false;
+    }
+    const uint32_t data_off = read_le32(data + 10u);
+    const int32_t w = int32_t(read_le32(data + 18u));
+    const int32_t raw_h = int32_t(read_le32(data + 22u));
+    const uint16_t bpp = read_le16(data + 28u);
+    const uint32_t comp = read_le32(data + 30u);
+    if (w <= 0 || raw_h == 0 || (bpp != 24u && bpp != 32u) || (comp != 0u && comp != 3u)) {
+        err = "unsupported BMP format";
+        return false;
+    }
+    const uint32_t h = uint32_t(raw_h < 0 ? -raw_h : raw_h);
+    const bool top_down = raw_h < 0;
+    const size_t row_bytes = ((size_t(w) * bpp + 31u) / 32u) * 4u;
+    if (data_off + row_bytes * h > size) {
+        err = "truncated BMP";
+        return false;
+    }
+    std::vector<uint8_t> argb(size_t(w) * h * 4u);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t sy = top_down ? y : (h - 1u - y);
+        const uint8_t *src = data + data_off + size_t(sy) * row_bytes;
+        uint8_t *dst = argb.data() + size_t(y) * size_t(w) * 4u;
+        for (uint32_t x = 0; x < uint32_t(w); ++x) {
+            dst[x * 4u + 0u] = src[x * (bpp / 8u) + 0u];
+            dst[x * 4u + 1u] = src[x * (bpp / 8u) + 1u];
+            dst[x * 4u + 2u] = src[x * (bpp / 8u) + 2u];
+            dst[x * 4u + 3u] = bpp == 32u ? src[x * 4u + 3u] : 255u;
+        }
+    }
+    out.kind = D3d9TextureKind::Texture2D;
+    out.info = {uint32_t(w), h, 1u, 1u, kFmtA8R8G8B8, 3u, kD3dxIffBmp};
+    out.faces = {{std::move(argb)}};
+    return true;
+}
+
+bool decode_tga_image(const uint8_t *data, size_t size, DecodedImage &out, std::string &err) {
+    if (size < 18u) {
+        err = "truncated TGA";
+        return false;
+    }
+    const uint8_t id_len = data[0];
+    const uint8_t cmap_type = data[1];
+    const uint8_t img_type = data[2];
+    const uint16_t w = read_le16(data + 12u);
+    const uint16_t h = read_le16(data + 14u);
+    const uint8_t bpp = data[16];
+    const uint8_t desc = data[17];
+    if (cmap_type != 0u || (img_type != 2u && img_type != 10u) || !w || !h ||
+        (bpp != 24u && bpp != 32u)) {
+        err = "unsupported TGA format";
+        return false;
+    }
+    const bool top_down = (desc & 0x20u) != 0;
+    size_t pos = 18u + id_len;
+    const size_t px_bytes = bpp / 8u;
+    const size_t total = size_t(w) * size_t(h);
+    std::vector<uint8_t> argb(total * 4u);
+    size_t i = 0;
+    auto write_px = [&](size_t idx, const uint8_t *p) {
+        const size_t x = idx % w;
+        const size_t y_raw = idx / w;
+        const size_t y = top_down ? y_raw : (h - 1u - y_raw);
+        uint8_t *dst = argb.data() + (y * w + x) * 4u;
+        dst[0] = p[0];
+        dst[1] = p[1];
+        dst[2] = p[2];
+        dst[3] = bpp == 32u ? p[3] : 255u;
+    };
+    if (img_type == 2u) {
+        if (pos + total * px_bytes > size) {
+            err = "truncated TGA data";
+            return false;
+        }
+        for (; i < total; ++i, pos += px_bytes)
+            write_px(i, data + pos);
+    } else {
+        while (i < total && pos < size) {
+            const uint8_t hdr = data[pos++];
+            const size_t cnt = (hdr & 0x7fu) + 1u;
+            if (hdr & 0x80u) {
+                if (pos + px_bytes > size)
+                    break;
+                for (size_t k = 0; k < cnt && i < total; ++k, ++i)
+                    write_px(i, data + pos);
+                pos += px_bytes;
+            } else {
+                if (pos + cnt * px_bytes > size)
+                    break;
+                for (size_t k = 0; k < cnt && i < total; ++k, ++i, pos += px_bytes)
+                    write_px(i, data + pos);
+            }
+        }
+        if (i != total) {
+            err = "truncated RLE TGA";
+            return false;
+        }
+    }
+    out.kind = D3d9TextureKind::Texture2D;
+    out.info = {w, h, 1u, 1u, kFmtA8R8G8B8, 3u, kD3dxIffTga};
+    out.faces = {{std::move(argb)}};
+    return true;
+}
+
+bool decode_any_image(rust::Slice<const uint8_t> bytes, DecodedImage &out, std::string &err) {
+    if (bytes.empty()) {
+        err = "empty image buffer";
+        return false;
+    }
+    const uint8_t *d = bytes.data();
+    const size_t n = bytes.size();
+    if (n >= 4u && read_le32(d) == 0x20534444u)
+        return decode_dds_image(d, n, out, err);
+    if (n >= 8u && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G')
+        return decode_png_image(d, n, out, err);
+    if (n >= 2u && d[0] == 'B' && d[1] == 'M')
+        return decode_bmp_image(d, n, out, err);
+    return decode_tga_image(d, n, out, err);
+}
+
+std::vector<uint8_t> scale_argb_bilinear(const std::vector<uint8_t> &src, uint32_t sw, uint32_t sh,
+                                         uint32_t dw, uint32_t dh) {
+    if (sw == dw && sh == dh)
+        return src;
+    std::vector<uint8_t> dst(size_t(dw) * size_t(dh) * 4u);
+    for (uint32_t y = 0; y < dh; ++y) {
+        const double fy = (double(y) + 0.5) * double(sh) / double(dh) - 0.5;
+        const uint32_t y0 = uint32_t(std::clamp(int(std::floor(fy)), 0, int(sh) - 1));
+        const uint32_t y1 = std::min(sh - 1u, y0 + 1u);
+        const double ty = std::clamp(fy - double(y0), 0.0, 1.0);
+        for (uint32_t x = 0; x < dw; ++x) {
+            const double fx = (double(x) + 0.5) * double(sw) / double(dw) - 0.5;
+            const uint32_t x0 = uint32_t(std::clamp(int(std::floor(fx)), 0, int(sw) - 1));
+            const uint32_t x1 = std::min(sw - 1u, x0 + 1u);
+            const double tx = std::clamp(fx - double(x0), 0.0, 1.0);
+            const uint8_t *p00 = src.data() + (size_t(y0) * sw + x0) * 4u;
+            const uint8_t *p10 = src.data() + (size_t(y0) * sw + x1) * 4u;
+            const uint8_t *p01 = src.data() + (size_t(y1) * sw + x0) * 4u;
+            const uint8_t *p11 = src.data() + (size_t(y1) * sw + x1) * 4u;
+            uint8_t *o = dst.data() + (size_t(y) * dw + x) * 4u;
+            for (int c = 0; c < 4; ++c) {
+                const double v0 = p00[c] * (1.0 - tx) + p10[c] * tx;
+                const double v1 = p01[c] * (1.0 - tx) + p11[c] * tx;
+                o[c] = uint8_t(std::clamp(std::lround(v0 * (1.0 - ty) + v1 * ty), 0L, 255L));
+            }
+        }
+    }
+    return dst;
+}
+
+std::vector<uint8_t> downsample_argb_box(const std::vector<uint8_t> &src, uint32_t sw, uint32_t sh,
+                                         uint32_t dw, uint32_t dh) {
+    std::vector<uint8_t> dst(size_t(dw) * size_t(dh) * 4u);
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint32_t y0 = std::min(sh - 1u, y * 2u);
+        const uint32_t y1 = std::min(sh - 1u, y0 + 1u);
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t x0 = std::min(sw - 1u, x * 2u);
+            const uint32_t x1 = std::min(sw - 1u, x0 + 1u);
+            const uint8_t *p00 = src.data() + (size_t(y0) * sw + x0) * 4u;
+            const uint8_t *p10 = src.data() + (size_t(y0) * sw + x1) * 4u;
+            const uint8_t *p01 = src.data() + (size_t(y1) * sw + x0) * 4u;
+            const uint8_t *p11 = src.data() + (size_t(y1) * sw + x1) * 4u;
+            uint8_t *o = dst.data() + (size_t(y) * dw + x) * 4u;
+            for (int c = 0; c < 4; ++c)
+                o[c] = uint8_t((uint32_t(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) / 4u);
+        }
+    }
+    return dst;
+}
+
+} // namespace
+
+D3dxImageInfoResult d3d9_d3dx_image_info(rust::Slice<const uint8_t> bytes) {
+    DecodedImage img;
+    std::string err;
+    if (!decode_any_image(bytes, img, err))
+        return {err_status(StatusCode::InvalidArgument, err), {}};
+    return {ok_status(), img.info};
+}
+D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &resource,
+                                          const D3dxCreateRequest &request,
+                                          rust::Slice<const uint8_t> bytes) {
+    DecodedImage img;
+    std::string err;
+    if (!decode_any_image(bytes, img, err))
+        return {err_status(StatusCode::InvalidArgument, err), {}};
+
+    const bool is_dds = img.info.image_file_format == kD3dxIffDds;
+    const uint32_t skip =
+        (is_dds && request.mip_filter != kD3dxDefault) ? ((request.mip_filter >> 26) & 0x1fu) : 0u;
+    if (skip >= img.info.mip_levels && img.info.mip_levels > 0u)
+        return {err_status(StatusCode::InvalidArgument, "D3DX skip exceeds mip chain"), {}};
+
+    const uint32_t top_w = std::max(1u, img.info.width >> skip);
+    const uint32_t top_h = std::max(1u, img.info.height >> skip);
+    const uint32_t top_d = std::max(1u, img.info.depth >> skip);
+    auto resolve_dim = [](uint32_t req, uint32_t src) {
+        if (req == 0u || req == kD3dxDefault)
+            return next_pow2(src);
+        if (req == kD3dxDefaultNonPow2 || req == kD3dxFromFile)
+            return src;
+        return req;
+    };
+    const uint32_t base_w = resolve_dim(request.width, top_w);
+    const uint32_t base_h =
+        request.kind == D3d9TextureKind::Cube ? base_w : resolve_dim(request.height, top_h);
+    const uint32_t base_d =
+        request.kind == D3d9TextureKind::Volume ? resolve_dim(request.depth, top_d) : 1u;
+
+    uint32_t target_fmt = request.format;
+    if (target_fmt == 0u || target_fmt == kD3dxDefault || target_fmt == kD3dxFromFile)
+        target_fmt = is_dds ? img.info.format : kFmtA8R8G8B8;
+
+    const uint32_t avail_levels = std::max(1u, img.info.mip_levels - skip);
+    uint32_t max_levels = 1u;
+    for (uint32_t w = base_w, h = base_h, d = base_d; w > 1u || h > 1u || d > 1u;
+         w = std::max(1u, w >> 1u), h = std::max(1u, h >> 1u), d = std::max(1u, d >> 1u)) {
+        ++max_levels;
+    }
+    uint32_t levels = request.levels;
+    if (levels == 0u || levels == kD3dxDefault)
+        levels = max_levels;
+    else if (levels == kD3dxFromFile)
+        levels = avail_levels;
+    levels = std::min(levels, max_levels);
+    if (is_dxt_format(target_fmt))
+        levels = std::min(levels, avail_levels);
+
+    resource.resource_type = request.kind == D3d9TextureKind::Cube
+                                 ? 5u
+                                 : (request.kind == D3d9TextureKind::Volume ? 4u : 3u);
+    resource.texture_desc = {
+        target_fmt, resource.resource_type, request.usage, request.pool, base_w, base_h, base_d,
+        levels};
+    resource.levels.clear();
+
+    const uint32_t faces = request.kind == D3d9TextureKind::Cube ? 6u : 1u;
+    for (uint32_t f = 0; f < faces; ++f) {
+        const auto &src_face = img.faces[std::min<size_t>(f, img.faces.size() - 1u)];
+        if (target_fmt == img.info.format && base_w == top_w && base_h == top_h &&
+            base_d == top_d) {
+            for (uint32_t l = 0; l < std::min(levels, avail_levels); ++l) {
+                const uint32_t lw = std::max(1u, base_w >> l);
+                const uint32_t lh = std::max(1u, base_h >> l);
+                const uint32_t ld = std::max(1u, base_d >> l);
+                uint32_t p = 0, sp = 0;
+                if (!format_layout(target_fmt, lw, lh, p, sp))
+                    return {err_status(StatusCode::Unsupported, "unsupported target format"), {}};
+                D3d9Resource::SubLevel sl{};
+                sl.width = lw;
+                sl.height = lh;
+                sl.depth = ld;
+                sl.pitch = p;
+                sl.slice_pitch = sp;
+                sl.bytes = src_face[skip + l];
+                resource.levels[D3d9Resource::level_key(f, l)] = std::move(sl);
+            }
+            continue;
+        }
+        if ((target_fmt == kFmtA8R8G8B8 || target_fmt == kFmtX8R8G8B8) &&
+            (img.info.format == kFmtA8R8G8B8 || img.info.format == kFmtX8R8G8B8)) {
+            std::vector<uint8_t> cur =
+                scale_argb_bilinear(src_face[skip], top_w, top_h, base_w, base_h);
+            for (uint32_t l = 0; l < levels; ++l) {
+                const uint32_t lw = std::max(1u, base_w >> l);
+                const uint32_t lh = std::max(1u, base_h >> l);
+                if (l > 0u) {
+                    const uint32_t pw = std::max(1u, base_w >> (l - 1u));
+                    const uint32_t ph = std::max(1u, base_h >> (l - 1u));
+                    cur = downsample_argb_box(cur, pw, ph, lw, lh);
+                }
+                D3d9Resource::SubLevel sl{};
+                sl.width = lw;
+                sl.height = lh;
+                sl.depth = 1u;
+                sl.pitch = lw * 4u;
+                sl.slice_pitch = lw * lh * 4u;
+                sl.bytes = cur;
+                resource.levels[D3d9Resource::level_key(f, l)] = std::move(sl);
+            }
+            continue;
+        }
+        return {err_status(StatusCode::Unsupported,
+                           "D3DX texture conversion unsupported in native-only build"),
+                {}};
+    }
+
+    D3dxImageInfo out_info = img.info;
+    out_info.width = base_w;
+    out_info.height = base_h;
+    out_info.depth = base_d;
+    out_info.mip_levels = levels;
+    out_info.format = target_fmt;
+    return {ok_status(), out_info};
 }
 D3dxSurfaceReadResult d3d9_d3dx_surface_read(D3d9Device &, D3d9Resource &, uint32_t, uint32_t,
                                              const D3d9Rect &, bool, uint32_t) {
