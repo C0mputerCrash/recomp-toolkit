@@ -45,6 +45,84 @@ static uint32_t create_device_fixture(uint32_t factory) {
     return rd32(sc(0x3c0));
 }
 
+#if defined(RECOMP_NO_VKD3D)
+static unsigned include_mode = 0;
+static std::vector<uint32_t> include_closes;
+
+static void native_include_open(X86 *c) {
+    check(arg(c, 0) == sc(0x900), "include this");
+    check(arg(c, 1) == 0, "include local type");
+    check(rd32(arg(c, 4)) == 0 && rd32(arg(c, 5)) == 0, "include outputs initialized");
+    const auto name = gm_str(arg(c, 2));
+    if (name == "outer.fxh") {
+        check(arg(c, 3) == 0, "root include parent");
+        if (include_mode == 1) {
+            wr32(arg(c, 4), sc(0xa00)); // Legitimate owned empty include.
+        } else if (include_mode == 2) {
+            const char *nested = "#include \"inner.fxh\"\n";
+            gm_put_str(sc(0xa00), nested, 128);
+            wr32(arg(c, 4), sc(0xa00));
+            wr32(arg(c, 5), static_cast<uint32_t>(std::strlen(nested)));
+        }
+    } else {
+        check(name == "inner.fxh" && arg(c, 3) == sc(0xa00), "nested include parent");
+    }
+    set_eax(c, 0); // Missing include deliberately returns S_OK with NULL outputs.
+}
+
+static void native_include_close(X86 *c) {
+    check(arg(c, 0) == sc(0x900), "include close this");
+    include_closes.push_back(arg(c, 1));
+    set_eax(c, 0);
+}
+
+static void native_include_failure_fixture() {
+    const auto create = tramp("d3dx9_40.dll", "D3DXCreateEffectCompiler");
+    check(create != 0, "native effect compiler available");
+    if (!create)
+        return;
+    wr32(sc(0x900), sc(0x910));
+    wr32(sc(0x910),
+         imports_alloc_trampoline("TEST", "NativeIncludeOpen", native_include_open, 6));
+    wr32(sc(0x914),
+         imports_alloc_trampoline("TEST", "NativeIncludeClose", native_include_close, 2));
+    const char *source = "#include \"outer.fxh\"\nfloat4 color;\n";
+    gm_put_str(sc(0x940), source, 128);
+    for (include_mode = 0; include_mode < 3; ++include_mode) {
+        include_closes.clear();
+        wr32(sc(0x9c0), 0xffffffffu);
+        wr32(sc(0x9c4), 0xffffffffu);
+        const auto hr = call_shim(create, {sc(0x940), static_cast<uint32_t>(std::strlen(source)),
+                                          0, sc(0x900), 0, sc(0x9c0), sc(0x9c4)});
+        const auto compiler = rd32(sc(0x9c0)), errors = rd32(sc(0x9c4));
+        if (include_mode == 1) {
+            check(hr == 0 && compiler != 0 && !errors, "owned empty include accepted");
+        } else {
+            check(hr == 0x80004005u && !compiler && errors != 0 && errors != 0xffffffffu,
+                  "null include fails without compiler output");
+            if (errors && errors != 0xffffffffu) {
+                const auto message = call_method(errors, 3);
+                check(message != 0, "native include diagnostic buffer");
+                if (message) {
+                    const auto text = gm_str(message);
+                    check(text.find(include_mode == 0 ? "outer.fxh" : "inner.fxh") !=
+                                  std::string::npos &&
+                              text.find("guest Open succeeded without data") != std::string::npos,
+                          "native include diagnostic identifies missing span");
+                }
+            }
+        }
+        check(include_closes == (include_mode == 0 ? std::vector<uint32_t>{}
+                                                  : std::vector<uint32_t>{sc(0xa00)}),
+              "close only owned include data");
+        if (compiler && compiler != 0xffffffffu)
+            call_method(compiler, 2);
+        if (errors && errors != 0xffffffffu)
+            call_method(errors, 2);
+    }
+}
+#endif
+
 int main() {
 #if defined(_WIN32)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -172,6 +250,9 @@ int main() {
     check(call_method(dev, 42, {}) == 0, "EndScene");
     check(call_method(dev, 17, {0, 0, 0, 0}) == 0, "Present");
 
+#if defined(RECOMP_NO_VKD3D)
+    native_include_failure_fixture();
+#endif
     call_method(dev, 2, {});
     call_method(factory, 2, {});
     dx_reset();
