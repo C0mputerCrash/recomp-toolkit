@@ -456,9 +456,9 @@ static void d3d9_ref_del(uint32_t id) {
     if (ComObj *o = com_get(id))
         com_release_internal(o);
 }
-static std::array<uint32_t, 38> d3d9_binding_ids(ComObj *dev,
+static std::array<uint32_t, 41> d3d9_binding_ids(ComObj *dev,
                                                  const recomp::d3d::D3d9Bindings &bindings) {
-    std::array<uint32_t, 38> out{};
+    std::array<uint32_t, 41> out{};
     std::copy(bindings.textures.begin(), bindings.textures.end(), out.begin());
     std::copy(bindings.streams.begin(), bindings.streams.end(), out.begin() + 16);
     out[32] = bindings.indices;
@@ -489,11 +489,11 @@ static void d3d9_reconcile(std::set<uint32_t> &current, const std::set<uint32_t>
             d3d9_ref_add(id);
     current = desired;
 }
-static bool d3d9_reconcile_bindings(std::array<uint32_t, 38> &snapshot,
-                                    const std::array<uint32_t, 38> &ids) {
+static bool d3d9_reconcile_bindings(std::array<uint32_t, 41> &snapshot,
+                                    const std::array<uint32_t, 41> &ids) {
     if (snapshot == ids)
         return true;
-    std::array<uint32_t, 38> released;
+    std::array<uint32_t, 41> released;
     size_t count = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         if (snapshot[i] == ids[i])
@@ -524,8 +524,16 @@ static void d3d9_refresh_bindings(ComObj *dev, bool effect_pass = false) {
             live[slot] = target;
         ++slot;
     }
+    if (host->gl_renderer_enabled()) {
+        for (uint32_t index = 1; index < 4; ++index) {
+            const auto target = host->render_target(index);
+            if (target.status.code == recomp::d3d::StatusCode::Ok &&
+                target.value != 0xffffffffu)
+                live[37 + index] = target.value;
+        }
+    }
     auto recording = result.recording_active ? d3d9_binding_ids(dev, result.recording)
-                                             : std::array<uint32_t, 38>{};
+                                             : std::array<uint32_t, 41>{};
     const bool live_unchanged = d3d9_reconcile_bindings(host->live_bindings, live);
     const bool recording_unchanged = d3d9_reconcile_bindings(host->recording_bindings, recording);
     static const bool count_refreshes = [] {
