@@ -62,7 +62,7 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
                                                           RtUInt &object, RtEnum &target) {
     using Status = RenderTargetCacheStatus;
     if (!color.view_id || !color.resource_id || !color.width || !color.height || !color.levels ||
-        color.level >= color.levels || color.volume || !(color.usage & 1u) || color.multisample)
+        color.levels > 32 || color.level >= color.levels || color.volume || !(color.usage & 1u) || color.multisample)
         return {Status::invalid_view};
     const auto format = color_target_format(color.format);
     if (!format)
@@ -106,6 +106,8 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
     api_.bind_texture(target, record.object);
     api_.tex_parameter_i(target, gl_texture_min_filter, gl_nearest);
     api_.tex_parameter_i(target, gl_texture_mag_filter, gl_nearest);
+    api_.tex_parameter_i(target, gl_texture_base_level, 0);
+    api_.tex_parameter_i(target, gl_texture_max_level, static_cast<RtInt>(color.levels - 1));
     api_.tex_parameter_i(target, gl_texture_wrap_s, gl_clamp_to_edge);
     api_.tex_parameter_i(target, gl_texture_wrap_t, gl_clamp_to_edge);
     if (cube)
@@ -116,8 +118,9 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
         const uint32_t faces = cube ? 6 : 1;
         for (uint32_t face = 0; face < faces; ++face) {
             const RtEnum image_target = cube ? gl_texture_cube_face_first + face : target;
-            api_.tex_image_2d(image_target, static_cast<RtInt>(level), static_cast<RtInt>(format.internal),
-                              width, height, 0, format.external, format.type, nullptr);
+            api_.tex_image_2d(image_target, static_cast<RtInt>(level),
+                              static_cast<RtInt>(format.internal), width, height, 0,
+                              format.external, format.type, nullptr);
         }
     }
     error = api_.get_error();
