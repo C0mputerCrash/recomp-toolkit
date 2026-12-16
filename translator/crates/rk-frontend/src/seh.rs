@@ -11,10 +11,13 @@ use crate::cfg::RawFunction;
 use crate::{R_EAX, R_EBP, R_ECX, R_EDX, R_ESP};
 
 const MSVC_SEH_PROLOG_HEX: &str = "68????????64a100000000508b442410896c24108d6c24102be05356578b45f88965e8508b45fcc745fcffffffff8945f88d45f064a300000000c3";
+const MSVC_SEH_PROLOG4_HEX: &str = "68????????64ff35000000008b442410896c24108d6c24102be0535657a1????????3145fc33c5508965e8ff75f88b45fcc745fcfeffffff8945f88d45f064a300000000c3";
 const MSVC_SEH_EPILOG_HEX: &str = "8b4df064890d00000000595f5e5bc951c3";
+const MSVC_SEH_EPILOG4_HEX: &str = "8b4df064890d00000000595f5f5e5b8be55d51c3";
 const MSVC_CHKSTK_HEX: &str = "3d00100000730ef7d803c483c0048500948b0050c3518d4c240881e9001000002d0010000085013d0010000073ec2bc88bc485018be18b088b400450c3";
 const MSVC_EH3_FRAME_HEX: &str = "558bec6aff6800000000680000000064a1000000005064892500000000";
 pub(crate) const MSVC_SEH_PROLOG_LEN: u32 = 59;
+pub(crate) const MSVC_SEH_PROLOG4_LEN: u32 = 69;
 pub(crate) const MSVC_EH3_FRAME_LEN: u32 = 29;
 const MSVC_EH3_HANDLER_HEX: &str = "558bec83ec0853565755fc8b5d0c8b4508f74004060000000f85";
 
@@ -63,15 +66,31 @@ pub fn code_matches(image: &rk_core::program::Image, va: Addr, pattern: &[Option
         .all(|(b, p)| p.is_none_or(|p| p == *b))
 }
 
+pub fn msvc_seh_prolog_len(image: &rk_core::program::Image, va: Addr) -> Option<(Addr, u32)> {
+    let matched = if code_matches(image, va, &seh_pattern(MSVC_SEH_PROLOG_HEX, &[1, 2, 3, 4])) {
+        Some(MSVC_SEH_PROLOG_LEN)
+    } else if code_matches(
+        image,
+        va,
+        &seh_pattern(MSVC_SEH_PROLOG4_HEX, &[1, 2, 3, 4, 30, 31, 32, 33]),
+    ) {
+        Some(MSVC_SEH_PROLOG4_LEN)
+    } else {
+        None
+    }?;
+    let handler = image
+        .rd32(va + 1)
+        .filter(|handler| image.is_exec(*handler))?;
+    Some((handler, matched))
+}
+
 pub fn msvc_seh_prolog(image: &rk_core::program::Image, va: Addr) -> Option<Addr> {
-    code_matches(image, va, &seh_pattern(MSVC_SEH_PROLOG_HEX, &[1, 2, 3, 4]))
-        .then(|| image.rd32(va + 1))
-        .flatten()
-        .filter(|handler| image.is_exec(*handler))
+    msvc_seh_prolog_len(image, va).map(|(handler, _)| handler)
 }
 
 pub fn msvc_seh_epilog(image: &rk_core::program::Image, va: Addr) -> bool {
     code_matches(image, va, &seh_pattern(MSVC_SEH_EPILOG_HEX, &[]))
+        || code_matches(image, va, &seh_pattern(MSVC_SEH_EPILOG4_HEX, &[]))
 }
 
 pub fn msvc_chkstk(image: &rk_core::program::Image, va: Addr) -> bool {
@@ -432,8 +451,8 @@ pub(crate) fn seh_restore_sites(raw: &RawFunction) -> BTreeSet<u32> {
 
 pub(crate) fn seh_frame_sites(raw: &RawFunction, image: &Image) -> BTreeMap<u32, Addr> {
     let mut sites = BTreeMap::new();
-    if let Some(handler) = msvc_seh_prolog(image, raw.addr) {
-        let publish = raw.addr + u64::from(MSVC_SEH_PROLOG_LEN) - 7;
+    if let Some((handler, len)) = msvc_seh_prolog_len(image, raw.addr) {
+        let publish = raw.addr + u64::from(len) - 7;
         for (i, ins) in raw.insns.iter().enumerate() {
             if ins.addr == publish {
                 sites.insert(i as u32, handler);

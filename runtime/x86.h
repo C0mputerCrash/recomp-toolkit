@@ -1025,8 +1025,7 @@ typedef struct RecompRegion {
 
 uint32_t recomp_seh_pending_target(void);
 RECOMP_HOT_INLINE void recomp_region_jump(X86 *c, void (*fn)(X86 *, uint32_t), uint32_t target) {
-    if (RECOMP_UNLIKELY(recomp_profile_enabled || recomp_frame_watch ||
-                        recomp_seh_pending_target())) {
+    if (RECOMP_UNLIKELY(recomp_profile_enabled || recomp_frame_watch)) {
         recomp_jump(c, target);
         return;
     }
