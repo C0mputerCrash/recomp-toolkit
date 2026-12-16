@@ -3,6 +3,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <array>
 #include <cassert>
 #include <tuple>
 #include <vector>
@@ -29,6 +30,11 @@ struct State {
     int framebuffer_deletes = 0;
     int renderbuffer_deletes = 0;
     int depth_allocations = 0;
+    std::vector<RtUInt> deleted_renderbuffers;
+    std::vector<RtBitfield> clear_masks;
+    std::vector<std::array<float, 4>> color_clears;
+    double last_depth = 0;
+    RtInt last_stencil = 0;
 } state;
 
 void TEST_APIENTRY gen_textures(RtSize n, RtUInt *out) {
@@ -67,8 +73,9 @@ void TEST_APIENTRY gen_renderbuffers(RtSize n, RtUInt *out) {
     while (n--)
         *out++ = state.next++;
 }
-void TEST_APIENTRY delete_renderbuffers(RtSize n, const RtUInt *) {
+void TEST_APIENTRY delete_renderbuffers(RtSize n, const RtUInt *ids) {
     state.renderbuffer_deletes += n;
+    state.deleted_renderbuffers.insert(state.deleted_renderbuffers.end(), ids, ids + n);
 }
 void TEST_APIENTRY bind_renderbuffer(RtEnum, RtUInt id) {
     state.renderbuffer = id;
@@ -86,12 +93,36 @@ void TEST_APIENTRY scissor(RtInt, RtInt, RtSize, RtSize) {}
 void TEST_APIENTRY enable(RtEnum) {}
 void TEST_APIENTRY disable(RtEnum) {}
 void TEST_APIENTRY clear_color(float, float, float, float) {}
-void TEST_APIENTRY clear_depth(double) {}
-void TEST_APIENTRY clear_stencil(RtInt) {}
+void TEST_APIENTRY clear_depth(double depth) {
+    state.last_depth = depth;
+}
+void TEST_APIENTRY clear_stencil(RtInt stencil) {
+    state.last_stencil = stencil;
+}
 void TEST_APIENTRY color_mask(RtBoolean, RtBoolean, RtBoolean, RtBoolean) {}
 void TEST_APIENTRY depth_mask(RtBoolean) {}
 void TEST_APIENTRY stencil_mask_separate(RtEnum, RtUInt) {}
-void TEST_APIENTRY clear(RtBitfield) {}
+void TEST_APIENTRY clear(RtBitfield mask) {
+    state.clear_masks.push_back(mask);
+}
+void TEST_APIENTRY get_boolean_v(RtEnum, RtBoolean *out) {
+    *out = 1;
+}
+void TEST_APIENTRY get_boolean_i_v(RtEnum, RtUInt, RtBoolean *out) {
+    out[0] = out[1] = out[2] = out[3] = 1;
+}
+void TEST_APIENTRY get_integer_v(RtEnum pname, RtInt *out) {
+    *out = 0;
+    if (pname == 0x0c10)
+        out[1] = out[2] = out[3] = 0;
+}
+RtBoolean TEST_APIENTRY is_enabled(RtEnum) {
+    return 0;
+}
+void TEST_APIENTRY color_mask_i(RtUInt, RtBoolean, RtBoolean, RtBoolean, RtBoolean) {}
+void TEST_APIENTRY clear_buffer_fv(RtEnum, RtInt, const float *rgba) {
+    state.color_clears.push_back({rgba[0], rgba[1], rgba[2], rgba[3]});
+}
 void TEST_APIENTRY blit_framebuffer(RtInt, RtInt, RtInt, RtInt, RtInt, RtInt, RtInt, RtInt,
                                     RtBitfield, RtEnum) {}
 RtEnum TEST_APIENTRY get_error() {
@@ -128,6 +159,12 @@ RenderTargetApi make_api() {
     api.depth_mask = depth_mask;
     api.stencil_mask_separate = stencil_mask_separate;
     api.clear = clear;
+    api.get_boolean_v = get_boolean_v;
+    api.get_boolean_i_v = get_boolean_i_v;
+    api.get_integer_v = get_integer_v;
+    api.is_enabled = is_enabled;
+    api.color_mask_i = color_mask_i;
+    api.clear_buffer_fv = clear_buffer_fv;
     api.blit_framebuffer = blit_framebuffer;
     api.get_error = get_error;
     return api;
@@ -135,6 +172,72 @@ RenderTargetApi make_api() {
 
 D3d9ColorView cube_view(uint32_t view, uint32_t face, uint32_t level) {
     return {view, 500, 5, face, level, 21, 32, 32, 1, 3, 0, false};
+}
+
+void shared_implicit_depth() {
+    state = {};
+    RenderTarget implicit(make_api());
+    assert(implicit.create(1024, 768, 22, 75) == RenderTargetStatus::ok);
+    const auto shared = implicit.depth_renderbuffer();
+    assert(shared && state.depth_allocations == 1);
+
+    RenderTargetCache cache(make_api());
+    const D3d9ColorView color{530, 529, 3, 0, 0, 21, 1024, 768, 1, 1, 0, false};
+    const D3d9DepthView depth{UINT32_MAX, UINT32_MAX, 75, 1024, 768, shared};
+    auto malformed = depth;
+    malformed.view_id = 0;
+    assert(cache.resolve(color, malformed).status == RenderTargetCacheStatus::invalid_view);
+
+    const auto attached = cache.resolve(color, depth);
+    assert(attached.status == RenderTargetCacheStatus::ok && attached.target && attached.texture);
+    assert(attached.target->depth_format() == 75 &&
+           attached.target->depth_renderbuffer() == shared && !attached.target->depth_texture());
+    assert(cache.resolve(color, depth).target == attached.target);
+    assert(state.depth_allocations == 1);
+
+    const auto detached = cache.resolve(color, {});
+    assert(detached.status == RenderTargetCacheStatus::ok && detached.target &&
+           detached.target != attached.target && detached.texture == attached.texture &&
+           !detached.target->depth_renderbuffer() && !detached.target->depth_format());
+    assert(cache.resolve(color, malformed).status == RenderTargetCacheStatus::invalid_view);
+    malformed = depth;
+    malformed.texture_backed = true;
+    assert(cache.resolve(color, malformed).status == RenderTargetCacheStatus::invalid_view);
+    malformed = {};
+    malformed.external_renderbuffer = shared;
+    assert(cache.resolve(color, malformed).status == RenderTargetCacheStatus::invalid_view);
+
+    auto other_color = color;
+    other_color.view_id = 532;
+    other_color.resource_id = 531;
+    const auto other = cache.resolve(other_color, depth);
+    assert(other.status == RenderTargetCacheStatus::ok && other.target &&
+           other.target->depth_renderbuffer() == shared && other.texture != attached.texture);
+    assert(state.depth_allocations == 1 && state.depth_attachments.size() == 3);
+    for (const auto &attachment : state.depth_attachments)
+        assert(std::get<1>(attachment) == 0x821a && std::get<2>(attachment) == shared);
+
+    const ClearViewport vp{0, 0, 1024, 768};
+    assert(attached.target->clear_d3d9(7, 0xff00ff00, 0.25f, 0x5a, vp, nullptr, 0) ==
+           RenderTargetStatus::ok);
+    assert(state.framebuffer == attached.target->framebuffer() && state.clear_masks.size() == 1 &&
+           state.clear_masks.back() == 0x500 && state.last_depth == 0.25 &&
+           state.last_stencil == 0x5a && state.color_clears.size() == 1);
+    const std::array<float, 4> green{0.f, 1.f, 0.f, 1.f};
+    assert(state.color_clears.back() == green);
+    assert(detached.target->clear_d3d9(6, 0, 1.f, 0, vp, nullptr, 0) ==
+           RenderTargetStatus::unsupported_depth_format);
+
+    uint32_t gl_error = 0;
+    assert(cache.release(UINT32_MAX, gl_error) == RenderTargetCacheStatus::ok && gl_error == 0);
+    assert(state.framebuffer_deletes == 2 && state.renderbuffer_deletes == 0);
+    assert(cache.resolve(color, {}).target == detached.target);
+    assert(cache.shutdown(gl_error) == RenderTargetCacheStatus::ok && gl_error == 0);
+    assert(state.framebuffer_deletes == 3 && state.texture_deletes == 2 &&
+           state.renderbuffer_deletes == 0);
+    implicit.release();
+    assert(state.framebuffer_deletes == 4 && state.texture_deletes == 3 &&
+           state.renderbuffer_deletes == 1 && state.deleted_renderbuffers.front() == shared);
 }
 
 } // namespace
@@ -198,4 +301,5 @@ int main() {
     assert(cache.shutdown(gl_error) == RenderTargetCacheStatus::ok && gl_error == 0);
     assert(state.texture_deletes == 5 && state.framebuffer_deletes == 6 &&
            state.renderbuffer_deletes == 1);
+    shared_implicit_depth();
 }
