@@ -157,10 +157,66 @@ int main() {
     }
     check(call_method(factory, 10, {0, 1, 22, 1, 3, 999}) == 0x8876086au,
           "unsupported RT format still returns D3DERR_NOTAVAILABLE");
+    constexpr uint32_t null_format = d3d9_gl::null_render_target_format;
+    check(call_method(factory, 10, {0, 1, 22, 1, 3, null_format}) == 0,
+          "NULL render-target texture advertised");
+    check(call_method(factory, 10, {0, 1, 22, 1, 1, null_format}) == 0,
+          "NULL render-target surface advertised");
+    for (const auto usage : {0u, 2u, 0x401u})
+        check(call_method(factory, 10, {0, 1, 22, usage, 3, null_format}) == 0x8876086au,
+              "NULL invalid usage rejected");
+    check(call_method(factory, 10, {0, 1, 22, 1, 5, null_format}) == 0x8876086au,
+          "NULL cube not advertised");
     const uint32_t dev = create_device_fixture(factory);
     check(dev != 0, "device handle non-zero");
     if (!dev)
         return 1;
+
+    // NULL render target: descriptor-only resource, no CPU lock or sampler.
+    wr32(sc(0xb00), 0);
+    check(call_method(dev, 38, {0, sc(0xb00)}) == 0, "get implicit render target");
+    const auto backbuffer = rd32(sc(0xb00));
+    wr32(sc(0xb04), 0);
+    check(call_method(dev, 23, {8, 4, 1, 1, null_format, 0, sc(0xb04), 0}) == 0,
+          "create NULL render-target texture");
+    const auto null_texture = rd32(sc(0xb04));
+    if (backbuffer && null_texture) {
+        gm_zero(sc(0xb20), 32);
+        check(call_method(null_texture, 17, {0, sc(0xb20)}) == 0 &&
+                  rd32(sc(0xb20)) == null_format && rd32(sc(0xb38)) == 8 &&
+                  rd32(sc(0xb3c)) == 4,
+              "NULL texture retains surface descriptor");
+        check(call_method(null_texture, 19, {0, sc(0xb40), 0, 0}) == 0x8876086cu,
+              "NULL texture cannot be locked");
+        check(call_method(dev, 65, {0, null_texture}) == 0x8876086cu,
+              "NULL texture cannot be sampled");
+        wr32(sc(0xb08), 0);
+        check(call_method(null_texture, 18, {0, sc(0xb08)}) == 0, "NULL surface view");
+        const auto surface = rd32(sc(0xb08));
+        if (surface) {
+            check(call_method(dev, 37, {0, surface}) == 0, "bind NULL RT0");
+            wr32(sc(0xb0c), 0);
+            check(call_method(dev, 38, {0, sc(0xb0c)}) == 0 &&
+                      rd32(sc(0xb0c)) == surface,
+                  "explicit RT0 survives bridge binding");
+            if (rd32(sc(0xb0c)))
+                call_method(rd32(sc(0xb0c)), 2);
+            gm_zero(sc(0xb50), 24);
+            check(call_method(dev, 48, {sc(0xb50)}) == 0 &&
+                      rd32(sc(0xb58)) == 8 && rd32(sc(0xb5c)) == 4,
+                  "RT0 resets viewport to resource dimensions");
+            check(call_method(dev, 37, {0, backbuffer}) == 0, "restore implicit RT0");
+            call_method(surface, 2);
+        }
+    }
+    if (null_texture)
+        call_method(null_texture, 2);
+    if (backbuffer)
+        call_method(backbuffer, 2);
+    wr32(sc(0xb10), 0xffffffffu);
+    check(call_method(dev, 23, {8, 4, 2, 1, null_format, 0, sc(0xb10), 0}) == 0x8876086cu &&
+              !rd32(sc(0xb10)),
+          "NULL mip chain rejected without publishing an interface");
 
     // Vertex buffer: CreateVertexBuffer (slot 26) -> Lock (slot 11) -> Unlock (slot 12)
     wr32(sc(0x500), 0);
