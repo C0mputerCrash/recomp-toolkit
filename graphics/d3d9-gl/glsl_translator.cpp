@@ -94,16 +94,14 @@ struct Emitter {
                     return "d9_c" + std::to_string(s.index) + "()";
                 return bank() + '[' + std::to_string(s.index) + ']';
             }
-            const auto idx = "clamp(int(a0." + std::string(1, kComponent[s.relative_component]) +
-                             ") + " + std::to_string(s.index) + ", 0, " +
+            const auto idx = "clamp(int(a0." +
+                             std::string(1, kComponent[s.relative_component & 3u]) + ") + " +
+                             std::to_string(s.index) + ", 0, " +
                              std::to_string(p.const_limit() - 1) + ")";
             return p.float_definitions.empty() ? bank() + '[' + idx + ']' : "d9_const(" + idx + ')';
         }
         case kAddress:
-            if (!p.pixel)
-                return "a0";
-            return p.major == 1 && p.minor <= 3 ? "tc[" + std::to_string(s.index) + "]"
-                                                : "t[" + std::to_string(s.index) + "]";
+            return p.pixel ? "t[" + std::to_string(s.index) + "]" : "a0";
         case kConstInt: {
             auto it = p.int_definitions.find(s.index);
             if (it == p.int_definitions.end()) {
@@ -242,8 +240,8 @@ struct Emitter {
         const std::string c = projected ? "((" + coord + ") / (" + coord + ").w)" : coord;
         std::string expr;
         if (shadow)
-            expr =
-                "texture(tx" + stage(n) + ", vec3((" + c + ").xy, clamp((" + c + ").z, 0.0, 1.0)))";
+            expr = "vec4(vec3(textureGrad(tx" + stage(n) + ", vec3((" + c + ").xy, clamp((" + c +
+                   ").z, 0.0, 1.0)), vec2(0.0), vec2(0.0))), 1.0)";
         else if (p.pixel && bias)
             expr = "texture(tx" + stage(n) + ", " +
                    std::string(cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy") +
@@ -255,8 +253,6 @@ struct Emitter {
         else
             expr = "texture(tx" + stage(n) + ", " +
                    std::string(cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy") + ')';
-        if (shadow)
-            expr = "vec4(" + expr + ", " + expr + ", " + expr + ", 1.0)";
         if (bit(v.alpha, n))
             expr = "vec4(0.0, 0.0, 0.0, (" + expr + ").a)";
         return expr;
@@ -268,9 +264,8 @@ struct Emitter {
         const auto c = [&] { return src(i.sources[2]); };
         switch (i.opcode) {
         case kMov:
-            return a();
         case kMova:
-            return "d9_round(" + a() + ')';
+            return a();
         case kAdd:
             return '(' + a() + " + " + b() + ')';
         case kSub:
@@ -321,7 +316,11 @@ struct Emitter {
                        ").x)), 1.0)";
             return "vec4(log2(abs((" + a() + ").x)))";
         case kPow:
-            return "vec4(pow(abs((" + a() + ").x), (" + b() + ").x))";
+            return "vec4(d9_pow((" + a() + ").x, (" + b() + ").x))";
+        case kCrs:
+            return "vec4(cross((" + a() + ").xyz, (" + b() + ").xyz), 0.0)";
+        case kSgn:
+            return "sign(" + a() + ')';
         case kNrm:
             return "d9_nrm(" + a() + ')';
         case kLrp:
@@ -389,8 +388,7 @@ struct Emitter {
             const auto x = p.pixel && p.major == 1 && p.minor <= 3 && operand.type == kAddress
                                ? "tc[" + stage(operand.index) + "]"
                                : base(operand);
-            body += "if (any(lessThan(" + x +
-                    (p.major >= 2 ? ", vec4(0.0)))) discard;\n" : ").xyz, vec3(0.0)))) discard;\n");
+            body += "if (any(lessThan((" + x + ").xyz, vec3(0.0)))) discard;\n";
             return;
         }
         case kTex: {
@@ -525,8 +523,11 @@ struct Emitter {
                     return at;
                 }
                 const auto id = serial++;
-                body += "for (int rep" + std::to_string(id) + "=0; rep" + std::to_string(id) +
-                        "<int((" + src(i.sources[0]) + ").x); ++rep" + std::to_string(id) + ") {\n";
+                const auto limit_name = "rep_end" + std::to_string(id);
+                const auto idx_name = "rep" + std::to_string(id);
+                body += "int " + limit_name + " = int((" + src(i.sources[0]) + ").x);\nfor (int " +
+                        idx_name + "=0; " + idx_name + "<" + limit_name + "; ++" + idx_name +
+                        ") {\n";
                 const auto stop = sequence(at + 1, {kEndrep}, loops + 1);
                 if (stop >= p.code.size())
                     fail("REP lacks ENDREP");
@@ -596,9 +597,6 @@ struct Emitter {
                 "layout(location=2) uniform float d9_alpha_test_enable;\nlayout(location=3) "
                 "uniform float d9_alpha_test_func;\nlayout(location=4) uniform float "
                 "d9_alpha_test_ref;\n";
-        if (p.pixel && v.fog)
-            result.source += "layout(location=5) uniform vec4 d9_fog_color;\nlayout(location=6) "
-                             "uniform vec4 d9_fog_params;\n";
         result.source += "layout(std140,binding=" + std::to_string(p.pixel ? 4 : 0) + ") uniform " +
                          (p.pixel ? "D9PixelConstants" : "D9VertexConstants") + " { vec4 " +
                          bank() + '[' + std::to_string(p.const_limit()) + "]; };\n";
@@ -644,6 +642,7 @@ vec4 d9_dw(vec4 v){return vec4(v.x/v.w,v.y/v.w,v.z,v.w);}
 vec4 d9_round(vec4 v){return sign(v)*floor(abs(v)+vec4(0.5));}
 vec4 d9_nrm(vec4 v){float l=length(v.xyz);return l>0.0?v/vec4(l):vec4(0.0);}
 vec4 d9_lit(vec4 a){vec4 o=vec4(1.0,max(a.x,0.0),0.0,1.0);if(a.x>0.0&&a.y>0.0)o.z=pow(a.y,clamp(a.w,-127.9961,127.9961));return o;}
+float d9_pow(float x,float y){float a=abs(x);return a==0.0?(y==0.0?1.0:0.0):pow(a,y);}
 )GLSL";
     }
     void emit_samplers() {
@@ -675,7 +674,9 @@ vec4 d9_lit(vec4 a){vec4 o=vec4(1.0,max(a.x,0.0),0.0,1.0);if(a.x>0.0&&a.y>0.0)o.
                              (i >= 10 ? "float" : "vec4") + " d9_v" + stage(i) + ";\n";
         result.source += "void main(){ vec4 r[32]; for(int i=0;i<32;++i)r[i]=vec4(0.0); vec4 "
                          "a0=vec4(0.0),opos=vec4(0.0),ofog=vec4(1.0),opsize=vec4(1.0); vec4 od[2]; "
-                         "od[0]=od[1]=vec4(0.0); vec4 ot[8]; vec4 ov[12]; vec4 vv[16];\n";
+                         "od[0]=od[1]=vec4(0.0); vec4 ot[8]; for(int i=0;i<8;++i)ot[i]=vec4(0.0); "
+                         "vec4 ov[12]; for(int i=0;i<12;++i)ov[i]=vec4(0.0); vec4 vv[16]; "
+                         "for(int i=0;i<16;++i)vv[i]=vec4(0.0);\n";
         for (auto i : inputs)
             result.source +=
                 "vv[" + stage(i) +
@@ -684,6 +685,9 @@ vec4 d9_lit(vec4 a){vec4 o=vec4(1.0,max(a.x,0.0),0.0,1.0);if(a.x>0.0&&a.y>0.0)o.
         result.source += body;
         std::string position = "opos";
         if (p.major >= 3) {
+            for (unsigned i = 0; i < 10; ++i)
+                result.source += "d9_v" + stage(i) + "=vec4(0.0);\n";
+            result.source += "d9_v10=1.0;\n";
             for (const auto &d : p.outputs) {
                 const auto val = "ov[" + stage(d.index) + ']';
                 switch (d.usage) {
@@ -756,28 +760,34 @@ vec4 d9_lit(vec4 a){vec4 o=vec4(1.0,max(a.x,0.0),0.0,1.0);if(a.x>0.0&&a.y>0.0)o.
             "a<r;return false;}\n";
         if (v.fog)
             result.source +=
-                "vec3 d9_apply_fog(vec3 c,float f,float z){float "
-                "m=d9_fog_params.x;if(m==1.0)f=exp(-d9_fog_params.w*abs(z));else if(m==2.0){float "
-                "d=d9_fog_params.w*abs(z);f=exp(-d*d);}else if(m==3.0){float "
-                "span=d9_fog_params.z-d9_fog_params.y;f=span!=0.0?(d9_fog_params.z-abs(z))/"
-                "span:0.0;}return mix(d9_fog_color.rgb,c,clamp(f,0.0,1.0));}\n";
+                "vec3 d9_apply_fog(vec3 c,float f,float z){if(d9_pad0==0)return c;if(d9_fog_mode=="
+                "1)f=exp(-d9_fog_density*abs(z));else if(d9_fog_mode==2){float "
+                "d=d9_fog_density*abs(z);f=exp(-d*d);}else if(d9_fog_mode==3){float "
+                "span=d9_fog_end-d9_fog_start;f=span!=0.0?(d9_fog_end-abs(z))/"
+                "span:0.0;}return mix(d9_ps_fog_color.rgb,c,clamp(f,0.0,1.0));}\n";
         if (v.srgb_write)
             result.source += "vec3 d9_linear_to_srgb(vec3 c){c=clamp(c,vec3(0.0),vec3(1.0));vec3 "
                              "lo=12.92*c;vec3 hi=1.055*pow(c,vec3(1.0/2.4))-0.055;return "
                              "mix(hi,lo,lessThanEqual(c,vec3(0.0031308)));}\n";
         result.source += "void main(){vec4 r[32];for(int i=0;i<32;++i)r[i]=vec4(0.0);vec4 "
                          "tc[8]=vec4[8](d9_v2,d9_v3,d9_v4,d9_v5,d9_v6,d9_v7,d9_v8,d9_v9);vec4 "
-                         "t[8]=tc;vec4 iv[16];\n";
+                         "t[8]=tc;vec4 iv[16];for(int i=0;i<16;++i)iv[i]=vec4(0.0);\n";
         if (p.major >= 3) {
             for (const auto &d : p.inputs)
                 if (d.type == kInput) {
                     std::string value;
                     switch (d.usage) {
                     case 5:
-                        value = "d9_v" + stage(2 + d.usage_index);
+                        if (d.usage_index < 8)
+                            value = "d9_v" + stage(2 + d.usage_index);
+                        else
+                            fail("texcoord input index out of range");
                         break;
                     case 10:
-                        value = "d9_v" + stage(d.usage_index);
+                        if (d.usage_index < 2)
+                            value = "d9_v" + stage(d.usage_index);
+                        else
+                            fail("color input index out of range");
                         break;
                     case 11:
                         value = "vec4(d9_v10,0.0,0.0,0.0)";
@@ -785,13 +795,17 @@ vec4 d9_lit(vec4 a){vec4 o=vec4(1.0,max(a.x,0.0),0.0,1.0);if(a.x>0.0&&a.y>0.0)o.
                     default:
                         fail("unsupported pixel input semantic");
                     }
-                    result.source += "iv[" + stage(d.index) + "]=" + value + ";\n";
+                    if (!value.empty())
+                        result.source += "iv[" + stage(d.index) + "]=" + value + ";\n";
                 }
         } else
             result.source += "iv[0]=d9_v0;iv[1]=d9_v1;\n";
         result.source += "vec4 oc[4];oc[0]=vec4(0.0,0.0,0.0,1.0);oc[1]=oc[2]=oc[3]=vec4(0.0);vec4 "
                          "od=vec4(0.0);\n";
         result.source += body;
+        if (p.major < 2)
+            result.source += "oc[0]=clamp(r[0],vec4(0.0),vec4(1.0));\n";
+        result.source += "if(d9_alpha_test_failed(oc[0].a))discard;\n";
         if (v.fog)
             result.source += "oc[0].rgb=d9_apply_fog(oc[0].rgb,d9_v10,d9_v11);\n";
         if (v.srgb_write)
@@ -799,7 +813,6 @@ vec4 d9_lit(vec4 a){vec4 o=vec4(1.0,max(a.x,0.0),0.0,1.0);if(a.x>0.0&&a.y>0.0)o.
                 if (outputs & (1u << i))
                     result.source +=
                         "oc[" + stage(i) + "].rgb=d9_linear_to_srgb(oc[" + stage(i) + "].rgb);\n";
-        result.source += "if(d9_alpha_test_failed(oc[0].a))discard;\n";
         for (unsigned i = 0; i < 4; ++i)
             if (outputs & (1u << i))
                 result.source += "d9_color" + stage(i) + "=oc[" + stage(i) + "];\n";

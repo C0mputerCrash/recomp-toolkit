@@ -34,13 +34,12 @@ make_native_texture_descriptor(NativeResourceKind kind, std::uint32_t width, std
     descriptor.width = width;
     descriptor.height = height;
     descriptor.depth = depth;
+    const auto full = static_cast<std::uint32_t>(
+        full_mip_count(width, height, kind == NativeResourceKind::volume ? depth : 1u));
     descriptor.levels =
         usage & (native_usage_depth_stencil | native_usage_autogen_mipmaps)
             ? 1u
-            : (requested_levels
-                   ? requested_levels
-                   : static_cast<std::uint32_t>(full_mip_count(
-                         width, height, kind == NativeResourceKind::volume ? depth : 1u)));
+            : (requested_levels ? std::min(requested_levels, full) : full);
     descriptor.format = format;
     descriptor.usage = usage;
     descriptor.pool = pool;
@@ -138,7 +137,7 @@ constexpr RenderStateDefault render_state_defaults[]{
     {162, 0xffffffffu},
     {163, 0},
     {165, 0},
-    {166, 0x3f800000u},
+    {166, 0x42800000u},
     {167, 0},
     {168, 0xf},
     {170, 0},
@@ -426,16 +425,16 @@ constexpr std::uint32_t native_state_block_pixel = 2;
 constexpr std::uint32_t native_state_block_vertex = 3;
 
 constexpr std::uint32_t pixel_state_block_render_states[]{
-    7,   29,  8,   9,   14,  15,  16,  19,  20,  23,  24,  25,  26,  36,  37,  38,  27,
-    195, 52,  53,  54,  55,  56,  57,  58,  59,  60,  128, 129, 130, 131, 132, 133, 134,
-    135, 198, 199, 200, 201, 202, 203, 204, 205, 142, 148, 147, 145, 146, 168, 171, 174,
-    175, 176, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 206, 207, 208, 209,
+    7,   8,   9,   14,  15,  16,  19,  20,  23,  24,  25,  26,  27,  28,  34,  35,  36,
+    37,  38,  52,  53,  54,  55,  56,  57,  58,  59,  60,  128, 129, 130, 131, 132, 133,
+    134, 135, 161, 162, 168, 171, 174, 175, 176, 185, 186, 187, 188, 189, 190, 191, 192,
+    193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
 };
 
 constexpr std::uint32_t vertex_state_block_render_states[]{
-    22,  34,  35,  36,  37,  38,  48,  139, 141, 140, 136, 137, 142, 148,
-    147, 145, 146, 151, 152, 154, 155, 156, 157, 158, 159, 160, 161, 162,
-    163, 166, 167, 170, 172, 173, 178, 179, 180, 181, 182, 183, 184,
+    22,  28,  29,  36,  37,  38,  48,  136, 137, 139, 140, 141, 142, 143,
+    145, 146, 147, 148, 151, 152, 154, 155, 156, 157, 158, 159, 160, 163,
+    166, 167, 170, 172, 173, 178, 179, 180, 181, 182, 183, 184,
 };
 
 NativeLight default_native_light() {
@@ -544,7 +543,8 @@ NativeDeviceState::NativeDeviceState() {
         values[11] = std::uint32_t(stage);
         values[26] = values[27] = values[28] = 1;
         auto &valid = state_.texture_stage_state_valid[stage];
-        for (const std::uint32_t state : {1u, 2u, 3u, 4u, 5u, 6u, 11u, 26u, 27u, 28u})
+        for (const std::uint32_t state :
+             {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 22u, 23u, 24u, 26u, 27u, 28u, 32u})
             valid.set(state);
     }
 
@@ -607,6 +607,10 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
             descriptor.depth != 1 || descriptor.levels != 1)
             return false;
     } else if (!descriptor.width || !descriptor.height || !descriptor.depth || !descriptor.levels ||
+               descriptor.levels >
+                   full_mip_count(descriptor.width, descriptor.height,
+                                  descriptor.kind == NativeResourceKind::volume ? descriptor.depth
+                                                                                : 1u) ||
                (descriptor.kind == NativeResourceKind::cube &&
                 (descriptor.width != descriptor.height || descriptor.depth != 1)) ||
                (descriptor.kind == NativeResourceKind::texture_2d && descriptor.depth != 1) ||
@@ -677,8 +681,13 @@ bool CpuShadowResources::update_buffer(std::uint32_t id, std::size_t offset,
     if (!size)
         return true;
     try {
-        auto updated = std::make_shared<std::vector<std::uint8_t>>(*it->second.bytes);
-        std::memcpy(updated->data() + offset, bytes, size);
+        std::shared_ptr<std::vector<std::uint8_t>> updated;
+        if (offset == 0 && size == it->second.descriptor.byte_size) {
+            updated = std::make_shared<std::vector<std::uint8_t>>(bytes, bytes + size);
+        } else {
+            updated = std::make_shared<std::vector<std::uint8_t>>(*it->second.bytes);
+            std::memcpy(updated->data() + offset, bytes, size);
+        }
         it->second.bytes = std::move(updated);
         ++it->second.generation;
         return true;
@@ -981,8 +990,8 @@ NativeTargetBinding NativeDeviceState::get_depth_stencil() const {
 }
 
 bool NativeDeviceState::set_viewport(const NativeViewport &viewport) {
-    if (!viewport.width || !viewport.height || !std::isfinite(viewport.min_z) ||
-        !std::isfinite(viewport.max_z))
+    if (viewport.x < 0 || viewport.y < 0 || !viewport.width || !viewport.height ||
+        !std::isfinite(viewport.min_z) || !std::isfinite(viewport.max_z))
         return false;
     if (recording_block_) {
         recording_block_->values.viewport = viewport;
@@ -1092,12 +1101,6 @@ bool NativeDeviceState::set_light(std::uint32_t index, std::uint32_t type, const
     if (recording_block_) {
         try {
             recording_block_->values.lights[index] = light;
-            if (recording_block_->values.light_enabled.find(index) ==
-                recording_block_->values.light_enabled.end()) {
-                const auto enabled = state_.light_enabled.find(index);
-                recording_block_->values.light_enabled[index] =
-                    enabled != state_.light_enabled.end() && enabled->second;
-            }
         } catch (const std::bad_alloc &) {
             return false;
         }
@@ -1132,12 +1135,9 @@ bool NativeDeviceState::set_light_enable(std::uint32_t index, bool enabled) {
         const auto recorded = recording_block_->values.light_enabled.find(index);
         if (recorded != recording_block_->values.light_enabled.end())
             previous = recorded->second;
-    }
-    if (previous == enabled &&
-        (current != state_.light_enabled.end() ||
-         (recording_block_ && recording_block_->values.light_enabled.find(index) !=
-                                  recording_block_->values.light_enabled.end())))
+    } else if (previous == enabled && current != state_.light_enabled.end()) {
         return true;
+    }
     if (enabled && !previous) {
         auto is_enabled = [this](std::uint32_t light_index, bool value) {
             if (recording_block_) {
@@ -1160,15 +1160,6 @@ bool NativeDeviceState::set_light_enable(std::uint32_t index, bool enabled) {
     if (recording_block_) {
         try {
             recording_block_->values.light_enabled[index] = enabled;
-            recording_block_->values.lights.try_emplace(index, NativeLight{});
-            auto &light = recording_block_->values.lights[index];
-            if (!light.type) {
-                light.type = 3;
-                light.values[0] = 1.0f;
-                light.values[1] = 1.0f;
-                light.values[2] = 1.0f;
-                light.values[17] = 1.0f;
-            }
         } catch (const std::bad_alloc &) {
             return false;
         }
@@ -1177,13 +1168,8 @@ bool NativeDeviceState::set_light_enable(std::uint32_t index, bool enabled) {
     try {
         state_.light_enabled[index] = enabled;
         auto [light, inserted] = state_.lights.try_emplace(index);
-        if (inserted) {
-            light->second.type = 3;
-            light->second.values[0] = 1.0f;
-            light->second.values[1] = 1.0f;
-            light->second.values[2] = 1.0f;
-            light->second.values[17] = 1.0f;
-        }
+        if (inserted)
+            light->second = default_native_light();
     } catch (const std::bad_alloc &) {
         return false;
     }
@@ -1296,13 +1282,18 @@ std::uint32_t NativeDeviceState::get_indices() const {
 }
 
 bool NativeDeviceState::set_declaration(std::uint32_t declaration) {
+    if (declaration != 0 && declarations_.find(declaration) == declarations_.end())
+        return false;
     if (recording_block_) {
         recording_block_->values.declaration = declaration;
+        recording_block_->values.fvf = 0;
         recording_block_->declaration = true;
+        recording_block_->fvf = true;
         return true;
     }
-    if (state_.declaration != declaration) {
+    if (state_.declaration != declaration || state_.fvf != 0) {
         state_.declaration = declaration;
+        state_.fvf = 0;
         changed();
     }
     return true;
@@ -1475,10 +1466,8 @@ NativeScissorResult NativeDrawDeviceView::scissor() const {
 NativeFloatValuesResult
 NativeDrawDeviceView::shader_constants_f(bool pixel, std::uint32_t start,
                                          std::uint32_t register_count) const {
-    if (register_count > std::numeric_limits<std::size_t>::max() / 4)
-        return {};
     const std::uint32_t register_limit = pixel ? 224u : 512u;
-    if (start > register_limit)
+    if (start > register_limit || register_count > register_limit)
         return {};
     NativeFloatValuesResult result;
     try {
@@ -1496,7 +1485,7 @@ NativeDrawDeviceView::shader_constants_f(bool pixel, std::uint32_t start,
 NativeIntegerValuesResult
 NativeDrawDeviceView::shader_constants_i(bool pixel, std::uint32_t start,
                                          std::uint32_t register_count) const {
-    if (register_count > std::numeric_limits<std::size_t>::max() / 4)
+    if (start > 16u || register_count > 16u - start)
         return {};
     NativeIntegerValuesResult result;
     try {
@@ -1512,6 +1501,8 @@ NativeDrawDeviceView::shader_constants_i(bool pixel, std::uint32_t start,
 
 NativeWordValuesResult NativeDrawDeviceView::shader_constants_b(bool pixel, std::uint32_t start,
                                                                 std::uint32_t count) const {
+    if (start > 16u || count > 16u - start)
+        return {};
     NativeWordValuesResult result;
     try {
         result.values.resize(count);
@@ -1738,9 +1729,7 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
     try {
         if (type == native_state_block_all) {
             created.values.render_state_valid = state_.render_state_valid;
-            for (std::uint32_t stage = 0; stage < 8; ++stage)
-                for (std::uint32_t state = 1; state <= 32; ++state)
-                    created.values.texture_stage_state_valid[stage].set(state);
+            created.values.texture_stage_state_valid = state_.texture_stage_state_valid;
             for (std::uint32_t stage = 0; stage < 16; ++stage) {
                 for (std::uint32_t state = 1; state <= 12; ++state)
                     created.values.sampler_state_valid[stage].set(state);
@@ -1752,6 +1741,7 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
             created.viewport = created.scissor = created.material = true;
             created.indices = created.fvf = created.declaration = true;
             created.vertex_shader = created.pixel_shader = true;
+            created.all_lights = true;
             created.vertex_float_constants.set();
             created.pixel_float_constants.set();
             created.vertex_int_constants.set();
@@ -1763,10 +1753,6 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
                     created.values.transforms.emplace(state, std::array<float, 16>{});
             for (std::uint32_t index = 0; index < 6; ++index)
                 created.values.clip_planes.emplace(index, std::array<float, 4>{});
-            for (const auto &[index, light] : state_.lights)
-                created.values.lights.emplace(index, light);
-            for (const auto &[index, enabled] : state_.light_enabled)
-                created.values.light_enabled.emplace(index, enabled);
         } else {
             const auto *render_states = type == native_state_block_pixel
                                             ? pixel_state_block_render_states
@@ -1779,7 +1765,8 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
 
             if (type == native_state_block_pixel) {
                 for (std::uint32_t stage = 0; stage < 8; ++stage)
-                    for (std::uint32_t state = 1; state <= 32; ++state)
+                    for (const std::uint32_t state :
+                         {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 22u, 23u, 26u, 27u, 28u, 32u})
                         created.values.texture_stage_state_valid[stage].set(state);
                 for (std::uint32_t sampler = 0; sampler < 16; ++sampler)
                     for (std::uint32_t state = 1; state <= 12; ++state)
@@ -1798,13 +1785,10 @@ bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock 
                     created.values.sampler_state_valid[sampler].set(13);
                 created.stream_frequencies.set();
                 created.vertex_shader = created.fvf = created.declaration = true;
+                created.all_lights = true;
                 created.vertex_float_constants.set();
                 created.vertex_int_constants.set();
                 created.vertex_bool_constants.set();
-                for (const auto &[index, light] : state_.lights)
-                    created.values.lights.emplace(index, light);
-                for (const auto &[index, enabled] : state_.light_enabled)
-                    created.values.light_enabled.emplace(index, enabled);
             }
         }
     } catch (const std::bad_alloc &) {
@@ -1842,7 +1826,13 @@ bool NativeDeviceState::end_state_block(NativeStateBlock &block) {
 
 bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
     try {
-        auto values = block.values;
+        std::map<std::uint32_t, NativeLight> captured_lights;
+        std::map<std::uint32_t, bool> captured_light_enabled;
+        if (block.all_lights) {
+            captured_lights = state_.lights;
+            captured_light_enabled = state_.light_enabled;
+        }
+        auto &values = block.values;
         for (std::uint32_t state = 0; state < values.render_state_valid.size(); ++state)
             if (values.render_state_valid.test(state))
                 values.render_states[state] = state_.render_states[state];
@@ -1883,13 +1873,18 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
             transform =
                 current == state_.transforms.end() ? std::array<float, 16>{} : current->second;
         }
-        for (auto &[index, light] : values.lights) {
-            const auto current = state_.lights.find(index);
-            light = current == state_.lights.end() ? default_native_light() : current->second;
-        }
-        for (auto &[index, enabled] : values.light_enabled) {
-            const auto current = state_.light_enabled.find(index);
-            enabled = current != state_.light_enabled.end() && current->second;
+        if (block.all_lights) {
+            values.lights = std::move(captured_lights);
+            values.light_enabled = std::move(captured_light_enabled);
+        } else {
+            for (auto &[index, light] : values.lights) {
+                const auto current = state_.lights.find(index);
+                light = current == state_.lights.end() ? default_native_light() : current->second;
+            }
+            for (auto &[index, enabled] : values.light_enabled) {
+                const auto current = state_.light_enabled.find(index);
+                enabled = current != state_.light_enabled.end() && current->second;
+            }
         }
         for (auto &[index, plane] : values.clip_planes) {
             const auto current = state_.clip_planes.find(index);
@@ -1927,7 +1922,6 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
         for (std::uint32_t index = 0; index < block.pixel_bool_constants.size(); ++index)
             if (block.pixel_bool_constants.test(index))
                 values.pixel_bool_constants[index] = state_.pixel_bool_constants[index];
-        block.values = std::move(values);
         return true;
     } catch (const std::bad_alloc &) {
         return false;
@@ -1936,7 +1930,43 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
 
 bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
     try {
-        NativeDeviceSnapshot next = state_;
+        std::size_t active_lights = 0;
+        if (block.all_lights) {
+            for (const auto &[index, enabled] : block.values.light_enabled)
+                active_lights += enabled;
+        } else {
+            for (const auto &[index, value] : state_.light_enabled) {
+                const auto it = block.values.light_enabled.find(index);
+                active_lights += (it != block.values.light_enabled.end() ? it->second : value);
+            }
+            for (const auto &[index, value] : block.values.light_enabled)
+                if (state_.light_enabled.find(index) == state_.light_enabled.end())
+                    active_lights += value;
+        }
+        if (active_lights > 8)
+            return false;
+
+        std::map<std::uint32_t, NativeLight> next_lights;
+        std::map<std::uint32_t, bool> next_light_enabled;
+        if (block.all_lights) {
+            next_lights = block.values.lights;
+            next_light_enabled = block.values.light_enabled;
+            for (const auto &[index, enabled] : next_light_enabled)
+                if (enabled && next_lights.find(index) == next_lights.end())
+                    next_lights.emplace(index, default_native_light());
+        } else if (!block.values.lights.empty() || !block.values.light_enabled.empty()) {
+            next_lights = state_.lights;
+            next_light_enabled = state_.light_enabled;
+            for (const auto &[index, value] : block.values.lights)
+                next_lights[index] = value;
+            for (const auto &[index, value] : block.values.light_enabled) {
+                next_light_enabled[index] = value;
+                if (value && next_lights.find(index) == next_lights.end())
+                    next_lights.emplace(index, default_native_light());
+            }
+        }
+
+        auto &next = state_;
         bool differs = false;
         auto assign = [&differs](auto &destination, const auto &value) {
             if (destination != value) {
@@ -2006,20 +2036,23 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                 differs = true;
             }
         }
-        for (const auto &[index, value] : block.values.lights) {
-            const auto current = next.lights.find(index);
-            if (current == next.lights.end() || current->second.type != value.type ||
-                current->second.values != value.values) {
-                next.lights[index] = value;
+        if (block.all_lights || !block.values.lights.empty() ||
+            !block.values.light_enabled.empty()) {
+            if (next.lights.size() != next_lights.size() ||
+                next.light_enabled != next_light_enabled) {
                 differs = true;
+            } else {
+                for (const auto &[index, value] : next_lights) {
+                    const auto cur = next.lights.find(index);
+                    if (cur == next.lights.end() || cur->second.type != value.type ||
+                        cur->second.values != value.values) {
+                        differs = true;
+                        break;
+                    }
+                }
             }
-        }
-        for (const auto &[index, value] : block.values.light_enabled) {
-            const auto current = next.light_enabled.find(index);
-            if (current == next.light_enabled.end() || current->second != value) {
-                next.light_enabled[index] = value;
-                differs = true;
-            }
+            next.lights = std::move(next_lights);
+            next.light_enabled = std::move(next_light_enabled);
         }
         for (const auto &[index, value] : block.values.clip_planes) {
             const auto current = next.clip_planes.find(index);
@@ -2032,12 +2065,30 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             assign(next.indices, block.values.indices);
         if (block.fvf)
             assign(next.fvf, block.values.fvf);
-        if (block.declaration)
-            assign(next.declaration, block.values.declaration);
-        if (block.vertex_shader)
-            assign(next.vertex_shader, block.values.vertex_shader);
-        if (block.pixel_shader)
-            assign(next.pixel_shader, block.values.pixel_shader);
+        if (block.declaration) {
+            const std::uint32_t decl =
+                (block.values.declaration == 0 ||
+                 declarations_.find(block.values.declaration) != declarations_.end())
+                    ? block.values.declaration
+                    : 0u;
+            assign(next.declaration, decl);
+        }
+        if (block.vertex_shader) {
+            const std::uint32_t vs =
+                (block.values.vertex_shader == 0 ||
+                 vertex_shaders_.find(block.values.vertex_shader) != vertex_shaders_.end())
+                    ? block.values.vertex_shader
+                    : 0u;
+            assign(next.vertex_shader, vs);
+        }
+        if (block.pixel_shader) {
+            const std::uint32_t ps =
+                (block.values.pixel_shader == 0 ||
+                 pixel_shaders_.find(block.values.pixel_shader) != pixel_shaders_.end())
+                    ? block.values.pixel_shader
+                    : 0u;
+            assign(next.pixel_shader, ps);
+        }
         for (std::uint32_t index = 0; index < block.vertex_float_constants.size(); ++index)
             if (block.vertex_float_constants.test(index))
                 for (std::size_t component = 0; component < 4; ++component)
@@ -2066,8 +2117,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             if (block.pixel_bool_constants.test(index))
                 assign(next.pixel_bool_constants[index], block.values.pixel_bool_constants[index]);
         if (differs)
-            next.revision = state_.revision + 1;
-        state_ = std::move(next);
+            ++next.revision;
         return true;
     } catch (const std::bad_alloc &) {
         return false;

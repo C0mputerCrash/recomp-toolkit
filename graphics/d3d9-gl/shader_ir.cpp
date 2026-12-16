@@ -138,11 +138,13 @@ bool operand_count(std::uint32_t op, std::uint32_t major, std::uint32_t minor, b
         return true;
     case kMad:
     case kLrp:
-    case kSgn:
     case kCnd:
     case kCmp:
     case kDp2add:
         *count = 4;
+        return true;
+    case kSgn:
+        *count = major >= 3 ? 2 : 4;
         return true;
     case kTexcoord:
         *count = pixel && major == 1 && minor == 4 ? 2 : 1;
@@ -234,7 +236,7 @@ bool check_register(std::uint32_t type, std::uint32_t index, bool pixel, std::ui
             return invalid("input");
         break;
     case kConst: {
-        const auto limit = !pixel ? 255u : (major >= 3 ? 223u : (major >= 2 ? 31u : 7u));
+        const auto limit = !pixel ? 511u : (major >= 3 ? 223u : (major >= 2 ? 31u : 7u));
         if (index > limit)
             return invalid("constant");
         break;
@@ -310,7 +312,7 @@ std::string Program::version() const {
 
 std::uint32_t Program::const_limit() const {
     if (relative_constants)
-        return pixel ? 32 : 256;
+        return pixel ? (major >= 3 ? 224u : 32u) : 512u;
     return std::max(max_constant, 1u);
 }
 
@@ -544,6 +546,8 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
             if (len != 1)
                 return fail("TEXKILL requires one register token");
             const auto s = source(words[at]);
+            if (s.type != kAddress && (p.major < 2 || (s.type != kTemp && s.type != kInput)))
+                return fail("TEXKILL requires a texture, temporary, or input register");
             std::string why;
             if (!check_register(s.type, s.index, pixel, p.major, p.minor, false, &why))
                 return fail(why);
@@ -597,15 +601,27 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
         if (k != instruction_end || inst.source_count != count - (count > 0 ? 1u : 0u))
             return fail("instruction operand stream is malformed");
         if ((op == kM4x4 || op == kM4x3 || op == kM3x4 || op == kM3x3 || op == kM3x2) &&
-            inst.source_count > 1 && inst.sources[1].type == kConst)
-            p.max_constant = std::max(p.max_constant, inst.sources[1].index + 4);
+            inst.source_count > 1) {
+            const std::uint32_t rows =
+                (op == kM4x4 || op == kM3x4) ? 4u : (op == kM3x2 ? 2u : 3u);
+            const auto &mat = inst.sources[1];
+            std::string why;
+            for (std::uint32_t row = 1; row < rows; ++row) {
+                if (!check_register(mat.type, mat.index + row, pixel, p.major, p.minor, false,
+                                    &why))
+                    return fail(why);
+            }
+            if (mat.type == kConst)
+                p.max_constant = std::max(p.max_constant, mat.index + rows);
+        }
         p.code.push_back(inst);
         i = instruction_end;
     }
     if (!end)
         return fail("shader bytecode has no END token");
+    p.word_count = end;
     if (p.relative_constants)
-        p.max_constant = pixel ? 32 : 256;
+        p.max_constant = pixel ? (p.major >= 3 ? 224u : 32u) : 512u;
     for (const auto &inst : p.code) {
         std::uint32_t stage = std::numeric_limits<std::uint32_t>::max();
         if (inst.opcode == kTex && p.major >= 2 && inst.source_count > 1)

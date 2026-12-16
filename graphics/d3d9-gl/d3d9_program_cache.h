@@ -5,13 +5,14 @@
 #include "glsl_translator.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace d3d9_gl {
 
 class D3d9ProgramCache {
   public:
-    explicit D3d9ProgramCache(ProgramApi api, size_t capacity = 256);
+    explicit D3d9ProgramCache(ProgramApi api, size_t capacity = 1024);
     void configure_binary_disk_cache(ProgramBinaryDiskCache *cache, const ProgramBinaryApi *api,
                                      std::string_view driver_vendor,
                                      std::string_view driver_renderer,
@@ -25,6 +26,7 @@ class D3d9ProgramCache {
                                 shader_ir::GlslShaderSource *pixel_output = nullptr);
     void clear() {
         programs_.clear();
+        sources_.clear();
     }
     void forget_context_objects() noexcept {
         programs_.forget_context_objects();
@@ -37,7 +39,22 @@ class D3d9ProgramCache {
     }
 
   private:
+    struct SourceKey {
+        bool pixel = false;
+        shader_ir::GlslShaderVariant variant{};
+        std::vector<std::uint32_t> bytecode;
+        bool operator==(const SourceKey &other) const noexcept;
+    };
+    struct SourceKeyHash {
+        std::size_t operator()(const SourceKey &key) const noexcept;
+    };
+    const shader_ir::GlslShaderSource *translate_cached(const std::vector<std::uint32_t> &bytecode,
+                                                        bool pixel,
+                                                        const shader_ir::GlslShaderVariant &variant,
+                                                        std::string &error);
+
     ProgramCache programs_;
+    std::unordered_map<SourceKey, shader_ir::GlslShaderSource, SourceKeyHash> sources_;
 };
 
 } // namespace d3d9_gl

@@ -37,9 +37,11 @@ constexpr uint32_t kFmtR8G8B8 = 20u;
 constexpr uint32_t kFmtA8R8G8B8 = 21u;
 constexpr uint32_t kFmtX8R8G8B8 = 22u;
 constexpr uint32_t kFmtR5G6B5 = 23u;
+constexpr uint32_t kFmtX1R5G5B5 = 24u;
 constexpr uint32_t kFmtA1R5G5B5 = 25u;
 constexpr uint32_t kFmtA4R4G4B4 = 26u;
 constexpr uint32_t kFmtA8 = 28u;
+constexpr uint32_t kFmtX4R4G4B4 = 30u;
 constexpr uint32_t kFmtA8B8G8R8 = 32u;
 constexpr uint32_t kFmtX8B8G8R8 = 33u;
 constexpr uint32_t kFmtG16R16 = 34u;
@@ -109,8 +111,10 @@ bool format_layout(uint32_t fmt, uint32_t width, uint32_t height, uint32_t &pitc
         bpp = 1;
         break;
     case kFmtR5G6B5:
+    case kFmtX1R5G5B5:
     case kFmtA1R5G5B5:
     case kFmtA4R4G4B4:
+    case kFmtX4R4G4B4:
     case kFmtA8L8:
     case kFmtL16:
     case kFmtD16:
@@ -213,7 +217,12 @@ struct Device {};
 struct Storage {};
 struct Device7State {};
 struct Resource {};
-struct D3dxSurfaceData {};
+struct D3dxSurfaceData {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = 0;
+    std::vector<uint8_t> argb;
+};
 struct D3dxConstantTable {};
 struct D3dxEffect {};
 struct D3dxEffectPool {};
@@ -234,6 +243,11 @@ struct D3d9Resource {
         uint32_t slice_pitch = 0;
         uint64_t generation = 1;
         bool locked = false;
+        bool lock_readonly = false;
+        bool lock_full = true;
+        uint32_t lock_offset = 0;
+        uint32_t lock_size = 0;
+        d3d9_gl::NativeTextureBox lock_box{};
         std::vector<uint8_t> bytes;
     };
     std::map<uint64_t, SubLevel> levels;
@@ -282,32 +296,49 @@ struct GuestBuffer {
     }
 };
 
+namespace {
+
+d3d9_gl::NativeGuestTextureBudget &shared_texture_budget() {
+    static d3d9_gl::NativeGuestTextureBudget budget;
+    return budget;
+}
+
+} // namespace
+
 struct GuestTexture {
     d3d9_gl::NativeGuestTexture native;
-    d3d9_gl::NativeGuestTextureBudget budget;
     d3d9_gl::CpuShadowResources shadow;
     uint32_t shadow_id = 1;
     bool shadow_registered = false;
+    std::map<uint64_t, uint64_t> shadow_generations;
 
     void ensure_shadow(const D3d9Resource &res) {
-        if (shadow_registered)
-            return;
-        if (res.resource_type == 1u) {
-            const auto desc = d3d9_gl::make_native_surface_descriptor(
-                res.surface_desc.width, res.surface_desc.height, res.surface_desc.format,
-                res.surface_desc.usage, res.surface_desc.pool, res.surface_desc.multisample_type);
-            shadow.create(shadow_id, desc);
-        } else {
-            const auto kind = res.resource_type == 5u   ? d3d9_gl::NativeResourceKind::cube
-                              : res.resource_type == 4u ? d3d9_gl::NativeResourceKind::volume
-                                                        : d3d9_gl::NativeResourceKind::texture_2d;
-            const auto desc = d3d9_gl::make_native_texture_descriptor(
-                kind, res.texture_desc.width, res.texture_desc.height, res.texture_desc.depth,
-                res.texture_desc.levels, res.texture_desc.format, res.texture_desc.usage,
-                res.texture_desc.pool);
-            shadow.create(shadow_id, desc);
+        if (!shadow_registered) {
+            if (res.resource_type == 1u) {
+                const auto desc = d3d9_gl::make_native_surface_descriptor(
+                    res.surface_desc.width, res.surface_desc.height, res.surface_desc.format,
+                    res.surface_desc.usage, res.surface_desc.pool,
+                    res.surface_desc.multisample_type);
+                shadow.create(shadow_id, desc);
+            } else {
+                const auto kind = res.resource_type == 5u ? d3d9_gl::NativeResourceKind::cube
+                                  : res.resource_type == 4u
+                                      ? d3d9_gl::NativeResourceKind::volume
+                                      : d3d9_gl::NativeResourceKind::texture_2d;
+                const auto desc = d3d9_gl::make_native_texture_descriptor(
+                    kind, res.texture_desc.width, res.texture_desc.height, res.texture_desc.depth,
+                    res.texture_desc.levels, res.texture_desc.format, res.texture_desc.usage,
+                    res.texture_desc.pool);
+                shadow.create(shadow_id, desc);
+            }
+            shadow_registered = true;
         }
         for (const auto &kv : res.levels) {
+            auto prev = shadow_generations.find(kv.first);
+            if (prev != shadow_generations.end() && prev->second == kv.second.generation)
+                continue;
+            if (kv.second.bytes.empty())
+                continue;
             d3d9_gl::NativeSubresourceDescriptor sd{};
             sd.face = uint32_t(kv.first >> 32);
             sd.level = uint32_t(kv.first & 0xffffffffu);
@@ -316,9 +347,10 @@ struct GuestTexture {
             sd.depth = kv.second.depth;
             sd.row_pitch = kv.second.pitch;
             sd.slice_pitch = kv.second.slice_pitch;
-            shadow.write_subresource(shadow_id, sd, kv.second.bytes.data(), kv.second.bytes.size());
+            if (shadow.write_subresource(shadow_id, sd, kv.second.bytes.data(),
+                                         kv.second.bytes.size()))
+                shadow_generations[kv.first] = kv.second.generation;
         }
-        shadow_registered = true;
     }
 };
 
@@ -338,10 +370,10 @@ struct D3d9Device {
     std::array<uint32_t, 4> render_targets{};
     uint32_t depth_stencil = 0;
 
-    uint32_t next_vs_handle = 1;
-    uint32_t next_ps_handle = 1;
+    uint32_t next_shader_handle = 1;
     std::unordered_map<uint32_t, std::vector<uint32_t>> vs_code;
     std::unordered_map<uint32_t, std::vector<uint32_t>> ps_code;
+    std::unordered_map<uint32_t, uint32_t> fvf_cache;
 
     uint32_t next_state_block = 1;
     std::unordered_map<uint32_t, d3d9_gl::NativeStateBlock> state_blocks;
@@ -354,6 +386,7 @@ struct D3d9Device {
     std::unordered_map<uint32_t, Query> queries;
 
     std::unordered_map<uint32_t, const D3d9Resource *> registered_resources;
+    std::unordered_map<uint32_t, const D3d9Resource *> registered_views;
 };
 
 } // namespace recomp::d3d
@@ -439,6 +472,10 @@ D3d9CreateResult d3d9_create_device(D3d9Device &device, const D3d9DeviceRequest 
     device.behavior_flags = request.behavior_flags;
     device.present_params = pp;
     device.state_blocks.clear();
+    device.implicit_backbuffer_id = 0;
+    device.implicit_depth_id = 0;
+    device.render_targets.fill(0u);
+    device.depth_stencil = pp.enable_auto_depth_stencil ? 0xffffffffu : 0u;
 
     device.backbuffer_desc = {
         pp.format, 1u, 1u, 0u, pp.multisample_type, pp.multisample_quality, pp.width, pp.height};
@@ -704,37 +741,93 @@ ValueResult d3d9_get_indices(const D3d9Device &device) {
 ValueResult d3d9_create_fvf_declaration(D3d9Device &device, uint32_t fvf) {
     if (!fvf)
         return {ok_status(), 0u};
-    uint32_t handle = 0;
+    if (const auto it = device.fvf_cache.find(fvf); it != device.fvf_cache.end()) {
+        std::vector<d3d9_gl::NativeVertexElement> check;
+        if (device.native.state().vertex_declaration(it->second, check))
+            return {ok_status(), it->second};
+        device.fvf_cache.erase(it);
+    }
     std::vector<d3d9_gl::NativeVertexElement> elems;
     uint32_t offset = 0;
-    const uint32_t pos = fvf & 0x00eu;
-    if (pos == 0x002u) {
+    const uint32_t pos = fvf & 0x400eu;
+    switch (pos) {
+    case 0x002u: // D3DFVF_XYZ
         elems.push_back({0, offset, 2, 0, 0, 0});
         offset += 12;
-    } else if (pos == 0x004u) {
+        break;
+    case 0x004u: // D3DFVF_XYZRHW
         elems.push_back({0, offset, 3, 0, 9, 0});
         offset += 16;
+        break;
+    case 0x4002u: // D3DFVF_XYZW
+        elems.push_back({0, offset, 3, 0, 0, 0});
+        offset += 16;
+        break;
+    case 0x006u:   // D3DFVF_XYZB1
+    case 0x008u:   // D3DFVF_XYZB2
+    case 0x00au:   // D3DFVF_XYZB3
+    case 0x00cu:   // D3DFVF_XYZB4
+    case 0x00eu: { // D3DFVF_XYZB5
+        elems.push_back({0, offset, 2, 0, 0, 0});
+        offset += 12;
+        const uint32_t betas = ((pos - 0x004u) / 2u);
+        const bool last_ubyte4 = (fvf & 0x1000u) != 0;
+        const bool last_color = (fvf & 0x8000u) != 0;
+        const uint32_t float_betas = (last_ubyte4 || last_color) ? (betas - 1u) : betas;
+        if (float_betas > 0u && float_betas <= 4u) {
+            elems.push_back({0, offset, float_betas - 1u, 0, 1, 0}); // BLENDWEIGHT
+            offset += float_betas * 4u;
+        }
+        if (last_ubyte4 || last_color) {
+            elems.push_back({0, offset, last_ubyte4 ? 5u : 4u, 0, 2, 0}); // BLENDINDICES
+            offset += 4u;
+        }
+        break;
     }
-    if (fvf & 0x010u) {
+    default:
+        break;
+    }
+    if (fvf & 0x010u) { // D3DFVF_NORMAL
         elems.push_back({0, offset, 2, 0, 3, 0});
         offset += 12;
     }
-    if (fvf & 0x040u) {
+    if (fvf & 0x020u) { // D3DFVF_PSIZE
+        elems.push_back({0, offset, 0, 0, 4, 0});
+        offset += 4;
+    }
+    if (fvf & 0x040u) { // D3DFVF_DIFFUSE
         elems.push_back({0, offset, 4, 0, 10, 0});
         offset += 4;
     }
-    if (fvf & 0x080u) {
+    if (fvf & 0x080u) { // D3DFVF_SPECULAR
         elems.push_back({0, offset, 4, 0, 10, 1});
         offset += 4;
     }
     const uint32_t tex_count = (fvf >> 8) & 0xfu;
-    for (uint32_t t = 0; t < tex_count && t < 8u; ++t) {
-        elems.push_back({0, offset, 1, 0, 5, t});
-        offset += 8;
+    if (tex_count > 8u)
+        return {err_status(StatusCode::InvalidArgument, "invalid FVF texcoord count"), 0};
+    for (uint32_t t = 0; t < tex_count; ++t) {
+        const uint32_t size_bits = (fvf >> (16u + t * 2u)) & 3u;
+        uint32_t elem_type = 1u; // FLOAT2 (0)
+        uint32_t elem_bytes = 8u;
+        if (size_bits == 1u) { // TEXCOORDSIZE3
+            elem_type = 2u;
+            elem_bytes = 12u;
+        } else if (size_bits == 2u) { // TEXCOORDSIZE4
+            elem_type = 3u;
+            elem_bytes = 16u;
+        } else if (size_bits == 3u) { // TEXCOORDSIZE1
+            elem_type = 0u;
+            elem_bytes = 4u;
+        }
+        elems.push_back({0, offset, elem_type, 0, 5, t});
+        offset += elem_bytes;
     }
+    uint32_t handle = 0;
     if (elems.empty() ||
         !device.native.state().create_vertex_declaration(elems.data(), elems.size(), handle))
         return {err_status(StatusCode::InvalidArgument, "invalid FVF"), 0};
+    device.fvf_cache[fvf] = handle;
     return {ok_status(), handle};
 }
 
@@ -763,6 +856,12 @@ ValueResult d3d9_create_vertex_declaration(D3d9Device &device,
 }
 
 Status d3d9_destroy_declaration(D3d9Device &device, uint32_t handle) {
+    for (auto it = device.fvf_cache.begin(); it != device.fvf_cache.end();) {
+        if (it->second == handle)
+            it = device.fvf_cache.erase(it);
+        else
+            ++it;
+    }
     return device.native.state().destroy_vertex_declaration(handle)
                ? ok_status()
                : err_status(StatusCode::InvalidArgument, "unknown declaration handle");
@@ -783,7 +882,7 @@ D3d9DeclarationResult d3d9_declaration_elements(const D3d9Device &device, uint32
 }
 
 Status d3d9_set_vertex_declaration(D3d9Device &device, uint32_t handle) {
-    return device.native.state().set_declaration(handle)
+    return device.native.state().set_fvf_declaration(handle, 0u)
                ? ok_status()
                : err_status(StatusCode::InvalidArgument, "invalid vertex declaration handle");
 }
@@ -799,28 +898,17 @@ ValueResult d3d9_create_shader(D3d9Device &device, bool pixel, rust::Slice<const
     std::string err;
     if (!d3d9_gl::shader_ir::decode(code.data(), code.size(), pixel, &decoded, &err))
         return {err_status(StatusCode::InvalidData, err), 0};
-    size_t used_words = code.size();
-    for (size_t i = 1; i < code.size();) {
-        const uint32_t tok = code[i++];
-        const uint32_t op = tok & 0xffffu;
-        if (op == 0xffffu) {
-            used_words = i;
-            break;
-        }
-        if (op == 0xfffeu)
-            i += (tok >> 16) & 0x7fffu;
-        else
-            i += (tok >> 24) & 0x0fu;
-    }
-    const uint32_t handle = pixel ? device.next_ps_handle++ : device.next_vs_handle++;
+    const size_t used_words = decoded.word_count > 0 && decoded.word_count <= code.size()
+                                  ? decoded.word_count
+                                  : code.size();
+    const uint32_t handle = device.next_shader_handle++;
     std::vector<uint32_t> words(code.begin(), code.begin() + used_words);
+    if (!device.native.state().set_shader(pixel, handle, words.data(), words.size()))
+        return {err_status(StatusCode::OutOfMemory, "failed to register shader"), 0};
     if (pixel)
-        device.ps_code[handle] = words;
+        device.ps_code[handle] = std::move(words);
     else
-        device.vs_code[handle] = words;
-    const uint32_t prev = device.native.state().get_shader(pixel);
-    device.native.state().set_shader(pixel, handle, words.data(), words.size());
-    device.native.state().bind_shader(pixel, prev);
+        device.vs_code[handle] = std::move(words);
     return {ok_status(), handle};
 }
 
@@ -912,6 +1000,11 @@ Status d3d9_set_shader_constants_f(D3d9Device &device, bool pixel, uint32_t star
 FloatValuesResult d3d9_get_shader_constants_f(const D3d9Device &device, bool pixel, uint32_t start,
                                               uint32_t count) {
     FloatValuesResult out{};
+    const uint32_t limit = pixel ? 224u : 512u;
+    if (start > limit || count > limit - start) {
+        out.status = err_status(StatusCode::InvalidArgument, "shader float constant out of range");
+        return out;
+    }
     out.values.resize(size_t(count) * 4u);
     if (!device.native.state().get_float_constants(pixel, start, out.values.data(), count)) {
         out.values.clear();
@@ -934,6 +1027,10 @@ Status d3d9_set_shader_constants_i(D3d9Device &device, bool pixel, uint32_t star
 ValuesResult d3d9_get_shader_constants_i(const D3d9Device &device, bool pixel, uint32_t start,
                                          uint32_t count) {
     ValuesResult out{};
+    if (start > 16u || count > 16u - start) {
+        out.status = err_status(StatusCode::InvalidArgument, "shader int constant out of range");
+        return out;
+    }
     std::vector<int32_t> tmp(size_t(count) * 4u);
     if (!device.native.state().get_int_constants(pixel, start, tmp.data(), count)) {
         out.status = err_status(StatusCode::InvalidArgument, "shader int constant out of range");
@@ -956,6 +1053,10 @@ Status d3d9_set_shader_constants_b(D3d9Device &device, bool pixel, uint32_t star
 ValuesResult d3d9_get_shader_constants_b(const D3d9Device &device, bool pixel, uint32_t start,
                                          uint32_t count) {
     ValuesResult out{};
+    if (start > 16u || count > 16u - start) {
+        out.status = err_status(StatusCode::InvalidArgument, "shader bool constant out of range");
+        return out;
+    }
     out.values.resize(count);
     if (!device.native.state().get_bool_constants(pixel, start, out.values.data(), count)) {
         out.values.clear();
@@ -995,7 +1096,33 @@ ValueResult d3d9_end_state_block(D3d9Device &device) {
     return {ok_status(), handle};
 }
 
+namespace {
+
+D3d9Bindings bindings_from_state_block(const d3d9_gl::NativeStateBlock &block) {
+    D3d9Bindings out{};
+    for (uint32_t s = 0; s < 16; ++s)
+        if (block.textures.test(s))
+            out.textures[s] = block.values.textures[s];
+    for (uint32_t i = 0; i < 16; ++i)
+        if (block.streams.test(i))
+            out.streams[i] = block.values.streams[i].resource;
+    if (block.indices)
+        out.indices = block.values.indices;
+    if (block.declaration)
+        out.declaration = block.values.declaration;
+    if (block.vertex_shader)
+        out.vertex_shader = block.values.vertex_shader;
+    if (block.pixel_shader)
+        out.pixel_shader = block.values.pixel_shader;
+    return out;
+}
+
+} // namespace
+
 Status d3d9_capture_state_block(D3d9Device &device, uint32_t handle) {
+    if (device.native.state().recording_state_block())
+        return err_status(StatusCode::InvalidArgument, "cannot capture while recording state block",
+                          StateBlockError::InBeginStateBlock);
     auto it = device.state_blocks.find(handle);
     if (it == device.state_blocks.end())
         return err_status(StatusCode::InvalidArgument, "unknown state block handle",
@@ -1006,6 +1133,9 @@ Status d3d9_capture_state_block(D3d9Device &device, uint32_t handle) {
 }
 
 Status d3d9_apply_state_block(D3d9Device &device, uint32_t handle) {
+    if (device.native.state().recording_state_block())
+        return err_status(StatusCode::InvalidArgument, "cannot apply while recording state block",
+                          StateBlockError::InBeginStateBlock);
     auto it = device.state_blocks.find(handle);
     if (it == device.state_blocks.end())
         return err_status(StatusCode::InvalidArgument, "unknown state block handle",
@@ -1022,9 +1152,16 @@ Status d3d9_destroy_state_block(D3d9Device &device, uint32_t handle) {
                             StateBlockError::InvalidStateBlock);
 }
 
-D3d9BlockBindingsResult d3d9_state_block_bindings(const D3d9Device &, uint32_t) {
+D3d9BlockBindingsResult d3d9_state_block_bindings(const D3d9Device &device, uint32_t handle) {
     D3d9BlockBindingsResult out{};
+    const auto it = device.state_blocks.find(handle);
+    if (it == device.state_blocks.end()) {
+        out.status = err_status(StatusCode::InvalidArgument, "unknown state block handle",
+                                StateBlockError::InvalidStateBlock);
+        return out;
+    }
     out.status = ok_status();
+    out.bindings = bindings_from_state_block(it->second);
     return out;
 }
 
@@ -1044,9 +1181,14 @@ D3d9BindingSnapshot d3d9_current_bindings(const D3d9Device &device) {
         if (device.native.state().get_texture(s, tid))
             snap.live.textures[s] = tid;
     }
-    snap.recording_active = device.native.state().recording_state_block();
-    snap.render_target = device.render_targets[0];
-    snap.depth_stencil = device.depth_stencil;
+    if (const auto *rec = device.native.state().recording_block()) {
+        snap.recording_active = true;
+        snap.recording = bindings_from_state_block(*rec);
+    }
+    const uint32_t rt0 = device.render_targets[0];
+    snap.render_target = (rt0 == device.implicit_backbuffer_id) ? 0u : rt0;
+    const uint32_t ds = device.depth_stencil;
+    snap.depth_stencil = (ds != 0u && ds == device.implicit_depth_id) ? 0xffffffffu : ds;
     return snap;
 }
 
@@ -1120,12 +1262,12 @@ guest_surface_prepare_create(std::size_t callbacks, uint32_t out, uint32_t width
     res.request.width = width;
     res.request.height = height;
     res.request.format = format;
-    res.request.usage = usage;
+    res.request.usage = offscreen ? 0u : usage;
     res.request.pool = offscreen ? pool_or_multisample : 0u;
     res.request.multisample_type = offscreen ? 0u : pool_or_multisample;
     res.request.multisample_quality = offscreen ? 0u : quality;
-    res.request.lockable = offscreen ? true : lockable_or_discard;
-    res.request.discard = !offscreen && lockable_or_discard;
+    res.request.lockable = offscreen ? true : (usage == 2u ? false : lockable_or_discard);
+    res.request.discard = !offscreen && usage == 2u && lockable_or_discard;
     return res;
 }
 
@@ -1168,9 +1310,9 @@ Status guest_rect_lock(GuestTexture &state, D3d9Resource &resource, std::size_t 
         box = {request.left, request.top, request.right, request.bottom, 0, 1};
         box_ptr = &box;
     }
-    const auto lock =
-        state.native.lock_rect(state.shadow, state.shadow_id, state.budget, to_native_memory(cb),
-                               0u, request.level, box_ptr, request.flags, out);
+    const auto lock = state.native.lock_rect(state.shadow, state.shadow_id, shared_texture_budget(),
+                                             to_native_memory(cb), 0u, request.level, box_ptr,
+                                             request.flags, out);
     return texture_status_to_bridge(lock.status);
 }
 
@@ -1185,7 +1327,7 @@ Status guest_rect_unlock(GuestTexture &state, D3d9Resource &resource, std::size_
     const auto *cb = as_callbacks(callbacks);
     if (!cb)
         return err_status(StatusCode::InvalidArgument, "missing guest memory callbacks");
-    const auto s = state.native.unlock(state.shadow, state.shadow_id, state.budget,
+    const auto s = state.native.unlock(state.shadow, state.shadow_id, shared_texture_budget(),
                                        to_native_memory(cb), 0u, level);
     if (s != d3d9_gl::NativeGuestTextureStatus::ok)
         return texture_status_to_bridge(s);
@@ -1194,6 +1336,7 @@ Status guest_rect_unlock(GuestTexture &state, D3d9Resource &resource, std::size_
         if (snap && snap.bytes && !snap.bytes->empty()) {
             lvl->bytes = *snap.bytes;
             ++lvl->generation;
+            state.shadow_generations[D3d9Resource::level_key(0u, level)] = lvl->generation;
         }
     }
     return ok_status();
@@ -1203,7 +1346,8 @@ Status guest_texture_release(GuestTexture &state, std::size_t callbacks) {
     const auto *cb = as_callbacks(callbacks);
     if (!cb)
         return ok_status();
-    return texture_status_to_bridge(state.native.release(state.budget, to_native_memory(cb)));
+    return texture_status_to_bridge(
+        state.native.release(shared_texture_budget(), to_native_memory(cb)));
 }
 
 Status guest_surface_desc(const D3d9Resource &resource, std::size_t callbacks, uint32_t out,
@@ -1332,7 +1476,7 @@ Status guest_buffer_descriptor(const D3d9Resource &resource, std::size_t callbac
     if (!cb || !out || !cb->validate(cb->context, out, byte_size))
         return err_status(StatusCode::InvalidArgument, "invalid buffer desc output pointer");
     uint32_t words[6]{};
-    words[0] = vertex ? 0u : resource.buffer_desc.format;
+    words[0] = vertex ? 100u : resource.buffer_desc.format;
     words[1] = resource.resource_type;
     words[2] = resource.buffer_desc.usage;
     words[3] = resource.buffer_desc.pool;
@@ -1376,8 +1520,10 @@ D3d9TextureCreateResult d3d9_create_texture(const D3d9Device &, D3d9Resource &re
     }
     const uint32_t depth = request.kind == D3d9TextureKind::Volume ? request.depth : 1u;
     const uint32_t faces = request.kind == D3d9TextureKind::Cube ? 6u : 1u;
+    const bool single_mip_usage = (request.usage & (0x00000002u | 0x00000400u)) != 0u;
     const uint32_t levels =
-        compute_mip_levels(request.width, request.height, depth, request.levels);
+        single_mip_usage ? 1u
+                         : compute_mip_levels(request.width, request.height, depth, request.levels);
     const uint32_t rtype = request.kind == D3d9TextureKind::Cube     ? 5u
                            : request.kind == D3d9TextureKind::Volume ? 4u
                                                                      : 3u;
@@ -1537,6 +1683,7 @@ bool decode_dds_image(const uint8_t *data, size_t size, DecodedImage &out, std::
         err = "invalid DDS header sizes";
         return false;
     }
+    const uint32_t dds_flags = read_le32(data + 8);
     const uint32_t height = read_le32(data + 12);
     const uint32_t width = read_le32(data + 16);
     const uint32_t caps2 = read_le32(data + 112);
@@ -1547,7 +1694,9 @@ bool decode_dds_image(const uint8_t *data, size_t size, DecodedImage &out, std::
         return false;
     }
     const uint32_t depth = is_volume ? std::max(1u, read_le32(data + 24)) : 1u;
-    const uint32_t levels = std::max(1u, read_le32(data + 28));
+    const uint32_t raw_levels = (dds_flags & 0x20000u) ? read_le32(data + 28) : 1u;
+    const uint32_t max_levels = compute_mip_levels(width, height, depth, 0u);
+    const uint32_t levels = std::clamp(raw_levels ? raw_levels : 1u, 1u, max_levels);
     const uint32_t pf_flags = read_le32(data + 80);
     const uint32_t fourcc = read_le32(data + 84);
     const uint32_t bpp = read_le32(data + 88);
@@ -1574,19 +1723,20 @@ bool decode_dds_image(const uint8_t *data, size_t size, DecodedImage &out, std::
     for (uint32_t f = 0; f < face_count; ++f) {
         out.faces[f].resize(levels);
         for (uint32_t l = 0; l < levels; ++l) {
-            const uint32_t lw = std::max(1u, width >> l);
-            const uint32_t lh = std::max(1u, height >> l);
-            const uint32_t ld = std::max(1u, depth >> l);
+            const uint32_t lw = l < 32u ? std::max(1u, width >> l) : 1u;
+            const uint32_t lh = l < 32u ? std::max(1u, height >> l) : 1u;
+            const uint32_t ld = l < 32u ? std::max(1u, depth >> l) : 1u;
             uint32_t p = 0, sp = 0;
             if (!format_layout(fmt, lw, lh, p, sp)) {
                 err = "unsupported DDS level layout";
                 return false;
             }
-            const size_t bytes_needed = size_t(sp) * size_t(ld);
-            if (offset + bytes_needed > size) {
+            const uint64_t bytes64 = uint64_t(sp) * uint64_t(ld);
+            if (bytes64 > size - offset) {
                 err = "truncated DDS payload";
                 return false;
             }
+            const size_t bytes_needed = size_t(bytes64);
             out.faces[f][l].assign(data + offset, data + offset + bytes_needed);
             offset += bytes_needed;
         }
@@ -1601,7 +1751,7 @@ bool decode_png_image(const uint8_t *data, size_t size, DecodedImage &out, std::
         return false;
     }
     uint32_t w = 0, h = 0;
-    uint8_t bit_depth = 0, color_type = 0;
+    uint8_t bit_depth = 0, color_type = 0, interlace = 0;
     std::vector<uint8_t> idat;
     std::vector<uint8_t> plte;
     std::vector<uint8_t> trns;
@@ -1610,7 +1760,7 @@ bool decode_png_image(const uint8_t *data, size_t size, DecodedImage &out, std::
         const uint32_t len = read_be32(data + pos);
         const uint8_t *type = data + pos + 4u;
         pos += 8u;
-        if (pos + len + 4u > size) {
+        if (uint64_t(len) + 4u > size - pos) {
             err = "truncated PNG chunk";
             return false;
         }
@@ -1619,6 +1769,7 @@ bool decode_png_image(const uint8_t *data, size_t size, DecodedImage &out, std::
             h = read_be32(data + pos + 4u);
             bit_depth = data[pos + 8u];
             color_type = data[pos + 9u];
+            interlace = data[pos + 12u];
         } else if (std::memcmp(type, "PLTE", 4) == 0) {
             plte.assign(data + pos, data + pos + len);
         } else if (std::memcmp(type, "tRNS", 4) == 0) {
@@ -1630,7 +1781,8 @@ bool decode_png_image(const uint8_t *data, size_t size, DecodedImage &out, std::
         }
         pos += len + 4u;
     }
-    if (!w || !h || bit_depth != 8u || idat.empty()) {
+    if (!w || !h || w > 16384u || h > 16384u || bit_depth != 8u || interlace != 0u ||
+        idat.empty()) {
         err = "unsupported PNG parameters";
         return false;
     }
@@ -1744,10 +1896,15 @@ bool decode_bmp_image(const uint8_t *data, size_t size, DecodedImage &out, std::
         err = "unsupported BMP format";
         return false;
     }
-    const uint32_t h = uint32_t(raw_h < 0 ? -raw_h : raw_h);
+    const uint64_t h64 = raw_h < 0 ? uint64_t(-int64_t(raw_h)) : uint64_t(raw_h);
+    if (uint64_t(w) > 16384u || h64 > 16384u) {
+        err = "BMP dimensions too large";
+        return false;
+    }
+    const uint32_t h = uint32_t(h64);
     const bool top_down = raw_h < 0;
     const size_t row_bytes = ((size_t(w) * bpp + 31u) / 32u) * 4u;
-    if (data_off + row_bytes * h > size) {
+    if (data_off > size || uint64_t(row_bytes) * h > size - data_off) {
         err = "truncated BMP";
         return false;
     }
@@ -1904,6 +2061,456 @@ std::vector<uint8_t> downsample_argb_box(const std::vector<uint8_t> &src, uint32
     return dst;
 }
 
+void unpack_rgb565(uint16_t c, uint8_t &r, uint8_t &g, uint8_t &b) {
+    const uint8_t r5 = uint8_t((c >> 11) & 0x1fu);
+    const uint8_t g6 = uint8_t((c >> 5) & 0x3fu);
+    const uint8_t b5 = uint8_t(c & 0x1fu);
+    r = uint8_t((r5 << 3) | (r5 >> 2));
+    g = uint8_t((g6 << 2) | (g6 >> 4));
+    b = uint8_t((b5 << 3) | (b5 >> 2));
+}
+
+uint16_t pack_rgb565(uint8_t r, uint8_t g, uint8_t b) {
+    return uint16_t(((uint16_t(r >> 3) & 0x1fu) << 11) | ((uint16_t(g >> 2) & 0x3fu) << 5) |
+                    (uint16_t(b >> 3) & 0x1fu));
+}
+
+bool decode_to_argb(uint32_t fmt, uint32_t w, uint32_t h, const uint8_t *src, size_t src_bytes,
+                    std::vector<uint8_t> &argb) {
+    uint32_t pitch = 0, slice_pitch = 0;
+    if (!format_layout(fmt, w, h, pitch, slice_pitch) || src_bytes < slice_pitch)
+        return false;
+    const size_t pixels = size_t(w) * size_t(h);
+    argb.assign(pixels * 4u, 0u);
+    if (fmt == kFmtA8R8G8B8) {
+        std::memcpy(argb.data(), src, pixels * 4u);
+        return true;
+    }
+    if (fmt == kFmtX8R8G8B8) {
+        std::memcpy(argb.data(), src, pixels * 4u);
+        for (size_t i = 0; i < pixels; ++i)
+            argb[i * 4u + 3u] = 255u;
+        return true;
+    }
+    if (fmt == kFmtA8B8G8R8 || fmt == kFmtX8B8G8R8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            argb[i * 4u + 0u] = src[i * 4u + 2u];
+            argb[i * 4u + 1u] = src[i * 4u + 1u];
+            argb[i * 4u + 2u] = src[i * 4u + 0u];
+            argb[i * 4u + 3u] = fmt == kFmtA8B8G8R8 ? src[i * 4u + 3u] : 255u;
+        }
+        return true;
+    }
+    if (fmt == kFmtR8G8B8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            argb[i * 4u + 0u] = src[i * 3u + 0u];
+            argb[i * 4u + 1u] = src[i * 3u + 1u];
+            argb[i * 4u + 2u] = src[i * 3u + 2u];
+            argb[i * 4u + 3u] = 255u;
+        }
+        return true;
+    }
+    if (fmt == kFmtR5G6B5) {
+        for (size_t i = 0; i < pixels; ++i) {
+            uint8_t r, g, b;
+            unpack_rgb565(read_le16(src + i * 2u), r, g, b);
+            argb[i * 4u + 0u] = b;
+            argb[i * 4u + 1u] = g;
+            argb[i * 4u + 2u] = r;
+            argb[i * 4u + 3u] = 255u;
+        }
+        return true;
+    }
+    if (fmt == kFmtA1R5G5B5 || fmt == kFmtX1R5G5B5) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint16_t v = read_le16(src + i * 2u);
+            const uint8_t r5 = uint8_t((v >> 10) & 0x1fu);
+            const uint8_t g5 = uint8_t((v >> 5) & 0x1fu);
+            const uint8_t b5 = uint8_t(v & 0x1fu);
+            argb[i * 4u + 0u] = uint8_t((b5 << 3) | (b5 >> 2));
+            argb[i * 4u + 1u] = uint8_t((g5 << 3) | (g5 >> 2));
+            argb[i * 4u + 2u] = uint8_t((r5 << 3) | (r5 >> 2));
+            argb[i * 4u + 3u] = (fmt == kFmtX1R5G5B5 || (v & 0x8000u)) ? 255u : 0u;
+        }
+        return true;
+    }
+    if (fmt == kFmtA4R4G4B4 || fmt == kFmtX4R4G4B4) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint16_t v = read_le16(src + i * 2u);
+            argb[i * 4u + 0u] = uint8_t((v & 0xfu) * 17u);
+            argb[i * 4u + 1u] = uint8_t(((v >> 4) & 0xfu) * 17u);
+            argb[i * 4u + 2u] = uint8_t(((v >> 8) & 0xfu) * 17u);
+            argb[i * 4u + 3u] = fmt == kFmtX4R4G4B4 ? 255u : uint8_t(((v >> 12) & 0xfu) * 17u);
+        }
+        return true;
+    }
+    if (fmt == kFmtA8) {
+        for (size_t i = 0; i < pixels; ++i)
+            argb[i * 4u + 3u] = src[i];
+        return true;
+    }
+    if (fmt == kFmtL8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            argb[i * 4u + 0u] = src[i];
+            argb[i * 4u + 1u] = src[i];
+            argb[i * 4u + 2u] = src[i];
+            argb[i * 4u + 3u] = 255u;
+        }
+        return true;
+    }
+    if (fmt == kFmtA8L8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint8_t l = src[i * 2u];
+            argb[i * 4u + 0u] = l;
+            argb[i * 4u + 1u] = l;
+            argb[i * 4u + 2u] = l;
+            argb[i * 4u + 3u] = src[i * 2u + 1u];
+        }
+        return true;
+    }
+    if (fmt == kFmtL16) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint8_t l = uint8_t(read_le16(src + i * 2u) >> 8);
+            argb[i * 4u + 0u] = l;
+            argb[i * 4u + 1u] = l;
+            argb[i * 4u + 2u] = l;
+            argb[i * 4u + 3u] = 255u;
+        }
+        return true;
+    }
+    if (is_dxt_format(fmt)) {
+        const uint32_t bw = (w + 3u) / 4u;
+        const uint32_t bh = (h + 3u) / 4u;
+        const uint32_t block_bytes = fmt == kFmtDxt1 ? 8u : 16u;
+        for (uint32_t by = 0; by < bh; ++by) {
+            for (uint32_t bx = 0; bx < bw; ++bx) {
+                const uint8_t *blk = src + (size_t(by) * bw + bx) * block_bytes;
+                const uint8_t *cblk = fmt == kFmtDxt1 ? blk : (blk + 8u);
+                const uint16_t c0 = read_le16(cblk + 0u);
+                const uint16_t c1 = read_le16(cblk + 2u);
+                const uint32_t idx = read_le32(cblk + 4u);
+                uint8_t pal[4][4]{};
+                unpack_rgb565(c0, pal[0][2], pal[0][1], pal[0][0]);
+                pal[0][3] = 255u;
+                unpack_rgb565(c1, pal[1][2], pal[1][1], pal[1][0]);
+                pal[1][3] = 255u;
+                if (fmt != kFmtDxt1 || c0 > c1) {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        pal[2][ch] = uint8_t((2u * pal[0][ch] + pal[1][ch] + 1u) / 3u);
+                        pal[3][ch] = uint8_t((pal[0][ch] + 2u * pal[1][ch] + 1u) / 3u);
+                    }
+                    pal[2][3] = pal[3][3] = 255u;
+                } else {
+                    for (int ch = 0; ch < 3; ++ch)
+                        pal[2][ch] = uint8_t((uint32_t(pal[0][ch]) + pal[1][ch]) / 2u);
+                    pal[2][3] = 255u;
+                    pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0u;
+                }
+                uint8_t a_lut[8]{};
+                uint64_t a_bits = 0;
+                if (fmt == kFmtDxt4 || fmt == kFmtDxt5) {
+                    a_lut[0] = blk[0];
+                    a_lut[1] = blk[1];
+                    if (a_lut[0] > a_lut[1]) {
+                        for (int k = 1; k <= 6; ++k)
+                            a_lut[k + 1] = uint8_t(
+                                ((7 - k) * uint32_t(a_lut[0]) + k * uint32_t(a_lut[1]) + 3u) / 7u);
+                    } else {
+                        for (int k = 1; k <= 4; ++k)
+                            a_lut[k + 1] = uint8_t(
+                                ((5 - k) * uint32_t(a_lut[0]) + k * uint32_t(a_lut[1]) + 2u) / 5u);
+                        a_lut[6] = 0u;
+                        a_lut[7] = 255u;
+                    }
+                    for (int k = 0; k < 6; ++k)
+                        a_bits |= uint64_t(blk[2 + k]) << (k * 8);
+                }
+                for (uint32_t py = 0; py < 4u; ++py) {
+                    const uint32_t y = by * 4u + py;
+                    if (y >= h)
+                        continue;
+                    for (uint32_t px = 0; px < 4u; ++px) {
+                        const uint32_t x = bx * 4u + px;
+                        if (x >= w)
+                            continue;
+                        const uint32_t bit_i = py * 4u + px;
+                        const uint32_t ci = (idx >> (bit_i * 2u)) & 3u;
+                        uint8_t b = pal[ci][0], g = pal[ci][1], r = pal[ci][2], a = pal[ci][3];
+                        if (fmt == kFmtDxt2 || fmt == kFmtDxt3) {
+                            const uint8_t a4 =
+                                uint8_t((blk[bit_i / 2u] >> ((bit_i & 1u) * 4u)) & 0xfu);
+                            a = uint8_t(a4 * 17u);
+                        } else if (fmt == kFmtDxt4 || fmt == kFmtDxt5) {
+                            a = a_lut[(a_bits >> (bit_i * 3u)) & 7u];
+                        }
+                        if ((fmt == kFmtDxt2 || fmt == kFmtDxt4) && a > 0u && a < 255u) {
+                            r = uint8_t(std::min(255u, (uint32_t(r) * 255u + a / 2u) / a));
+                            g = uint8_t(std::min(255u, (uint32_t(g) * 255u + a / 2u) / a));
+                            b = uint8_t(std::min(255u, (uint32_t(b) * 255u + a / 2u) / a));
+                        }
+                        uint8_t *o = argb.data() + (size_t(y) * w + x) * 4u;
+                        o[0] = b;
+                        o[1] = g;
+                        o[2] = r;
+                        o[3] = a;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void encode_dxt_color_block(const uint8_t block_bgra[16][4], bool punchthrough_alpha,
+                            uint8_t out[8]) {
+    uint8_t min_r = 255, min_g = 255, min_b = 255;
+    uint8_t max_r = 0, max_g = 0, max_b = 0;
+    bool has_transparent = false;
+    bool has_opaque = false;
+    for (int i = 0; i < 16; ++i) {
+        if (punchthrough_alpha && block_bgra[i][3] < 128u) {
+            has_transparent = true;
+            continue;
+        }
+        has_opaque = true;
+        min_b = std::min(min_b, block_bgra[i][0]);
+        min_g = std::min(min_g, block_bgra[i][1]);
+        min_r = std::min(min_r, block_bgra[i][2]);
+        max_b = std::max(max_b, block_bgra[i][0]);
+        max_g = std::max(max_g, block_bgra[i][1]);
+        max_r = std::max(max_r, block_bgra[i][2]);
+    }
+    if (!has_opaque) {
+        std::memset(out, 0, 8u);
+        if (punchthrough_alpha) {
+            out[4] = out[5] = out[6] = out[7] = 0xffu;
+        }
+        return;
+    }
+    uint16_t c0 = pack_rgb565(max_r, max_g, max_b);
+    uint16_t c1 = pack_rgb565(min_r, min_g, min_b);
+    if (punchthrough_alpha && has_transparent) {
+        if (c0 > c1)
+            std::swap(c0, c1);
+    } else if (c0 < c1) {
+        std::swap(c0, c1);
+    }
+    uint8_t pal[4][3]{};
+    unpack_rgb565(c0, pal[0][2], pal[0][1], pal[0][0]);
+    unpack_rgb565(c1, pal[1][2], pal[1][1], pal[1][0]);
+    const int ncolors = (punchthrough_alpha && has_transparent) ? 3 : 4;
+    if (ncolors == 4) {
+        for (int ch = 0; ch < 3; ++ch) {
+            pal[2][ch] = uint8_t((2u * pal[0][ch] + pal[1][ch] + 1u) / 3u);
+            pal[3][ch] = uint8_t((pal[0][ch] + 2u * pal[1][ch] + 1u) / 3u);
+        }
+    } else {
+        for (int ch = 0; ch < 3; ++ch)
+            pal[2][ch] = uint8_t((uint32_t(pal[0][ch]) + pal[1][ch]) / 2u);
+    }
+    uint32_t indices = 0;
+    for (int i = 0; i < 16; ++i) {
+        uint32_t best = 0;
+        if (punchthrough_alpha && has_transparent && block_bgra[i][3] < 128u) {
+            best = 3u;
+        } else {
+            int best_err = INT32_MAX;
+            for (int k = 0; k < ncolors; ++k) {
+                const int db = int(block_bgra[i][0]) - int(pal[k][0]);
+                const int dg = int(block_bgra[i][1]) - int(pal[k][1]);
+                const int dr = int(block_bgra[i][2]) - int(pal[k][2]);
+                const int err = dr * dr + dg * dg + db * db;
+                if (err < best_err) {
+                    best_err = err;
+                    best = uint32_t(k);
+                }
+            }
+        }
+        indices |= (best << (i * 2));
+    }
+    out[0] = uint8_t(c0 & 0xffu);
+    out[1] = uint8_t(c0 >> 8);
+    out[2] = uint8_t(c1 & 0xffu);
+    out[3] = uint8_t(c1 >> 8);
+    out[4] = uint8_t(indices & 0xffu);
+    out[5] = uint8_t((indices >> 8) & 0xffu);
+    out[6] = uint8_t((indices >> 16) & 0xffu);
+    out[7] = uint8_t((indices >> 24) & 0xffu);
+}
+
+bool encode_from_argb(uint32_t fmt, uint32_t w, uint32_t h, const std::vector<uint8_t> &argb,
+                      std::vector<uint8_t> &out) {
+    uint32_t pitch = 0, slice_pitch = 0;
+    if (!format_layout(fmt, w, h, pitch, slice_pitch) || argb.size() < size_t(w) * size_t(h) * 4u)
+        return false;
+    const size_t pixels = size_t(w) * size_t(h);
+    out.assign(slice_pitch, 0u);
+    if (fmt == kFmtA8R8G8B8) {
+        std::memcpy(out.data(), argb.data(), pixels * 4u);
+        return true;
+    }
+    if (fmt == kFmtX8R8G8B8) {
+        std::memcpy(out.data(), argb.data(), pixels * 4u);
+        for (size_t i = 0; i < pixels; ++i)
+            out[i * 4u + 3u] = 255u;
+        return true;
+    }
+    if (fmt == kFmtA8B8G8R8 || fmt == kFmtX8B8G8R8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            out[i * 4u + 0u] = argb[i * 4u + 2u];
+            out[i * 4u + 1u] = argb[i * 4u + 1u];
+            out[i * 4u + 2u] = argb[i * 4u + 0u];
+            out[i * 4u + 3u] = fmt == kFmtA8B8G8R8 ? argb[i * 4u + 3u] : 255u;
+        }
+        return true;
+    }
+    if (fmt == kFmtR8G8B8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            out[i * 3u + 0u] = argb[i * 4u + 0u];
+            out[i * 3u + 1u] = argb[i * 4u + 1u];
+            out[i * 3u + 2u] = argb[i * 4u + 2u];
+        }
+        return true;
+    }
+    if (fmt == kFmtR5G6B5) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint16_t v = pack_rgb565(argb[i * 4u + 2u], argb[i * 4u + 1u], argb[i * 4u + 0u]);
+            out[i * 2u + 0u] = uint8_t(v & 0xffu);
+            out[i * 2u + 1u] = uint8_t(v >> 8);
+        }
+        return true;
+    }
+    if (fmt == kFmtA1R5G5B5 || fmt == kFmtX1R5G5B5) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint16_t a = (fmt == kFmtX1R5G5B5 || argb[i * 4u + 3u] >= 128u) ? 0x8000u : 0u;
+            const uint16_t v = uint16_t(a | ((uint16_t(argb[i * 4u + 2u] >> 3) & 0x1fu) << 10) |
+                                        ((uint16_t(argb[i * 4u + 1u] >> 3) & 0x1fu) << 5) |
+                                        (uint16_t(argb[i * 4u + 0u] >> 3) & 0x1fu));
+            out[i * 2u + 0u] = uint8_t(v & 0xffu);
+            out[i * 2u + 1u] = uint8_t(v >> 8);
+        }
+        return true;
+    }
+    if (fmt == kFmtA4R4G4B4 || fmt == kFmtX4R4G4B4) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint16_t a = fmt == kFmtX4R4G4B4 ? 0xfu : uint16_t(argb[i * 4u + 3u] >> 4);
+            const uint16_t v = uint16_t((a << 12) | (uint16_t(argb[i * 4u + 2u] >> 4) << 8) |
+                                        (uint16_t(argb[i * 4u + 1u] >> 4) << 4) |
+                                        uint16_t(argb[i * 4u + 0u] >> 4));
+            out[i * 2u + 0u] = uint8_t(v & 0xffu);
+            out[i * 2u + 1u] = uint8_t(v >> 8);
+        }
+        return true;
+    }
+    if (fmt == kFmtA8) {
+        for (size_t i = 0; i < pixels; ++i)
+            out[i] = argb[i * 4u + 3u];
+        return true;
+    }
+    if (fmt == kFmtL8) {
+        for (size_t i = 0; i < pixels; ++i)
+            out[i] =
+                uint8_t((uint32_t(argb[i * 4u + 2u]) * 77u + uint32_t(argb[i * 4u + 1u]) * 150u +
+                         uint32_t(argb[i * 4u + 0u]) * 29u) >>
+                        8);
+        return true;
+    }
+    if (fmt == kFmtA8L8) {
+        for (size_t i = 0; i < pixels; ++i) {
+            out[i * 2u + 0u] =
+                uint8_t((uint32_t(argb[i * 4u + 2u]) * 77u + uint32_t(argb[i * 4u + 1u]) * 150u +
+                         uint32_t(argb[i * 4u + 0u]) * 29u) >>
+                        8);
+            out[i * 2u + 1u] = argb[i * 4u + 3u];
+        }
+        return true;
+    }
+    if (fmt == kFmtL16) {
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint8_t l =
+                uint8_t((uint32_t(argb[i * 4u + 2u]) * 77u + uint32_t(argb[i * 4u + 1u]) * 150u +
+                         uint32_t(argb[i * 4u + 0u]) * 29u) >>
+                        8);
+            out[i * 2u + 0u] = l;
+            out[i * 2u + 1u] = l;
+        }
+        return true;
+    }
+    if (is_dxt_format(fmt)) {
+        const uint32_t bw = (w + 3u) / 4u;
+        const uint32_t bh = (h + 3u) / 4u;
+        const uint32_t block_bytes = fmt == kFmtDxt1 ? 8u : 16u;
+        for (uint32_t by = 0; by < bh; ++by) {
+            for (uint32_t bx = 0; bx < bw; ++bx) {
+                uint8_t px[16][4]{};
+                for (uint32_t py = 0; py < 4u; ++py) {
+                    const uint32_t y = std::min(h - 1u, by * 4u + py);
+                    for (uint32_t qx = 0; qx < 4u; ++qx) {
+                        const uint32_t x = std::min(w - 1u, bx * 4u + qx);
+                        std::memcpy(px[py * 4u + qx], argb.data() + (size_t(y) * w + x) * 4u, 4u);
+                    }
+                }
+                uint8_t *dst = out.data() + (size_t(by) * bw + bx) * block_bytes;
+                if (fmt == kFmtDxt1) {
+                    encode_dxt_color_block(px, true, dst);
+                } else if (fmt == kFmtDxt2 || fmt == kFmtDxt3) {
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t a4 = uint8_t((px[i][3] + 8u) / 17u);
+                        if (i & 1)
+                            dst[i / 2] |= uint8_t(a4 << 4);
+                        else
+                            dst[i / 2] = a4;
+                    }
+                    encode_dxt_color_block(px, false, dst + 8u);
+                } else {
+                    uint8_t min_a = 255u, max_a = 0u;
+                    for (int i = 0; i < 16; ++i) {
+                        min_a = std::min(min_a, px[i][3]);
+                        max_a = std::max(max_a, px[i][3]);
+                    }
+                    dst[0] = max_a;
+                    dst[1] = min_a;
+                    uint8_t lut[8]{max_a, min_a};
+                    for (int k = 1; k <= 6; ++k)
+                        lut[k + 1] =
+                            uint8_t(((7 - k) * uint32_t(max_a) + k * uint32_t(min_a) + 3u) / 7u);
+                    uint64_t abits = 0;
+                    for (int i = 0; i < 16; ++i) {
+                        uint32_t best = 0;
+                        int best_err = INT32_MAX;
+                        for (int k = 0; k < 8; ++k) {
+                            const int e = std::abs(int(px[i][3]) - int(lut[k]));
+                            if (e < best_err) {
+                                best_err = e;
+                                best = uint32_t(k);
+                            }
+                        }
+                        abits |= uint64_t(best) << (i * 3);
+                    }
+                    for (int k = 0; k < 6; ++k)
+                        dst[2 + k] = uint8_t((abits >> (k * 8)) & 0xffu);
+                    encode_dxt_color_block(px, false, dst + 8u);
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void apply_color_key_argb(std::vector<uint8_t> &argb, uint32_t color_key) {
+    if (!color_key)
+        return;
+    const uint8_t kb = uint8_t(color_key & 0xffu);
+    const uint8_t kg = uint8_t((color_key >> 8) & 0xffu);
+    const uint8_t kr = uint8_t((color_key >> 16) & 0xffu);
+    for (size_t i = 0; i + 3u < argb.size(); i += 4u) {
+        if (argb[i] == kb && argb[i + 1u] == kg && argb[i + 2u] == kr)
+            argb[i] = argb[i + 1u] = argb[i + 2u] = argb[i + 3u] = 0u;
+    }
+}
+
 } // namespace
 
 D3dxImageInfoResult d3d9_d3dx_image_info(rust::Slice<const uint8_t> bytes) {
@@ -1921,15 +2528,21 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
     if (!decode_any_image(bytes, img, err))
         return {err_status(StatusCode::InvalidArgument, err), {}};
 
+    if (request.kind == D3d9TextureKind::Cube && img.faces.size() != 6u)
+        return {err_status(StatusCode::InvalidArgument, "cube texture requires 6 faces"), {}};
+    if (request.kind == D3d9TextureKind::Volume && img.kind != D3d9TextureKind::Volume)
+        return {err_status(StatusCode::InvalidArgument, "volume texture requires volume image"),
+                {}};
+
     const bool is_dds = img.info.image_file_format == kD3dxIffDds;
     const uint32_t skip =
         (is_dds && request.mip_filter != kD3dxDefault) ? ((request.mip_filter >> 26) & 0x1fu) : 0u;
     if (skip >= img.info.mip_levels && img.info.mip_levels > 0u)
         return {err_status(StatusCode::InvalidArgument, "D3DX skip exceeds mip chain"), {}};
 
-    const uint32_t top_w = std::max(1u, img.info.width >> skip);
-    const uint32_t top_h = std::max(1u, img.info.height >> skip);
-    const uint32_t top_d = std::max(1u, img.info.depth >> skip);
+    const uint32_t top_w = skip < 32u ? std::max(1u, img.info.width >> skip) : 1u;
+    const uint32_t top_h = skip < 32u ? std::max(1u, img.info.height >> skip) : 1u;
+    const uint32_t top_d = skip < 32u ? std::max(1u, img.info.depth >> skip) : 1u;
     auto resolve_dim = [](uint32_t req, uint32_t src) {
         if (req == 0u || req == kD3dxDefault)
             return next_pow2(src);
@@ -1948,19 +2561,16 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
         target_fmt = is_dds ? img.info.format : kFmtA8R8G8B8;
 
     const uint32_t avail_levels = std::max(1u, img.info.mip_levels - skip);
-    uint32_t max_levels = 1u;
-    for (uint32_t w = base_w, h = base_h, d = base_d; w > 1u || h > 1u || d > 1u;
-         w = std::max(1u, w >> 1u), h = std::max(1u, h >> 1u), d = std::max(1u, d >> 1u)) {
-        ++max_levels;
-    }
+    const uint32_t max_levels = compute_mip_levels(base_w, base_h, base_d, 0u);
+    const bool single_mip_usage = (request.usage & (0x00000002u | 0x00000400u)) != 0u;
     uint32_t levels = request.levels;
-    if (levels == 0u || levels == kD3dxDefault)
+    if (single_mip_usage)
+        levels = 1u;
+    else if (levels == 0u || levels == kD3dxDefault)
         levels = max_levels;
     else if (levels == kD3dxFromFile)
         levels = avail_levels;
-    levels = std::min(levels, max_levels);
-    if (is_dxt_format(target_fmt))
-        levels = std::min(levels, avail_levels);
+    levels = std::clamp(levels, 1u, max_levels);
 
     resource.resource_type = request.kind == D3d9TextureKind::Cube
                                  ? 5u
@@ -1971,11 +2581,14 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
     resource.levels.clear();
 
     const uint32_t faces = request.kind == D3d9TextureKind::Cube ? 6u : 1u;
+    const bool identity_top = (target_fmt == img.info.format && base_w == top_w &&
+                               base_h == top_h && base_d == top_d && request.color_key == 0u);
     for (uint32_t f = 0; f < faces; ++f) {
-        const auto &src_face = img.faces[std::min<size_t>(f, img.faces.size() - 1u)];
-        if (target_fmt == img.info.format && base_w == top_w && base_h == top_h &&
-            base_d == top_d) {
-            for (uint32_t l = 0; l < std::min(levels, avail_levels); ++l) {
+        const auto &src_face = img.faces[f];
+        uint32_t copied = 0u;
+        if (identity_top) {
+            copied = std::min(levels, avail_levels);
+            for (uint32_t l = 0; l < copied; ++l) {
                 const uint32_t lw = std::max(1u, base_w >> l);
                 const uint32_t lh = std::max(1u, base_h >> l);
                 const uint32_t ld = std::max(1u, base_d >> l);
@@ -1991,54 +2604,188 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
                 sl.bytes = src_face[skip + l];
                 resource.levels[D3d9Resource::level_key(f, l)] = std::move(sl);
             }
-            continue;
+            if (copied == levels)
+                continue;
         }
-        if ((target_fmt == kFmtA8R8G8B8 || target_fmt == kFmtX8R8G8B8) &&
-            (img.info.format == kFmtA8R8G8B8 || img.info.format == kFmtX8R8G8B8)) {
-            std::vector<uint8_t> cur =
-                scale_argb_bilinear(src_face[skip], top_w, top_h, base_w, base_h);
-            for (uint32_t l = 0; l < levels; ++l) {
+
+        if (base_d > 1u) {
+            for (uint32_t l = copied; l < levels; ++l) {
                 const uint32_t lw = std::max(1u, base_w >> l);
                 const uint32_t lh = std::max(1u, base_h >> l);
-                if (l > 0u) {
-                    const uint32_t pw = std::max(1u, base_w >> (l - 1u));
-                    const uint32_t ph = std::max(1u, base_h >> (l - 1u));
-                    cur = downsample_argb_box(cur, pw, ph, lw, lh);
-                }
+                const uint32_t ld = std::max(1u, base_d >> l);
+                uint32_t p = 0, sp = 0;
+                if (!format_layout(target_fmt, lw, lh, p, sp))
+                    return {err_status(StatusCode::Unsupported, "unsupported target format"), {}};
+                const uint32_t src_l = std::min(l, avail_levels - 1u);
+                const uint32_t sw = std::max(1u, top_w >> src_l);
+                const uint32_t sh = std::max(1u, top_h >> src_l);
+                const uint32_t sd = std::max(1u, top_d >> src_l);
+                uint32_t sp_in = 0, ss_in = 0;
+                if (!format_layout(img.info.format, sw, sh, sp_in, ss_in))
+                    return {err_status(StatusCode::Unsupported, "unsupported source format"), {}};
                 D3d9Resource::SubLevel sl{};
                 sl.width = lw;
                 sl.height = lh;
-                sl.depth = 1u;
-                sl.pitch = lw * 4u;
-                sl.slice_pitch = lw * lh * 4u;
-                sl.bytes = cur;
+                sl.depth = ld;
+                sl.pitch = p;
+                sl.slice_pitch = sp;
+                sl.bytes.resize(size_t(sp) * size_t(ld));
+                for (uint32_t z = 0; z < ld; ++z) {
+                    const uint32_t sz = std::min(sd - 1u, z * sd / ld);
+                    std::vector<uint8_t> argb;
+                    if (!decode_to_argb(img.info.format, sw, sh,
+                                        src_face[skip + src_l].data() + size_t(sz) * ss_in, ss_in,
+                                        argb))
+                        return {
+                            err_status(StatusCode::Unsupported, "D3DX volume decode unsupported"),
+                            {}};
+                    apply_color_key_argb(argb, request.color_key);
+                    argb = scale_argb_bilinear(argb, sw, sh, lw, lh);
+                    std::vector<uint8_t> enc;
+                    if (!encode_from_argb(target_fmt, lw, lh, argb, enc))
+                        return {
+                            err_status(StatusCode::Unsupported, "D3DX volume encode unsupported"),
+                            {}};
+                    std::memcpy(sl.bytes.data() + size_t(z) * sp, enc.data(), sp);
+                }
                 resource.levels[D3d9Resource::level_key(f, l)] = std::move(sl);
             }
             continue;
         }
-        return {err_status(StatusCode::Unsupported,
-                           "D3DX texture conversion unsupported in native-only build"),
-                {}};
+
+        std::vector<uint8_t> cur;
+        uint32_t cur_w = 0, cur_h = 0;
+        if (copied > 0u) {
+            const auto &prev_sl = resource.levels.at(D3d9Resource::level_key(f, copied - 1u));
+            cur_w = prev_sl.width;
+            cur_h = prev_sl.height;
+            if (!decode_to_argb(target_fmt, cur_w, cur_h, prev_sl.bytes.data(),
+                                prev_sl.bytes.size(), cur))
+                return {
+                    err_status(StatusCode::Unsupported, "D3DX mip generation decode unsupported"),
+                    {}};
+        } else {
+            if (!decode_to_argb(img.info.format, top_w, top_h, src_face[skip].data(),
+                                src_face[skip].size(), cur))
+                return {err_status(StatusCode::Unsupported,
+                                   "D3DX texture conversion unsupported in native-only build"),
+                        {}};
+            apply_color_key_argb(cur, request.color_key);
+            cur = scale_argb_bilinear(cur, top_w, top_h, base_w, base_h);
+            cur_w = base_w;
+            cur_h = base_h;
+        }
+
+        for (uint32_t l = copied; l < levels; ++l) {
+            const uint32_t lw = std::max(1u, base_w >> l);
+            const uint32_t lh = std::max(1u, base_h >> l);
+            if (l > 0u && (cur_w != lw || cur_h != lh)) {
+                cur = downsample_argb_box(cur, cur_w, cur_h, lw, lh);
+                cur_w = lw;
+                cur_h = lh;
+            }
+            uint32_t p = 0, sp = 0;
+            if (!format_layout(target_fmt, lw, lh, p, sp))
+                return {err_status(StatusCode::Unsupported, "unsupported target format"), {}};
+            std::vector<uint8_t> encoded;
+            if (!encode_from_argb(target_fmt, lw, lh, cur, encoded))
+                return {err_status(StatusCode::Unsupported,
+                                   "D3DX texture conversion unsupported in native-only build"),
+                        {}};
+            D3d9Resource::SubLevel sl{};
+            sl.width = lw;
+            sl.height = lh;
+            sl.depth = 1u;
+            sl.pitch = p;
+            sl.slice_pitch = sp;
+            sl.bytes = std::move(encoded);
+            resource.levels[D3d9Resource::level_key(f, l)] = std::move(sl);
+        }
     }
 
-    D3dxImageInfo out_info = img.info;
-    out_info.width = base_w;
-    out_info.height = base_h;
-    out_info.depth = base_d;
-    out_info.mip_levels = levels;
-    out_info.format = target_fmt;
-    return {ok_status(), out_info};
+    return {ok_status(), img.info};
 }
-D3dxSurfaceReadResult d3d9_d3dx_surface_read(D3d9Device &, D3d9Resource &, uint32_t, uint32_t,
-                                             const D3d9Rect &, bool, uint32_t) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX surface read unsupported in native-only build"),
-        rust::Box<D3dxSurfaceData>(new D3dxSurfaceData())};
+D3dxSurfaceReadResult d3d9_d3dx_surface_read(D3d9Device &, D3d9Resource &resource, uint32_t face,
+                                             uint32_t level, const D3d9Rect &rect, bool has_rect,
+                                             uint32_t color_key) {
+    auto out_data = rust::Box<D3dxSurfaceData>(new D3dxSurfaceData());
+    const auto *lvl = resource.find_level(face, level);
+    if (!lvl)
+        return {err_status(StatusCode::InvalidArgument, "invalid source surface"),
+                std::move(out_data)};
+    const uint32_t fmt =
+        resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format;
+    std::vector<uint8_t> full;
+    if (!decode_to_argb(fmt, lvl->width, lvl->height, lvl->bytes.data(), lvl->bytes.size(), full))
+        return {err_status(StatusCode::Unsupported, "D3DX surface read format unsupported"),
+                std::move(out_data)};
+    apply_color_key_argb(full, color_key);
+    int32_t left = 0, top = 0, right = int32_t(lvl->width), bottom = int32_t(lvl->height);
+    if (has_rect) {
+        left = rect.left;
+        top = rect.top;
+        right = rect.right;
+        bottom = rect.bottom;
+    }
+    if (left < 0 || top < 0 || right <= left || bottom <= top || uint32_t(right) > lvl->width ||
+        uint32_t(bottom) > lvl->height)
+        return {err_status(StatusCode::InvalidArgument, "invalid source surface rect"),
+                std::move(out_data)};
+    const uint32_t rw = uint32_t(right - left);
+    const uint32_t rh = uint32_t(bottom - top);
+    out_data->width = rw;
+    out_data->height = rh;
+    out_data->format = fmt;
+    out_data->argb.resize(size_t(rw) * size_t(rh) * 4u);
+    for (uint32_t y = 0; y < rh; ++y)
+        std::memcpy(out_data->argb.data() + size_t(y) * rw * 4u,
+                    full.data() + (size_t(top + y) * lvl->width + size_t(left)) * 4u,
+                    size_t(rw) * 4u);
+    return {ok_status(), std::move(out_data)};
 }
-Status d3d9_d3dx_surface_store(D3d9Device &, D3d9Resource &, uint32_t, uint32_t, const D3d9Rect &,
-                               bool, const D3dxSurfaceData &, uint32_t) {
-    return err_status(StatusCode::Unsupported,
-                      "D3DX surface store unsupported in native-only build");
+Status d3d9_d3dx_surface_store(D3d9Device &, D3d9Resource &resource, uint32_t face, uint32_t level,
+                               const D3d9Rect &rect, bool has_rect, const D3dxSurfaceData &data,
+                               uint32_t) {
+    auto *lvl = resource.find_level(face, level);
+    if (!lvl || !data.width || !data.height ||
+        data.argb.size() < size_t(data.width) * data.height * 4u)
+        return err_status(StatusCode::InvalidArgument, "invalid destination surface or data");
+    const uint32_t fmt =
+        resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format;
+    int32_t left = 0, top = 0, right = int32_t(lvl->width), bottom = int32_t(lvl->height);
+    if (has_rect) {
+        left = rect.left;
+        top = rect.top;
+        right = rect.right;
+        bottom = rect.bottom;
+    }
+    if (left < 0 || top < 0 || right <= left || bottom <= top || uint32_t(right) > lvl->width ||
+        uint32_t(bottom) > lvl->height)
+        return err_status(StatusCode::InvalidArgument, "invalid destination surface rect");
+    const uint32_t rw = uint32_t(right - left);
+    const uint32_t rh = uint32_t(bottom - top);
+    std::vector<uint8_t> scaled = scale_argb_bilinear(data.argb, data.width, data.height, rw, rh);
+    if (left == 0 && top == 0 && rw == lvl->width && rh == lvl->height) {
+        std::vector<uint8_t> enc;
+        if (!encode_from_argb(fmt, lvl->width, lvl->height, scaled, enc))
+            return err_status(StatusCode::Unsupported, "D3DX surface store format unsupported");
+        lvl->bytes = std::move(enc);
+        ++lvl->generation;
+        return ok_status();
+    }
+    std::vector<uint8_t> dst_argb;
+    if (!decode_to_argb(fmt, lvl->width, lvl->height, lvl->bytes.data(), lvl->bytes.size(),
+                        dst_argb))
+        return err_status(StatusCode::Unsupported, "D3DX surface store format unsupported");
+    for (uint32_t y = 0; y < rh; ++y)
+        std::memcpy(dst_argb.data() + (size_t(top + y) * lvl->width + size_t(left)) * 4u,
+                    scaled.data() + size_t(y) * rw * 4u, size_t(rw) * 4u);
+    std::vector<uint8_t> enc;
+    if (!encode_from_argb(fmt, lvl->width, lvl->height, dst_argb, enc))
+        return err_status(StatusCode::Unsupported, "D3DX surface store format unsupported");
+    lvl->bytes = std::move(enc);
+    ++lvl->generation;
+    return ok_status();
 }
 D3dxBytesResult d3d9_d3dx_save_surface(D3d9Device &, D3d9Resource &, uint32_t, uint32_t,
                                        const D3d9Rect &, bool, uint32_t) {
@@ -2401,6 +3148,78 @@ D3d9LevelDescriptorResult d3d9_texture_volume_descriptor(const D3d9Resource &res
     return d3d9_texture_level_descriptor(resource, 0u, level);
 }
 
+namespace {
+
+bool resolve_level_lock_box(const D3d9Resource &resource, const D3d9Resource::SubLevel &lvl,
+                            const D3d9LevelLockRequest &request, uint32_t &out_offset,
+                            uint32_t &out_size, d3d9_gl::NativeTextureBox &out_box,
+                            bool &out_full) {
+    out_offset = 0;
+    out_size = uint32_t(lvl.bytes.size());
+    out_box = {0, 0, int32_t(lvl.width), int32_t(lvl.height), 0, int32_t(lvl.depth)};
+    out_full = true;
+    const uint32_t fmt =
+        resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format;
+    if (request.full_region || (request.flags & 0x2000u))
+        return true;
+    int64_t left = 0, top = 0, right = 0, bottom = 0, front = 0, back = 1;
+    if (request.volume) {
+        left = request.volume_box.left;
+        top = request.volume_box.top;
+        right = request.volume_box.right;
+        bottom = request.volume_box.bottom;
+        front = request.volume_box.front;
+        back = request.volume_box.back;
+    } else {
+        left = request.rect.left;
+        top = request.rect.top;
+        right = request.rect.right;
+        bottom = request.rect.bottom;
+    }
+    if (left < 0 || top < 0 || right <= left || bottom <= top || front < 0 || back <= front ||
+        right > lvl.width || bottom > lvl.height || back > lvl.depth)
+        return false;
+    uint32_t unit_bytes = 0;
+    if (is_dxt_format(fmt)) {
+        if ((left % 4) || (top % 4) || ((right % 4) && right != lvl.width) ||
+            ((bottom % 4) && bottom != lvl.height))
+            return false;
+        unit_bytes = fmt == kFmtDxt1 ? 8u : 16u;
+        const uint64_t left_bytes = uint64_t(left / 4) * unit_bytes;
+        const uint64_t col_bytes = uint64_t((right + 3) / 4 - left / 4) * unit_bytes;
+        const uint64_t row_idx = uint64_t(top / 4);
+        const uint64_t row_units = uint64_t((bottom + 3) / 4 - top / 4);
+        const uint64_t off = uint64_t(front) * lvl.slice_pitch + row_idx * lvl.pitch + left_bytes;
+        const uint64_t sz =
+            uint64_t(back - front - 1) * lvl.slice_pitch + (row_units - 1) * lvl.pitch + col_bytes;
+        if (off + sz > lvl.bytes.size())
+            return false;
+        out_offset = uint32_t(off);
+        out_size = uint32_t(sz);
+    } else {
+        uint32_t p1 = 0, s1 = 0;
+        if (!format_layout(fmt, 1u, 1u, p1, s1))
+            return false;
+        unit_bytes = p1;
+        const uint64_t left_bytes = uint64_t(left) * unit_bytes;
+        const uint64_t col_bytes = uint64_t(right - left) * unit_bytes;
+        const uint64_t off =
+            uint64_t(front) * lvl.slice_pitch + uint64_t(top) * lvl.pitch + left_bytes;
+        const uint64_t sz = uint64_t(back - front - 1) * lvl.slice_pitch +
+                            uint64_t(bottom - top - 1) * lvl.pitch + col_bytes;
+        if (off + sz > lvl.bytes.size())
+            return false;
+        out_offset = uint32_t(off);
+        out_size = uint32_t(sz);
+    }
+    out_box = {int32_t(left),   int32_t(top),   int32_t(right),
+               int32_t(bottom), int32_t(front), int32_t(back)};
+    out_full = (out_offset == 0 && out_size == lvl.bytes.size());
+    return true;
+}
+
+} // namespace
+
 D3d9LevelLockResult d3d9_level_lock_prepare(D3d9Resource &resource,
                                             const D3d9LevelLockRequest &request) {
     D3d9LevelLockResult out{};
@@ -2413,11 +3232,18 @@ D3d9LevelLockResult d3d9_level_lock_prepare(D3d9Resource &resource,
         out.status = err_status(StatusCode::InvalidArgument, "subresource already locked");
         return out;
     }
+    uint32_t offset = 0, size = 0;
+    d3d9_gl::NativeTextureBox box{};
+    bool full = true;
+    if (!resolve_level_lock_box(resource, *lvl, request, offset, size, box, full)) {
+        out.status = err_status(StatusCode::InvalidArgument, "invalid lock rect/box");
+        return out;
+    }
     out.status = ok_status();
     out.pitch = lvl->pitch;
     out.slice_pitch = lvl->slice_pitch;
-    out.offset = 0;
-    out.size = uint32_t(lvl->bytes.size());
+    out.offset = offset;
+    out.size = size;
     out.total = uint32_t(lvl->bytes.size());
     return out;
 }
@@ -2426,8 +3252,18 @@ D3d9LevelLockResult d3d9_level_lock_commit(D3d9Resource &resource,
                                            const D3d9LevelLockRequest &request) {
     auto out = d3d9_level_lock_prepare(resource, request);
     if (out.status.code == StatusCode::Ok) {
-        if (auto *lvl = resource.find_level(request.face, request.level))
+        if (auto *lvl = resource.find_level(request.face, request.level)) {
+            uint32_t offset = 0, size = 0;
+            d3d9_gl::NativeTextureBox box{};
+            bool full = true;
+            resolve_level_lock_box(resource, *lvl, request, offset, size, box, full);
             lvl->locked = true;
+            lvl->lock_readonly = (request.flags & 0x10u) != 0;
+            lvl->lock_full = full;
+            lvl->lock_offset = offset;
+            lvl->lock_size = size;
+            lvl->lock_box = box;
+        }
     }
     return out;
 }
@@ -2460,12 +3296,52 @@ D3d9BufferUnlockResult d3d9_level_unlock(D3d9Resource &resource, uint32_t face, 
     auto *lvl = resource.find_level(face, level);
     if (!lvl || !lvl->locked)
         return {err_status(StatusCode::InvalidArgument, "subresource not locked"), false};
+    const bool readonly = lvl->lock_readonly;
+    const bool full = lvl->lock_full;
+    const uint32_t lock_off = lvl->lock_offset;
+    const auto box = lvl->lock_box;
     lvl->locked = false;
-    if (!bytes.empty() && bytes.size() <= lvl->bytes.size()) {
-        std::memcpy(lvl->bytes.data(), bytes.data(), bytes.size());
-        ++lvl->generation;
+    lvl->lock_readonly = false;
+    if (!readonly && !bytes.empty()) {
+        if (full && bytes.size() <= lvl->bytes.size()) {
+            std::memcpy(lvl->bytes.data(), bytes.data(), bytes.size());
+            ++lvl->generation;
+        } else if (!full && bytes.size() >= lvl->lock_size) {
+            const uint32_t fmt = resource.resource_type == 1u ? resource.surface_desc.format
+                                                              : resource.texture_desc.format;
+            uint64_t row_bytes = 0, row_units = 0, left_bytes = 0, row_idx = 0;
+            if (is_dxt_format(fmt)) {
+                const uint32_t unit = fmt == kFmtDxt1 ? 8u : 16u;
+                row_bytes = uint64_t((box.right + 3) / 4 - box.left / 4) * unit;
+                left_bytes = uint64_t(box.left / 4) * unit;
+                row_units = uint64_t((box.bottom + 3) / 4 - box.top / 4);
+                row_idx = uint64_t(box.top / 4);
+            } else {
+                uint32_t p1 = 0, s1 = 0;
+                if (format_layout(fmt, 1u, 1u, p1, s1)) {
+                    row_bytes = uint64_t(box.right - box.left) * p1;
+                    left_bytes = uint64_t(box.left) * p1;
+                    row_units = uint64_t(box.bottom - box.top);
+                    row_idx = uint64_t(box.top);
+                }
+            }
+            if (row_bytes > 0) {
+                for (int32_t z = box.front; z < box.back; ++z) {
+                    for (uint64_t r = 0; r < row_units; ++r) {
+                        const uint64_t dst_off = uint64_t(z) * lvl->slice_pitch +
+                                                 (row_idx + r) * lvl->pitch + left_bytes;
+                        const uint64_t src_off = dst_off - lock_off;
+                        if (src_off + row_bytes <= bytes.size() &&
+                            dst_off + row_bytes <= lvl->bytes.size())
+                            std::memcpy(lvl->bytes.data() + dst_off, bytes.data() + src_off,
+                                        size_t(row_bytes));
+                    }
+                }
+                ++lvl->generation;
+            }
+        }
     }
-    return {ok_status(), false};
+    return {ok_status(), true};
 }
 
 ValueResult d3d9_set_priority(D3d9Resource &resource, uint32_t priority) {
@@ -2547,15 +3423,15 @@ Status d3d9_readback_level_if_stale(D3d9Resource &, uint32_t, uint32_t) {
 
 Status d3d9_register_resource_view(D3d9Device &device, uint32_t id, const D3d9Resource &resource,
                                    uint32_t, uint32_t, bool) {
-    device.registered_resources[id] = &resource;
+    device.registered_views[id] = &resource;
     return ok_status();
 }
 
 Status d3d9_register_implicit_targets(D3d9Device &device, uint32_t backbuffer, uint32_t depth) {
-    device.implicit_backbuffer_id = backbuffer;
-    device.implicit_depth_id = depth;
-    device.render_targets[0] = backbuffer;
-    device.depth_stencil = depth;
+    if (backbuffer)
+        device.implicit_backbuffer_id = backbuffer;
+    if (depth)
+        device.implicit_depth_id = depth;
     return ok_status();
 }
 
@@ -2580,16 +3456,48 @@ Status d3d9_flush(D3d9Device &) {
     return ok_status();
 }
 
-Status d3d9_set_render_target(D3d9Device &device, uint32_t index, uint32_t id, uint32_t, uint32_t,
-                              bool, bool) {
+Status d3d9_set_render_target(D3d9Device &device, uint32_t index, uint32_t id, uint32_t face,
+                              uint32_t level, bool, bool implicit) {
     if (index >= device.render_targets.size())
         return err_status(StatusCode::InvalidArgument, "render target index out of range");
-    device.render_targets[index] = id;
+    const bool is_implicit = implicit || (id != 0u && id == device.implicit_backbuffer_id);
+    if (index == 0u && id == 0u && !is_implicit)
+        return err_status(StatusCode::InvalidArgument, "render target 0 cannot be null");
+    device.render_targets[index] = is_implicit ? 0u : id;
+    if (index == 0u) {
+        uint32_t w = device.backbuffer_desc.width ? device.backbuffer_desc.width : 1280u;
+        uint32_t h = device.backbuffer_desc.height ? device.backbuffer_desc.height : 720u;
+        if (!is_implicit) {
+            const D3d9Resource *res = nullptr;
+            if (auto it = device.registered_views.find(id); it != device.registered_views.end())
+                res = it->second;
+            else if (auto it2 = device.registered_resources.find(id);
+                     it2 != device.registered_resources.end())
+                res = it2->second;
+            if (res) {
+                if (const auto *lvl = res->find_level(face, level)) {
+                    w = lvl->width;
+                    h = lvl->height;
+                } else if (res->resource_type == 1u) {
+                    w = res->surface_desc.width;
+                    h = res->surface_desc.height;
+                } else {
+                    w = std::max(1u, res->texture_desc.width >> level);
+                    h = std::max(1u, res->texture_desc.height >> level);
+                }
+            }
+        }
+        device.native.state().set_target_size(w, h);
+        device.native.state().set_viewport({0, 0, w, h, 0.0f, 1.0f});
+    }
     return ok_status();
 }
 
-Status d3d9_set_depth_stencil(D3d9Device &device, uint32_t id, uint32_t, uint32_t, bool) {
-    device.depth_stencil = id;
+Status d3d9_set_depth_stencil(D3d9Device &device, uint32_t id, uint32_t, uint32_t, bool implicit) {
+    if (implicit || (id != 0u && id == device.implicit_depth_id))
+        device.depth_stencil = 0xffffffffu;
+    else
+        device.depth_stencil = id;
     return ok_status();
 }
 
@@ -2628,24 +3536,94 @@ Status d3d9_stretch_rect(D3d9Device &, uint32_t, rust::Slice<const D3d9Rect>, ui
 }
 
 Status d3d9_update_surface(D3d9Device &, D3d9Resource &source, uint32_t src_face,
-                           uint32_t src_level, rust::Slice<const D3d9Rect>,
+                           uint32_t src_level, rust::Slice<const D3d9Rect> src_rects,
                            D3d9Resource &destination, uint32_t dst_face, uint32_t dst_level,
-                           int32_t, int32_t) {
+                           int32_t dst_x, int32_t dst_y) {
     const auto *src = source.find_level(src_face, src_level);
     auto *dst = destination.find_level(dst_face, dst_level);
-    if (!src || !dst || src->bytes.size() != dst->bytes.size())
+    if (!src || !dst)
         return err_status(StatusCode::InvalidArgument, "incompatible UpdateSurface subresources");
-    dst->bytes = src->bytes;
+    const uint32_t sfmt =
+        source.resource_type == 1u ? source.surface_desc.format : source.texture_desc.format;
+    const uint32_t dfmt = destination.resource_type == 1u ? destination.surface_desc.format
+                                                          : destination.texture_desc.format;
+    if (sfmt != dfmt)
+        return err_status(StatusCode::InvalidArgument, "UpdateSurface format mismatch");
+    int32_t left = 0, top = 0, right = int32_t(src->width), bottom = int32_t(src->height);
+    if (!src_rects.empty()) {
+        left = src_rects[0].left;
+        top = src_rects[0].top;
+        right = src_rects[0].right;
+        bottom = src_rects[0].bottom;
+    }
+    if (left < 0 || top < 0 || right <= left || bottom <= top || uint32_t(right) > src->width ||
+        uint32_t(bottom) > src->height || dst_x < 0 || dst_y < 0)
+        return err_status(StatusCode::InvalidArgument, "invalid UpdateSurface rect");
+    const uint32_t rw = uint32_t(right - left);
+    const uint32_t rh = uint32_t(bottom - top);
+    if (uint64_t(dst_x) + rw > dst->width || uint64_t(dst_y) + rh > dst->height)
+        return err_status(StatusCode::InvalidArgument, "UpdateSurface destination out of bounds");
+    uint64_t rows = 0, row_bytes = 0, src_start = 0, dst_start = 0;
+    if (is_dxt_format(sfmt)) {
+        if ((left % 4) || (top % 4) || (dst_x % 4) || (dst_y % 4))
+            return err_status(StatusCode::InvalidArgument, "unaligned DXT UpdateSurface");
+        const uint32_t unit = sfmt == kFmtDxt1 ? 8u : 16u;
+        rows = (uint64_t(bottom) + 3u) / 4u - uint64_t(top) / 4u;
+        row_bytes = ((uint64_t(right) + 3u) / 4u - uint64_t(left) / 4u) * unit;
+        src_start = uint64_t(top / 4) * src->pitch + uint64_t(left / 4) * unit;
+        dst_start = uint64_t(dst_y / 4) * dst->pitch + uint64_t(dst_x / 4) * unit;
+    } else {
+        uint32_t p1 = 0, s1 = 0;
+        if (!format_layout(sfmt, 1u, 1u, p1, s1))
+            return err_status(StatusCode::Unsupported, "unsupported UpdateSurface format");
+        rows = rh;
+        row_bytes = uint64_t(rw) * p1;
+        src_start = uint64_t(top) * src->pitch + uint64_t(left) * p1;
+        dst_start = uint64_t(dst_y) * dst->pitch + uint64_t(dst_x) * p1;
+    }
+    if (src_start + (rows - 1u) * src->pitch + row_bytes > src->bytes.size() ||
+        dst_start + (rows - 1u) * dst->pitch + row_bytes > dst->bytes.size())
+        return err_status(StatusCode::InvalidArgument, "UpdateSurface out of range");
+    for (uint64_t r = 0; r < rows; ++r)
+        std::memcpy(dst->bytes.data() + dst_start + r * dst->pitch,
+                    src->bytes.data() + src_start + r * src->pitch, size_t(row_bytes));
     ++dst->generation;
     return ok_status();
 }
 
 Status d3d9_update_texture(D3d9Device &, D3d9Resource &source, D3d9Resource &destination) {
-    for (auto &kv : destination.levels) {
-        auto it = source.levels.find(kv.first);
-        if (it != source.levels.end() && it->second.bytes.size() == kv.second.bytes.size()) {
-            kv.second.bytes = it->second.bytes;
-            ++kv.second.generation;
+    if (source.resource_type != destination.resource_type ||
+        source.texture_desc.format != destination.texture_desc.format ||
+        destination.texture_desc.levels > source.texture_desc.levels)
+        return err_status(StatusCode::InvalidArgument, "incompatible UpdateTexture resources");
+    const auto *dst0 = destination.find_level(0u, 0u);
+    if (!dst0)
+        return err_status(StatusCode::InvalidArgument, "missing destination mip 0");
+    uint32_t level_offset = 0;
+    bool matched = false;
+    for (uint32_t l = 0; l < source.texture_desc.levels; ++l) {
+        const auto *cand = source.find_level(0u, l);
+        if (cand && cand->width == dst0->width && cand->height == dst0->height &&
+            cand->depth == dst0->depth) {
+            level_offset = l;
+            matched = true;
+            break;
+        }
+    }
+    const bool dst_autogen = (destination.texture_desc.usage & 0x00000400u) != 0;
+    const uint32_t copied = dst_autogen ? 1u : destination.texture_desc.levels;
+    if (!matched || level_offset + copied > source.texture_desc.levels)
+        return err_status(StatusCode::InvalidArgument, "UpdateTexture mip chain mismatch");
+    const uint32_t faces = destination.resource_type == 5u ? 6u : 1u;
+    for (uint32_t f = 0; f < faces; ++f) {
+        for (uint32_t l = 0; l < copied; ++l) {
+            const auto *s = source.find_level(f, l + level_offset);
+            auto *d = destination.find_level(f, l);
+            if (!s || !d || s->bytes.size() != d->bytes.size())
+                return err_status(StatusCode::InvalidArgument,
+                                  "UpdateTexture subresource mismatch");
+            d->bytes = s->bytes;
+            ++d->generation;
         }
     }
     return ok_status();
@@ -2722,6 +3700,7 @@ Status d3d9_register_resource(D3d9Device &device, uint32_t id, const D3d9Resourc
 
 Status d3d9_unregister_resource(D3d9Device &device, uint32_t id) {
     device.registered_resources.erase(id);
+    device.registered_views.erase(id);
     return ok_status();
 }
 
@@ -2734,6 +3713,7 @@ ValuesResult d3d9_registered_resource_ids(const D3d9Device &device) {
 }
 
 D3d9ResetResult d3d9_reset(D3d9Device &device, const D3d9ResetRequest &request) {
+    const auto surviving_decls = device.native.state().declarations();
     D3d9DeviceRequest dr{};
     dr.adapter = device.adapter;
     dr.device_type = device.device_type;
@@ -2741,6 +3721,14 @@ D3d9ResetResult d3d9_reset(D3d9Device &device, const D3d9ResetRequest &request) 
     dr.present = request.present;
     dr.display_mode = request.display_mode;
     auto created = d3d9_create_device(device, dr);
+    if (created.status.code == StatusCode::Ok) {
+        for (const auto &[handle, elems] : surviving_decls)
+            device.native.state().register_vertex_declaration(handle, elems.data(), elems.size());
+        for (const auto &[handle, code] : device.vs_code)
+            device.native.state().set_shader(false, handle, code.data(), code.size());
+        for (const auto &[handle, code] : device.ps_code)
+            device.native.state().set_shader(true, handle, code.data(), code.size());
+    }
     return {created.status, created.present};
 }
 
@@ -2817,29 +3805,58 @@ D3d9CapsResult d3d9_adapter_caps(uint32_t adapter) {
     }
     out.status = ok_status();
     std::array<uint32_t, 76> words{};
-    words[0] = 1u;
-    words[1] = 0u;
-    words[3] = 0x00020000u;
-    words[5] = 0x80000001u;
-    words[7] = 0x0019bef0u;
-    words[13] = 8192u;
-    words[14] = 8192u;
-    words[15] = 2048u;
-    words[22] = 16u;
-    words[28] = 8u;
-    words[29] = 8u;
-    words[31] = 8u;
-    words[32] = 6u;
-    words[33] = 4u;
-    words[36] = 0x00ffffffu;
-    words[37] = 0x00ffffffu;
-    words[38] = 16u;
-    words[39] = 65535u;
-    words[40] = 0xfffe0300u;
-    words[41] = 256u;
-    words[42] = 0xffff0300u;
-    words[45] = 4u;
-    words[49] = 0x0000001fu;
+    // Layout matches D3DCAPS9 (304 bytes = 76 DWORDs) and d3d8-wgpu/src/d3d9.rs::caps_image.
+    words[0] = 1u;                        // DeviceType = HAL
+    words[1] = 0u;                        // AdapterOrdinal
+    words[3] = 0x40000000u;               // Caps2 = CANAUTOGENMIPMAP
+    words[5] = 0x8000000fu;               // PresentationIntervals
+    words[7] = 0x00010000u | 0x00080000u; // DevCaps = HWTL | PUREDEVICE
+    words[8] = 0x00020cf2u;               // PrimitiveMiscCaps
+    words[9] = 0x02020190u;               // RasterCaps
+    words[10] = 0x000000ffu;              // ZCmpCaps
+    words[11] = 0x000033ffu;              // SrcBlendCaps
+    words[12] = 0x000023ffu;              // DestBlendCaps
+    words[13] = 0x000000ffu;              // AlphaCmpCaps
+    words[14] = 0x00000208u;              // ShadeCaps
+    words[15] = 0x0001ec05u;              // TextureCaps
+    words[16] = 0x07030700u;              // TextureFilterCaps
+    words[17] = 0x07030700u;              // CubeTextureFilterCaps
+    words[18] = 0x07030700u;              // VolumeTextureFilterCaps
+    words[19] = 0x0000001fu;              // TextureAddressCaps
+    words[20] = 0x0000001fu;              // VolumeTextureAddressCaps
+    words[22] = 8192u;                    // MaxTextureWidth
+    words[23] = 8192u;                    // MaxTextureHeight
+    words[24] = 2048u;                    // MaxVolumeExtent
+    words[25] = 8192u;                    // MaxTextureRepeat
+    words[26] = 8192u;                    // MaxTextureAspectRatio
+    words[27] = 16u;                      // MaxAnisotropy
+    words[34] = 0x000001ffu;              // StencilCaps
+    words[35] = 8u;                       // FVFCaps
+    words[36] = 0x0380ffffu;              // TextureOpCaps
+    words[37] = 8u;                       // MaxTextureBlendStages
+    words[38] = 8u;                       // MaxSimultaneousTextures
+    words[39] = 0x0000003bu;              // VertexProcessingCaps
+    words[40] = 8u;                       // MaxActiveLights
+    words[41] = 6u;                       // MaxUserClipPlanes
+    words[42] = 4u;                       // MaxVertexBlendMatrices
+    words[45] = 0x000fffffu;              // MaxPrimitiveCount
+    words[46] = 0x000fffffu;              // MaxVertexIndex
+    words[47] = 16u;                      // MaxStreams
+    words[48] = 0x0000ffffu;              // MaxStreamStride
+    words[49] = 0xfffe0300u;              // VertexShaderVersion (vs_3_0)
+    words[50] = 256u;                     // MaxVertexShaderConst
+    words[51] = 0xffff0300u;              // PixelShaderVersion (ps_3_0)
+    words[53] = 0x00000001u;              // DevCaps2 = STREAMOFFSET
+    words[58] = 1u;                       // MasterAdapterOrdinal / AdapterOrdinalInGroup
+    words[59] = 0x0001ffffu;              // DeclTypes
+    words[60] = 4u;                       // NumSimultaneousRTs
+    words[61] = 0x00000300u;              // StretchRectFilterCaps
+    words[64] = 32u;                      // VS20Caps.NumTemps
+    words[66] = 0x00000019u;              // PS20Caps.Caps
+    words[68] = 32u;                      // PS20Caps.NumTemps
+    words[70] = 512u;                     // PS20Caps.NumInstructionSlots
+    words[74] = 512u;                     // MaxVertexShader30InstructionSlots
+    words[75] = 512u;                     // MaxPixelShader30InstructionSlots
     out.caps.resize(sizeof(words));
     std::memcpy(out.caps.data(), words.data(), sizeof(words));
     return out;
@@ -2862,32 +3879,119 @@ D3d9AdapterIdentifierResult d3d9_adapter_identifier(uint32_t adapter) {
     return out;
 }
 
+namespace {
+
+bool adapter_display_format_ok(uint32_t fmt) {
+    return fmt == kFmtX8R8G8B8 || fmt == kFmtA8R8G8B8 || fmt == kFmtR5G6B5;
+}
+
+bool gl_texture_format_ok(uint32_t fmt) {
+    return fmt == kFmtA8R8G8B8 || fmt == kFmtX8R8G8B8 || fmt == kFmtR5G6B5 || fmt == kFmtA8 ||
+           fmt == kFmtDxt1 || fmt == kFmtDxt3 || fmt == kFmtDxt5;
+}
+
+bool gl_render_target_format_ok(uint32_t fmt) {
+    return fmt == kFmtA8R8G8B8 || fmt == kFmtX8R8G8B8 || fmt == kFmtR5G6B5 || fmt == kFmtR16F;
+}
+
+} // namespace
+
 Status d3d9_check_device_type(const D3d9CheckDeviceTypeRequest &req) {
     if (req.adapter != 0 || req.device_type != 1u)
         return err_status(StatusCode::NotAvailable, "unsupported device type");
+    if (!adapter_display_format_ok(req.adapter_format))
+        return err_status(StatusCode::NotAvailable, "unsupported adapter format");
+    if (!req.windowed) {
+        if (req.adapter_format != kFmtX8R8G8B8 ||
+            (req.backbuffer_format != kFmtX8R8G8B8 && req.backbuffer_format != kFmtA8R8G8B8))
+            return err_status(StatusCode::NotAvailable,
+                              "incompatible fullscreen backbuffer format");
+        return ok_status();
+    }
+    if (req.backbuffer_format != 0u && !adapter_display_format_ok(req.backbuffer_format))
+        return err_status(StatusCode::NotAvailable, "unsupported windowed backbuffer format");
     return ok_status();
 }
 
 Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
     if (req.adapter != 0)
         return err_status(StatusCode::InvalidArgument, "invalid adapter");
-    uint32_t p = 0, s = 0;
-    if (!format_layout(req.check_format, 4u, 4u, p, s))
-        return err_status(StatusCode::NotAvailable, "unsupported format");
-    return ok_status();
+    if (req.device_type != 1u || !adapter_display_format_ok(req.adapter_format))
+        return err_status(StatusCode::NotAvailable, "unsupported device or adapter format");
+    const uint32_t fmt = req.check_format;
+    if (req.resource_type == 6u) { // D3DRTYPE_VERTEXBUFFER
+        return fmt == 100u ? ok_status()
+                           : err_status(StatusCode::NotAvailable, "invalid vertex buffer format");
+    }
+    if (req.resource_type == 7u) { // D3DRTYPE_INDEXBUFFER
+        return (fmt == kFmtIndex16 || fmt == kFmtIndex32)
+                   ? ok_status()
+                   : err_status(StatusCode::NotAvailable, "invalid index buffer format");
+    }
+    const bool depth = is_depth_format(fmt);
+    const bool want_rt = (req.usage & 0x00000001u) != 0;
+    const bool want_ds = (req.usage & 0x00000002u) != 0;
+    const bool want_autogen = (req.usage & 0x00000400u) != 0;
+    if (want_rt && want_ds)
+        return err_status(StatusCode::NotAvailable, "cannot be both RT and DS");
+    if (req.resource_type == 1u) { // D3DRTYPE_SURFACE
+        if (depth)
+            return want_ds
+                       ? ok_status()
+                       : err_status(StatusCode::NotAvailable, "depth surface requires DS usage");
+        if (want_ds)
+            return err_status(StatusCode::NotAvailable, "color format cannot be DS");
+        if (want_rt)
+            return gl_render_target_format_ok(fmt)
+                       ? ok_status()
+                       : err_status(StatusCode::NotAvailable, "unsupported RT surface format");
+        return gl_texture_format_ok(fmt)
+                   ? ok_status()
+                   : err_status(StatusCode::NotAvailable, "unsupported surface format");
+    }
+    if (req.resource_type == 3u || req.resource_type == 5u) { // TEXTURE / CUBETEXTURE
+        if (req.resource_type == 5u && depth)
+            return err_status(StatusCode::NotAvailable, "cube texture cannot be depth");
+        if (depth)
+            return (!want_rt && want_ds)
+                       ? ok_status()
+                       : err_status(StatusCode::NotAvailable, "invalid depth texture usage");
+        if (want_ds)
+            return err_status(StatusCode::NotAvailable, "color format cannot be DS");
+        if (want_rt && !gl_render_target_format_ok(fmt))
+            return err_status(StatusCode::NotAvailable, "unsupported RT texture format");
+        if (!want_rt && !gl_texture_format_ok(fmt))
+            return err_status(StatusCode::NotAvailable, "unsupported texture format");
+        if (want_autogen && (fmt != kFmtA8R8G8B8 && fmt != kFmtX8R8G8B8))
+            return err_status(StatusCode::NoAutogen, "format does not support autogen mipmaps");
+        return ok_status();
+    }
+    if (req.resource_type == 2u || req.resource_type == 4u) { // VOLUME / VOLUMETEXTURE
+        if (depth || want_rt || want_ds)
+            return err_status(StatusCode::NotAvailable, "invalid volume usage");
+        return gl_texture_format_ok(fmt)
+                   ? ok_status()
+                   : err_status(StatusCode::NotAvailable, "unsupported volume format");
+    }
+    return err_status(StatusCode::NotAvailable, "unknown resource type");
 }
 
 ValueResult d3d9_check_device_multisample_type(const D3d9CheckMultiSampleRequest &req) {
     if (req.adapter != 0)
         return {err_status(StatusCode::InvalidArgument, "invalid adapter"), 0};
-    if (req.multisample_type > 1u)
+    if (req.device_type != 1u || req.multisample_type != 0u)
         return {err_status(StatusCode::NotAvailable, "multisampling unavailable"), 0};
+    if (!gl_render_target_format_ok(req.surface_format) && !is_depth_format(req.surface_format))
+        return {err_status(StatusCode::NotAvailable, "unsupported surface format"), 0};
     return {ok_status(), 1u};
 }
 
 Status d3d9_check_depth_stencil_match(const D3d9CheckDepthStencilRequest &req) {
-    if (req.adapter != 0 || !is_depth_format(req.depth_stencil_format))
-        return err_status(StatusCode::NotAvailable, "unsupported depth stencil format");
+    if (req.adapter != 0 || req.device_type != 1u ||
+        !adapter_display_format_ok(req.adapter_format) ||
+        !gl_render_target_format_ok(req.render_target_format) ||
+        !is_depth_format(req.depth_stencil_format))
+        return err_status(StatusCode::NotAvailable, "unsupported depth stencil match");
     return ok_status();
 }
 

@@ -127,6 +127,7 @@ struct Program {
     std::map<std::uint32_t, std::array<std::int32_t, 4>> int_definitions;
     std::map<std::uint32_t, bool> bool_definitions;
     std::uint16_t sampled_slots = 0;
+    std::size_t word_count = 0;
 
     std::string version() const;
     std::uint32_t const_limit() const;

@@ -52,8 +52,8 @@ inline bool native_color_target_view(const CpuShadowResources &resources,
            binding.face,
            binding.level,
            descriptor.format,
-           native_target_mip_extent(descriptor.width, binding.level),
-           native_target_mip_extent(descriptor.height, binding.level),
+           descriptor.width,
+           descriptor.height,
            descriptor.usage,
            descriptor.levels,
            descriptor.multisample_type,
@@ -75,7 +75,8 @@ inline bool native_depth_target_view(const CpuShadowResources &resources,
         descriptor.kind == NativeResourceKind::index_buffer ||
         descriptor.kind == NativeResourceKind::cube ||
         descriptor.kind == NativeResourceKind::volume || binding.face || binding.level ||
-        binding.volume || !descriptor.width || !descriptor.height)
+        binding.volume || !descriptor.width || !descriptor.height ||
+        !(descriptor.usage & native_usage_depth_stencil) || descriptor.multisample_type != 0)
         return false;
     out = {binding.view,
            binding.resource,

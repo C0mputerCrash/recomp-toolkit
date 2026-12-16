@@ -193,33 +193,6 @@ else()
   set(FW_METAL "")
 endif()
 
-# recomp_host(<target> [GEN] [UI_LAYER] [OPT <n>] SOURCES ... LIBS ... FRAMEWORKS ...):
-# a host or a test binary over the runtime, shims, mods and Lua.
-function(recomp_host target)
-  cmake_parse_arguments(ARG "GEN;UI_LAYER" "OPT" "SOURCES;FRAMEWORKS;LIBS" ${ARGN})
-  if(ANDROID AND target STREQUAL "recomp_app")
-    add_library(${target} SHARED ${ARG_SOURCES})
-  else()
-    add_executable(${target} ${ARG_SOURCES})
-  endif()
-  target_link_libraries(${target} PRIVATE ${ARG_LIBS} ${ARG_FRAMEWORKS})
-  target_include_directories(${target} PRIVATE ${RECOMP_ROOT} ${RECOMP_ROOT}/runtime
-                                               ${RECOMP_ROOT}/host ${RECOMP_ROOT}/third_party/lua
-                                               ${CMAKE_BINARY_DIR}/generated)
-  target_compile_options(${target} PRIVATE ${RECOMP_WARN_HOST} ${RECOMP_OBJC_ARC})
-  if(ARG_UI_LAYER)
-    target_compile_definitions(${target} PRIVATE RECOMP_PRESENT_HAS_UI_LAYER=1)
-  endif()
-  if(NOT ARG_OPT)
-    set(ARG_OPT 1)
-  endif()
-  recomp_optimize(${target} ${ARG_OPT})
-  if(ARG_GEN)
-    recomp_link_gen(${target})
-    recomp_link_aux(${target})
-  endif()
-endfunction()
-
 # The mixer, its output device and the synth: portable, over SDL audio.
 set(RECOMP_AUDIO_SOURCES ${HOST}/audio/mixer.cpp ${HOST}/audio/sdl_sink.cpp
                       ${HOST}/audio_math.cpp ${HOST}/audio_capture.cpp)

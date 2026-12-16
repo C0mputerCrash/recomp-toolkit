@@ -100,6 +100,7 @@ class NativeGuestTexture {
         bool retain = false, synchronized = false, locked = false, writable = false;
         std::uint64_t shadow_stamp = 0;
         std::uint32_t offset = 0, size = 0;
+        NativeTextureBox lock_box{};
         bool dirty_valid = false;
         NativeTextureBox dirty{};
         std::uint64_t generation = 0;

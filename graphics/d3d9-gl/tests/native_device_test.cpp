@@ -472,8 +472,9 @@ void native_render_target_bindings_make_backend_views() {
     D3d9ColorView color_view;
     assert(native_color_target_view(resources, {120, 20, 0, 2, false}, color_view));
     assert(color_view.view_id == 120 && color_view.resource_id == 20 &&
-           color_view.resource_type == 3 && color_view.width == 2 && color_view.height == 1 &&
-           color_view.format == 21 && color_view.usage == 1 && color_view.levels == 4);
+           color_view.resource_type == 3 && color_view.width == 8 && color_view.height == 4 &&
+           color_view.level == 2 && color_view.format == 21 && color_view.usage == 1 &&
+           color_view.levels == 4);
     assert(!native_color_target_view(resources, {120, 20, 0, 4, false}, color_view));
     assert(!native_color_target_view(resources, {120, 20, 0, 0, true}, color_view));
 
@@ -500,8 +501,8 @@ void native_render_target_bindings_make_backend_views() {
     cube.usage = 1;
     assert(resources.create(21, cube));
     assert(native_color_target_view(resources, {121, 21, 5, 2, false}, color_view));
-    assert(color_view.resource_type == 5 && color_view.face == 5 && color_view.width == 1 &&
-           color_view.height == 1);
+    assert(color_view.resource_type == 5 && color_view.face == 5 && color_view.level == 2 &&
+           color_view.width == 4 && color_view.height == 4);
     assert(!native_color_target_view(resources, {121, 21, 6, 0, false}, color_view));
 
     NativeResourceDescriptor depth;

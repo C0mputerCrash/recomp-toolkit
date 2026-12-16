@@ -76,11 +76,13 @@ class NativeGuestBuffer {
     NativeGuestBufferStatus release_staging(NativeGuestBufferBudget &budget,
                                             const NativeGuestMemory &memory);
     NativeGuestBufferStatus copy_staging_to_shadow(CpuShadowResources &resources,
-                                                   std::uint32_t resource_id);
+                                                   std::uint32_t resource_id,
+                                                   const NativeGuestMemory &memory);
 
     std::uint32_t staging_address_ = 0;
     std::uint32_t size_ = 0;
     std::uint64_t generation_ = 0;
+    std::uint64_t shadow_stamp_ = 0;
     std::uint32_t lock_count_ = 0;
     bool retain_ = false;
     bool active_ = false;

@@ -249,6 +249,7 @@ struct NativeStateBlock {
     bool viewport = false, scissor = false, material = false;
     bool indices = false, fvf = false, declaration = false;
     bool vertex_shader = false, pixel_shader = false;
+    bool all_lights = false;
 };
 
 class NativeDeviceState {
@@ -328,6 +329,12 @@ class NativeDeviceState {
     bool apply_state_block(const NativeStateBlock &block);
     bool recording_state_block() const {
         return recording_block_.has_value();
+    }
+    const NativeStateBlock *recording_block() const {
+        return recording_block_ ? &*recording_block_ : nullptr;
+    }
+    const std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> &declarations() const {
+        return declarations_;
     }
     std::uint64_t revision() const {
         return state_.revision;

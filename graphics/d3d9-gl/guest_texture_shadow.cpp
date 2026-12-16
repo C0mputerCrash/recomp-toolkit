@@ -114,15 +114,26 @@ Status make_layout(const NativeResourceDescriptor &descriptor, std::uint32_t fac
     layout.height = mip_dimension(descriptor.height, level);
     layout.depth =
         descriptor.kind == NativeResourceKind::volume ? mip_dimension(descriptor.depth, level) : 1u;
+    const auto max_i32 = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+    if (!layout.width || !layout.height || !layout.depth || layout.width > max_i32 ||
+        layout.height > max_i32 || layout.depth > max_i32)
+        return Status::invalid_resource;
     std::uint64_t columns = layout.width, rows = layout.height;
     if (layout.format.block) {
         columns = (columns + 3) / 4;
         rows = (rows + 3) / 4;
     }
+    const auto max_u32 = std::uint64_t(std::numeric_limits<std::uint32_t>::max());
+    if (!layout.format.unit || columns > max_u32 / layout.format.unit)
+        return Status::invalid_resource;
     layout.row = columns * layout.format.unit;
+    if (!layout.row || rows > max_u32 / layout.row)
+        return Status::invalid_resource;
     layout.slice = layout.row * rows;
+    if (!layout.slice || layout.depth > max_u32 / layout.slice)
+        return Status::invalid_resource;
     layout.total = layout.slice * layout.depth;
-    if (!layout.total || layout.total > std::numeric_limits<std::uint32_t>::max())
+    if (!layout.total || layout.total > max_u32)
         return Status::invalid_resource;
     out = layout;
     return Status::ok;
@@ -249,7 +260,7 @@ Status flags_valid(const NativeResourceDescriptor &descriptor, std::uint32_t fla
 
 bool lockable(const NativeResourceDescriptor &descriptor) {
     if (descriptor.kind == NativeResourceKind::surface)
-        return !(descriptor.usage & usage_depth_stencil);
+        return !(descriptor.usage & usage_depth_stencil) && descriptor.multisample_type == 0;
     return descriptor.pool != pool_default || (descriptor.usage & usage_dynamic);
 }
 
@@ -344,7 +355,7 @@ NativeGuestTexture::lock(CpuShadowResources &resources, std::uint32_t resource_i
         return {Status::already_locked};
     Level *state = found == levels_.end() ? nullptr : &found->second;
     if (state && state->staging_address && state->memory_generation != generation)
-        return {Status::stale_generation};
+        release_level(*state, budget, memory);
     if (state && state->staging_address && state->staging_size != layout.total)
         return {Status::invalid_resource};
     if (!state) {
@@ -399,6 +410,8 @@ NativeGuestTexture::lock(CpuShadowResources &resources, std::uint32_t resource_i
         state->shadow_stamp = stamp;
     }
 
+    if (region.offset > std::numeric_limits<std::uint32_t>::max() - state->staging_address)
+        return fail(Status::invalid_request);
     const auto pointer = state->staging_address + region.offset;
     const auto row = static_cast<std::uint32_t>(layout.row);
     const auto slice = static_cast<std::uint32_t>(layout.slice);
@@ -412,6 +425,7 @@ NativeGuestTexture::lock(CpuShadowResources &resources, std::uint32_t resource_i
     state->writable = !(flags & lock_readonly);
     state->offset = region.offset;
     state->size = region.size;
+    state->lock_box = region.box;
     if (state->writable && !(flags & lock_no_dirty_update))
         add_dirty(*state, region.box);
     return {Status::ok, pointer, row, volume ? slice : 0};
@@ -431,7 +445,8 @@ NativeGuestTextureStatus NativeGuestTexture::commit(CpuShadowResources &resource
         return Status::invalid_resource;
     if (const auto status = make_layout(descriptor, face, level, layout); status != Status::ok)
         return status;
-    if (state.offset > layout.total || state.size > layout.total - state.offset)
+    if (state.offset > layout.total || state.size > layout.total - state.offset ||
+        state.offset > std::numeric_limits<std::uint32_t>::max() - state.staging_address)
         return Status::invalid_resource;
     if (const auto status =
             read_staging(memory, state.staging_address + state.offset, state.size, scratch_);
@@ -441,10 +456,59 @@ NativeGuestTextureStatus NativeGuestTexture::commit(CpuShadowResources &resource
     const auto snapshot = resources.texture_snapshot(resource_id, face, level);
     if (snapshot && (!snapshot.bytes || snapshot.bytes->size() != layout.total))
         return Status::invalid_resource;
-    if (snapshot &&
-        std::memcmp(snapshot.bytes->data() + state.offset, scratch_.data(), state.size) == 0) {
-        state.shadow_stamp = snapshot.generation;
+
+    const bool whole = state.offset == 0 && state.size == layout.total;
+    if (whole) {
+        if (snapshot &&
+            std::memcmp(snapshot.bytes->data(), scratch_.data(), state.size) == 0) {
+            state.shadow_stamp = snapshot.generation;
+            return Status::ok;
+        }
+        if (!resources.write_subresource(resource_id, subresource_of(layout, face, level),
+                                         scratch_.data(), scratch_.size()))
+            return Status::invalid_resource;
+        ++state.generation;
+        const auto written = resources.texture_snapshot(resource_id, face, level);
+        state.shadow_stamp = written ? written.generation : 0;
         return Status::ok;
+    }
+
+    std::uint64_t row_bytes = 0, row_units = 0, left_bytes = 0, row_index = 0;
+    const auto left = static_cast<std::uint64_t>(state.lock_box.left);
+    const auto top = static_cast<std::uint64_t>(state.lock_box.top);
+    const auto right = static_cast<std::uint64_t>(state.lock_box.right);
+    const auto bottom = static_cast<std::uint64_t>(state.lock_box.bottom);
+    const auto front = static_cast<std::uint64_t>(state.lock_box.front);
+    const auto back = static_cast<std::uint64_t>(state.lock_box.back);
+    if (layout.format.block) {
+        row_bytes = ((right + 3) / 4 - left / 4) * layout.format.unit;
+        left_bytes = (left / 4) * layout.format.unit;
+        row_units = (bottom + 3) / 4 - top / 4;
+        row_index = top / 4;
+    } else {
+        row_bytes = (right - left) * layout.format.unit;
+        left_bytes = left * layout.format.unit;
+        row_units = bottom - top;
+        row_index = top;
+    }
+    if (snapshot) {
+        bool changed = false;
+        for (std::uint64_t z = front; z < back && !changed; ++z) {
+            for (std::uint64_t r = 0; r < row_units; ++r) {
+                const std::uint64_t dst_off =
+                    z * layout.slice + (row_index + r) * layout.row + left_bytes;
+                const std::uint64_t src_off = dst_off - state.offset;
+                if (std::memcmp(snapshot.bytes->data() + dst_off, scratch_.data() + src_off,
+                                static_cast<std::size_t>(row_bytes)) != 0) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (!changed) {
+            state.shadow_stamp = snapshot.generation;
+            return Status::ok;
+        }
     }
     std::vector<std::uint8_t> merged;
     try {
@@ -455,7 +519,15 @@ NativeGuestTextureStatus NativeGuestTexture::commit(CpuShadowResources &resource
     } catch (const std::bad_alloc &) {
         return Status::out_of_memory;
     }
-    std::memcpy(merged.data() + state.offset, scratch_.data(), state.size);
+    for (std::uint64_t z = front; z < back; ++z) {
+        for (std::uint64_t r = 0; r < row_units; ++r) {
+            const std::uint64_t dst_off =
+                z * layout.slice + (row_index + r) * layout.row + left_bytes;
+            const std::uint64_t src_off = dst_off - state.offset;
+            std::memcpy(merged.data() + dst_off, scratch_.data() + src_off,
+                        static_cast<std::size_t>(row_bytes));
+        }
+    }
     if (!resources.write_subresource(resource_id, subresource_of(layout, face, level),
                                      merged.data(), merged.size()))
         return Status::invalid_resource;
@@ -509,6 +581,8 @@ NativeGuestTextureStatus NativeGuestTexture::unlock(CpuShadowResources &resource
         if (result == Status::ok)
             result = cleanup;
     }
+    if (!any_locked())
+        std::vector<std::uint8_t>().swap(scratch_);
     return result;
 }
 
@@ -555,6 +629,7 @@ NativeGuestTextureStatus NativeGuestTexture::release(NativeGuestTextureBudget &b
             result = status;
     }
     levels_.clear();
+    std::vector<std::uint8_t>().swap(scratch_);
     return result;
 }
 
@@ -828,25 +903,23 @@ NativeGuestTextureStatus native_update_texture(CpuShadowResources &resources,
     if (destination.levels > source.levels || (source_autogen && !destination_autogen))
         return Status::invalid_request;
 
-    std::uint32_t level_offset = source.levels - destination.levels;
-    if (destination_autogen) {
-        Layout target;
-        if (const auto status = make_layout(destination, 0, 0, target); status != Status::ok)
-            return status;
-        bool matched = false;
-        for (std::uint32_t level = 0; level < source.levels && !matched; ++level) {
-            Layout candidate;
-            if (make_layout(source, 0, level, candidate) == Status::ok &&
-                candidate.width == target.width && candidate.height == target.height &&
-                candidate.depth == target.depth) {
-                level_offset = level;
-                matched = true;
-            }
+    Layout target;
+    if (const auto status = make_layout(destination, 0, 0, target); status != Status::ok)
+        return status;
+    std::uint32_t level_offset = 0;
+    bool matched = false;
+    for (std::uint32_t level = 0; level < source.levels && !matched; ++level) {
+        Layout candidate;
+        if (make_layout(source, 0, level, candidate) == Status::ok &&
+            candidate.width == target.width && candidate.height == target.height &&
+            candidate.depth == target.depth) {
+            level_offset = level;
+            matched = true;
         }
-        if (!matched)
-            return Status::invalid_request;
     }
     const std::uint32_t copied = destination_autogen ? 1u : destination.levels;
+    if (!matched || level_offset + copied > source.levels)
+        return Status::invalid_request;
     const std::uint32_t faces = face_count(source.kind);
 
     for (std::uint32_t face = 0; face < faces; ++face) {

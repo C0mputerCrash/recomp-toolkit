@@ -612,7 +612,8 @@ struct D3d9HostDevice {
             d3d9_gl::D3d9ColorView color;
             if (!resolve_gl_color_view(lookup, binding, color, error))
                 return nullptr;
-            if (color.width != target->width() || color.height != target->height()) {
+            if (d3d9_gl::native_target_mip_extent(color.width, color.level) != target->width() ||
+                d3d9_gl::native_target_mip_extent(color.height, color.level) != target->height()) {
                 error = "D3D9 GL MRT attachment dimensions do not match target 0";
                 return nullptr;
             }
@@ -838,15 +839,16 @@ struct D3d9HostDevice {
             int dst_h = int(gl_frame_device->height());
             std::string size_error;
             gl_context->drawable_size(dst_w, dst_h, size_error);
-            const auto blit = gl_session ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
-                                         : d3d9_gl::SessionResult{};
+            const auto blit = gl_session
+                                  ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
+                                  : d3d9_gl::SessionResult{};
             if (!gl_session || !blit || !gl_context->swap_buffers(error)) {
                 std::string release_error;
                 gl_context->release_current(release_error);
                 const std::string detail =
-                    !gl_session ? std::string("missing GL session")
-                                : (!blit ? ("status=" + std::to_string(unsigned(blit.status)))
-                                         : error);
+                    !gl_session
+                        ? std::string("missing GL session")
+                        : (!blit ? ("status=" + std::to_string(unsigned(blit.status))) : error);
                 frame.status = gl_failure(recomp::d3d::StatusCode::Backend,
                                           "D3D9 GL direct present failed: " + detail);
                 return frame;
@@ -2667,7 +2669,7 @@ struct D3d9HostDevice {
                                                rust::Slice<const float> values) {
         auto result = recomp::d3d::d3d9_set_shader_constants_f(*value, pixel, start, values);
         if (result.code == recomp::d3d::StatusCode::Ok && values.size() % 4 == 0) {
-            const uint32_t limit = pixel ? 224u : 256u;
+            const uint32_t limit = pixel ? 224u : 512u;
             const size_t count =
                 start < limit ? std::min(values.size() / 4, size_t(limit - start)) : 0;
             if (count &&
