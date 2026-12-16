@@ -67,6 +67,15 @@ int main() {
     if (!factory)
         return 1;
 
+    // IDirect3D9::CheckDeviceFormat (slot 10), RT and sampled textures.
+    for (uint32_t format = 111; format <= 116; ++format) {
+        check(call_method(factory, 10, {0, 1, 22, 1, 3, format}) == 0,
+              "float render-target texture format");
+        check(call_method(factory, 10, {0, 1, 22, 0, 3, format}) == 0,
+              "float sampled texture format");
+    }
+    check(call_method(factory, 10, {0, 1, 22, 1, 3, 999}) == 0x8876086au,
+          "unsupported RT format still returns D3DERR_NOTAVAILABLE");
     const uint32_t dev = create_device_fixture(factory);
     check(dev != 0, "device handle non-zero");
     if (!dev)
