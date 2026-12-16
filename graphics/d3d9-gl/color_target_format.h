@@ -46,4 +46,26 @@ constexpr ColorTargetFormat color_target_format(uint32_t format) {
     }
 }
 
+struct TextureSwizzle {
+    int32_t green = 0x1904, blue = 0x1905, alpha = 0x1906;
+};
+
+// D3D9 texld fills missing float components with one, unlike GL's zero G/B.
+// https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/texld---ps-2-0
+constexpr TextureSwizzle texture_sampling_swizzle(uint32_t format) {
+    switch (format) {
+    case 111:
+    case 114:
+        return {1, 1, 1};
+    case 112:
+    case 115:
+        return {0x1904, 1, 1};
+    case 22:
+    case 23:
+        return {0x1904, 0x1905, 1};
+    default:
+        return {};
+    }
+}
+
 } // namespace d3d9_gl
