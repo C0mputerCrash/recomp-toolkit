@@ -798,7 +798,9 @@ struct D3d9HostDevice {
     }
 
     recomp::d3d::D3d9FrameResult gl_present(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
-                                            rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
+                                            rust::Slice<const recomp::d3d::D3d9Rect> dst_rect,
+                                            bool &direct_presented) {
+        direct_presented = false;
         recomp::d3d::D3d9FrameResult frame{};
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
@@ -831,7 +833,13 @@ struct D3d9HostDevice {
             int dst_w = int(gl_frame_device->width());
             int dst_h = int(gl_frame_device->height());
             std::string size_error;
-            gl_context->drawable_size(dst_w, dst_h, size_error);
+            if (!gl_context->drawable_size(dst_w, dst_h, size_error) || dst_w <= 0 ||
+                dst_h <= 0) {
+                gl_context->release_current(error);
+                frame.status = gl_failure(recomp::d3d::StatusCode::Backend,
+                                          "D3D9 GL drawable size unavailable: " + size_error);
+                return frame;
+            }
             const auto blit = gl_session
                                   ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
                                   : d3d9_gl::SessionResult{};
@@ -856,6 +864,7 @@ struct D3d9HostDevice {
             frame.status = gl_failure(recomp::d3d::StatusCode::Ok, {});
             recomp::d3d::d3d9_note_gl_present(*value);
             ++gl_present_trace_frame;
+            direct_presented = true;
             return frame;
         }
         const auto result = gl_frame_device->readback(pixels);
@@ -2342,9 +2351,17 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_abort_reset(*value);
     }
     recomp::d3d::D3d9FrameResult present(rust::Slice<const recomp::d3d::D3d9Rect> src_rect,
-                                         rust::Slice<const recomp::d3d::D3d9Rect> dst_rect) {
-        if (gl_renderer_enabled())
-            return gl_present(src_rect, dst_rect);
+                                         rust::Slice<const recomp::d3d::D3d9Rect> dst_rect,
+                                         bool *direct_presented = nullptr) {
+        bool direct = false;
+        if (direct_presented)
+            *direct_presented = false;
+        if (gl_renderer_enabled()) {
+            auto frame = gl_present(src_rect, dst_rect, direct);
+            if (direct_presented)
+                *direct_presented = direct;
+            return frame;
+        }
         return recomp::d3d::d3d9_present(*value, src_rect, dst_rect);
     }
     recomp::d3d::FrameHandoffResult
