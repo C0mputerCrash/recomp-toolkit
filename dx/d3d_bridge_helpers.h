@@ -20,6 +20,7 @@
 #include "../graphics/d3d9-gl/native_device.h"
 #include "../graphics/d3d9-gl/guest_buffer_shadow.h"
 #include "../graphics/d3d9-gl/native_render_target.h"
+#include "../graphics/d3d9-gl/color_target_format.h"
 #include <fstream>
 
 #if defined(_WIN32)
@@ -618,7 +619,9 @@ struct D3d9HostDevice {
                 return nullptr;
             }
             const auto resolved = gl_render_target_cache->resolve(color, {});
-            if (resolved.status != d3d9_gl::RenderTargetCacheStatus::ok || !resolved.texture) {
+            const bool null_color = color.format == d3d9_gl::null_render_target_format;
+            if (resolved.status != d3d9_gl::RenderTargetCacheStatus::ok ||
+                (!resolved.texture && !null_color)) {
                 error = "D3D9 GL MRT attachment resolution failed (status=" +
                         std::to_string(unsigned(resolved.status)) +
                         ", GL error=" + std::to_string(resolved.gl_error) + ")";
@@ -840,9 +843,12 @@ struct D3d9HostDevice {
                                           "D3D9 GL drawable size unavailable: " + size_error);
                 return frame;
             }
-            const auto blit = gl_session
+            const auto selected = gl_session
+                                      ? gl_session->select_target(nullptr)
+                                      : d3d9_gl::SessionResult{d3d9_gl::SessionStatus::not_ready};
+            const auto blit = gl_session && selected
                                   ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
-                                  : d3d9_gl::SessionResult{};
+                                  : selected;
             if (!gl_session || !blit || !gl_context->swap_buffers(error)) {
                 std::string release_error;
                 gl_context->release_current(release_error);
@@ -864,6 +870,9 @@ struct D3d9HostDevice {
             frame.status = gl_failure(recomp::d3d::StatusCode::Ok, {});
             recomp::d3d::d3d9_note_gl_present(*value);
             ++gl_present_trace_frame;
+            if (gl_present_trace_frame == 1)
+                LOGW("d3d9: first direct GL Present succeeded (%ux%u -> %dx%d)",
+                     frame.width, frame.height, dst_w, dst_h);
             direct_presented = true;
             return frame;
         }
@@ -1231,9 +1240,19 @@ struct D3d9HostDevice {
             if (multiple_render_targets)
                 gl_color_target_bindings[index] = {id, resource_id, face, level, volume};
         }
-        if (result.code == recomp::d3d::StatusCode::Ok && index < 4 &&
-            !native_device.state().set_render_target(index, {id, resource_id, face, level, volume}))
-            native_target_state_valid = false;
+        if (result.code == recomp::d3d::StatusCode::Ok && index < 4) {
+            if (!native_device.state().set_render_target(index, {id, resource_id, face, level, volume}))
+                native_target_state_valid = false;
+            if (index == 0) {
+                const auto vp = recomp::d3d::d3d9_get_viewport(*value);
+                if (vp.status.code != recomp::d3d::StatusCode::Ok ||
+                    !native_device.state().set_target_size(vp.viewport.width, vp.viewport.height) ||
+                    !native_device.state().set_viewport(
+                        {static_cast<int32_t>(vp.viewport.x), static_cast<int32_t>(vp.viewport.y),
+                         vp.viewport.width, vp.viewport.height, vp.viewport.min_z, vp.viewport.max_z}))
+                    native_target_state_valid = false;
+            }
+        }
 #else
         (void)resource_id;
 #endif
@@ -2956,8 +2975,8 @@ struct D3d9HostDevice {
     std::unordered_map<uint32_t, uint32_t> decl_views;
     std::set<uint32_t> fvf_decls;
     std::unordered_map<uint32_t, uint32_t> block_views;
-    std::array<uint32_t, 38> live_bindings{};
-    std::array<uint32_t, 38> recording_bindings{};
+    std::array<uint32_t, 41> live_bindings{};
+    std::array<uint32_t, 41> recording_bindings{};
     bool recording_block = false;
     std::map<uint32_t, std::set<uint32_t>> block_refs;
 };
