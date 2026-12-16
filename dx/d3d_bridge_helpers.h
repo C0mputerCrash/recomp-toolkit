@@ -1330,10 +1330,13 @@ struct D3d9HostDevice {
             vertex.inputs.size(),
             vertex.uses_viewport_size,
             pixel_uses_vpos};
-        return session.draw(native_device.draw_view(), lookup, request, sources,
-                            [&](d3d9_gl::RenderTarget &target, uint32_t program) {
-                                return prepare_state(target, program, vertex, pixel);
-                            });
+        auto result = session.draw(native_device.draw_view(), lookup, request, sources,
+                                   [&](d3d9_gl::RenderTarget &target, uint32_t program) {
+                                       return prepare_state(target, program, vertex, pixel);
+                                   });
+        if (result.status == Status::shader_failed)
+            dump_failed_gl_shader_sources(vs, ps, sources.vertex, sources.pixel);
+        return result;
     }
     template <class PrepareState>
     d3d9_gl::SessionResult draw_gl_session_inline(
@@ -1382,11 +1385,14 @@ struct D3d9HostDevice {
             vertex.inputs.size(),
             vertex.uses_viewport_size,
             pixel.uses_vpos};
-        return session.draw_inline(native_device.draw_view(), request, vertices.data(),
-                                   vertices.size(), indices.data(), indices.size(), sources,
-                                   [&](d3d9_gl::RenderTarget &target, uint32_t program) {
-                                       return prepare_state(target, program, vertex, pixel);
-                                   });
+        auto result = session.draw_inline(native_device.draw_view(), request, vertices.data(),
+                                          vertices.size(), indices.data(), indices.size(), sources,
+                                          [&](d3d9_gl::RenderTarget &target, uint32_t program) {
+                                              return prepare_state(target, program, vertex, pixel);
+                                          });
+        if (result.status == Status::shader_failed)
+            dump_failed_gl_shader_sources(vs, ps, sources.vertex, sources.pixel);
+        return result;
     }
     void queue_gl_texture_release_unlocked(uint32_t id) {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
@@ -1509,14 +1515,15 @@ struct D3d9HostDevice {
     static void dump_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
                                        std::string_view vertex_source,
                                        std::string_view pixel_source,
-                                       bool effect_readback_selected = false) {
+                                       bool effect_readback_selected = false,
+                                       bool failed = false) {
         static std::mutex mutex;
         static std::set<std::pair<uint32_t, uint32_t>> dumped;
         const auto pair = std::pair{vertex_shader, pixel_shader};
-        if (!gl_draw_readback_shaders().contains(pair) && !effect_readback_selected)
+        if (!failed && !gl_draw_readback_shaders().contains(pair) && !effect_readback_selected)
             return;
         std::lock_guard lock(mutex);
-        if (dumped.contains(pair))
+        if (!failed && dumped.contains(pair))
             return;
         const char *profile_dir = os_getenv("RECOMP_PROFILE_DIR");
         if (!profile_dir || !profile_dir[0]) {
@@ -1533,11 +1540,13 @@ struct D3d9HostDevice {
         }
         const auto write_source = [&](const char *stage, std::string_view source) {
             const auto path = directory / (std::to_string(vertex_shader) + "-" +
-                                           std::to_string(pixel_shader) + "." + stage + ".glsl");
+                                           std::to_string(pixel_shader) +
+                                           (failed ? ".failed." : ".") + stage + ".glsl");
             std::ofstream file(path, std::ios::binary | std::ios::trunc);
             if (!file)
                 return false;
             file.write(source.data(), static_cast<std::streamsize>(source.size()));
+            file.close();
             return file.good();
         };
         if (!write_source("vert", vertex_source) || !write_source("frag", pixel_source)) {
@@ -1545,9 +1554,22 @@ struct D3d9HostDevice {
                  pixel_shader);
             return;
         }
-        dumped.insert(pair);
-        LOGW("[d3d9-gl-shader-dump] wrote sources for VS/PS %u/%u to %s", vertex_shader,
-             pixel_shader, directory.string().c_str());
+        if (!failed)
+            dumped.insert(pair);
+        LOGW("[d3d9-gl-shader-dump] wrote %s sources for VS/PS %u/%u to %s",
+             failed ? "failed" : "selected", vertex_shader, pixel_shader,
+             directory.string().c_str());
+    }
+    static void dump_failed_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
+                                              std::string_view vertex_source,
+                                              std::string_view pixel_source) noexcept {
+        try {
+            dump_gl_shader_sources(vertex_shader, pixel_shader, vertex_source, pixel_source, false,
+                                   true);
+        } catch (...) {
+            LOGW("[d3d9-gl-shader-dump] failed to save rejected VS/PS %u/%u", vertex_shader,
+                 pixel_shader);
+        }
     }
     static const std::set<std::pair<uint32_t, uint32_t>> &gl_force_flat_fragment_shaders() {
         static const auto shaders = [] {
