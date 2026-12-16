@@ -1556,9 +1556,8 @@ struct D3d9HostDevice {
         }
         if (!failed)
             dumped.insert(pair);
-        LOGW("[d3d9-gl-shader-dump] wrote %s sources for VS/PS %u/%u to %s",
-             failed ? "failed" : "selected", vertex_shader, pixel_shader,
-             directory.string().c_str());
+        LOGW("[d3d9-gl-shader-dump] wrote %ssources for VS/PS %u/%u to %s",
+             failed ? "failed " : "", vertex_shader, pixel_shader, directory.string().c_str());
     }
     static void dump_failed_gl_shader_sources(uint32_t vertex_shader, uint32_t pixel_shader,
                                               std::string_view vertex_source,
