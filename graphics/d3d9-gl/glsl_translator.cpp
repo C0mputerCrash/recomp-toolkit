@@ -58,6 +58,12 @@ struct Emitter {
     std::string bank() const {
         return p.pixel ? "pcb" : "vcb";
     }
+    std::string int_bank() const {
+        return p.pixel ? "ps_icb" : "vs_icb";
+    }
+    std::string bool_bank() const {
+        return p.pixel ? "ps_bcb" : "vs_bcb";
+    }
     std::string swizzle(std::uint32_t bits) const {
         std::string s;
         for (unsigned i = 0; i < 4; ++i)
@@ -106,7 +112,7 @@ struct Emitter {
             auto it = p.int_definitions.find(s.index);
             if (it == p.int_definitions.end()) {
                 if (v.dynamic_int)
-                    return "vec4(icb[" + std::to_string(s.index) + "])";
+                    return "vec4(" + int_bank() + "[" + std::to_string(s.index) + "])";
                 fail("integer constant i" + std::to_string(s.index) + " has no DEFI");
                 return "vec4(0.0)";
             }
@@ -124,7 +130,7 @@ struct Emitter {
             if (it != p.bool_definitions.end())
                 return it->second ? "vec4(1.0)" : "vec4(0.0)";
             if (v.dynamic_bool)
-                return "vec4(bcb[" + std::to_string(s.index / 4) + "][" +
+                return "vec4(" + bool_bank() + "[" + std::to_string(s.index / 4) + "][" +
                        std::to_string(s.index % 4) + "] != 0u)";
             fail("boolean constant b" + std::to_string(s.index) + " has no DEFB");
             return "vec4(0.0)";
@@ -612,12 +618,12 @@ struct Emitter {
             result.source += "layout(std140,binding=" + std::to_string(p.pixel ? 6 : 2) +
                              ") uniform " +
                              (p.pixel ? "D9PixelIntConstants" : "D9VertexIntConstants") +
-                             " { ivec4 icb[16]; };\n";
+                             " { ivec4 " + int_bank() + "[16]; };\n";
         if (v.dynamic_bool)
             result.source += "layout(std140,binding=" + std::to_string(p.pixel ? 7 : 3) +
                              ") uniform " +
                              (p.pixel ? "D9PixelBoolConstants" : "D9VertexBoolConstants") +
-                             " { uvec4 bcb[4]; };\n";
+                             " { uvec4 " + bool_bank() + "[4]; };\n";
         for (auto [index, vals] : p.float_definitions) {
             std::ostringstream s;
             s << "vec4 d9_c" << index << "(){return uintBitsToFloat(uvec4(" << std::hex
