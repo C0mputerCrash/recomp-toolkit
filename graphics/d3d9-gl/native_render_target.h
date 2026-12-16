@@ -88,4 +88,16 @@ inline bool native_depth_target_view(const CpuShadowResources &resources,
     return true;
 }
 
+inline bool native_implicit_depth_target_view(const CpuShadowResources &resources,
+                                              RtUInt renderbuffer, D3d9DepthView &out) {
+    constexpr auto id = native_implicit_depth_descriptor_id;
+    D3d9DepthView view;
+    if (!renderbuffer ||
+        !native_depth_target_view(resources, {id, id, 0, 0, false}, view) || view.texture_backed)
+        return false;
+    view.external_renderbuffer = renderbuffer;
+    out = view;
+    return true;
+}
+
 } // namespace d3d9_gl
