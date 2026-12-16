@@ -42,7 +42,7 @@ enum class TextureUploadStatus {
 
 inline bool supported_texture_format(uint32_t format) {
     return format == 21 || format == 22 || format == 23 || format == 28 || format == 0x31545844 ||
-           format == 0x33545844 || format == 0x35545844;
+           format == 0x33545844 || format == 0x35545844 || bool(float_color_format(format));
 }
 
 // Uploads a validated, contiguous D3D9 2D mip chain into a caller-owned GL
@@ -95,7 +95,7 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
         scratch_bytes = std::max(scratch_bytes, required);
     }
     if (!api.bind_texture || !api.tex_image_2d || !api.tex_parameter_i ||
-        (format == 23 && !api.pixel_store_i) ||
+        ((format == 23 || format == 111) && !api.pixel_store_i) ||
         (native_dxt && format >= 0x31545844 && !api.compressed_tex_image_2d))
         return TextureUploadStatus::missing_entrypoint;
     if (scratch.capacity() < scratch_bytes)
@@ -111,7 +111,7 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
     constexpr TextureGlInt one = 1;
     constexpr TextureGlInt alpha = 0x1906;
     api.bind_texture(texture_target, texture);
-    if (format == 23)
+    if (format == 23 || format == 111)
         api.pixel_store_i(unpack_alignment, 2);
     for (size_t i = 0; i < chain.count; ++i) {
         const MipLevel &mip = chain.levels[i];
@@ -171,7 +171,7 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
                          static_cast<TextureGlSize>(mip.height), 0, external_format, type, bytes);
     }
 
-    if (format == 23)
+    if (format == 23 || format == 111)
         api.pixel_store_i(unpack_alignment, 4);
 
     api.tex_parameter_i(texture_target, texture_base_level, 0);
