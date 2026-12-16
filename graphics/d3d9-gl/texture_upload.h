@@ -1,5 +1,7 @@
 #pragma once
 
+#include "color_target_format.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -58,8 +60,16 @@ inline bool describe_texture(uint32_t format, uint32_t width, uint32_t height, s
         plan.internal_format = 0x83f3; // GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
         unit = 16;
         break;
-    default:
-        return false;
+    default: {
+        const auto floating = float_color_format(format);
+        if (!floating)
+            return false;
+        plan.internal_format = floating.internal;
+        plan.external_format = floating.external;
+        plan.type = floating.type;
+        unit = floating.bytes;
+        break;
+    }
     }
     if (!plan.external_format) {
         plan.compressed = true;
