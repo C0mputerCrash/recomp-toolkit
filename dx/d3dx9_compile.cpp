@@ -186,6 +186,7 @@ struct EffectIncludes {
     uint32_t source_size = 0;
     unsigned open_sequence = 0;
     unsigned failed_opens = 0;
+    const char *last_open_failure = nullptr;
 };
 
 // Use one call ID for the entire preprocessing invocation. A source hash
@@ -228,6 +229,12 @@ void finish_include_trace(const EffectIncludes &include, int result) {
     }
 }
 
+void identify_failed_include(EffectIncludes &include) {
+    if (!include.source_id && include.source && include.source_size &&
+        gm_valid(include.source, include.source_size))
+        include.source_id = source_fingerprint(gm_ptr(include.source), include.source_size);
+}
+
 bool trace_include(EffectIncludes &include) {
     if (!trace_shader_sources() || include.trace_count >= 128)
         return false;
@@ -240,21 +247,30 @@ int effect_include_open_span(const char *filename, bool local, const char *paren
     auto *include = static_cast<EffectIncludes *>(opaque);
     out_code = nullptr;
     out_size = 0;
+    if (include)
+        include->last_open_failure = nullptr;
     if (!include || !include->open) {
-        if (include)
+        if (include) {
             ++include->failed_opens;
-        LOGW("D3DX include: no guest include handler for %s", filename);
+            include->last_open_failure = "no guest include handler";
+            identify_failed_include(*include);
+        }
+        LOGW("D3DX include: no guest include handler for %.240s (raw=%016llx, caller=%08x)",
+             filename, (unsigned long long)(include ? include->source_id : 0),
+             include ? include->caller : 0);
         return -2;
     }
     const unsigned sequence = ++include->open_sequence;
     size_t length = std::strlen(filename);
     if (length >= std::numeric_limits<uint32_t>::max() - 9) {
         ++include->failed_opens;
+        include->last_open_failure = "include name exceeds guest address range";
         return -2;
     }
     uint32_t scratch = heap_alloc(8 + uint32_t(length) + 1, true);
     if (!scratch) {
         ++include->failed_opens;
+        include->last_open_failure = "guest include scratch allocation failed";
         return -3;
     }
     wr32(scratch, 0);
@@ -267,6 +283,7 @@ int effect_include_open_span(const char *filename, bool local, const char *paren
         if (address < base || address - base >= GUEST_SIZE) {
             heap_free(scratch);
             ++include->failed_opens;
+            include->last_open_failure = "include parent is outside guest memory";
             LOGW("D3DX effect include: parent is outside guest memory: %s", filename);
             return -2;
         }
@@ -308,15 +325,27 @@ int effect_include_open_span(const char *filename, bool local, const char *paren
             unsigned(content_known), (unsigned long long)content_id, filename);
     if (!succeeded) {
         ++include->failed_opens;
-        LOGW("D3DX effect include: Open failed for %s (parent %08x, HRESULT %08x)", filename,
-             parent_address, hr);
+        include->last_open_failure = "guest Open returned a failed HRESULT";
+        identify_failed_include(*include);
+        LOGW("D3DX effect include: Open failed for %.240s (parent %08x, HRESULT %08x, "
+             "raw=%016llx, caller=%08x, object=%08x, callback=%08x)",
+             filename, parent_address, hr, (unsigned long long)include->source_id,
+             include->caller, include->object, include->open);
         return -1;
     }
     if (!valid) {
         ++include->failed_opens;
+        include->last_open_failure = !data && !size ? "guest Open succeeded without data"
+                                     : !data        ? "guest Open returned NULL with nonzero size"
+                                     : aliases_scratch ? "guest Open returned temporary scratch"
+                                                       : "guest Open returned an invalid span";
+        identify_failed_include(*include);
         LOGW("D3DX include: Open returned invalid span for %.240s "
-             "(source %08x, parent %08x, type %u, HRESULT %08x, data %08x, size %u)",
-             filename, include->source, parent_address, local ? 0u : 1u, hr, data, size);
+             "(source %08x, parent %08x, type %u, HRESULT %08x, data %08x, size %u, "
+             "raw=%016llx, caller=%08x, object=%08x, callback=%08x, reason=%s)",
+             filename, include->source, parent_address, local ? 0u : 1u, hr, data, size,
+             (unsigned long long)include->source_id, include->caller, include->object,
+             include->open, include->last_open_failure);
         // A successful Open with no returned data has no guest buffer to
         // close. Never pass NULL or our own freed scratch allocation back
         // into the guest callback. A non-null malformed guest span still
@@ -377,9 +406,13 @@ bool preprocess_portable_effect(const void *src, size_t size,
         if (guest_data)
             effect_include_close_span(g_mem + guest_data, 0, &include);
     };
-    return preprocess_hlsl_portable(std::string_view(static_cast<const char *>(src), size),
-                                    static_cast<const char *>(src), macros, open_fn, close_fn, out,
-                                    err);
+    const bool ok =
+        preprocess_hlsl_portable(std::string_view(static_cast<const char *>(src), size),
+                                 static_cast<const char *>(src), macros, open_fn, close_fn, out,
+                                 err);
+    if (!ok && include.last_open_failure)
+        err += std::string(": ") + include.last_open_failure;
+    return ok;
 }
 
 #if !defined(RECOMP_NO_VKD3D)
@@ -954,8 +987,11 @@ void X_D3DXCreateEffectCompiler(X86 *c) {
     if (portable_fxo_export_disk()) {
         EffectIncludes port_inc{c, arg(c, 3), source, include.open, include.close, id};
         std::string port_err;
-        if (!preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
-                                        compiler->portable_source, port_err))
+        initialize_include_trace(port_inc, size);
+        const bool port_ok = preprocess_portable_effect(gm_ptr(source), size, definitions, port_inc,
+                                                        compiler->portable_source, port_err);
+        finish_include_trace(port_inc, port_ok ? 0 : -1);
+        if (!port_ok)
             compiler->portable_source.clear();
     }
     if (preprocessed.messages && *preprocessed.messages)
