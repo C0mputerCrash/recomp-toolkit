@@ -1,5 +1,6 @@
 // switch/main.cpp - Nintendo Switch SDL2 + OpenGL 4.3 Core host entry point.
 #include <switch.h>
+#include <unistd.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
 
@@ -63,6 +64,7 @@ double g_cursor_x = kDefaultWidth * 0.5;
 double g_cursor_y = kDefaultHeight * 0.5;
 uint8_t g_mouse_buttons = 0;
 uint32_t g_last_tick_ms = 0;
+uint32_t g_last_log_sync_ms = 0;
 uint64_t g_present_count = 0;
 
 // GDI/DirectDraw fallback texture upload state (used if guest presents before D3D9-GL).
@@ -100,6 +102,7 @@ void log_line(const char *fmt, ...) {
         va_end(args);
         std::fprintf(g_log, "\n");
         std::fflush(g_log);
+        ::fsync(STDERR_FILENO);
     }
 }
 
@@ -355,6 +358,12 @@ void on_tick() {
     if (!boot_on_run_thread())
         return;
     pump_sdl_events();
+    const uint32_t now_ms = SDL_GetTicks();
+    if (g_log && now_ms - g_last_log_sync_ms >= 500) {
+        g_last_log_sync_ms = now_ms;
+        std::fflush(g_log);
+        ::fsync(STDERR_FILENO);
+    }
     if (g_close_requested.load(std::memory_order_acquire) && !g_close_sent) {
         g_close_sent = true;
         if (const uint32_t hwnd = host_main_window())
