@@ -1,4 +1,5 @@
 #include "../render_target_cache.h"
+#include "../color_target_format.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -25,6 +26,9 @@ struct State {
     std::vector<std::tuple<RtEnum, RtInt, RtSize, RtSize, RtInt, RtEnum, RtEnum>> images;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> color_attachments;
     std::vector<std::tuple<RtEnum, RtEnum, RtInt>> parameters;
+    std::vector<std::pair<RtEnum, RtInt>> framebuffer_parameters;
+    std::vector<RtEnum> draw_attachments;
+    RtEnum read_attachment = 0x8ce0;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt>> depth_attachments;
     std::vector<std::tuple<RtUInt, RtEnum, RtUInt, RtInt>> depth_texture_attachments;
     int texture_deletes = 0;
@@ -89,7 +93,15 @@ void TEST_APIENTRY renderbuffer_storage(RtEnum, RtEnum, RtSize, RtSize) {
 void TEST_APIENTRY framebuffer_renderbuffer(RtEnum, RtEnum attachment, RtEnum, RtUInt object) {
     state.depth_attachments.emplace_back(state.framebuffer, attachment, object);
 }
-void TEST_APIENTRY draw_buffers(RtSize, const RtEnum *) {}
+void TEST_APIENTRY draw_buffers(RtSize count, const RtEnum *buffers) {
+    state.draw_attachments.assign(buffers, buffers + count);
+}
+void TEST_APIENTRY read_buffer(RtEnum buffer) {
+    state.read_attachment = buffer;
+}
+void TEST_APIENTRY framebuffer_parameter_i(RtEnum, RtEnum name, RtInt value) {
+    state.framebuffer_parameters.emplace_back(name, value);
+}
 void TEST_APIENTRY viewport(RtInt, RtInt, RtSize, RtSize) {}
 void TEST_APIENTRY depth_range(double, double) {}
 void TEST_APIENTRY scissor(RtInt, RtInt, RtSize, RtSize) {}
@@ -150,6 +162,8 @@ RenderTargetApi make_api() {
     api.renderbuffer_storage = renderbuffer_storage;
     api.framebuffer_renderbuffer = framebuffer_renderbuffer;
     api.draw_buffers = draw_buffers;
+    api.read_buffer = read_buffer;
+    api.framebuffer_parameter_i = framebuffer_parameter_i;
     api.viewport = viewport;
     api.depth_range = depth_range;
     api.scissor = scissor;
@@ -300,6 +314,61 @@ void float_targets() {
     }
 }
 
+void null_targets() {
+    state = {};
+    RenderTargetCache cache(make_api());
+    const D3d9ColorView color{100, 200, 3, 0, 0, null_render_target_format, 8, 4,
+                              1, 1, 0, false};
+    const auto empty = cache.resolve(color, {});
+    assert(empty.status == RenderTargetCacheStatus::ok && empty.target && !empty.texture);
+    assert(empty.target->color_format() == null_render_target_format &&
+           !empty.target->color_texture() && !cache.texture(200) &&
+           empty.target->color_attachment_count() == 0 && state.images.empty());
+    const std::vector<std::pair<RtEnum, RtInt>> dimensions{{0x9310, 8}, {0x9311, 4}};
+    assert(state.framebuffer_parameters == dimensions && state.read_attachment == 0 &&
+           state.draw_attachments == std::vector<RtEnum>{0});
+    assert(empty.target->clear_d3d9(1, 0xffffffffu, 0, 0, {0, 0, 8, 4}, nullptr, 0) ==
+           RenderTargetStatus::ok && state.color_clears.empty());
+    assert(empty.target->blit_to_default(8, 4) == RenderTargetStatus::invalid_request);
+    const D3d9DepthView depth{300, 300, 75, 8, 4, 17};
+    const auto attached = cache.resolve(color, depth);
+    assert(attached.status == RenderTargetCacheStatus::ok && attached.target &&
+           !attached.texture && attached.target->depth_renderbuffer() == 17);
+    assert(cache.resolve(color, depth).target == attached.target &&
+           state.depth_allocations == 0 && state.images.empty());
+    assert(attached.target->clear_d3d9(7, 0xffffffffu, 0.25f, 0x5a, {0, 0, 8, 4},
+                                       nullptr, 0) == RenderTargetStatus::ok);
+    assert(state.color_clears.empty() && state.clear_masks.back() == 0x500 &&
+           state.last_depth == 0.25 && state.last_stencil == 0x5a);
+    const D3d9ColorView rgba{101, 201, 3, 0, 0, 21, 8, 4, 1, 1, 0, false};
+    const auto secondary = cache.resolve(rgba, {});
+    assert(secondary.status == RenderTargetCacheStatus::ok && secondary.texture);
+    assert(attached.target->attach_color(1, secondary.texture, 8, 4, 21) ==
+           RenderTargetStatus::ok);
+    const std::vector<RtEnum> mrt{0, 0x8ce1};
+    assert(state.draw_attachments == mrt && attached.target->color_attachment_count() == 2);
+    assert(attached.target->clear_d3d9(1, 0xff00ff00, 0, 0, {0, 0, 8, 4}, nullptr, 0) ==
+           RenderTargetStatus::ok && state.color_clears.size() == 1);
+    assert(attached.target->attach_color(1, 0, 8, 4, 0) == RenderTargetStatus::ok &&
+           attached.target->color_attachment_count() == 0);
+    auto invalid = color;
+    invalid.view_id = 102;
+    invalid.levels = 2;
+    assert(cache.resolve(invalid, {}).status == RenderTargetCacheStatus::unsupported_color);
+    invalid = color;
+    invalid.view_id = 103;
+    invalid.usage = 0;
+    assert(cache.resolve(invalid, {}).status == RenderTargetCacheStatus::invalid_view);
+    auto no_params = make_api();
+    no_params.framebuffer_parameter_i = nullptr;
+    RenderTargetCache limited(no_params);
+    assert(limited.resolve(color, {}).status == RenderTargetCacheStatus::missing_entrypoint);
+    uint32_t error = 0;
+    assert(cache.shutdown(error) == RenderTargetCacheStatus::ok && !error);
+    assert(state.texture_deletes == 1 && state.framebuffer_deletes == 3 &&
+           state.renderbuffer_deletes == 0);
+}
+
 } // namespace
 
 int main() {
@@ -363,4 +432,5 @@ int main() {
            state.renderbuffer_deletes == 1);
     shared_implicit_depth();
     float_targets();
+    null_targets();
 }
