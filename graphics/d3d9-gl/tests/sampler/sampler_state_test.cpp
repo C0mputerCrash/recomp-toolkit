@@ -173,6 +173,10 @@ void live_sampler_regression() {
     assert(plan.stages[0].sampler.lod_bias == 0.f && plan.stages[7].sampler.mag == 0x2601);
     r.desc.format = 23;
     assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
+    for (uint32_t format = 111; format <= 116; ++format) {
+        r.desc.format = format;
+        assert(capture_live_samplers(d, lookup, shader, caps, plan).status == S::ok);
+    }
     r.desc.format = 999;
     const auto rejected_format = capture_live_samplers(d, lookup, shader, caps, plan);
     assert(rejected_format.status == S::unsupported_texture && rejected_format.state == 7 &&
