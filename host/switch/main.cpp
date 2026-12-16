@@ -220,6 +220,15 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_D3DX_TRACE_SOURCE", "1");
         log_line("[switch] D3DX include/source tracing enabled");
     }
+    const std::string present_trace_flag = g_app_dir + "/d3d9-present-trace.flag";
+    if (!os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE") && file_exists(present_trace_flag)) {
+        os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE", "1");
+        if (!os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE"))
+            os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_STRIDE", "60");
+        if (!os_getenv("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT"))
+            os_setenv("RECOMP_D3D9_GL_PRESENT_TRACE_LIMIT", "16");
+        log_line("[switch] bounded GL present readback trace enabled");
+    }
     os_setenv("RECOMP_EXE", g_exe_path.c_str());
     log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_D3D9_BACKEND=%s",
              os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));
@@ -352,7 +361,11 @@ void on_tick() {
 int on_idle_wait(double seconds) {
     if (!boot_on_run_thread())
         return 0;
+    const auto before = host_input_notify_count();
     pump_sdl_events();
+    if (g_close_requested.load(std::memory_order_acquire) ||
+        host_idle_wait_result(before, host_input_notify_count()))
+        return 1;
     const Uint32 ms = seconds > 0.0 ? Uint32(std::min(16.0, seconds * 1000.0)) : 1u;
     if (ms > 0)
         SDL_Delay(ms);
@@ -568,7 +581,8 @@ int main(int argc, char **argv) {
     log_line("[switch] calling boot_run");
     boot_run();
     host_input_set_notify(nullptr);
-    log_line("[switch] boot_run returned");
+    log_line("[switch] boot_run returned, input notifications=%u state reads=%u",
+             host_input_notify_count(), host_input_read_count());
 
     d3d9_gl::set_shared_sdl_gl_context(nullptr);
     g_gl.shutdown(error);
