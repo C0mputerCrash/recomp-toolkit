@@ -62,7 +62,8 @@ RenderTargetCacheResult RenderTargetCache::ensure_texture(const D3d9ColorView &c
                                                           RtUInt &object, RtEnum &target) {
     using Status = RenderTargetCacheStatus;
     if (!color.view_id || !color.resource_id || !color.width || !color.height || !color.levels ||
-        color.levels > 32 || color.level >= color.levels || color.volume || !(color.usage & 1u) || color.multisample)
+        color.levels > 32 || color.level >= color.levels || color.volume ||
+        !(color.usage & 1u) || color.multisample)
         return {Status::invalid_view};
     const auto format = color_target_format(color.format);
     if (!format)
