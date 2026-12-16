@@ -668,21 +668,14 @@ struct D3d9HostDevice {
         const auto depth = native_device.state().get_depth_stencil();
         d3d9_gl::D3d9DepthView depth_view;
         if (depth.view) {
-            if (depth.view == UINT32_MAX) {
-                d3d9_gl::NativeResourceDescriptor descriptor;
-                if (!native_device.resources().descriptor(
-                        d3d9_gl::native_implicit_depth_descriptor_id, descriptor) ||
-                    descriptor.kind != d3d9_gl::NativeResourceKind::surface || !gl_frame_device ||
-                    !gl_frame_device->render_target()) {
-                    error = "D3D9 GL implicit depth-stencil surface is unavailable";
+            if (depth.view == d3d9_gl::native_implicit_depth_descriptor_id) {
+                if (!gl_frame_device || !gl_frame_device->render_target() ||
+                    !d3d9_gl::native_implicit_depth_target_view(
+                        native_device.resources(),
+                        gl_frame_device->render_target()->depth_renderbuffer(), depth_view)) {
+                    error = "D3D9 GL implicit depth-stencil surface or renderbuffer is unavailable";
                     return nullptr;
                 }
-                depth_view.resource_id = UINT32_MAX;
-                depth_view.format = descriptor.format;
-                depth_view.width = descriptor.width;
-                depth_view.height = descriptor.height;
-                depth_view.external_renderbuffer =
-                    gl_frame_device->render_target()->depth_renderbuffer();
             } else {
                 if (gl_depth_target_binding.view_id != depth.view) {
                     error = "D3D9 GL depth-stencil view does not match the live binding";
