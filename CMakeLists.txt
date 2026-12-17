@@ -39,6 +39,10 @@ if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
   set(CMAKE_C_ARCHIVE_CREATE "printf '%s\\n' <OBJECTS> | xargs -n 100 <CMAKE_AR> qc <TARGET>")
   set(CMAKE_C_ARCHIVE_APPEND "printf '%s\\n' <OBJECTS> | xargs -n 100 <CMAKE_AR> q <TARGET>")
   set(CMAKE_C_ARCHIVE_FINISH "<CMAKE_RANLIB> <TARGET>")
+  # Batch C++ objects too. MSYS cannot pass the full translated archive to ar.
+  set(CMAKE_CXX_ARCHIVE_CREATE "printf '%s\\n' <OBJECTS> | xargs -n 100 <CMAKE_AR> qc <TARGET>")
+  set(CMAKE_CXX_ARCHIVE_APPEND "printf '%s\\n' <OBJECTS> | xargs -n 100 <CMAKE_AR> q <TARGET>")
+  set(CMAKE_CXX_ARCHIVE_FINISH "<CMAKE_RANLIB> <TARGET>")
 endif()
 
 set(RECOMP_ROOT ${CMAKE_SOURCE_DIR})
