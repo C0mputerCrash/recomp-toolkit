@@ -21,6 +21,19 @@ struct DrawSubmissionState {
     uint32_t vertex_array = 0;
 };
 
+struct SubmittedDraw {
+    bool valid = false, indexed = false;
+    uint32_t vertex_array = 0, mode = 0, count = 0, index_type = 0, instances = 1;
+    uint32_t first_vertex = 0;
+    int32_t base_vertex = 0;
+    size_t index_offset = 0;
+};
+
+inline SubmittedDraw &last_submitted_draw() {
+    static thread_local SubmittedDraw draw;
+    return draw;
+}
+
 enum class DrawSubmissionResult {
     submitted,
     empty,
@@ -104,6 +117,17 @@ DrawSubmissionResult submit_draw(Gl &gl, const PrimitivePlan &primitive, const I
     for (size_t i = 0; i < vertices.count; ++i)
         state.enabled_locations[i] = locations[i];
 
+    auto &submitted = last_submitted_draw();
+    submitted.valid = true;
+    submitted.indexed = indices != nullptr;
+    submitted.vertex_array = buffers.vertex_array;
+    submitted.mode = primitive.mode;
+    submitted.count = primitive.count;
+    submitted.index_type = indices ? indices->gl_type : 0;
+    submitted.index_offset = indices ? indices->byte_offset : 0;
+    submitted.base_vertex = base_vertex;
+    submitted.first_vertex = first_vertex;
+    submitted.instances = vertices.instances;
     if (indices) {
         gl.BindBuffer(0x8893, buffers.indices);
         const void *offset = reinterpret_cast<const void *>(indices->byte_offset);

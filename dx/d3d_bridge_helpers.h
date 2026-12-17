@@ -35,6 +35,8 @@
 #include <atomic>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <chrono>
@@ -44,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1795,6 +1798,240 @@ struct D3d9HostDevice {
         (void)target;
 #endif
     }
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+#if defined(_WIN32)
+#define D9_PROBE_CALL __stdcall
+#else
+#define D9_PROBE_CALL
+#endif
+    struct GlDrawProbeApi {
+        void(D9_PROBE_CALL *GenQueries)(int32_t, uint32_t *) = nullptr;
+        void(D9_PROBE_CALL *BeginQuery)(uint32_t, uint32_t) = nullptr;
+        void(D9_PROBE_CALL *EndQuery)(uint32_t) = nullptr;
+        void(D9_PROBE_CALL *GetQueryObjectuiv)(uint32_t, uint32_t, uint32_t *) = nullptr;
+        void(D9_PROBE_CALL *ReadPixels)(int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t,
+                                        void *) = nullptr;
+        void(D9_PROBE_CALL *BindFramebuffer)(uint32_t, uint32_t) = nullptr;
+        void(D9_PROBE_CALL *GetIntegerv)(uint32_t, int32_t *) = nullptr;
+        void(D9_PROBE_CALL *PixelStorei)(uint32_t, int32_t) = nullptr;
+        void(D9_PROBE_CALL *BindBuffer)(uint32_t, uint32_t) = nullptr;
+        void(D9_PROBE_CALL *UseProgram)(uint32_t) = nullptr;
+        void(D9_PROBE_CALL *BindVertexArray)(uint32_t) = nullptr;
+        void(D9_PROBE_CALL *DrawElementsBaseVertex)(uint32_t, int32_t, uint32_t, const void *,
+                                                    int32_t) = nullptr;
+        void(D9_PROBE_CALL *DrawArrays)(uint32_t, int32_t, int32_t) = nullptr;
+        void(D9_PROBE_CALL *GetVertexAttribiv)(uint32_t, uint32_t, int32_t *) = nullptr;
+        void(D9_PROBE_CALL *GetVertexAttribPointerv)(uint32_t, uint32_t, void **) = nullptr;
+        void(D9_PROBE_CALL *GetBufferSubData)(uint32_t, intptr_t, intptr_t, void *) = nullptr;
+        void(D9_PROBE_CALL *ColorMaski)(uint32_t, uint8_t, uint8_t, uint8_t, uint8_t) = nullptr;
+        void(D9_PROBE_CALL *Enable)(uint32_t) = nullptr;
+        void(D9_PROBE_CALL *Disable)(uint32_t) = nullptr;
+        uint32_t(D9_PROBE_CALL *GetError)() = nullptr;
+        bool loaded = false, ok = false;
+        uint32_t query = 0;
+    };
+#undef D9_PROBE_CALL
+    GlDrawProbeApi gl_draw_probe_api;
+    struct GlDrawProbe {
+        bool active = false, query_open = false, depth_valid = false;
+        float depth_min = 0.f, depth_max = 0.f, depth_center = 0.f;
+        uint64_t depth_below_one = 0;
+        uint32_t samples = UINT32_MAX;
+    };
+    bool gl_draw_probe_load() {
+        auto &api = gl_draw_probe_api;
+        if (api.loaded)
+            return api.ok;
+        api.loaded = true;
+        const auto load = [this](auto &field, const char *name) {
+            field = reinterpret_cast<std::remove_reference_t<decltype(field)>>(
+                gl_context->proc_address(name));
+            return field != nullptr;
+        };
+        api.ok = load(api.GenQueries, "glGenQueries") && load(api.BeginQuery, "glBeginQuery") &&
+                 load(api.EndQuery, "glEndQuery") &&
+                 load(api.GetQueryObjectuiv, "glGetQueryObjectuiv") &&
+                 load(api.ReadPixels, "glReadPixels") &&
+                 load(api.BindFramebuffer, "glBindFramebuffer") &&
+                 load(api.GetIntegerv, "glGetIntegerv") && load(api.PixelStorei, "glPixelStorei") &&
+                 load(api.BindBuffer, "glBindBuffer") && load(api.UseProgram, "glUseProgram") &&
+                 load(api.BindVertexArray, "glBindVertexArray") &&
+                 load(api.DrawElementsBaseVertex, "glDrawElementsBaseVertex") &&
+                 load(api.DrawArrays, "glDrawArrays") &&
+                 load(api.GetVertexAttribiv, "glGetVertexAttribiv") &&
+                 load(api.GetVertexAttribPointerv, "glGetVertexAttribPointerv") &&
+                 load(api.GetBufferSubData, "glGetBufferSubData") &&
+                 load(api.ColorMaski, "glColorMaski") && load(api.Enable, "glEnable") &&
+                 load(api.Disable, "glDisable") && load(api.GetError, "glGetError");
+        if (api.ok) {
+            api.GenQueries(1, &api.query);
+            api.ok = api.query != 0 && api.GetError() == 0;
+        }
+        if (!api.ok)
+            LOGW("[d3d9-gl-draw-probe] GL probe entry points unavailable");
+        return api.ok;
+    }
+    void gl_draw_probe_begin(d3d9_gl::RenderTarget &target, GlDrawProbe &probe) {
+        if (!gl_draw_trace_active() || !gl_draw_probe_load())
+            return;
+        auto &api = gl_draw_probe_api;
+        probe.active = true;
+        while (api.GetError()) {
+        }
+        if (target.depth_format()) {
+            const size_t count = size_t(target.width()) * target.height();
+            std::vector<float> depth(count, -1.f);
+            int32_t old_read = 0, old_pack = 0, old_align = 0;
+            api.GetIntegerv(0x8caa, &old_read);
+            api.GetIntegerv(0x88ed, &old_pack);
+            api.GetIntegerv(0x0d05, &old_align);
+            api.BindFramebuffer(0x8ca8, target.framebuffer());
+            api.BindBuffer(0x88eb, 0);
+            api.PixelStorei(0x0d05, 4);
+            api.ReadPixels(0, 0, int32_t(target.width()), int32_t(target.height()), 0x1902, 0x1406,
+                           depth.data());
+            const bool read_ok = api.GetError() == 0;
+            api.PixelStorei(0x0d05, old_align);
+            api.BindBuffer(0x88eb, uint32_t(old_pack));
+            api.BindFramebuffer(0x8ca8, uint32_t(old_read));
+            if (read_ok) {
+                probe.depth_valid = true;
+                probe.depth_min = 2.f;
+                probe.depth_max = -1.f;
+                for (float d : depth) {
+                    probe.depth_min = std::min(probe.depth_min, d);
+                    probe.depth_max = std::max(probe.depth_max, d);
+                    if (d < 1.f)
+                        ++probe.depth_below_one;
+                }
+                probe.depth_center =
+                    depth[size_t(target.height() / 2) * target.width() + target.width() / 2];
+            }
+        }
+        api.BeginQuery(0x8914, api.query);
+        probe.query_open = api.GetError() == 0;
+    }
+    void gl_draw_probe_end(GlDrawProbe &probe) {
+        if (!probe.query_open)
+            return;
+        auto &api = gl_draw_probe_api;
+        api.EndQuery(0x8914);
+        api.GetQueryObjectuiv(api.query, 0x8866, &probe.samples);
+        probe.query_open = false;
+        while (api.GetError()) {
+        }
+    }
+    template <class Trace>
+    void gl_draw_probe_report(const GlDrawProbe &probe, const Trace &trace,
+                              d3d9_gl::RenderTarget &target) {
+        if (!probe.active || !gl_frame_device)
+            return;
+        auto &api = gl_draw_probe_api;
+        const auto submitted = d3d9_gl::last_submitted_draw();
+        std::string vertices;
+        if (submitted.valid) {
+            api.BindVertexArray(submitted.vertex_array);
+            int32_t enabled = 0, size = 0, type = 0, stride = 0, buffer = 0, element = 0;
+            void *pointer = nullptr;
+            api.GetVertexAttribiv(0, 0x8622, &enabled);
+            api.GetVertexAttribiv(0, 0x8623, &size);
+            api.GetVertexAttribiv(0, 0x8625, &type);
+            api.GetVertexAttribiv(0, 0x8624, &stride);
+            api.GetVertexAttribiv(0, 0x889f, &buffer);
+            api.GetVertexAttribPointerv(0, 0x8645, &pointer);
+            api.GetIntegerv(0x8895, &element);
+            const auto offset = reinterpret_cast<uintptr_t>(pointer);
+            char head[160];
+            std::snprintf(head, sizeof head,
+                          "attr0(en=%d size=%d type=0x%x stride=%d buf=%d off=%llu)", enabled, size,
+                          type, stride, buffer, static_cast<unsigned long long>(offset));
+            vertices = head;
+            std::array<uint32_t, 3> indices{0, 1, 2};
+            if (submitted.indexed && element) {
+                const size_t unit = submitted.index_type == 0x1405 ? 4 : 2;
+                uint8_t raw[12]{};
+                api.BindBuffer(0x8893, uint32_t(element));
+                api.GetBufferSubData(0x8893, intptr_t(submitted.index_offset), intptr_t(unit * 3),
+                                     raw);
+                for (size_t i = 0; i < 3; ++i) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, raw + i * unit, unit);
+                    indices[i] = uint32_t(int64_t(v) + submitted.base_vertex);
+                }
+            } else {
+                for (size_t i = 0; i < 3; ++i)
+                    indices[i] = submitted.first_vertex + uint32_t(i);
+            }
+            vertices += " idx=" + std::to_string(indices[0]) + "," + std::to_string(indices[1]) +
+                        "," + std::to_string(indices[2]);
+            if (buffer && stride > 0) {
+                api.BindBuffer(0x8892, uint32_t(buffer));
+                for (uint32_t index : indices) {
+                    float v[4]{};
+                    api.GetBufferSubData(0x8892, intptr_t(offset + uint64_t(index) * stride), 16,
+                                         v);
+                    char text[96];
+                    std::snprintf(text, sizeof text, " v%u=(%g,%g,%g,%g)", index, v[0], v[1], v[2],
+                                  v[3]);
+                    vertices += text;
+                }
+            }
+        }
+        std::string constants;
+        const auto values = native_device.draw_view().shader_constants_f(false, 0, 24);
+        if (values.status.code == d3d9_gl::NativeStatusCode::Ok && values.values.size() >= 96)
+            for (uint32_t r = 0; r < 24; ++r) {
+                char text[96];
+                std::snprintf(text, sizeof text, " c%u=(%g,%g,%g,%g)", r, values.values[r * 4],
+                              values.values[r * 4 + 1], values.values[r * 4 + 2],
+                              values.values[r * 4 + 3]);
+                constants += text;
+            }
+        uint64_t changed = 0, replay_non_black = 0;
+        uint32_t replay_error = 0;
+        if (submitted.valid && trace.program) {
+            std::vector<uint8_t> before, after;
+            gl_frame_device->readback_framebuffer(target.framebuffer(), target.width(),
+                                                  target.height(), before);
+            api.BindFramebuffer(0x8d40, target.framebuffer());
+            api.UseProgram(trace.program);
+            api.BindVertexArray(submitted.vertex_array);
+            for (uint32_t cap : {0x0b71u, 0x0b90u, 0x0b44u, 0x0c11u, 0x0be2u})
+                api.Disable(cap);
+            api.ColorMaski(0, 1, 1, 1, 1);
+            if (submitted.indexed)
+                api.DrawElementsBaseVertex(
+                    submitted.mode, int32_t(submitted.count), submitted.index_type,
+                    reinterpret_cast<const void *>(submitted.index_offset), submitted.base_vertex);
+            else
+                api.DrawArrays(submitted.mode, int32_t(submitted.first_vertex),
+                               int32_t(submitted.count));
+            replay_error = api.GetError();
+            gl_frame_device->readback_framebuffer(target.framebuffer(), target.width(),
+                                                  target.height(), after);
+            if (before.size() == after.size())
+                for (size_t i = 0; i < after.size(); i += 4) {
+                    if (std::memcmp(before.data() + i, after.data() + i, 4))
+                        ++changed;
+                    if (after[i] || after[i + 1] || after[i + 2])
+                        ++replay_non_black;
+                }
+        }
+        LOGW("[d3d9-gl-draw-probe] n=%u samples=%u depth=%u(min=%g max=%g center=%g lt1=%llu) "
+             "replay_changed=%llu replay_non_black=%llu replay_err=%u draw(mode=%u count=%u "
+             "itype=0x%x ioff=%llu base=%d first=%u inst=%u) %s%s",
+             gl_draw_trace_samples, probe.samples, unsigned(probe.depth_valid), probe.depth_min,
+             probe.depth_max, probe.depth_center,
+             static_cast<unsigned long long>(probe.depth_below_one),
+             static_cast<unsigned long long>(changed),
+             static_cast<unsigned long long>(replay_non_black), replay_error, submitted.mode,
+             submitted.count, submitted.index_type,
+             static_cast<unsigned long long>(submitted.index_offset), submitted.base_vertex,
+             submitted.first_vertex, submitted.instances, vertices.c_str(), constants.c_str());
+        while (api.GetError()) {
+        }
+    }
+#endif
     struct GlMutationTrace {
         bool enabled = false;
         uint64_t frame = 0;
@@ -2160,6 +2397,7 @@ struct D3d9HostDevice {
             vertex_variant.unbound = pixel_variant.unbound = samplers.unbound;
             std::string state_error;
             bool state_unsupported = false;
+            GlDrawProbe probe;
             const auto prepare_state = [&](d3d9_gl::RenderTarget &target, uint32_t program,
                                            const auto &vertex, const auto &pixel) {
                 trace.program = program;
@@ -2275,6 +2513,7 @@ struct D3d9HostDevice {
                         texture_error.status != d3d9_gl::TextureSnapshotStatus::driver_error;
                     return false;
                 }
+                gl_draw_probe_begin(target, probe);
                 return true;
             };
             const auto geometry_lookup = [&](uint32_t id, d3d9_gl::BufferSnapshotKind) {
@@ -2283,6 +2522,7 @@ struct D3d9HostDevice {
             };
             const auto result =
                 submit(geometry_lookup, request, vertex_variant, pixel_variant, prepare_state);
+            gl_draw_probe_end(probe);
             trace.session = unsigned(result.status);
             trace.geometry = unsigned(result.geometry.status);
             trace.may_have_submitted = result.may_have_submitted;
@@ -2296,6 +2536,7 @@ struct D3d9HostDevice {
                         trace_gl_backbuffer_mutation("draw", active_target.view, vs, ps);
                 }
                 trace_gl_draw(trace, samplers, active_target.view, vs, ps, *target);
+                gl_draw_probe_report(probe, trace, *target);
                 return finish(Code::Ok, {});
             }
             std::string message =
