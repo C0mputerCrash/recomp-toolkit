@@ -1,3 +1,4 @@
+#include "../platform/frame_metrics.h"
 #include "adapter_profiles.h"
 #include "com.h"
 #include "dx.h"
@@ -1491,6 +1492,7 @@ void Dev_Clear(X86 *c) {
 // buffer goes to the host as a 32-bit frame: the first thing this module puts
 // on screen.
 void Dev_Present(X86 *c) {
+    FRAME_METRIC_SCOPE(Present);
     ComObj *dev = this_device9(c);
     if (!dev || !dev->d3d9_device) {
         com_ret(c, D3DERR_INVALIDCALL);
@@ -4335,6 +4337,7 @@ static uint32_t efx_run(X86 *c, ComObj *fx, ComObj *dev, recomp::d3d::D3dxEffect
 }
 
 void Efx_Begin(X86 *c) {
+    FRAME_METRIC_SCOPE(Effect);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     uint32_t passes = arg(c, 1);
@@ -4361,6 +4364,7 @@ void Efx_Begin(X86 *c) {
 }
 
 void Efx_BeginPass(X86 *c) {
+    FRAME_METRIC_SCOPE(Effect);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     if (!fx || !dev) {
@@ -4378,6 +4382,7 @@ void Efx_BeginPass(X86 *c) {
 }
 
 void Efx_CommitChanges(X86 *c) {
+    FRAME_METRIC_SCOPE(Effect);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     if (!fx || !dev) {
@@ -4395,6 +4400,7 @@ void Efx_CommitChanges(X86 *c) {
 }
 
 void Efx_EndPass(X86 *c) {
+    FRAME_METRIC_SCOPE(Effect);
     ComObj *fx = efx_this(c);
     if (!fx) {
         com_ret(c, D3DERR_INVALIDCALL);
@@ -4404,6 +4410,7 @@ void Efx_EndPass(X86 *c) {
 }
 
 void Efx_End(X86 *c) {
+    FRAME_METRIC_SCOPE(Effect);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     if (!fx || !dev) {
@@ -5745,6 +5752,7 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
 
 // (this, PrimitiveType, StartVertex, PrimitiveCount)
 void Dev_DrawPrimitive(X86 *c) {
+    FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives from vertex %u, from the bound stream", g_draws,
              prim_name(arg(c, 1)), arg(c, 3), arg(c, 2));
@@ -5783,6 +5791,7 @@ void Dev_DrawPrimitive(X86 *c) {
 
 // (this, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount)
 void Dev_DrawIndexedPrimitive(X86 *c) {
+    FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives, %u vertices from index %u, indexed", g_draws,
              prim_name(arg(c, 1)), arg(c, 6), arg(c, 4), arg(c, 5));
@@ -5824,6 +5833,7 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
 // game draws.
 
 void Dev_DrawPrimitiveUP(X86 *c) {
+    FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting()) {
         LOGW("d3d9: draw %u: %s, %u primitives, %u-byte vertices inline at %08x", g_draws,
              prim_name(arg(c, 1)), arg(c, 2), arg(c, 4), arg(c, 3));
@@ -5876,6 +5886,7 @@ void Dev_DrawPrimitiveUP(X86 *c) {
 // (this, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
 //  pIndexData, IndexDataFormat, pVertexStreamZeroData, Stride)
 void Dev_DrawIndexedPrimitiveUP(X86 *c) {
+    FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives, %u vertices of %u bytes inline at %08x, "
              "indices at %08x",

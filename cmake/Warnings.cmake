@@ -4,6 +4,11 @@ set(RECOMP_WARN_HOST -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused
 set(RECOMP_WARN_STRICT -Wall -Wextra -Wno-unused-parameter)
 set(RECOMP_WARN_WERROR -Wall -Wextra -Werror)
 set(RECOMP_WARN_GEN -Wall -Wextra -Wno-unused)
+if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+  # Generated x86 expressions deliberately retain unsigned comparisons to
+  # zero. devkitA64 GCC diagnoses each instance, often thousands per build.
+  list(APPEND RECOMP_WARN_GEN -Wno-type-limits)
+endif()
 
 # Keep historical defaults, but permit isolated release-code experiments.
 # These options never change the Debug configuration or FP contraction rules.

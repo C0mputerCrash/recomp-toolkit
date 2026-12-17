@@ -63,7 +63,7 @@ if(RECOMP_SWITCH AND TARGET recomp_gen)
     list(APPEND RECOMP_SWITCH_AUDIO_SOURCES ${HOST}/audio/midi_synth.cpp)
   endif()
   recomp_host(recomp_app GEN OPT 2
-    SOURCES ${HOST}/switch/main.cpp
+    SOURCES ${HOST}/switch/main.cpp ${HOST}/switch/system.cpp
             ${HOST}/input.cpp ${HOST}/input_gate.cpp
             ${HOST}/script.cpp ${HOST}/input_script.cpp ${HOST}/input_script_host.cpp
             ${HOST}/page_overlay.cpp ${HOST}/present_pixels.cpp ${HOST}/indexed_frame.cpp

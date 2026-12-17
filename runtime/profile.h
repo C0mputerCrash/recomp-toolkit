@@ -18,13 +18,17 @@ void sched_register_profile_slot(ProfileSlot *slot);
 ProfileSlot *sched_current_holder_slot();
 std::vector<ProfileSample> profile_snapshot();
 void profile_stop();
+// Enable before starting any guest threads. Never toggled during a run.
+void profile_enable();
+// Emit a live interval report from the host's frame boundary.
+void profile_report_now(unsigned frames);
 // Call once per measured frame with guest phase milliseconds. No-op with
 // profiling disabled (or invalid input). Until a caller supplies this,
 // guest_ms_per_frame is omitted; enabled reporting averages the supplied
 // frames. This does not measure time or change guest/scheduler state.
 void profile_note_guest_ms(double milliseconds);
 extern "C" {
-extern const int recomp_profile_enabled;
+extern int recomp_profile_enabled;
 void recomp_profile_push(uint32_t index);
 void recomp_profile_pop();
 uint32_t recomp_profile_depth();

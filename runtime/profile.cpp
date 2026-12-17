@@ -22,7 +22,16 @@ static int init_profile_enabled() {
     return on ? 1 : 0;
 }
 
-extern "C" const int recomp_profile_enabled = init_profile_enabled();
+extern "C" {
+int recomp_profile_enabled = init_profile_enabled();
+}
+void profile_enable() {
+    if (recomp_profile_enabled)
+        return;
+    std::memset(recomp_slow, 1, recomp_func_count);
+    recomp_slow_routes = 1;
+    recomp_profile_enabled = 1;
+}
 // Generated table supplies names; runtime-only tests need no generated table.
 extern "C" __attribute__((weak)) const char *recomp_profile_name(uint32_t) {
     return nullptr;
@@ -40,6 +49,9 @@ struct State {
     std::mutex mutex;
     std::map<uint32_t, uint64_t> counts;
     std::map<uint32_t, uint64_t> interval_previous;
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> thread_counts;
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> thread_previous;
+    unsigned report_frames = 0;
     ProfileTiming timing;
     uint64_t idle = 0;
     uint64_t filtered = 0;
@@ -82,6 +94,44 @@ uint32_t profile_guest_tid() {
         return uint32_t(0);
     }();
     return tid;
+}
+void report_thread_interval(size_t limit) {
+    auto &s = state();
+    decltype(s.thread_counts) current;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        current = s.thread_counts;
+    }
+    struct Row {
+        uint32_t tid, index;
+        uint64_t samples;
+    };
+    std::vector<Row> rows;
+    std::map<uint32_t, uint64_t> totals;
+    for (auto [key, count] : current) {
+        uint64_t delta = count - s.thread_previous[key];
+        if (delta) {
+            rows.push_back({key.first, key.second, delta});
+            totals[key.first] += delta;
+        }
+    }
+    s.thread_previous.swap(current);
+    for (auto [tid, samples] : totals) {
+        double ms = samples * sample_period().count();
+        fprintf(stderr, "[cpu-profile] tid=%u sampled_wall_ms=%.3f ms_per_frame=%.3f\n", tid, ms,
+                s.report_frames ? ms / s.report_frames : 0.0);
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+        return a.samples != b.samples ? a.samples > b.samples
+                                      : (a.tid != b.tid ? a.tid < b.tid : a.index < b.index);
+    });
+    for (size_t i = 0; i < rows.size() && i < limit; ++i) {
+        auto r = rows[i];
+        const char *name = recomp_profile_name(r.index);
+        fprintf(stderr, "[cpu-profile] tid=%u function=%s index=%u share=%.2f%% samples=%llu\n",
+                r.tid, name ? name : "unknown", r.index, 100.0 * r.samples / totals[r.tid],
+                (unsigned long long)r.samples);
+    }
 }
 void report_interval(const std::vector<ProfileSample> &rows, size_t limit) {
     auto &previous = state().interval_previous;
@@ -178,8 +228,10 @@ void report(bool live) {
         fprintf(stderr, "profile: guest_ms_per_frame omitted: no phase stats supplied\n");
     if (live) {
         const char *interval = recomp_env("PROFILE_INTERVAL");
-        if (interval && std::strcmp(interval, "1") == 0)
+        if (interval && std::strcmp(interval, "1") == 0) {
             report_interval(rows, limit);
+            report_thread_interval(limit);
+        }
         fprintf(stderr, "profile: live cumulative snapshot end\n");
         fflush(stderr);
     }
@@ -212,8 +264,10 @@ void start() {
                         ++s.filtered;
                     else if (top == PROFILE_IDLE)
                         ++s.idle;
-                    else
+                    else {
                         ++s.counts[top];
+                        ++s.thread_counts[{slot->guest_tid, top}];
+                    }
                 }
                 if (reporting.count() && std::chrono::steady_clock::now() >= next_report) {
                     report(true);
@@ -230,6 +284,12 @@ void start() {
     (void)started;
 }
 } // namespace
+void profile_report_now(unsigned frames) {
+    if (recomp_profile_enabled) {
+        state().report_frames = frames;
+        report(true);
+    }
+}
 void profile_note_guest_ms(double milliseconds) {
     if (!recomp_profile_enabled || !std::isfinite(milliseconds) || milliseconds < 0)
         return;

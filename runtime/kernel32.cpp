@@ -1,3 +1,4 @@
+#include "../platform/frame_metrics.h"
 #include "seh.h"
 #include "profile.h"
 #include "game_config.h"
@@ -1017,7 +1018,11 @@ void k_ReadFile(X86 *c) {
     }
     if (ov)
         file_seek_overlapped(o, "ReadFile", arg(c, 0), ov);
-    int64_t n = os_fd_read(o->fd, g_mem + buf, want);
+    int64_t n;
+    {
+        FRAME_METRIC_SCOPE(Io);
+        n = os_fd_read(o->fd, g_mem + buf, want);
+    }
     if (recomp_env("TRACE_FILES"))
         LOGW("file: read handle=%08x want=%u got=%lld", arg(c, 0), want, (long long)n);
     if (n < 0) {
@@ -1618,7 +1623,11 @@ void k_MapViewOfFile(X86 *c) {
         return;
     }
     os_fd_seek(m->fd, off_low, OS_SEEK_SET);
-    int64_t got = os_fd_read(m->fd, g_mem + addr, n);
+    int64_t got;
+    {
+        FRAME_METRIC_SCOPE(Io);
+        got = os_fd_read(m->fd, g_mem + addr, n);
+    }
     if (got < 0)
         got = 0;
     m->map_view = addr;
@@ -2941,7 +2950,12 @@ void sched_dump_live_workers(FILE *out) {
     };
     std::vector<WorkerSnapshot> live;
     {
-        std::lock_guard<std::mutex> lock(g_sched_m);
+        std::unique_lock<std::mutex> lock(g_sched_m, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            fprintf(out, "shutdown: worker snapshot unavailable (scheduler locked)\n");
+            fflush(out);
+            return;
+        }
         const double now = sched_now();
         for (const GuestThread *t : threads()) {
             if (!t->spawned || t->finished)
@@ -3068,6 +3082,7 @@ void thread_finish_exit_process();
 // across a host slice, so the host may call back into the runtime - signalling
 // a guest event, most obviously - without deadlocking against the scheduler.
 void sched_wait_locked(size_t me, double until, double max_slice) {
+    FRAME_METRIC_SCOPE(Scheduler);
     double now = sched_now();
     if (until && until <= now)
         return;

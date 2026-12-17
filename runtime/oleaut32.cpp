@@ -333,8 +333,8 @@ uint32_t array_copy(uint32_t a) {
                   : step == 2     ? 2
                   : step == 4     ? 3
                                   : 5;
-    uint32_t counts[kArrayMaxDims];
-    int32_t lowers[kArrayMaxDims];
+    uint32_t counts[kArrayMaxDims]{};
+    int32_t lowers[kArrayMaxDims]{};
     for (uint32_t i = 0; i < dims; ++i) {
         counts[i] = rd32(a + 16 + 8 * i);
         lowers[i] = int32_t(rd32(a + 20 + 8 * i));

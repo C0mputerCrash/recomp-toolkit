@@ -86,6 +86,20 @@ def build_dir_for(build_root, preset):
     return Path(build_root) / "cmake" / preset
 
 
+def refresh_runtime_headers(build_root):
+    """Refresh headers adjacent to generated C without regenerating the guest."""
+    gen = Path(build_root) / "recomp/gen"
+    if not gen.is_dir():
+        return
+    for name in ("x86.h", "memory_map.h"):
+        header = gen / name
+        current = (ROOT / "runtime" / name).read_bytes()
+        if not header.is_file() or header.read_bytes() != current:
+            temporary = header.with_suffix(".h.new")
+            temporary.write_bytes(current)
+            temporary.replace(header)
+
+
 def archive_path(build_root, system=None, preset=None):
     """Where CMake writes the translated archive on this platform."""
     name = "recomp_gen.lib" if (system or platform.system()) == "Windows" else "librecomp_gen.a"
@@ -916,6 +930,8 @@ def parse_args(argv, system=None):
                         help="Link the hosts against a stub translation (no game code; CI's build)")
     parser.add_argument("--video", action="store_true",
                         help="Enable FFmpeg video support in the desktop build")
+    parser.add_argument("--no-vkd3d", action="store_true",
+                        help="Disable the portable HLSL compiler in desktop builds")
     parser.add_argument("--no-pcode", action="store_true",
                         help="Omit the runtime SLEIGH lifter and p-code interpreter; missing code remains fatal")
     parser.add_argument("--no-observe", action="store_true",
@@ -1156,12 +1172,14 @@ def main():
                 env = dict(os.environ, DEVKITPRO=_cmake_path(cmake, sdk),
                            DEVKITA64=_cmake_path(cmake, sdk / "devkitA64"))
                 with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch"):
+                    refresh_runtime_headers(args.build_root)
                     subprocess.run([str(bash), "-lc", 'exec cmake "$@"', "cmake", *cfg_cmd[1:]],
                                    env=env, check=True)
                     subprocess.run([str(bash), "-lc", 'exec cmake "$@"', "cmake", *bld_cmd[1:]],
                                    env=env, check=True)
             else:
                 with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target switch"):
+                    refresh_runtime_headers(args.build_root)
                     subprocess.run(cfg_cmd, cwd=ROOT, check=True)
                     subprocess.run(bld_cmd, cwd=ROOT, check=True)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
@@ -1243,6 +1261,8 @@ def main():
         "-DRECOMP_OBSERVE=" + ("OFF" if args.no_observe else "ON")]
     if args.video:
         defines.append("-DRECOMP_VIDEO=ON")
+    if args.no_vkd3d:
+        defines.extend(["-DRECOMP_VKD3D_SHADER=OFF", "-DRECOMP_D3D9_GL_NATIVE_ONLY=OFF"])
     if args.target == "run":
         defines.append("-DRECOMP_TRANSLATE=OFF")
     elif not args.stub and args.target not in OWN_PRESET:
@@ -1298,14 +1318,8 @@ def main():
                                                         if key in fingerprints})
             # Generated sources include adjacent runtime headers. Refresh them under
             # the same lock even when their translation is unchanged.
-            if args.target != "run" and (args.build_root / "recomp/gen").is_dir():
-                for name in ("x86.h", "memory_map.h"):
-                    header = args.build_root / "recomp/gen" / name
-                    current = (ROOT / "runtime" / name).read_bytes()
-                    if not header.is_file() or header.read_bytes() != current:
-                        temporary = header.with_suffix(".h.new")
-                        temporary.write_bytes(current)
-                        temporary.replace(header)
+            if args.target != "run":
+                refresh_runtime_headers(args.build_root)
             if args.target == "gen":
                 return
             pcode_disabled = (args.no_pcode or args.target in {"ios", "android", "web"} or

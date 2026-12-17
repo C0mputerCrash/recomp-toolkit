@@ -59,6 +59,9 @@ struct BootOptions {
     // deadline wants: the deadline already covers it.
     double close_watchdog_grace = 0.0;
 
+    // Minimal host cleanup safe to call from the watchdog before an immediate exit.
+    void (*emergency_cleanup)() = nullptr;
+
     // Called from the guest's own clock reads, at most once per millisecond
     // and never re-entrantly. This is where a host pumps its event loop,
     // presents, and decides whether to ask the guest to close.

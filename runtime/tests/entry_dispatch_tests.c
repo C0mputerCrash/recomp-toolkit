@@ -11,7 +11,7 @@ void entry_0d001010(X86 *c);
 void entry_0d001020(X86 *c);
 void entry_0d001030(X86 *c);
 
-const int recomp_profile_enabled = 0;
+int recomp_profile_enabled = 0;
 uint32_t recomp_frame_watch;
 uint32_t recomp_dispatch_epoch = 1;
 static unsigned checkpoints;

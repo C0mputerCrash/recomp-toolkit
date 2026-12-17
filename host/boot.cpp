@@ -34,9 +34,11 @@ BootOptions g_opt;
 bool g_loaded = false;
 double g_t0 = 0.0;
 bool g_activated = false;
-bool g_close_posted = false;
-double g_close_time = 0.0;
+std::atomic<bool> g_close_posted{false};
+std::atomic<double> g_close_time{0.0};
 bool g_forced_stop = false;
+std::atomic<uint64_t> g_shutdown_started_ns{0};
+std::atomic<bool> g_watchdog_done{false};
 const char *g_stop_reason = "guest returned from its entry point";
 
 // The last-resort unwind out of guest code. The jmp_buf belongs to boot_run's
@@ -44,7 +46,7 @@ const char *g_stop_reason = "guest returned from its entry point";
 // reached the deadline must leave the unwinding to that thread and let the
 // watchdog stop the run if it never comes back.
 jmp_buf g_bail;
-bool g_bail_armed = false;
+std::atomic<bool> g_bail_armed{false};
 OsThreadId g_guest_thread = 0;
 bool g_guest_thread_known = false;
 
@@ -303,19 +305,33 @@ bool boot_message_waiter() {
 void *watchdog_main(void *) {
     for (;;) {
         os_sleep_us(200 * 1000);
+        if (g_watchdog_done.load(std::memory_order_acquire))
+            return nullptr;
         double elapsed = now_seconds() - g_t0;
         bool over_deadline = g_opt.deadline_seconds > 0.0 &&
                              elapsed >= g_opt.deadline_seconds + g_opt.deadline_grace;
         bool over_close = g_close_posted && g_opt.close_watchdog_grace > 0.0 &&
                           now_seconds() - g_close_time >= g_opt.close_watchdog_grace;
-        if (!over_deadline && !over_close)
+        const uint64_t shutdown_ns = g_shutdown_started_ns.load(std::memory_order_acquire);
+        bool over_shutdown =
+            shutdown_ns && g_opt.close_watchdog_grace > 0.0 &&
+            os_monotonic_ns() - shutdown_ns >= uint64_t(g_opt.close_watchdog_grace * 1e9);
+        if (!over_deadline && !over_close && !over_shutdown)
             continue;
-        if (!g_bail_armed)
+        if (!g_bail_armed && !shutdown_ns)
             return nullptr; // the guest already finished
         g_stop_reason = "the guest stopped calling into the runtime; "
                         "stopped by the host watchdog";
         fprintf(stderr, "\n[host] watchdog: %.0fs elapsed with no response\n", elapsed);
         fflush(stderr);
+        if (g_opt.emergency_cleanup)
+            g_opt.emergency_cleanup();
+        if (g_opt.emergency_cleanup)
+            sched_dump_live_workers(stderr);
+        if (over_shutdown) {
+            fflush(stderr);
+            os_exit_immediately(4);
+        }
         // The guest thread owns the host's counters. Take the report lock so
         // the summary is a consistent snapshot, but only for a second: if the
         // guest is wedged holding it, say so and end the run anyway.
@@ -592,6 +608,8 @@ void boot_run() {
         fprintf(stderr, "[host] boot_run without a loaded image\n");
         return;
     }
+    g_watchdog_done.store(false, std::memory_order_release);
+    g_shutdown_started_ns.store(0, std::memory_order_release);
     if (g_opt.signal_handlers && !os_install_fault_handlers(fault_handler))
         fprintf(stderr, "[host] fault reporting is not available on this platform\n");
 
@@ -616,6 +634,7 @@ void boot_run() {
     }
     if (setjmp(g_bail) == 0)
         run_entry(loader_context());
+    g_shutdown_started_ns.store(os_monotonic_ns(), std::memory_order_release);
     g_bail_armed = false;
 
     if (process_exited())
@@ -661,6 +680,8 @@ void boot_run() {
         sched_dump_live_workers(stderr);
         if (timer_active)
             os_timer_resolution_end(1);
+        if (g_opt.emergency_cleanup)
+            g_opt.emergency_cleanup();
     }
     host_require_quiescent_workers(workers_stopped);
     bool torn_down = g_opt.interpreted || mods_shutdown_complete();
@@ -681,6 +702,8 @@ void boot_run() {
         LOGW("boot: %s; mod exits and reclamation did not run",
              sched_guest_threads_stopped() ? "a mod callback is still on some thread's stack"
                                            : "a guest worker outlived the run");
+    g_watchdog_done.store(true, std::memory_order_release);
+    g_shutdown_started_ns.store(0, std::memory_order_release);
 }
 
 double boot_elapsed() {
@@ -764,8 +787,9 @@ void boot_set_stop_reason(const char *reason) {
 void boot_request_close(const char *reason) {
     if (g_close_posted)
         return;
-    g_close_posted = true;
-    g_close_time = now_seconds();
+    g_close_time.store(now_seconds(), std::memory_order_relaxed);
+    if (g_close_posted.exchange(true, std::memory_order_release))
+        return;
     if (reason)
         g_stop_reason = reason;
     // The caller says why in its own words; boot only delivers the message,

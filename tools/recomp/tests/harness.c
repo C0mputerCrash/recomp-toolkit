@@ -646,7 +646,7 @@ HARNESS_EXPORT double harness_st0(const X86 *c) {
 }
 
 /* Standalone translator harness has no scheduler or sampling thread. */
-const int recomp_profile_enabled = 0;
+int recomp_profile_enabled = 0;
 void recomp_profile_push(uint32_t index) {
     (void)index;
 }

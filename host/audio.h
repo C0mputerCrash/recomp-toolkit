@@ -168,6 +168,8 @@ void host_audio_offline_end(void);
 // platform audio it runs on (SDL_Quit): left to the process's exit handlers,
 // the device's stream is destroyed after SDL is gone, through a freed mutex.
 void host_audio_shutdown(void);
+// Stops producing audio without taking mixer or device locks.
+void host_audio_request_stop(void);
 
 #ifdef __cplusplus
 }

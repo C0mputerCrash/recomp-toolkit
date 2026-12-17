@@ -10,12 +10,16 @@
 #include "../../dx/host_api.h"
 #include "../../graphics/d3d9-gl/sdl_gl_context.h"
 #include "../../platform/os.h"
+#include "../../platform/frame_metrics.h"
 #include "../../platform/os_switch_paths.h"
 #include "../../runtime/layout.h"
 #include "../../runtime/loader.h"
 #include "../../runtime/memory.h"
+#include "../../runtime/profile.h"
 #include "../../runtime/win32.h"
 #include "../boot.h"
+#include "../audio.h"
+#include "system.h"
 #include "../input.h"
 #include "../input_gate.h"
 #include "../present.h"
@@ -372,6 +376,22 @@ void pump_sdl_events() {
 void on_tick() {
     if (!boot_on_run_thread())
         return;
+    switch_system_poll();
+    if (switch_system_exit_requested())
+        g_close_requested.store(true, std::memory_order_release);
+    static bool was_docked = switch_system_docked();
+    const bool docked = switch_system_docked();
+    if (was_docked != docked) {
+        was_docked = docked;
+        auto *window = static_cast<SDL_Window *>(g_gl.window());
+        if (window) {
+            SDL_SetWindowSize(window, docked ? 1920 : 1280, docked ? 1080 : 720);
+            int w = 0, h = 0;
+            SDL_GL_GetDrawableSize(window, &w, &h);
+            log_line("[switch] mode change requested %dx%d drawable=%dx%d", docked ? 1920 : 1280,
+                     docked ? 1080 : 720, w, h);
+        }
+    }
     pump_sdl_events();
     const uint32_t now_ms = SDL_GetTicks();
     if (g_log && now_ms - g_last_log_sync_ms >= 500) {
@@ -381,9 +401,7 @@ void on_tick() {
     }
     if (g_close_requested.load(std::memory_order_acquire) && !g_close_sent) {
         g_close_sent = true;
-        if (const uint32_t hwnd = host_main_window())
-            host_post_message(hwnd, WM_CLOSE_, 0, 0);
-        boot_close_requested();
+        boot_request_close("Switch close requested");
     }
 }
 
@@ -449,6 +467,15 @@ bool ensure_fallback_gl() {
 
 extern "C" {
 
+void host_display_note_d3d9_present(int, int) {
+    ++g_present_count;
+    switch_system_first_present();
+    if (unsigned frames = frame_metrics_present()) {
+        switch_system_profile_status();
+        profile_report_now(frames);
+    }
+}
+
 void host_set_display_mode(int w, int h, int bpp) {
     (void)bpp;
     if (w > 0 && h > 0) {
@@ -502,6 +529,11 @@ void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *pal
     }
     g_gl.release_current(error);
     ++g_present_count;
+    switch_system_first_present();
+    if (unsigned frames = frame_metrics_present()) {
+        switch_system_profile_status();
+        profile_report_now(frames);
+    }
 }
 
 int host_pad_mode(void) {
@@ -546,9 +578,27 @@ int main(int argc, char **argv) {
         return 1;
     }
     log_line("[switch] paths configured ok");
+    switch_system_init(g_app_dir.c_str(), log_line);
+    if (switch_system_profile_enabled()) {
+        unsigned interval = 120;
+        if (const char *v = os_getenv("RECOMP_CPU_PROFILE_FRAMES")) {
+            char *end = nullptr;
+            unsigned long n = std::strtoul(v, &end, 10);
+            if (*v && end && !*end && n >= 1 && n <= 100000)
+                interval = unsigned(n);
+        }
+        frame_metrics_enable(interval);
+        os_setenv("RECOMP_PROFILE_PERIOD_MS", "5");
+        os_setenv("RECOMP_PROFILE_REPORT_SECONDS", "0");
+        os_setenv("RECOMP_PROFILE_INTERVAL", "1");
+        os_setenv("RECOMP_PROFILE_TOP", "25");
+        profile_enable();
+        log_line("[switch] CPU sampling enabled: period=5ms frame_interval=%u", interval);
+    }
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         log_line("[switch] FAIL SDL_Init: %s", SDL_GetError());
+        switch_system_shutdown();
         if (g_log)
             std::fclose(g_log);
         return 1;
@@ -557,8 +607,8 @@ int main(int argc, char **argv) {
 
     d3d9_gl::SdlGlConfig gl_cfg{};
     gl_cfg.title = RECOMP_GAME_NAME;
-    gl_cfg.width = kDefaultWidth;
-    gl_cfg.height = kDefaultHeight;
+    gl_cfg.width = switch_system_docked() ? 1920 : 1280;
+    gl_cfg.height = switch_system_docked() ? 1080 : 720;
     gl_cfg.major_version = 4;
     gl_cfg.minor_version = 3;
     gl_cfg.depth_bits = 24;
@@ -570,6 +620,7 @@ int main(int argc, char **argv) {
     std::string error;
     if (!g_gl.initialize(gl_cfg, error)) {
         log_line("[switch] FAIL SdlGlContext::initialize: %s", error.c_str());
+        switch_system_shutdown();
         SDL_Quit();
         if (g_log)
             std::fclose(g_log);
@@ -594,10 +645,14 @@ int main(int argc, char **argv) {
     opts.tick = on_tick;
     opts.idle_wait = on_idle_wait;
     opts.report = on_report;
+    opts.close_unwind_grace = 3.5;
+    opts.close_watchdog_grace = 5.0;
+    opts.emergency_cleanup = switch_system_shutdown;
 
     log_line("[switch] calling boot_load (GUEST_SIZE=0x%08x)", unsigned(GUEST_SIZE));
     if (!boot_load(opts)) {
         log_line("[switch] FAIL boot_load: %s", loader_error());
+        switch_system_shutdown();
         g_gl.shutdown(error);
         SDL_Quit();
         if (g_log)
@@ -609,10 +664,12 @@ int main(int argc, char **argv) {
     log_line("[switch] DirectInput notifier installed");
     log_line("[switch] calling boot_run");
     boot_run();
+    switch_system_shutdown();
     host_input_set_notify(nullptr);
     log_line("[switch] boot_run returned, input notifications=%u state reads=%u",
              host_input_notify_count(), host_input_read_count());
 
+    host_audio_shutdown();
     d3d9_gl::set_shared_sdl_gl_context(nullptr);
     g_gl.shutdown(error);
     if (g_controller) {

@@ -34,6 +34,7 @@
 //
 // Completions are lock-free atomics, fired from the render loop: a stale
 // generation names a playback that is already over and is ignored.
+#include "../../platform/frame_metrics.h"
 #include "../../platform/os.h"
 #include "../audio.h"
 #include "../audio_capture.h"
@@ -66,6 +67,7 @@
 // How many samples the clipper had to take the top off, and the worst one it
 // saw. Both are written from the render thread and read from anywhere, so both
 // are relaxed atomics; neither is used for anything but the report.
+std::atomic<bool> g_audio_stop_requested{false};
 std::atomic<uint64_t> g_clipped_samples{0};
 std::atomic<uint32_t> g_worst_over_bits{0}; // a float, bit for bit
 
@@ -300,6 +302,9 @@ void render_player(int32_t id, Player &p, float *left, float *right, uint32_t fr
 // The whole mix for one block, into deinterleaved buffers that arrive zeroed.
 // Voices, then the music, then the clipper, then the capture.
 void render_block(float *left, float *right, uint32_t frames) {
+    FRAME_METRIC_SCOPE(Audio);
+    if (g_audio_stop_requested.load(std::memory_order_relaxed))
+        return;
     uint32_t busy = 0;
     {
         std::lock_guard<std::mutex> render(g_render_mutex);
@@ -1430,6 +1435,9 @@ extern "C" void host_audio_capture_end(void) {
 
 // --- offline rendering, which is how a test hears anything -------------------
 //
+extern "C" void host_audio_request_stop(void) {
+    g_audio_stop_requested.store(true, std::memory_order_release);
+}
 extern "C" void host_audio_shutdown(void) {
     std::lock_guard<std::mutex> api(g_api_mutex);
     if (g_sink) {

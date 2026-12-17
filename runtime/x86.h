@@ -812,7 +812,7 @@ static inline void recomp_check_saved(X86 *c, uint32_t target, const RecompSaved
         c->r[7] != before->edi)
         recomp_saved_changed(c, target, before);
 }
-extern const int recomp_profile_enabled;
+extern int recomp_profile_enabled;
 void recomp_profile_push(uint32_t index);
 void recomp_profile_pop(void);
 
