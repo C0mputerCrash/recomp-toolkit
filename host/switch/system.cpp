@@ -89,8 +89,8 @@ void apply_mode() {
     if (no_oc) {
         log_line("[switch] clocks: disabled by no-oc.flag");
     } else if (connected) {
-        const u32 rates[] = {1785000000u, effective_docked ? 768000000u : 460800000u};
-        for (u32 module = 0; module < 2; ++module) {
+        const u32 rates[] = {1785000000u, effective_docked ? 768000000u : 460800000u, 1600000000u};
+        for (u32 module = 0; module < 3; ++module) {
             Result rc = set_override(&service, module, rates[module]);
             if (R_SUCCEEDED(rc)) {
                 changed.fetch_or(1u << module, std::memory_order_release);
@@ -103,7 +103,7 @@ void apply_mode() {
                          unsigned(rc));
             }
         }
-        log_line("[switch] clocks: sys-clk cpu=1785MHz gpu=%u Hz mem=unchanged applied_mask=%u",
+        log_line("[switch] clocks: sys-clk cpu=1785MHz gpu=%u Hz mem=1600MHz applied_mask=%u",
                  effective_docked ? 768000000u : 460800000u, changed.load());
     } else {
         log_line("[switch] clocks: sys-clk unavailable, fallback=%s",
@@ -159,6 +159,8 @@ bool switch_system_exit_requested() {
     return exit_requested.load(std::memory_order_acquire);
 }
 void switch_system_profile_status() {
+    // sys-clk applies overrides asynchronously; the rate read at apply time can predate them.
+    clock_rates();
     log_line("[cpu-profile] docked=%d forced=%d override_mask=%u measured_hz=%u/%u/%u",
              int(effective_docked.load()), int(force_docked), changed.load(), measured_cpu.load(),
              measured_gpu.load(), measured_mem.load());
@@ -183,7 +185,7 @@ void switch_system_shutdown() {
         Service cleanup{};
         Result rc = smGetService(&cleanup, "sys:clk");
         if (R_SUCCEEDED(rc)) {
-            for (u32 module = 0; module < 2; ++module) {
+            for (u32 module = 0; module < 3; ++module) {
                 if (mask & (1u << module)) {
                     Result reset = set_override(&cleanup, module, 0);
                     log_line("[switch] reset clock module=%u rc=%08x", module, unsigned(reset));

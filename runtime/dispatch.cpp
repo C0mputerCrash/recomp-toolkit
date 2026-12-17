@@ -95,7 +95,7 @@ void recomp_region_invoke(X86 *c, const RecompRegion *r, uint32_t target) {
     recomp_save(c, &saved);
     recomp_execution_checkpoint(c);
     if (recomp_profile_enabled)
-        recomp_profile_push(r->index);
+        recomp_profile_push_at(r->start, r->index);
     r->fn(c, target);
     if (recomp_profile_enabled)
         recomp_profile_pop();

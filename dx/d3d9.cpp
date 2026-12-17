@@ -32,6 +32,35 @@
 #include <cmath>
 #include <exception>
 
+static std::atomic<uint32_t> g_d3d9_presents{0};
+uint32_t dx_d3d9_present_count() {
+    return g_d3d9_presents.load(std::memory_order_relaxed);
+}
+static std::atomic<uint32_t> g_frame_draws{0};
+// A loading screen shows a still movie in a handful of draws while a worker
+// decodes assets, and only one guest thread runs at a time. After such a frame
+// the presenting thread hands its time to runnable workers until the budget
+// since the previous present is spent.
+static void yield_after_light_frame() {
+    static const uint64_t budget_ns = [] {
+        const char *v = recomp_env("PRESENT_YIELD_MS");
+        const unsigned long ms = v ? std::strtoul(v, nullptr, 10) : 0;
+        return uint64_t(std::min(ms, 1000ul)) * 1000000u;
+    }();
+    static uint64_t last = 0;
+    const uint32_t draws = g_frame_draws.exchange(0, std::memory_order_relaxed);
+    if (budget_ns && draws <= 64 && last && dx_bink_still_open()) {
+        while (os_monotonic_ns() - last < budget_ns && host_guest_yield()) {
+        }
+    }
+    last = os_monotonic_ns();
+}
+static void note_d3d9_present(int w, int h) {
+    g_d3d9_presents.fetch_add(1, std::memory_order_relaxed);
+    host_display_note_d3d9_present(w, h);
+    yield_after_light_frame();
+}
+
 #define MAKE_D3DHRESULT(code) (0x88760000u | (uint32_t)(code))
 static const uint32_t D3D_OK9 = 0u;
 static const uint32_t D3DERR_NOTAVAILABLE = MAKE_D3DHRESULT(2154);
@@ -1525,7 +1554,7 @@ void Dev_Present(X86 *c) {
             return;
         }
         if (direct_presented && result.width && result.height && result.bytes.empty()) {
-            host_display_note_d3d9_present(int(result.width), int(result.height));
+            note_d3d9_present(int(result.width), int(result.height));
             com_ret(c, D3D_OK9);
             return;
         }
@@ -1545,7 +1574,7 @@ void Dev_Present(X86 *c) {
                       uint32_t(result.bytes[i * 4 + 1]) << 8 | uint32_t(result.bytes[i * 4 + 2]);
         gdi_present_surface(dev->id, dev->hwnd, argb.data(), int(result.width), int(result.height),
                             fullscreen, !fullscreen);
-        host_display_note_d3d9_present(int(result.width), int(result.height));
+        note_d3d9_present(int(result.width), int(result.height));
         com_ret(c, D3D_OK9);
         return;
     }
@@ -1566,7 +1595,7 @@ void Dev_Present(X86 *c) {
         // exactly as for native texture handoff.
         gdi_present_external(dev->id, dev->hwnd, (int)result.width, (int)result.height, fullscreen,
                              !fullscreen, fetch_presented);
-        host_display_note_d3d9_present((int)result.width, (int)result.height);
+        note_d3d9_present((int)result.width, (int)result.height);
         presented = true;
     }
     if (!presented && !dx_dump_enabled() && direct && dev->d3d9_device->native_present_available) {
@@ -5752,6 +5781,7 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
 
 // (this, PrimitiveType, StartVertex, PrimitiveCount)
 void Dev_DrawPrimitive(X86 *c) {
+    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives from vertex %u, from the bound stream", g_draws,
@@ -5791,6 +5821,7 @@ void Dev_DrawPrimitive(X86 *c) {
 
 // (this, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount)
 void Dev_DrawIndexedPrimitive(X86 *c) {
+    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives, %u vertices from index %u, indexed", g_draws,
@@ -5833,6 +5864,7 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
 // game draws.
 
 void Dev_DrawPrimitiveUP(X86 *c) {
+    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting()) {
         LOGW("d3d9: draw %u: %s, %u primitives, %u-byte vertices inline at %08x", g_draws,
@@ -5886,6 +5918,7 @@ void Dev_DrawPrimitiveUP(X86 *c) {
 // (this, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
 //  pIndexData, IndexDataFormat, pVertexStreamZeroData, Stride)
 void Dev_DrawIndexedPrimitiveUP(X86 *c) {
+    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives, %u vertices of %u bytes inline at %08x, "

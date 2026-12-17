@@ -115,7 +115,6 @@ void log_line(const char *fmt, ...) {
         va_end(args);
         std::fprintf(g_log, "\n");
         std::fflush(g_log);
-        ::fsync(STDERR_FILENO);
     }
 }
 
@@ -201,7 +200,9 @@ void init_sd_logging() {
     ensure_dir(g_app_dir + "/shader-cache");
     g_log_path = g_app_dir + "/switch-latest.log";
     if (std::freopen(g_log_path.c_str(), "w", stderr)) {
-        std::setvbuf(stderr, nullptr, _IONBF, 0);
+        // Runtime diagnostics reach stderr line by line; on_tick syncs every 500 ms.
+        static char log_buffer[16384];
+        std::setvbuf(stderr, log_buffer, _IOFBF, sizeof log_buffer);
         g_log = stderr;
     }
     log_line("== Switch host start (%s, version %s) ==", RECOMP_GAME_NAME, RECOMP_VERSION);
@@ -214,9 +215,15 @@ void init_sd_logging() {
 void apply_switch_defaults() {
     if (!os_getenv("RECOMP_NATIVE_INFLATE"))
         os_setenv("RECOMP_NATIVE_INFLATE",
-                  file_exists(g_app_dir + "/native-inflate.flag") ? "1" : "0");
+                  file_exists(g_app_dir + "/no-native-inflate.flag") ? "0" : "1");
     if (!os_getenv("RECOMP_SKIP_BINK"))
         os_setenv("RECOMP_SKIP_BINK", file_exists(g_app_dir + "/bink-playback.flag") ? "0" : "1");
+    if (!os_getenv("RECOMP_PRESENT_YIELD_MS"))
+        os_setenv("RECOMP_PRESENT_YIELD_MS",
+                  file_exists(g_app_dir + "/no-load-yield.flag") ? "0" : "250");
+    if (!os_getenv("RECOMP_SKIP_STARTUP_BINK"))
+        os_setenv("RECOMP_SKIP_STARTUP_BINK",
+                  file_exists(g_app_dir + "/startup-movies.flag") ? "0" : "1");
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
         os_setenv("RECOMP_D3D9_BACKEND", "gl");
     if (!os_getenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES"))
@@ -269,8 +276,11 @@ void apply_switch_defaults() {
                  os_getenv("RECOMP_D3D9_GL_DRAW_TRACE_FRAME"));
     }
     os_setenv("RECOMP_EXE", g_exe_path.c_str());
-    log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_D3D9_BACKEND=%s",
-             os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));
+    log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_SKIP_STARTUP_BINK=%s "
+             "RECOMP_NATIVE_INFLATE=%s RECOMP_PRESENT_YIELD_MS=%s RECOMP_D3D9_BACKEND=%s",
+             os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_SKIP_STARTUP_BINK"),
+             os_getenv("RECOMP_NATIVE_INFLATE"), os_getenv("RECOMP_PRESENT_YIELD_MS"),
+             os_getenv("RECOMP_D3D9_BACKEND"));
 }
 
 void switch_swap_window(void *, void *window) {
@@ -546,12 +556,26 @@ bool ensure_fallback_gl() {
     return true;
 }
 
+// One line per 10 s of presenting marks load phases without the profiler.
+void note_timeline() {
+    static double last_t = 0.0;
+    static uint64_t last_presents = 0;
+    const double t = boot_elapsed();
+    if (g_present_count != 1 && t - last_t < 10.0)
+        return;
+    const double fps = t > last_t ? double(g_present_count - last_presents) / (t - last_t) : 0.0;
+    log_line("[timeline] t=%.1fs presents=%" PRIu64 " fps=%.2f", t, g_present_count, fps);
+    last_t = t;
+    last_presents = g_present_count;
+}
+
 } // namespace
 
 extern "C" {
 
 void host_display_note_d3d9_present(int, int) {
     ++g_present_count;
+    note_timeline();
     switch_system_first_present();
     if (unsigned frames = frame_metrics_present()) {
         switch_system_profile_status();
@@ -615,6 +639,7 @@ void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *pal
     }
     g_gl.release_current(error);
     ++g_present_count;
+    note_timeline();
     switch_system_first_present();
     if (unsigned frames = frame_metrics_present()) {
         switch_system_profile_status();

@@ -258,3 +258,7 @@ void d3d_forget_surface(ComObj *surface);
 // channels share one numbering so the host mixer sees a flat channel space.
 int32_t dx_alloc_audio_channel();
 void dx_free_audio_channel(int32_t ch);
+// Direct3D 9 presents completed since startup.
+uint32_t dx_d3d9_present_count();
+// A decoded single-frame movie is open, as on a loading screen.
+bool dx_bink_still_open();

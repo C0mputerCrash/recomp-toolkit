@@ -30,6 +30,8 @@ void profile_note_guest_ms(double milliseconds);
 extern "C" {
 extern int recomp_profile_enabled;
 void recomp_profile_push(uint32_t index);
+// Pushes an auxiliary module's table index, tagged with the module owning addr.
+void recomp_profile_push_at(uint32_t addr, uint32_t index);
 void recomp_profile_pop();
 uint32_t recomp_profile_depth();
 void recomp_profile_truncate(uint32_t depth);

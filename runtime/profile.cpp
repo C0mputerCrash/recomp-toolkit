@@ -33,6 +33,7 @@ void profile_enable() {
     recomp_profile_enabled = 1;
 }
 // Generated table supplies names; runtime-only tests need no generated table.
+static const char *profile_name(uint32_t index);
 extern "C" __attribute__((weak)) const char *recomp_profile_name(uint32_t) {
     return nullptr;
 }
@@ -127,7 +128,7 @@ void report_thread_interval(size_t limit) {
     });
     for (size_t i = 0; i < rows.size() && i < limit; ++i) {
         auto r = rows[i];
-        const char *name = recomp_profile_name(r.index);
+        const char *name = profile_name(r.index);
         fprintf(stderr, "[cpu-profile] tid=%u function=%s index=%u share=%.2f%% samples=%llu\n",
                 r.tid, name ? name : "unknown", r.index, 100.0 * r.samples / totals[r.tid],
                 (unsigned long long)r.samples);
@@ -155,7 +156,7 @@ void report_interval(const std::vector<ProfileSample> &rows, size_t limit) {
     fprintf(stderr, "profile interval: attributed=%llu\n", (unsigned long long)total);
     for (size_t i = 0; i < delta.size() && i < limit; ++i) {
         auto row = delta[i];
-        const char *name = recomp_profile_name(row.index);
+        const char *name = profile_name(row.index);
         if (name)
             fprintf(stderr, "profile interval: %s %.2f%% %llu\n", name,
                     total ? 100.0 * row.samples / total : 0.0, (unsigned long long)row.samples);
@@ -205,7 +206,7 @@ void report(bool live) {
     }
     for (size_t i = 0; i < rows.size() && i < limit; ++i) {
         auto row = rows[i];
-        const char *name = recomp_profile_name(row.index);
+        const char *name = profile_name(row.index);
         if (!name) {
             fprintf(stderr, "profile: unresolved index=%u samples=%llu\n", row.index,
                     (unsigned long long)row.samples);
@@ -309,6 +310,31 @@ extern "C" void recomp_profile_push(uint32_t index) {
     }
     local->stack.push_back(index);
     local->slot.top.store(index, std::memory_order_relaxed);
+}
+constexpr uint32_t kModuleTag = 0x80000000u;
+constexpr uint32_t kModuleIndexBits = 20;
+extern "C" void recomp_profile_push_at(uint32_t addr, uint32_t index) {
+    if (!recomp_profile_enabled)
+        return;
+    const RecompModule *m = recomp_module_containing(addr);
+    uint32_t slot = 0;
+    for (; m && slot < recomp_module_count() && recomp_module_at(slot) != m; ++slot) {
+    }
+    if (m && slot < 0x7ffu && index < (1u << kModuleIndexBits))
+        index = kModuleTag | (slot << kModuleIndexBits) | index;
+    recomp_profile_push(index);
+}
+static const char *profile_name(uint32_t index) {
+    if (index == PROFILE_IDLE || !(index & kModuleTag))
+        return recomp_profile_name(index);
+    const RecompModule *m = recomp_module_at((index & ~kModuleTag) >> kModuleIndexBits);
+    const uint32_t i = index & ((1u << kModuleIndexBits) - 1);
+    if (!m || i >= m->func_count)
+        return nullptr;
+    thread_local char name[96];
+    std::snprintf(name, sizeof name, "%s!%s", m->name,
+                  m->profile_names && m->profile_names[i] ? m->profile_names[i] : "?");
+    return name;
 }
 extern "C" uint32_t recomp_profile_depth() {
     if (!recomp_profile_enabled)

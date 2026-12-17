@@ -362,6 +362,7 @@ struct D3d9HostDevice {
                         gl_session->configure_program_binary_disk_cache(
                             gl_program_binary_cache.get(), &gl_program_binary_api, gl_driver_vendor,
                             gl_driver_renderer, gl_driver_version);
+                        LOGW("d3d9: GL program-binary cache at %s", cache_dir.c_str());
                     } catch (const std::bad_alloc &) {
                         LOGW("d3d9: GL program-binary cache allocation failed; using memory cache");
                     }
@@ -370,6 +371,8 @@ struct D3d9HostDevice {
                          directory_error.message().c_str());
                 }
             }
+        } else {
+            LOGW("d3d9: GL program binaries unavailable: %s", binary_api_error.c_str());
         }
         const d3d9_gl::SessionConfig session_config{
             width, height, color_format, depth_format, 32u * 1024u * 1024u, 16, 512, 256};

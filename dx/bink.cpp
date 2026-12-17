@@ -394,6 +394,16 @@ static bool skip_bink_enabled() {
     return skip;
 }
 
+// Movies the guest opens before its first Direct3D 9 present are its startup
+// sequence (logos, intro). They can be skipped alone, keeping later movies.
+static bool skip_startup_bink() {
+    static const bool skip = [] {
+        const char *v = recomp_env("SKIP_STARTUP_BINK");
+        return v && strcmp(v, "1") == 0;
+    }();
+    return skip && dx_d3d9_present_count() == 0;
+}
+
 void BinkOpen(X86 *c) {
     set_eax(c, 0);
     g_error[0] = 0;
@@ -430,7 +440,7 @@ void BinkOpen(X86 *c) {
     }
     if (!prepare_streams(*p))
         return;
-    if (skip_bink_enabled()) {
+    if (skip_bink_enabled() || skip_startup_bink()) {
         // The game tests LastFrameNum == Frames to leave its movie loop.
         // Merely shortening the stream still permits the player to seek back
         // to frame one. Report completion immediately and never decode it.
@@ -438,7 +448,9 @@ void BinkOpen(X86 *c) {
         p->sound_on = false;
         p->current = p->count;
         p->displayed = p->count;
-        log_once("bink.skip", "bink: RECOMP_SKIP_BINK=1 reports movies finished");
+        log_once("bink.skip", skip_bink_enabled()
+                                  ? "bink: RECOMP_SKIP_BINK=1 reports movies finished"
+                                  : "bink: startup movies reported finished");
     }
     uint32_t rec = heap_alloc(BINK_RECORD_BYTES, true, 16);
     if (!rec) {
@@ -1219,6 +1231,17 @@ const ImportShim g_video_shims[] = {
 };
 
 } // namespace
+
+// A decoded single-frame movie is a still image: games show them as loading
+// screens while worker threads load.
+bool dx_bink_still_open() {
+#ifdef RECOMP_HAVE_FFMPEG
+    for (const auto &entry : g_players)
+        if (!entry.second->skipped && !entry.second->failed && entry.second->count == 1)
+            return true;
+#endif
+    return false;
+}
 
 void bink_shutdown() {
 #ifdef RECOMP_HAVE_FFMPEG

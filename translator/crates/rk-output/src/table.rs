@@ -276,6 +276,7 @@ pub fn module_table(
     let n = entry_names.len();
     let mut s = String::new();
     s.push_str("#include \"funcs.h\"\n#include \"thunks.h\"\n\n");
+    s.push_str("void recomp_profile_push_at(uint32_t addr, uint32_t index);\n\n");
     let _ = writeln!(s, "static const uint32_t {p}addrs[] = {{");
     addr_rows(&mut s, entry_names);
     s.push_str("};\n");
@@ -310,7 +311,10 @@ pub fn module_table(
     let _ = write!(s, "        else {p}base[i](c);\n        return;\n    }}\n");
     s.push_str("    RecompSaved saved_; recomp_save(c, &saved_);\n");
     s.push_str("    recomp_execution_checkpoint(c);\n");
-    s.push_str("    if (recomp_profile_enabled) recomp_profile_push(i);\n");
+    let _ = writeln!(
+        s,
+        "    if (recomp_profile_enabled) recomp_profile_push_at({p}addrs[i], i);"
+    );
     let _ = writeln!(
         s,
         "    if (__atomic_load_n(&{p}hooked[i], __ATOMIC_ACQUIRE)) recomp_hook_{key}(c, i);"
