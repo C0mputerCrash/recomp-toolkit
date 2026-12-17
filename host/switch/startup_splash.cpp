@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 namespace {
 
@@ -38,7 +39,7 @@ struct SplashGl {
 bool switch_draw_startup_splash(void *window, bool initial) {
     static SplashGl gl;
     static bool finished = false;
-    static uint32_t first_present = 0;
+    static uint32_t last_report = 0;
     static bool started = false;
     if (!window || !gl.ready() || finished)
         return false;
@@ -53,19 +54,20 @@ bool switch_draw_startup_splash(void *window, bool initial) {
     GLint pack_skip_rows = 0, pack_skip_pixels = 0;
     gl.get_int(GL_PACK_SKIP_ROWS, &pack_skip_rows);
     gl.get_int(GL_PACK_SKIP_PIXELS, &pack_skip_pixels);
-    if (draw_fbo || read_fbo || pack_buffer || pack_skip_rows || pack_skip_pixels) {
-        finished = true;
+    // An offscreen framebuffer can be bound temporarily during startup.
+    // Leave it untouched and retry on the next default-framebuffer present.
+    if (draw_fbo || read_fbo || pack_buffer || pack_skip_rows || pack_skip_pixels)
         return false;
-    }
     if (!initial) {
         const uint32_t now = SDL_GetTicks();
         if (!started) {
-            first_present = now;
+            last_report = now;
             started = true;
+            std::fprintf(stderr, "[switch] startup splash waiting for visible game frame\n");
         }
-        if (now - first_present >= 30000) {
-            finished = true;
-            return false;
+        if (now - last_report >= 60000) {
+            last_report = now;
+            std::fprintf(stderr, "[switch] startup splash still waiting for visible game frame\n");
         }
         for (int iy = 1; iy <= 3; ++iy) {
             for (int ix = 1; ix <= 3; ++ix) {
@@ -73,6 +75,7 @@ bool switch_draw_startup_splash(void *window, bool initial) {
                 gl.read(w * ix / 4, h * iy / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
                 if (std::max({pixel[0], pixel[1], pixel[2]}) > 8) {
                     finished = true;
+                    std::fprintf(stderr, "[switch] startup splash released to game\n");
                     return false;
                 }
             }
@@ -114,6 +117,8 @@ bool switch_draw_startup_splash(void *window, bool initial) {
         }
     }
     rect(cx - 28 * unit, cy + 10 * unit, 56 * unit, unit, 0.16f, 0.55f, 0.68f);
+    const int phase = int((SDL_GetTicks() / 120) % 8);
+    rect(cx - 28 * unit + phase * 7 * unit, cy + 10 * unit, 7 * unit, unit, 0.65f, 0.88f, 0.95f);
     gl.scissor(old_scissor[0], old_scissor[1], old_scissor[2], old_scissor[3]);
     if (!scissor_enabled)
         gl.disable(GL_SCISSOR_TEST);

@@ -114,6 +114,7 @@ struct BinkPlayer {
     bool paused = false;
     bool eof = false, flushed = false, failed = false;
     bool have_frame = false, audio_started = false, audio_unavailable = false;
+    bool skipped = false;
     // BinkSetSoundOnOff: the guest movie player enables/disables the stream's
     // audio. Kept here because audio is host-rendered, not mixed by the guest.
     bool sound_on = true;
@@ -429,10 +430,15 @@ void BinkOpen(X86 *c) {
     }
     if (!prepare_streams(*p))
         return;
-    if (skip_bink_enabled() && p->count > 2) {
-        p->count = 2;
+    if (skip_bink_enabled()) {
+        // The game tests LastFrameNum == Frames to leave its movie loop.
+        // Merely shortening the stream still permits the player to seek back
+        // to frame one. Report completion immediately and never decode it.
+        p->skipped = true;
         p->sound_on = false;
-        log_once("bink.skip", "bink: RECOMP_SKIP_BINK=1 clamping videos to 2 frames");
+        p->current = p->count;
+        p->displayed = p->count;
+        log_once("bink.skip", "bink: RECOMP_SKIP_BINK=1 reports movies finished");
     }
     uint32_t rec = heap_alloc(BINK_RECORD_BYTES, true, 16);
     if (!rec) {
@@ -569,7 +575,7 @@ void BinkDoFrame(X86 *c) {
     set_eax(c, 0);
     uint32_t rec = arg(c, 0);
     BinkPlayer *p = player_for(rec);
-    if (!p || p->failed)
+    if (!p || p->failed || p->skipped)
         return;
     // Some guests only react to keys/clicks inside the video loop. Finish
     // its record so the outer message loop can handle the pending close.
@@ -606,7 +612,7 @@ bool bink_seek_frame(BinkPlayer &p, uint32_t frame) {
 void BinkNextFrame(X86 *c) {
     uint32_t rec = arg(c, 0);
     if (BinkPlayer *p = player_for(rec)) {
-        if (host_close_requested()) {
+        if (p->skipped || host_close_requested()) {
             p->current = p->count;
             p->displayed = p->count;
         } else if (!p->failed) {
@@ -776,7 +782,7 @@ void BinkWait(X86 *c) {
     if (p)
         service_audio(rec, *p);
     uint32_t wait = 0;
-    if (p && !p->failed && !host_close_requested()) {
+    if (p && !p->skipped && !p->failed && !host_close_requested()) {
         // The ABI's millisecond expression truncates, rather than rounding.
         int64_t due =
             av_rescale_rnd((int64_t)(p->current - 1) * 1000, p->fps.den, p->fps.num, AV_ROUND_DOWN);
