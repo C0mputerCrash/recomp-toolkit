@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
+#include <cstdlib>
 
 namespace {
 
@@ -27,10 +29,11 @@ struct SplashGl {
     decltype(&glClear) clear = gl_function<decltype(clear)>("glClear");
     decltype(&glScissor) scissor = gl_function<decltype(scissor)>("glScissor");
     decltype(&glReadPixels) read = gl_function<decltype(read)>("glReadPixels");
+    decltype(&glPixelStorei) pixel_store = gl_function<decltype(pixel_store)>("glPixelStorei");
 
     bool ready() const {
         return get_int && get_float && get_bool && enabled && enable && disable && color_mask &&
-               clear_color && clear && scissor && read;
+               clear_color && clear && scissor && read && pixel_store;
     }
 };
 
@@ -41,6 +44,10 @@ bool switch_draw_startup_splash(void *window, bool initial) {
     static bool finished = false;
     static uint32_t last_report = 0;
     static bool started = false;
+    static uint32_t last_probe = 0;
+    static uint8_t splash_background[4] = {};
+    static bool have_background = false;
+    static std::vector<uint8_t> pixels;
     if (!window || !gl.ready() || finished)
         return false;
     int w = 0, h = 0;
@@ -69,12 +76,48 @@ bool switch_draw_startup_splash(void *window, bool initial) {
             last_report = now;
             std::fprintf(stderr, "[switch] startup splash still waiting for visible game frame\n");
         }
-        for (int iy = 1; iy <= 3; ++iy) {
-            for (int ix = 1; ix <= 3; ++ix) {
-                uint8_t pixel[4] = {};
-                gl.read(w * ix / 4, h * iy / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
-                if (std::max({pixel[0], pixel[1], pixel[2]}) > 8) {
+        // A loading image can lie entirely between the old nine sample
+        // points. Read the default backbuffer at most once per second and
+        // examine a grid across it. Ignore the splash's own central artwork
+        // and background, which may survive a buffer swap.
+        if (have_background && (last_probe == 0 || now - last_probe >= 1000) && w <= 4096 &&
+            h <= 2160) {
+            last_probe = now;
+            const size_t bytes = size_t(w) * size_t(h) * 4;
+            try {
+                pixels.resize(bytes);
+            } catch (...) {
+                pixels.clear();
+            }
+            if (pixels.size() == bytes) {
+                GLint alignment = 4, row_length = 0;
+                gl.get_int(GL_PACK_ALIGNMENT, &alignment);
+                gl.get_int(GL_PACK_ROW_LENGTH, &row_length);
+                // Do not consume an existing GL error from the game.
+                gl.pixel_store(GL_PACK_ALIGNMENT, 1);
+                gl.pixel_store(GL_PACK_ROW_LENGTH, 0);
+                gl.read(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                gl.pixel_store(GL_PACK_ALIGNMENT, alignment);
+                gl.pixel_store(GL_PACK_ROW_LENGTH, row_length);
+                bool visible = false;
+                for (int y = h / 64; y < h && !visible; y += std::max(1, h / 48)) {
+                    for (int x = w / 64; x < w; x += std::max(1, w / 64)) {
+                        if (std::abs(x - w / 2) < w / 6 && std::abs(y - h / 2) < h / 8)
+                            continue;
+                        const size_t at = (size_t(y) * w + x) * 4;
+                        const int r = pixels[at], g = pixels[at + 1], b = pixels[at + 2];
+                        const int difference = std::max({std::abs(r - splash_background[0]),
+                                                         std::abs(g - splash_background[1]),
+                                                         std::abs(b - splash_background[2])});
+                        if (std::max({r, g, b}) > 8 && difference > 4) {
+                            visible = true;
+                            break;
+                        }
+                    }
+                }
+                if (visible) {
                     finished = true;
+                    std::vector<uint8_t>().swap(pixels);
                     std::fprintf(stderr, "[switch] startup splash released to game\n");
                     return false;
                 }
@@ -124,5 +167,9 @@ bool switch_draw_startup_splash(void *window, bool initial) {
         gl.disable(GL_SCISSOR_TEST);
     gl.clear_color(old_color[0], old_color[1], old_color[2], old_color[3]);
     gl.color_mask(old_mask[0], old_mask[1], old_mask[2], old_mask[3]);
+    if (initial) {
+        gl.read(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, splash_background);
+        have_background = true;
+    }
     return true;
 }
