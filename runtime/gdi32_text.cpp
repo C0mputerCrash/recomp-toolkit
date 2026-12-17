@@ -1,6 +1,6 @@
 // Text for guest canvases: a TrueType face the program registered when its font
-// names one, the bundled stand-in when it names a Windows interface face, else
-// fixed 8x16 bitmap cells. No host font services or guest
+// names one, or the bundled stand-in for Windows interface and default faces.
+// No host font services or guest
 // pointers escape this file; callbacks receive temporary guest-heap records.
 #include "gdi32_internal.h"
 #include <cstdlib>
@@ -124,9 +124,10 @@ struct Pen {
     const TrueTypeFace *face = nullptr;
     double scale = 0;
     int64_t cells = 1;
+    bool fixed_cells = false;
     TrueTypeMetrics metrics;
     int64_t advance(uint32_t ch) const {
-        return face ? truetype_advance(face, scale, ch) : 8 * cells;
+        return face && !fixed_cells ? truetype_advance(face, scale, ch) : 8 * cells;
     }
     int64_t height() const {
         return face ? metrics.height : 16 * cells;
@@ -144,13 +145,23 @@ struct Pen {
         if (dc->bk_mode == 2)
             fill(hdc, {int32_t(x), int32_t(y), int32_t(x + width), int32_t(y + metrics.height)},
                  argb(dc->bk_color));
-        const TrueTypeGlyph &g = truetype_glyph(face, scale, ch);
+        const int32_t advance_px = truetype_advance(face, scale, ch);
+        const double scale_x =
+            fixed_cells && advance_px > width ? scale * double(width) / advance_px : scale;
+        const TrueTypeGlyph &g = truetype_glyph_scaled(face, scale_x, scale, ch);
         const int64_t baseline = y + metrics.ascent;
+        const int64_t glyph_x =
+            x + (fixed_cells ? (width - truetype_advance(face, scale_x, ch)) / 2 : 0);
         for (int32_t j = 0; j < g.h; ++j)
             for (int32_t i = 0; i < g.w; ++i)
-                if (uint8_t cover = g.coverage[size_t(j) * size_t(g.w) + size_t(i)])
-                    write_pixel(hdc, x + g.x + i, baseline + g.y + j, (uint32_t(cover) << 24) | fg,
-                                true);
+                if ((!fixed_cells ||
+                     (glyph_x + g.x + i >= x && glyph_x + g.x + i < x + width &&
+                      baseline + g.y + j >= y && baseline + g.y + j < y + metrics.height)) &&
+                    g.coverage[size_t(j) * size_t(g.w) + size_t(i)]) {
+                    uint8_t cover = g.coverage[size_t(j) * size_t(g.w) + size_t(i)];
+                    write_pixel(hdc, glyph_x + g.x + i, baseline + g.y + j,
+                                (uint32_t(cover) << 24) | fg, true);
+                }
         if (underline)
             for (int64_t yy = baseline + 1;
                  yy <= baseline + std::max<int64_t>(1, metrics.height / 16); ++yy)
@@ -163,8 +174,20 @@ Pen pen_of(uint32_t hdc) {
     pen.cells = font_scale(hdc);
     auto *dc = dc_of(hdc);
     auto it = objects().find(dc ? dc->font : 0);
-    if (it == objects().end() || it->second.kind != Object::Font)
+    auto default_font = [&]() {
+        pen.face = truetype_default_face(400);
+        if (pen.face) {
+            pen.fixed_cells = true;
+            pen.scale = truetype_scale(pen.face, int32_t(16 * pen.cells));
+            pen.metrics.height = int32_t(16 * pen.cells);
+            pen.metrics.ascent = int32_t(13 * pen.cells);
+            pen.metrics.descent = int32_t(3 * pen.cells);
+            pen.metrics.average = pen.metrics.maximum = int32_t(8 * pen.cells);
+        }
         return pen;
+    };
+    if (it == objects().end() || it->second.kind != Object::Font)
+        return default_font();
     std::string family;
     for (size_t i = 0; i < 32; ++i) {
         uint16_t unit =
@@ -174,7 +197,7 @@ Pen pen_of(uint32_t hdc) {
         family.push_back(unit < 128 ? char(unit) : '?');
     }
     if (family.empty())
-        return pen;
+        return default_font();
     pen.face =
         truetype_find(family, int32_t(font_word(it->second, 16)), it->second.logfont[20] != 0);
     if (!pen.face) {

@@ -44,6 +44,8 @@ const TrueTypeFace *truetype_find(const std::string &family, int32_t weight = 40
 // takes the semibold. Only for a family truetype_find does not know: what a
 // program registers itself always wins.
 const TrueTypeFace *truetype_windows_substitute(const std::string &family, int32_t weight);
+// Bundled face used for the default GDI font, whose cell metrics remain fixed.
+const TrueTypeFace *truetype_default_face(int32_t weight);
 // The scale for a LOGFONT height: negative is the em in pixels, positive the
 // cell height, zero a 16-pixel cell.
 double truetype_scale(const TrueTypeFace *face, int32_t lf_height);
@@ -55,4 +57,6 @@ const std::string &truetype_full_name(const TrueTypeFace *face);
 int32_t truetype_advance(const TrueTypeFace *face, double scale, uint32_t codepoint);
 // One glyph's coverage, cached; valid until the next call.
 const TrueTypeGlyph &truetype_glyph(const TrueTypeFace *face, double scale, uint32_t codepoint);
+const TrueTypeGlyph &truetype_glyph_scaled(const TrueTypeFace *face, double scale_x, double scale_y,
+                                           uint32_t codepoint);
 } // namespace gdi

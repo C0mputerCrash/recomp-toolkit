@@ -185,12 +185,15 @@ const TrueTypeFace *truetype_windows_substitute(const std::string &family, int32
     const std::string key = lower_ascii(family);
     if (std::find(std::begin(windows_sans), std::end(windows_sans), key) == std::end(windows_sans))
         return nullptr;
+    return truetype_default_face(weight);
+}
+
+const TrueTypeFace *truetype_default_face(int32_t weight) {
     static const std::unique_ptr<TrueTypeFace> regular =
         bundled_face(bundled_sans_regular, bundled_sans_regular_size);
     static const std::unique_ptr<TrueTypeFace> semibold =
         bundled_face(bundled_sans_semibold, bundled_sans_semibold_size);
-    const TrueTypeFace *face = weight >= 600 && semibold ? semibold.get() : regular.get();
-    return face;
+    return weight >= 600 && semibold ? semibold.get() : regular.get();
 }
 
 namespace {
@@ -322,8 +325,14 @@ int32_t truetype_advance(const TrueTypeFace *face, double scale, uint32_t codepo
 }
 
 const TrueTypeGlyph &truetype_glyph(const TrueTypeFace *face, double scale, uint32_t codepoint) {
-    static std::map<std::tuple<const TrueTypeFace *, double, uint32_t>, TrueTypeGlyph> cache;
-    auto key = std::make_tuple(face, scale, codepoint);
+    return truetype_glyph_scaled(face, scale, scale, codepoint);
+}
+
+const TrueTypeGlyph &truetype_glyph_scaled(const TrueTypeFace *face, double scale_x, double scale_y,
+                                           uint32_t codepoint) {
+    static std::map<std::tuple<const TrueTypeFace *, double, double, uint32_t>, TrueTypeGlyph>
+        cache;
+    auto key = std::make_tuple(face, scale_x, scale_y, codepoint);
     auto it = cache.find(key);
     if (it != cache.end())
         return it->second;
@@ -332,8 +341,8 @@ const TrueTypeGlyph &truetype_glyph(const TrueTypeFace *face, double scale, uint
         cache.clear();
     TrueTypeGlyph glyph;
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    stbtt_GetCodepointBitmapBox(&face->info, int(codepoint), float(scale), float(scale), &x0, &y0,
-                                &x1, &y1);
+    stbtt_GetCodepointBitmapBox(&face->info, int(codepoint), float(scale_x), float(scale_y), &x0,
+                                &y0, &x1, &y1);
     if (x1 > x0 && y1 > y0 && int64_t(x1 - x0) * (y1 - y0) <= (1 << 22)) {
         glyph.w = x1 - x0;
         glyph.h = y1 - y0;
@@ -341,7 +350,7 @@ const TrueTypeGlyph &truetype_glyph(const TrueTypeFace *face, double scale, uint
         glyph.y = y0;
         glyph.coverage.assign(size_t(glyph.w) * size_t(glyph.h), 0);
         stbtt_MakeCodepointBitmap(&face->info, glyph.coverage.data(), glyph.w, glyph.h, glyph.w,
-                                  float(scale), float(scale), int(codepoint));
+                                  float(scale_x), float(scale_y), int(codepoint));
     }
     return cache.emplace(key, std::move(glyph)).first->second;
 }

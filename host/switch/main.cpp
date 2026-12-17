@@ -212,6 +212,9 @@ void init_sd_logging() {
 }
 
 void apply_switch_defaults() {
+    if (!os_getenv("RECOMP_NATIVE_INFLATE"))
+        os_setenv("RECOMP_NATIVE_INFLATE",
+                  file_exists(g_app_dir + "/native-inflate.flag") ? "1" : "0");
     if (!os_getenv("RECOMP_SKIP_BINK"))
         os_setenv("RECOMP_SKIP_BINK", file_exists(g_app_dir + "/bink-playback.flag") ? "0" : "1");
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
@@ -647,7 +650,7 @@ uint32_t host_pad_state(HostPadState *out) {
 
 } // extern "C"
 
-int main(int argc, char **argv) {
+static int switch_app_main(int argc, char **argv) {
     resolve_switch_paths(argc, argv);
     init_sd_logging();
     apply_switch_defaults();
@@ -681,6 +684,7 @@ int main(int argc, char **argv) {
 
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         log_line("[switch] FAIL SDL_Init: %s", SDL_GetError());
         switch_system_shutdown();
@@ -769,4 +773,32 @@ int main(int argc, char **argv) {
     if (g_log && g_log != stderr)
         std::fclose(g_log);
     return 0;
+}
+
+// Translated guest calls use the native stack. The loader's main stack can
+// be only 1 MiB, which is insufficient for some nested UI operations.
+namespace {
+struct SwitchAppArgs {
+    int argc;
+    char **argv;
+    int result;
+};
+
+void *switch_app_thread(void *arg) {
+    auto *args = static_cast<SwitchAppArgs *>(arg);
+    args->result = switch_app_main(args->argc, args->argv);
+    return nullptr;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    constexpr size_t app_stack_bytes = 8 * 1024 * 1024;
+    SwitchAppArgs args{argc, argv, 1};
+    OsThread *thread = os_thread_create(switch_app_thread, &args, app_stack_bytes);
+    if (!thread) {
+        std::fprintf(stderr, "[switch] cannot create application thread: errno=%d\n", errno);
+        return 1;
+    }
+    os_thread_join(thread);
+    return args.result;
 }

@@ -131,8 +131,7 @@ static void test_window_surface_and_blits(bool text = true) {
     bool any_red = false;
     for (int y = 32; y < 48 && !any_red; ++y)
         for (int x = 0; x < 8; ++x)
-            if (call_import(&c, "GDI32.dll", "GetPixel", {dc, (uint32_t)x, (uint32_t)y}) ==
-                0x000000ffu) {
+            if (call_import(&c, "GDI32.dll", "GetPixel", {dc, (uint32_t)x, (uint32_t)y}) != 0) {
                 any_red = true;
                 break;
             }
@@ -482,14 +481,15 @@ static void test_draw_text() {
           "DrawTextW centered single line returns bottom offset");
     // Reference at (12,8): centered horizontally and vertically in the rectangle.
     call_import(&c, "GDI32.dll", "ExtTextOutW", {dc, 12, 40, 0, 0, str, 2, 0});
-    bool same = true, ink = false;
+    bool same = true, ink = false, antialiased = false;
     for (uint32_t y = 0; y < 16; ++y)
         for (uint32_t x = 0; x < 16; ++x) {
             uint32_t actual = call_import(&c, "GDI32.dll", "GetPixel", {dc, 12 + x, 8 + y});
             same &= actual == call_import(&c, "GDI32.dll", "GetPixel", {dc, 12 + x, 40 + y});
-            ink |= actual == 0;
+            ink |= actual != 0xff00ff;
+            antialiased |= actual != 0 && actual != 0xff00ff;
         }
-    check(same && ink, "DrawTextW paints the bitmap font in black on magenta");
+    check(same && ink && antialiased, "default text is antialiased and matches ExtTextOutW");
     check(call_import(&c, "GDI32.dll", "GetPixel", {dc, 12, 8}) == 0xff00ff,
           "transparent text preserves the background between glyph pixels");
     memset(g_mem + s, 0, 92);
@@ -519,10 +519,16 @@ static void test_draw_text() {
     check(call_import(&c, "USER32.dll", "DrawTextExW", {dc, str, 2, rect, 0, params}) == 16 &&
               rd32(params + 16) == 2,
           "DrawTextExW paints and reports consumed UTF-16 units");
-    check(call_import(&c, "GDI32.dll", "GetPixel", {dc, 3, 0}) == 0 &&
-              call_import(&c, "GDI32.dll", "GetPixel", {dc, 4, 0}) == 0xff00ff &&
-              call_import(&c, "GDI32.dll", "GetPixel", {dc, 1, 8}) == 0xff00ff,
-          "DrawText clips glyphs to the supplied rectangle");
+    bool clipped_ink = false, outside_ink = false;
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x) {
+            bool ink = call_import(&c, "GDI32.dll", "GetPixel", {dc, x, y}) != 0xff00ff;
+            if (x < 4 && y < 8)
+                clipped_ink |= ink;
+            else
+                outside_ink |= ink;
+        }
+    check(clipped_ink && !outside_ink, "DrawText clips glyphs to the supplied rectangle");
     check(call_import(&c, "GDI32.dll", "SetPixel", {dc, 20, 20, 0xff}) == 0xff,
           "DrawText restores the caller's clipping state");
     gm_put_wstr(str, "AB CD", 16);
@@ -987,8 +993,8 @@ static void test_draw_theme_text_ex() {
     for (uint32_t y = 0; y < 16; ++y)
         for (uint32_t x = 0; x < 32; ++x) {
             uint32_t p = call_import(&c, "GDI32.dll", "GetPixel", {dc, x, y});
-            red += p == 0x0000ffu;
-            other += p != 0x0000ffu && p != 0;
+            red += (p & 0xffu) != 0 && (p & 0xffff00u) == 0;
+            other += (p & 0xffff00u) != 0;
         }
     check(red > 0 && other == 0,
           "the text is drawn in DTTOPTS's colour over an untouched background (%d red, %d other)",
@@ -1126,12 +1132,16 @@ static void test_windows_face_substitute() {
         return rd32(s + 0x220);
     };
     uint32_t w;
-    check((w = width("Tahoma", 400)) == 118, "Tahoma is drawn with Open Sans (%u)", w);
-    check((w = width("SEGOE UI", 0)) == 118,
-          "the face name is matched without case, and weight 0 is regular (%u)", w);
-    check((w = width("Tahoma", 700)) == 123, "a bold request takes the semibold (%u)", w);
-    check((w = width("Courier New", 400)) == 96, "a fixed-pitch face keeps the 8x16 cells (%u)", w);
-    check((w = width("RecompUnknown", 400)) == 96, "an unknown face keeps the 8x16 cells (%u)", w);
+    w = width("Tahoma", 400);
+    check(w == 118, "Tahoma is drawn with Open Sans (%u)", w);
+    w = width("SEGOE UI", 0);
+    check(w == 118, "the face name is matched without case, and weight 0 is regular (%u)", w);
+    w = width("Tahoma", 700);
+    check(w == 123, "a bold request takes the semibold (%u)", w);
+    w = width("Courier New", 400);
+    check(w == 96, "a fixed-pitch face keeps the 8x16 cells (%u)", w);
+    w = width("RecompUnknown", 400);
+    check(w == 96, "an unknown face keeps the 8x16 cells (%u)", w);
     call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
     call_import(&c, "USER32.dll", "DestroyWindow", {hwnd});
 }
