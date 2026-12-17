@@ -967,9 +967,9 @@ void BinkOpen(X86 *c) {
         memset(g_mem + rec, 0, BINK_RECORD_BYTES);
         wr32(rec, 640);
         wr32(rec + 4, 480);
-        wr32(rec + 0x08, 1);  // Frames
-        wr32(rec + 0x0c, 1);  // FrameNum
-        wr32(rec + 0x10, 1);  // LastFrameNum (== Frames: finished)
+        wr32(rec + 0x08, 2);  // Frames: players stopping at Frames - 2 need at least two
+        wr32(rec + 0x0c, 2);  // FrameNum
+        wr32(rec + 0x10, 2);  // LastFrameNum (== Frames: finished)
         wr32(rec + 0x14, 30); // FrameRate (non-zero for duration math)
         wr32(rec + 0x18, 1);  // FrameRateDiv
         if (flags & BINK_FILE_HANDLE)
