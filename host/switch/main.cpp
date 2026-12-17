@@ -200,7 +200,7 @@ void init_sd_logging() {
 
 void apply_switch_defaults() {
     if (!os_getenv("RECOMP_SKIP_BINK"))
-        os_setenv("RECOMP_SKIP_BINK", "1");
+        os_setenv("RECOMP_SKIP_BINK", file_exists(g_app_dir + "/bink-playback.flag") ? "0" : "1");
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
         os_setenv("RECOMP_D3D9_BACKEND", "gl");
     if (!os_getenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES"))

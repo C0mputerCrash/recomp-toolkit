@@ -48,6 +48,7 @@ TARGETS = {
     "dispatch-tests": ["dispatch_tests"],
     "interp-tests": ["interp_tests"],
     "d3d9-guest-tests": ["d3d9_guest_tests"],
+    "dx-tests": ["dx_tests"],
     "compositor-tests": ["compositor_tests", "host_tests", "headless_tests", "gpu_wgpu_tests",
                          "gpu_fake_tests", "dx_tests", "layout_tests", "d3d8_surface_tests",
                          "d3d8_render_tests", "d3d9_guest_tests", "d3d7_mipmap_tests"],
@@ -913,6 +914,8 @@ def parse_args(argv, system=None):
     game_config.add_game_args(parser)
     parser.add_argument("--stub", action="store_true",
                         help="Link the hosts against a stub translation (no game code; CI's build)")
+    parser.add_argument("--video", action="store_true",
+                        help="Enable FFmpeg video support in the desktop build")
     parser.add_argument("--no-pcode", action="store_true",
                         help="Omit the runtime SLEIGH lifter and p-code interpreter; missing code remains fatal")
     parser.add_argument("--no-observe", action="store_true",
@@ -1131,9 +1134,16 @@ def main():
             f"-DRECOMP_GAME_DIR={_cmake_path(cmake, args.game_dir)}",
             f"-DRECOMP_BUILD_ROOT={_cmake_path(cmake, args.build_root)}",
             f"-DRECOMP_TRANSLATE={translate_mode}",
+            "-DRECOMP_VIDEO=ON",
             "-DRECOMP_D3D9_GL_NATIVE_ONLY=ON",
             "-DRECOMP_D3D8_WGPU=OFF",
         ]
+        if os.name == "nt":
+            host_cc = shutil.which("gcc") or shutil.which("clang")
+            if not host_cc:
+                sys.exit("FFmpeg requires a host C compiler (gcc or clang) on PATH")
+            cfg_cmd.append(f"-DRECOMP_FFMPEG_HOST_CC_DIR={_cmake_path(cmake, Path(host_cc).parent)}")
+            cfg_cmd.append(f"-DRECOMP_FFMPEG_HOST_CC_NAME={Path(host_cc).stem}")
         bld_cmd = [
             "cmake" if msys_bin else cmake,
             "--build", _cmake_path(cmake, build_dir),
@@ -1231,6 +1241,8 @@ def main():
         "-DRECOMP_RENDERER_CARGO_TARGET=" + args.renderer_cargo_target,
         "-DRECOMP_CHECK_CALL_FACTS=" + ("ON" if args.check_call_facts else "OFF"),
         "-DRECOMP_OBSERVE=" + ("OFF" if args.no_observe else "ON")]
+    if args.video:
+        defines.append("-DRECOMP_VIDEO=ON")
     if args.target == "run":
         defines.append("-DRECOMP_TRANSLATE=OFF")
     elif not args.stub and args.target not in OWN_PRESET:
@@ -1314,6 +1326,10 @@ def main():
             else:
                 configure(preset, defines, build_dir=build_dir)
                 build(preset, TARGETS[args.target], args.jobs, build_dir=build_dir, config=args.config)
+                if args.target == "dx-tests":
+                    run_cmake_tool(cmake_tool("cmake"), "ctest", ["--test-dir", str(build_dir),
+                                                                 "--build-config", args.config,
+                                                                 "--output-on-failure", "-R", "^dx_tests$"])
                 if args.target == "web":
                     site = web_site(args.game_dir, args.build_root, preset, cfg)
                     print("Web site in %s (serve it with tools/web_launcher.py --serve)" % site)

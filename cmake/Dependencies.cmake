@@ -60,9 +60,9 @@ function(recomp_link_sdl target)
 endfunction()
 endif()
 
-# Video is enabled on the hosts with shared-library packaging support.
+# Video is enabled on hosts with a supported FFmpeg build.
 set(RECOMP_VIDEO_DEFAULT OFF)
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR IOS OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux"
+if(RECOMP_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR IOS OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux"
     OR (WIN32 AND NOT CMAKE_HOST_WIN32))
   set(RECOMP_VIDEO_DEFAULT ON)
 elseif(WIN32)
@@ -87,18 +87,19 @@ if(WIN32 AND NOT MINGW AND (MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC"))
   set(RECOMP_FFMPEG_MSVC ON)
 endif()
 option(RECOMP_VIDEO "Build the shared FFmpeg movie and music dependency" ${RECOMP_VIDEO_DEFAULT})
-if(RECOMP_SWITCH)
-  set(RECOMP_VIDEO OFF CACHE BOOL "Build the shared FFmpeg movie and music dependency" FORCE)
-elseif(WIN32 AND CMAKE_HOST_WIN32 AND NOT RECOMP_VIDEO_DEFAULT)
+if(WIN32 AND CMAKE_HOST_WIN32 AND NOT RECOMP_VIDEO_DEFAULT AND NOT RECOMP_SWITCH)
   set(RECOMP_VIDEO OFF CACHE BOOL "Build the shared FFmpeg movie and music dependency" FORCE)
 endif()
 
 if(RECOMP_VIDEO)
-  if(NOT APPLE AND NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WIN32)
+  if(NOT RECOMP_SWITCH AND NOT APPLE AND NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WIN32)
     message(FATAL_ERROR "RECOMP_VIDEO is not supported on ${CMAKE_SYSTEM_NAME}")
   endif()
   include(ExternalProject)
-  if(NOT RECOMP_DEPENDENCIES AND (NOT WIN32 OR NOT CMAKE_HOST_WIN32))
+  if(RECOMP_SWITCH AND NOT RECOMP_DEPENDENCIES)
+    find_program(RECOMP_FFMPEG_SHELL NAMES sh bash REQUIRED)
+    find_program(RECOMP_FFMPEG_MAKE NAMES make gmake REQUIRED)
+  elseif(NOT RECOMP_DEPENDENCIES AND (NOT WIN32 OR NOT CMAKE_HOST_WIN32))
     set(RECOMP_FFMPEG_SHELL /bin/sh)
     find_program(RECOMP_FFMPEG_MAKE NAMES make REQUIRED)
   endif()
@@ -126,7 +127,7 @@ if(RECOMP_VIDEO)
   endif()
   set(RECOMP_FFMPEG_CONFIGURE
     --prefix=${RECOMP_FFMPEG_INSTALL}
-    --enable-shared --disable-static --disable-programs --disable-doc
+    --disable-programs --disable-doc
     --disable-everything --disable-avdevice --disable-avfilter
     --disable-swscale --disable-swresample --disable-postproc --disable-network
     --enable-pic
@@ -145,7 +146,26 @@ if(RECOMP_VIDEO)
     --disable-autodetect --disable-xlib --disable-libxcb --disable-sdl2
     --disable-iconv --disable-zlib --disable-bzlib --disable-lzma
     --disable-securetransport --disable-audiotoolbox --disable-videotoolbox)
-  if(IOS)
+  if(RECOMP_SWITCH)
+    list(APPEND RECOMP_FFMPEG_CONFIGURE
+      --enable-static --disable-shared --enable-cross-compile --target-os=none
+      --arch=aarch64 --disable-pthreads --disable-w32threads
+      --disable-os2threads --disable-runtime-cpudetect --disable-symver --disable-debug
+      --cc=${CMAKE_C_COMPILER} --ar=${CMAKE_AR} --ranlib=${CMAKE_RANLIB}
+      --nm=${CMAKE_NM} --strip=${CMAKE_STRIP}
+      --cxx=${CMAKE_CXX_COMPILER}
+      "--extra-cflags=-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -ftls-model=local-exec -fPIE -ffunction-sections -fdata-sections -D__SWITCH__ -I${DEVKITPRO}/libnx/include"
+      "--extra-ldflags=-fPIE -specs=${DEVKITPRO}/libnx/switch.specs -L${DEVKITPRO}/libnx/lib"
+      --extra-libs=-lnx)
+    if(RECOMP_FFMPEG_HOST_CC_NAME)
+      list(APPEND RECOMP_FFMPEG_CONFIGURE --host-cc=${RECOMP_FFMPEG_HOST_CC_NAME})
+    endif()
+  else()
+    list(APPEND RECOMP_FFMPEG_CONFIGURE --enable-shared --disable-static)
+  endif()
+  if(RECOMP_SWITCH)
+    # The Switch toolchain supplies its own target settings above.
+  elseif(IOS)
     # CMake accepts either an SDK name or an absolute sysroot; FFmpeg needs
     # the directory. This dependency targets arm64 devices, not the simulator.
     set(RECOMP_FFMPEG_SYSROOT "${CMAKE_OSX_SYSROOT}")
@@ -214,7 +234,9 @@ if(RECOMP_VIDEO)
       set(major 61)
     endif()
     set(libdir lib)
-    if(ANDROID)
+    if(RECOMP_SWITCH)
+      set(filename lib${component}.a)
+    elseif(ANDROID)
       # FFmpeg's Android target installs unversioned names and SONAMEs.
       set(filename lib${component}.so)
       set(soname ${filename})
@@ -230,11 +252,17 @@ if(RECOMP_VIDEO)
       set(soname ${filename})
     endif()
     list(APPEND RECOMP_FFMPEG_LIBRARIES "${RECOMP_FFMPEG_PREFIX}/${libdir}/${filename}")
-    add_library(ffmpeg::${component} SHARED IMPORTED GLOBAL)
+    if(RECOMP_SWITCH)
+      add_library(ffmpeg::${component} STATIC IMPORTED GLOBAL)
+    else()
+      add_library(ffmpeg::${component} SHARED IMPORTED GLOBAL)
+    endif()
     set_target_properties(ffmpeg::${component} PROPERTIES
       IMPORTED_LOCATION "${RECOMP_FFMPEG_PREFIX}/${libdir}/${filename}"
-      IMPORTED_SONAME "${soname}"
       INTERFACE_INCLUDE_DIRECTORIES "${RECOMP_FFMPEG_PREFIX}/include")
+    if(NOT RECOMP_SWITCH)
+      set_property(TARGET ffmpeg::${component} PROPERTY IMPORTED_SONAME "${soname}")
+    endif()
     if(WIN32)
       if(RECOMP_FFMPEG_MSVC)
         # FFmpeg's win64 target installs the import library beside the DLL.
@@ -246,14 +274,22 @@ if(RECOMP_VIDEO)
       list(APPEND RECOMP_FFMPEG_IMPLIBRARIES "${implib}")
     endif()
   endforeach()
+  if(RECOMP_SWITCH)
+    set_property(TARGET ffmpeg::avformat PROPERTY INTERFACE_LINK_LIBRARIES ffmpeg::avcodec)
+    set_property(TARGET ffmpeg::avcodec PROPERTY INTERFACE_LINK_LIBRARIES ffmpeg::avutil)
+    set_property(TARGET ffmpeg::avutil PROPERTY INTERFACE_LINK_LIBRARIES m)
+  endif()
   # FFmpeg uses a shell configure script and GNU make, not CMake or Ninja.
   # CMAKE_COMMAND is the same (venv) CMake that configured the kit.
   # On a Windows host MSYS2 tools run with their own directory first on PATH, so
   # configure and make find sed, awk and sh there and nowhere else.
   set(RECOMP_FFMPEG_ENV ${CMAKE_COMMAND} -E env)
-  if(WIN32 AND CMAKE_HOST_WIN32)
+  if(RECOMP_SWITCH OR (WIN32 AND CMAKE_HOST_WIN32))
     get_filename_component(RECOMP_FFMPEG_MSYS_BIN "${RECOMP_FFMPEG_MAKE}" DIRECTORY)
     list(APPEND RECOMP_FFMPEG_ENV --modify "PATH=path_list_prepend:${RECOMP_FFMPEG_MSYS_BIN}")
+  endif()
+  if(RECOMP_SWITCH AND RECOMP_FFMPEG_HOST_CC_DIR)
+    list(APPEND RECOMP_FFMPEG_ENV --modify "PATH=path_list_append:${RECOMP_FFMPEG_HOST_CC_DIR}")
   endif()
   if(NOT RECOMP_DEPENDENCIES)
     ExternalProject_Add(ffmpeg
@@ -281,7 +317,7 @@ if(RECOMP_VIDEO)
   endif()
 endif()
 
-# Object-library consumers must inherit both the headers and the dynamic link.
+# Object-library consumers inherit the headers and FFmpeg link dependencies.
 function(recomp_link_video target)
   if(RECOMP_VIDEO)
     target_link_libraries(${target} PUBLIC ffmpeg::avformat ffmpeg::avcodec ffmpeg::avutil)
