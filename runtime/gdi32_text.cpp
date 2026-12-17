@@ -94,6 +94,11 @@ void metrics(uint32_t out, int32_t scale, uint32_t weight, bool wide = true) {
 }
 // All wide text entry points share these bitmap glyphs and DC colour/clip rules.
 void glyph(uint32_t hdc, int64_t x, int64_t y, uint32_t ch, bool underline = false) {
+    static const bool reported = [] {
+        log_once("gdi-bitmap-font", "gdi: rendering text with the 8x16 bitmap fallback");
+        return true;
+    }();
+    (void)reported;
     auto *dc = dc_of(hdc);
     if (ch == 0x00a0)
         ch = ' ';

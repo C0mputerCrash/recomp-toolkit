@@ -21,6 +21,7 @@
 #include "../audio.h"
 #include "system.h"
 #include "cursor_overlay.h"
+#include "startup_splash.h"
 #include "../input.h"
 #include "../input_gate.h"
 #include "../present.h"
@@ -270,8 +271,9 @@ void apply_switch_defaults() {
 }
 
 void switch_swap_window(void *, void *window) {
-    switch_draw_cursor(window, g_cursor_x, g_cursor_y, g_guest_w, g_guest_h,
-                       g_input_sources_seen != 0 || g_button_trace_count != 0);
+    if (!switch_draw_startup_splash(window, false))
+        switch_draw_cursor(window, g_cursor_x, g_cursor_y, g_guest_w, g_guest_h,
+                           g_input_sources_seen != 0 || g_button_trace_count != 0);
     SDL_GL_SwapWindow(static_cast<SDL_Window *>(window));
 }
 
@@ -429,7 +431,7 @@ void pump_sdl_events() {
     }
 
     const uint32_t now_ms = SDL_GetTicks();
-    const double dt = g_last_tick_ms ? std::min(0.05, (now_ms - g_last_tick_ms) * 0.001) : 0.0;
+    const double dt = g_last_tick_ms ? std::min(0.25, (now_ms - g_last_tick_ms) * 0.001) : 0.0;
     g_last_tick_ms = now_ms;
     if (g_controller && dt > 0.0) {
         const auto norm_axis = [](SDL_GameController *c, SDL_GameControllerAxis axis) -> double {
@@ -716,6 +718,8 @@ int main(int argc, char **argv) {
         int maj = 0, min = 0;
         g_gl.version(maj, min, error);
         g_gl.set_swap_interval(1, error);
+        if (switch_draw_startup_splash(g_gl.window(), true))
+            SDL_GL_SwapWindow(static_cast<SDL_Window *>(g_gl.window()));
         log_line("[switch] SdlGlContext initialized: OpenGL %d.%d (%dx%d)", maj, min, kDefaultWidth,
                  kDefaultHeight);
         g_gl.release_current(error);
