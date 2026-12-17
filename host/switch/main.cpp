@@ -20,6 +20,7 @@
 #include "../boot.h"
 #include "../audio.h"
 #include "system.h"
+#include "cursor_overlay.h"
 #include "../input.h"
 #include "../input_gate.h"
 #include "../present.h"
@@ -47,6 +48,8 @@ enum {
     WM_LBUTTONUP_ = 0x0202,
     WM_RBUTTONDOWN_ = 0x0204,
     WM_RBUTTONUP_ = 0x0205,
+    WM_MBUTTONDOWN_ = 0x0207,
+    WM_MBUTTONUP_ = 0x0208,
 };
 
 constexpr int kDefaultWidth = 1280;
@@ -70,6 +73,11 @@ uint8_t g_mouse_buttons = 0;
 uint32_t g_last_tick_ms = 0;
 uint32_t g_last_log_sync_ms = 0;
 uint64_t g_present_count = 0;
+bool g_finger_active = false;
+SDL_TouchID g_touch_id = 0;
+SDL_FingerID g_finger_id = 0;
+unsigned g_input_sources_seen = 0;
+unsigned g_button_trace_count = 0;
 
 // GDI/DirectDraw fallback texture upload state (used if guest presents before D3D9-GL).
 struct FallbackGl {
@@ -261,26 +269,74 @@ void apply_switch_defaults() {
              os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_D3D9_BACKEND"));
 }
 
-void post_mouse_move(double x, double y, double dx, double dy) {
+void switch_swap_window(void *, void *window) {
+    switch_draw_cursor(window, g_cursor_x, g_cursor_y, g_guest_w, g_guest_h,
+                       g_input_sources_seen != 0 || g_button_trace_count != 0);
+    SDL_GL_SwapWindow(static_cast<SDL_Window *>(window));
+}
+
+void post_mouse_move(double x, double y, const char *source, unsigned source_bit) {
+    const int32_t old_x = int32_t(std::lround(g_cursor_x));
+    const int32_t old_y = int32_t(std::lround(g_cursor_y));
     g_cursor_x = std::clamp(x, 0.0, double(std::max(1, g_guest_w) - 1));
     g_cursor_y = std::clamp(y, 0.0, double(std::max(1, g_guest_h) - 1));
     const int32_t gx = int32_t(std::lround(g_cursor_x));
     const int32_t gy = int32_t(std::lround(g_cursor_y));
-    host_input_motion(gx, gy, int32_t(std::lround(dx)), int32_t(std::lround(dy)));
-    host_post_mouse_message(WM_MOUSEMOVE_, g_mouse_buttons, gx, gy);
+    if (gx == old_x && gy == old_y)
+        return;
+    if (!(g_input_sources_seen & source_bit)) {
+        g_input_sources_seen |= source_bit;
+        log_line("[switch-input] first %s motion at %d,%d delta=%d,%d reads=%u", source, gx, gy,
+                 gx - old_x, gy - old_y, host_input_read_count());
+    }
+    host_input_motion(gx, gy, gx - old_x, gy - old_y);
+    host_post_client_mouse_message(host_main_window(), WM_MOUSEMOVE_, g_mouse_buttons, gx, gy);
 }
 
-void post_mouse_button(int button, bool down) {
-    const uint8_t mask = button == 0 ? 0x01u : (button == 1 ? 0x02u : 0x10u);
+void post_mouse_button(int button, bool down, const char *source) {
+    static const uint8_t masks[] = {0x01u, 0x02u, 0x10u};
+    static const uint32_t messages[][2] = {{WM_LBUTTONUP_, WM_LBUTTONDOWN_},
+                                           {WM_RBUTTONUP_, WM_RBUTTONDOWN_},
+                                           {WM_MBUTTONUP_, WM_MBUTTONDOWN_}};
+    if (button < 0 || button >= 3)
+        return;
+    const uint8_t mask = masks[button];
+    if (bool(g_mouse_buttons & mask) == down)
+        return;
     if (down)
         g_mouse_buttons |= mask;
     else
         g_mouse_buttons &= ~mask;
     host_input_button(button, down);
-    const uint32_t msg = button == 0 ? (down ? WM_LBUTTONDOWN_ : WM_LBUTTONUP_)
-                                     : (down ? WM_RBUTTONDOWN_ : WM_RBUTTONUP_);
-    host_post_mouse_message(msg, g_mouse_buttons, int32_t(std::lround(g_cursor_x)),
-                            int32_t(std::lround(g_cursor_y)));
+    host_post_client_mouse_message(host_main_window(), messages[button][down ? 1 : 0],
+                                   g_mouse_buttons, int32_t(std::lround(g_cursor_x)),
+                                   int32_t(std::lround(g_cursor_y)));
+    if (g_button_trace_count++ < 128)
+        log_line("[switch-input] %s button=%d %s at %d,%d reads=%u", source, button,
+                 down ? "down" : "up", int(std::lround(g_cursor_x)), int(std::lround(g_cursor_y)),
+                 host_input_read_count());
+}
+
+void post_sdl_mouse_position(int x, int y) {
+    auto *window = static_cast<SDL_Window *>(g_gl.window());
+    int w = 0, h = 0;
+    if (window)
+        SDL_GetWindowSize(window, &w, &h);
+    if (w > 0 && h > 0)
+        post_mouse_move(double(x) * g_guest_w / w, double(y) * g_guest_h / h, "mouse", 4);
+}
+
+int sdl_mouse_button(Uint8 button) {
+    switch (button) {
+    case SDL_BUTTON_LEFT:
+        return 0;
+    case SDL_BUTTON_RIGHT:
+        return 1;
+    case SDL_BUTTON_MIDDLE:
+        return 2;
+    default:
+        return -1;
+    }
 }
 
 void open_first_controller() {
@@ -320,25 +376,47 @@ void pump_sdl_events() {
                 g_controller = nullptr;
             }
             break;
+        case SDL_MOUSEMOTION:
+            post_sdl_mouse_position(event.motion.x, event.motion.y);
+            break;
+        case SDL_MOUSEBUTTONDOWN:
+        case SDL_MOUSEBUTTONUP: {
+            const int button = sdl_mouse_button(event.button.button);
+            if (button >= 0) {
+                post_sdl_mouse_position(event.button.x, event.button.y);
+                post_mouse_button(button, event.type == SDL_MOUSEBUTTONDOWN, "mouse");
+            }
+            break;
+        }
         case SDL_FINGERDOWN:
-            post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h, 0.0, 0.0);
-            post_mouse_button(0, true);
+            if (!g_finger_active) {
+                g_finger_active = true;
+                g_touch_id = event.tfinger.touchId;
+                g_finger_id = event.tfinger.fingerId;
+                post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h, "touch",
+                                2);
+                post_mouse_button(0, true, "touch");
+            }
             break;
         case SDL_FINGERMOTION:
-            post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h,
-                            event.tfinger.dx * g_guest_w, event.tfinger.dy * g_guest_h);
-            break;
         case SDL_FINGERUP:
-            post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h, 0.0, 0.0);
-            post_mouse_button(0, false);
+            if (g_finger_active && g_touch_id == event.tfinger.touchId &&
+                g_finger_id == event.tfinger.fingerId) {
+                post_mouse_move(event.tfinger.x * g_guest_w, event.tfinger.y * g_guest_h, "touch",
+                                2);
+                if (event.type == SDL_FINGERUP) {
+                    post_mouse_button(0, false, "touch");
+                    g_finger_active = false;
+                }
+            }
             break;
         case SDL_CONTROLLERBUTTONDOWN:
         case SDL_CONTROLLERBUTTONUP: {
             const bool down = event.type == SDL_CONTROLLERBUTTONDOWN;
             if (event.cbutton.button == SDL_CONTROLLER_BUTTON_A)
-                post_mouse_button(0, down);
+                post_mouse_button(0, down, "controller");
             else if (event.cbutton.button == SDL_CONTROLLER_BUTTON_B)
-                post_mouse_button(1, down);
+                post_mouse_button(1, down, "controller");
             else if (event.cbutton.button == SDL_CONTROLLER_BUTTON_START) {
                 host_input_key(0x35 /* kVK_Escape */, down);
                 host_post_key_message(down ? WM_KEYDOWN_ : WM_KEYUP_, 0x1B /* VK_ESCAPE */, 0);
@@ -364,7 +442,7 @@ void pump_sdl_events() {
             const double speed = 640.0;
             const double dx = ax * speed * dt;
             const double dy = ay * speed * dt;
-            post_mouse_move(g_cursor_x + dx, g_cursor_y + dy, dx, dy);
+            post_mouse_move(g_cursor_x + dx, g_cursor_y + dy, "stick", 1);
         }
         if (SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_START) &&
             SDL_GameControllerGetButton(g_controller, SDL_CONTROLLER_BUTTON_BACK)) {
@@ -478,9 +556,12 @@ void host_display_note_d3d9_present(int, int) {
 
 void host_set_display_mode(int w, int h, int bpp) {
     (void)bpp;
-    if (w > 0 && h > 0) {
+    if (w > 0 && h > 0 && (w != g_guest_w || h != g_guest_h)) {
+        g_cursor_x = g_cursor_x * w / std::max(1, g_guest_w);
+        g_cursor_y = g_cursor_y * h / std::max(1, g_guest_h);
         g_guest_w = w;
         g_guest_h = h;
+        host_input_motion(int32_t(std::lround(g_cursor_x)), int32_t(std::lround(g_cursor_y)), 0, 0);
     }
 }
 
@@ -596,6 +677,8 @@ int main(int argc, char **argv) {
         log_line("[switch] CPU sampling enabled: period=5ms frame_interval=%u", interval);
     }
 
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
         log_line("[switch] FAIL SDL_Init: %s", SDL_GetError());
         switch_system_shutdown();
@@ -618,7 +701,9 @@ int main(int argc, char **argv) {
     gl_cfg.double_buffer = true;
 
     std::string error;
-    if (!g_gl.initialize(gl_cfg, error)) {
+    auto gl_ops = d3d9_gl::default_sdl_gl_ops();
+    gl_ops.swap_window = switch_swap_window;
+    if (!g_gl.initialize(gl_cfg, gl_ops, error)) {
         log_line("[switch] FAIL SdlGlContext::initialize: %s", error.c_str());
         switch_system_shutdown();
         SDL_Quit();
