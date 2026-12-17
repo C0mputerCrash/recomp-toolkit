@@ -15,6 +15,8 @@ constexpr std::uint32_t kGlslSamplerUnits = 20;
 
 struct GlslShaderVariant {
     std::uint32_t unbound = 0, cube = 0, volume = 0, projected = 0, depth = 0, alpha = 0;
+    // GPU render targets have bottom-up GL storage, unlike uploaded D3D rows.
+    std::uint32_t render_target_2d = 0;
     std::uint16_t raw_inputs = 0;
     bool dynamic_int = false, dynamic_bool = false, mrt = false, fog = false, srgb_write = false;
 };

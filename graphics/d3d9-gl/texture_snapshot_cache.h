@@ -3,6 +3,7 @@
 #include "texture_store.h"
 
 #include <array>
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -100,6 +101,25 @@ class TextureSnapshotCache {
           max_entries_(max_entries), budget_(byte_budget), eviction_policy_(eviction_policy) {}
     TextureSnapshotCache(const TextureSnapshotCache &) = delete;
     TextureSnapshotCache &operator=(const TextureSnapshotCache &) = delete;
+
+    // Resolving one sampler can evict another sampler of the same draw before
+    // the GL objects are bound. Keep all resources used by that draw alive.
+    class DrawProtection {
+      public:
+        DrawProtection(TextureSnapshotCache &cache, const uint32_t *ids, size_t count)
+            : cache_(cache) {
+            cache_.protected_count_ = std::min(count, cache_.protected_ids_.size());
+            std::copy_n(ids, cache_.protected_count_, cache_.protected_ids_.begin());
+        }
+        ~DrawProtection() {
+            cache_.protected_count_ = 0;
+        }
+        DrawProtection(const DrawProtection &) = delete;
+        DrawProtection &operator=(const DrawProtection &) = delete;
+
+      private:
+        TextureSnapshotCache &cache_;
+    };
 
     void set_eviction_policy(TextureEvictionPolicy policy) {
         eviction_policy_ = policy;
@@ -406,7 +426,9 @@ class TextureSnapshotCache {
             uint32_t victim = 0;
             uint64_t oldest_seq = std::numeric_limits<uint64_t>::max();
             for (const auto &kv : entries_) {
-                if (kv.first == protected_id)
+                if (kv.first == protected_id ||
+                    std::find(protected_ids_.begin(), protected_ids_.begin() + protected_count_,
+                              kv.first) != protected_ids_.begin() + protected_count_)
                     continue;
                 if (kv.second.last_used < oldest_seq) {
                     oldest_seq = kv.second.last_used;
@@ -433,6 +455,8 @@ class TextureSnapshotCache {
     TextureEvictionPolicy eviction_policy_ = TextureEvictionPolicy::fail_closed;
     uint64_t access_seq_ = 0;
     size_t evicted_count_ = 0;
+    std::array<uint32_t, 32> protected_ids_{};
+    size_t protected_count_ = 0;
     std::unordered_map<uint32_t, Entry> entries_;
     std::vector<uint8_t> staging_, scratch_;
 };

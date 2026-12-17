@@ -166,6 +166,13 @@ int main() {
     const auto p3_unbound = translate(decode(ps3, true), unbound);
     assert(p3_unbound.sampled_stages == 1 && p3_unbound.bound_stages == 0);
 
+    GlslShaderVariant render_target;
+    render_target.render_target_2d = 1;
+    const auto flipped = translate(decode(ps3, true), render_target);
+    assert(flipped.bound_stages == 1 && flipped.source.find("1.0 - (") != std::string::npos);
+    const auto uploaded = translate(decode(ps3, true));
+    assert(uploaded.source.find("1.0 - (") == std::string::npos);
+
     auto cube_words = ps3;
     cube_words[2] = (3u << 27);
     const auto cube = translate(decode(cube_words, true));

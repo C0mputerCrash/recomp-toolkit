@@ -31,7 +31,9 @@ bool D3d9ProgramCache::SourceKey::operator==(const SourceKey &other) const noexc
     return pixel == other.pixel && variant.unbound == other.variant.unbound &&
            variant.cube == other.variant.cube && variant.volume == other.variant.volume &&
            variant.projected == other.variant.projected && variant.depth == other.variant.depth &&
-           variant.alpha == other.variant.alpha && variant.raw_inputs == other.variant.raw_inputs &&
+           variant.alpha == other.variant.alpha &&
+           variant.render_target_2d == other.variant.render_target_2d &&
+           variant.raw_inputs == other.variant.raw_inputs &&
            variant.dynamic_int == other.variant.dynamic_int &&
            variant.dynamic_bool == other.variant.dynamic_bool && variant.mrt == other.variant.mrt &&
            variant.fog == other.variant.fog && variant.srgb_write == other.variant.srgb_write &&
@@ -43,6 +45,7 @@ std::size_t D3d9ProgramCache::SourceKeyHash::operator()(const SourceKey &key) co
     h = mix_hash(h, (std::uint64_t(key.variant.unbound) << 32) | key.variant.cube);
     h = mix_hash(h, (std::uint64_t(key.variant.volume) << 32) | key.variant.projected);
     h = mix_hash(h, (std::uint64_t(key.variant.depth) << 32) | key.variant.alpha);
+    h = mix_hash(h, key.variant.render_target_2d);
     h = mix_hash(h, (std::uint64_t(key.variant.raw_inputs) << 16) |
                         (key.variant.dynamic_int ? 1u : 0u) | (key.variant.dynamic_bool ? 2u : 0u) |
                         (key.variant.mrt ? 4u : 0u) | (key.variant.fog ? 8u : 0u) |

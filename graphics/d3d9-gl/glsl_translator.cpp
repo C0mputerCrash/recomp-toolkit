@@ -255,7 +255,10 @@ struct Emitter {
         const bool shadow = bit(v.depth, u), cube = kind(n) == kCube, volume = kind(n) == kVolume;
         const std::string c = projected ? "((" + coord + ") / (" + coord + ").w)" : coord;
         const std::string tx = sampler_name(n);
-        const std::string uv = cube || volume ? "(" + c + ").xyz" : "(" + c + ").xy";
+        const std::string uv = cube || volume ? "(" + c + ").xyz"
+                               : bit(v.render_target_2d, u)
+                                   ? "vec2((" + c + ").x, 1.0 - (" + c + ").y)"
+                                   : "(" + c + ").xy";
         std::string expr;
         if (shadow) {
             const std::string depth_coord = "vec3((" + c + ").xy, clamp((" + c + ").z, 0.0, 1.0))";

@@ -58,9 +58,10 @@ void tex_image_2d(uint32_t, int32_t level, int32_t format, int32_t width, int32_
     upload.width = width;
     upload.height = height;
     const size_t channels = external_format == 0x1903 ? 1 : external_format == 0x8227 ? 2 : 4;
-    const size_t unit = type == 0x8363 ? 2 : type == 0x140b ? 2 * channels
-                                        : type == 0x1406 ? 4 * channels
-                                                         : 4;
+    const size_t unit = type == 0x8363   ? 2
+                        : type == 0x140b ? 2 * channels
+                        : type == 0x1406 ? 4 * channels
+                                         : 4;
     const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) * unit;
     const auto *bytes = static_cast<const uint8_t *>(pixels);
     upload.bytes.assign(bytes, bytes + size);
@@ -81,9 +82,10 @@ void tex_image_3d(uint32_t, int32_t level, int32_t format, int32_t width, int32_
     upload.height = height;
     upload.depth = depth;
     const size_t channels = external_format == 0x1903 ? 1 : external_format == 0x8227 ? 2 : 4;
-    const size_t unit = type == 0x8363 ? 2 : type == 0x140b ? 2 * channels
-                                        : type == 0x1406 ? 4 * channels
-                                                         : 4;
+    const size_t unit = type == 0x8363   ? 2
+                        : type == 0x140b ? 2 * channels
+                        : type == 0x1406 ? 4 * channels
+                                         : 4;
     const size_t size = static_cast<size_t>(width) * static_cast<size_t>(height) *
                         static_cast<size_t>(depth) * unit;
     const auto *bytes = static_cast<const uint8_t *>(pixels);
@@ -320,8 +322,8 @@ bool float_texture_uploads() {
                                      false, scratch) == TextureUploadStatus::ok,
                    "float texture upload status") ||
             !check(fake.uploads.size() == 1 && fake.uploads[0].format == f.internal &&
-                       fake.uploads[0].external_format == f.external && fake.uploads[0].type == f.type &&
-                       fake.uploads[0].bytes == expected,
+                       fake.uploads[0].external_format == f.external &&
+                       fake.uploads[0].type == f.type && fake.uploads[0].bytes == expected,
                    "float texture upload layout") ||
             !check(fake.parameters.size() == 5 && fake.parameters[2][0] == 0x8e43 &&
                        fake.parameters[2][1] == f.green && fake.parameters[3][0] == 0x8e44 &&
@@ -663,6 +665,31 @@ void snapshot_cache() {
     assert(cache.shutdown().status == S::ok);
 }
 
+void draw_protects_all_sampler_textures() {
+    using namespace d3d9_gl;
+    using S = TextureSnapshotStatus;
+    reset();
+    const TextureSnapshotApi snapshot_api{{gen_textures, delete_textures, api}, snapshot_error};
+    bool current = true;
+    TextureSnapshotCache cache(
+        snapshot_api, [](void *p) { return *static_cast<bool *>(p); }, &current, false, 2, 80,
+        TextureEvictionPolicy::lru);
+    SnapshotResource resource;
+    assert(cache.resolve(1, resource).status == S::ok);
+    assert(cache.resolve(2, resource).status == S::ok);
+    {
+        const uint32_t ids[] = {1, 3};
+        TextureSnapshotCache::DrawProtection guard(cache, ids, 2);
+        assert(cache.resolve(1, resource).cache_hit);
+        assert(cache.resolve(3, resource).status == S::ok);
+        assert(cache.resolve(1, resource).cache_hit);
+        // Both existing textures belong to this draw, so neither may be evicted.
+        assert(cache.resolve(4, resource).status == S::retained_capacity);
+    }
+    assert(cache.resolve(4, resource).status == S::ok);
+    assert(cache.shutdown().status == S::ok);
+}
+
 void float_snapshot_budget() {
     using namespace d3d9_gl;
     using S = TextureSnapshotStatus;
@@ -891,7 +918,8 @@ void lru_eviction_policy() {
 int main() {
     if (!padded_bgra_mips() || !x8_alpha_is_forced_opaque() || !dxt5_upload_paths() ||
         !invalid_requests_do_not_mutate_gl() || !rgb565_upload_uses_two_byte_unpack_rows() ||
-        !float_texture_uploads() || !volume_texture_upload_packs_slices() || !texture_store_lifecycle())
+        !float_texture_uploads() || !volume_texture_upload_packs_slices() ||
+        !texture_store_lifecycle())
         return 1;
     snapshot_cache();
     float_snapshot_budget();
@@ -900,6 +928,7 @@ int main() {
     native_cpu_shadow_feeds_texture_snapshot_cache();
     native_block_compressed_shadows_feed_texture_cache();
     lru_eviction_policy();
+    draw_protects_all_sampler_textures();
     std::puts("PASS D3D9 GL texture resource upload API");
     return 0;
 }

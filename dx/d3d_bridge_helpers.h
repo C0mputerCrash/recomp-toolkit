@@ -264,7 +264,8 @@ struct D3d9HostDevice {
             gl_texture_cache = std::make_unique<d3d9_gl::TextureSnapshotCache>(
                 texture_api,
                 [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
-                gl_context.get(), false, 512, size_t(256) * 1024u * 1024u);
+                gl_context.get(), false, 512, size_t(256) * 1024u * 1024u,
+                d3d9_gl::TextureEvictionPolicy::lru);
             gl_sampler_bindings = std::make_unique<d3d9_gl::LiveSamplerBindings>(
                 sampler_api,
                 [](void *context) { return static_cast<d3d9_gl::GlContext *>(context)->current(); },
@@ -2395,6 +2396,17 @@ struct D3d9HostDevice {
             d3d9_gl::shader_ir::GlslShaderVariant vertex_variant{};
             d3d9_gl::shader_ir::GlslShaderVariant pixel_variant{};
             vertex_variant.unbound = pixel_variant.unbound = samplers.unbound;
+            // GL framebuffer textures have the opposite row order to uploaded
+            // D3D textures. Correct sampling only for those 2D resources.
+            if (gl_render_target_cache) {
+                for (size_t stage = 0; stage < samplers.stages.size(); ++stage) {
+                    const auto &binding = samplers.stages[stage];
+                    if ((samplers.bound & (1u << stage)) && binding.target == 0x0de1 &&
+                        gl_render_target_cache->texture(binding.id))
+                        vertex_variant.render_target_2d |= 1u << stage;
+                }
+                pixel_variant.render_target_2d = vertex_variant.render_target_2d;
+            }
             std::string state_error;
             bool state_unsupported = false;
             GlDrawProbe probe;
@@ -2464,6 +2476,12 @@ struct D3d9HostDevice {
                             trace.resolved_textures[stage] = object;
                     return object;
                 };
+                std::array<uint32_t, d3d9_gl::live_sampler_units> draw_texture_ids{};
+                for (size_t stage = 0; stage < draw_texture_ids.size(); ++stage)
+                    if (samplers.bound & (1u << stage))
+                        draw_texture_ids[stage] = samplers.stages[stage].id;
+                d3d9_gl::TextureSnapshotCache::DrawProtection texture_protection(
+                    *gl_texture_cache, draw_texture_ids.data(), draw_texture_ids.size());
                 const auto bound = gl_sampler_bindings->bind(
                     samplers, samplers.bound, [&](uint32_t id) -> uint32_t {
                         if (gl_render_target_cache) {
@@ -2493,6 +2511,10 @@ struct D3d9HostDevice {
                                   ", texture id=" + std::to_string(texture_id) +
                                   ", texture level=" + std::to_string(texture_error.level) +
                                   ", GL error=" + std::to_string(bound.gl_error) + ")";
+                    state_error +=
+                        " cache_entries=" + std::to_string(gl_texture_cache->size()) +
+                        " cache_bytes=" + std::to_string(gl_texture_cache->logical_bytes()) +
+                        " evictions=" + std::to_string(gl_texture_cache->evicted_count());
                     if (const auto *resource = texture_id ? lookup(texture_id) : nullptr) {
                         const auto descriptor = resource->texture_descriptor();
                         state_error += " texture descriptor status=" +
