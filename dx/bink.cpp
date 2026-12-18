@@ -446,6 +446,8 @@ void BinkOpen(X86 *c) {
         // to frame one. Report completion immediately and never decode it.
         p->skipped = true;
         p->sound_on = false;
+        if (p->count > 2)
+            p->count = 2;
         p->current = p->count;
         p->displayed = p->count;
         log_once("bink.skip", skip_bink_enabled()

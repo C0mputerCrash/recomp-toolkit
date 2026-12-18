@@ -49,7 +49,7 @@ unsigned frame_metrics_present() {
         ++frames;
     }
     last = now;
-    if (frames < interval)
+    if (frames < interval && (frames < 2 || sum < 15000000000ull))
         return false;
     double ms[count];
     for (unsigned i = 0; i < count; ++i)
