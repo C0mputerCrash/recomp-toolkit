@@ -29,6 +29,8 @@ constexpr std::uint32_t data_size = 64 * 1024 * 1024;
 constexpr std::uint32_t command_size = 8 * 1024 * 1024;
 constexpr std::uint32_t descriptor_count = 16384;
 constexpr std::uint32_t max_batch_draws = 2048;
+constexpr std::size_t resident_buffer_limit = 96 * 1024 * 1024;
+constexpr std::size_t resident_buffer_min = 256 * 1024;
 // Fixed vertex constants end with eight 4-row texture transforms. Fixed pixel
 // constants end with eight pairs of bump-mapping vectors.
 constexpr unsigned fixed_vertex_float_count = 80 + 8 * 4;
@@ -490,6 +492,25 @@ struct Renderer::Impl {
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
+    struct ResidentBuffer {
+        DkMemBlock memory{};
+        std::size_t size = 0;
+        std::size_t *total = nullptr;
+        unsigned pins = 0;
+        ~ResidentBuffer() {
+            if (memory) {
+                dkMemBlockDestroy(memory);
+                *total -= size;
+            }
+        }
+    };
+    struct ResidentEntry {
+        std::uint64_t generation = 0;
+        std::shared_ptr<ResidentBuffer> buffer;
+    };
+    std::size_t resident_bytes = 0;
+    std::map<std::uint32_t, ResidentEntry> resident_buffers;
+    std::array<std::vector<std::shared_ptr<ResidentBuffer>>, 2> buffer_pins;
     struct IndexRangeEntry {
         std::weak_ptr<const std::vector<std::uint8_t>> bytes;
         std::uint32_t format = 0, start = 0, count = 0, min_vertex = 0, num_vertices = 0;
@@ -627,6 +648,9 @@ struct Renderer::Impl {
 #endif
         if (queue)
             dkQueueWaitIdle(queue);
+        resident_buffers.clear();
+        for (auto &pins : buffer_pins)
+            pins.clear();
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         jit_gpu.clear();
 #endif
@@ -694,6 +718,20 @@ struct Renderer::Impl {
         for (auto mem : command_overflow[slot])
             dkMemBlockDestroy(mem);
         command_overflow[slot].clear();
+    }
+
+    void release_buffer_pins(unsigned slot) {
+        for (auto &buffer : buffer_pins[slot])
+            buffer->pins &= ~(1u << slot);
+        buffer_pins[slot].clear();
+    }
+
+    void pin_buffer(const std::shared_ptr<ResidentBuffer> &buffer) {
+        const unsigned bit = 1u << batch_slot;
+        if (!(buffer->pins & bit)) {
+            buffer_pins[batch_slot].push_back(buffer);
+            buffer->pins |= bit;
+        }
     }
     struct IndexContext {
         Impl &renderer;
@@ -846,6 +884,8 @@ struct Renderer::Impl {
             GpuCall call(*this, "queue-wait-idle");
             dkQueueWaitIdle(queue);
         });
+        for (unsigned n = 0; n < buffer_pins.size(); ++n)
+            release_buffer_pins(n);
         fenced = {};
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
@@ -878,6 +918,7 @@ struct Renderer::Impl {
             });
             fenced[batch_slot] = false;
         }
+        release_buffer_pins(batch_slot);
         command_memory = command_blocks[batch_slot];
         data = data_blocks[batch_slot];
         dkCmdBufClear(commands);
@@ -1258,22 +1299,61 @@ struct Renderer::Impl {
     }
 
     bool upload_resource(std::uint32_t id, const d3d9_gl::NativeResourceSnapshot &snapshot,
-                         std::uint32_t &offset, std::string &error) {
+                         DkGpuAddr &gpu_address, std::string &error) {
         if (!snapshot) {
             error = "missing D3D9 buffer snapshot";
             return false;
         }
+        // D3DUSAGE_DYNAMIC buffers remain in the per-batch upload arena.
+        const auto size = snapshot.bytes->size();
+        if (!(snapshot.resource.usage & 0x200u) && size >= resident_buffer_min &&
+            size <= resident_buffer_limit) {
+            auto resident = resident_buffers.find(id);
+            if (resident != resident_buffers.end() &&
+                resident->second.generation != snapshot.generation) {
+                resident_buffers.erase(resident);
+                resident = resident_buffers.end();
+            }
+            if (resident == resident_buffers.end()) {
+                const auto allocation = aligned(std::uint32_t(size), DK_MEMBLOCK_ALIGNMENT);
+                if (allocation <= resident_buffer_limit - resident_bytes) {
+                    auto buffer = std::make_shared<ResidentBuffer>();
+                    auto memory = block(device, allocation,
+                                        DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+                    if (memory) {
+                        buffer->total = &resident_bytes;
+                        buffer->size = allocation;
+                        buffer->memory = memory;
+                        resident_bytes += allocation;
+                        std::memcpy(dkMemBlockGetCpuAddr(memory), snapshot.bytes->data(), size);
+                        shader_data_dirty = true;
+                        if (metrics)
+                            metric_bytes += size;
+                        resident =
+                            resident_buffers.emplace(id, ResidentEntry{snapshot.generation, buffer})
+                                .first;
+                    }
+                }
+            }
+            if (resident != resident_buffers.end()) {
+                pin_buffer(resident->second.buffer);
+                gpu_address = dkMemBlockGetGpuAddr(resident->second.buffer->memory);
+                return true;
+            }
+        }
         auto key = std::make_pair(id, snapshot.generation);
         auto it = uploads.find(key);
         if (it != uploads.end()) {
-            offset = it->second;
+            gpu_address = address(it->second);
             return true;
         }
+        std::uint32_t offset = 0;
         if (!upload(snapshot.bytes->data(), snapshot.bytes->size(), 16, offset)) {
             error = "deko3d upload arena exhausted";
             return false;
         }
         uploads.emplace(key, offset);
+        gpu_address = address(offset);
         return true;
     }
 
@@ -2263,11 +2343,12 @@ struct Renderer::Impl {
             } else if (!buffers[stream_slot].size) {
                 const auto &binding = s.streams[a.stream];
                 auto snap = native.resources().buffer_snapshot(binding.resource);
-                if (!upload_resource(binding.resource, snap, offset, error))
+                DkGpuAddr gpu_address = 0;
+                if (!upload_resource(binding.resource, snap, gpu_address, error))
                     return false;
                 stream_offset = binding.offset;
                 bytes = snap.bytes->size() - stream_offset;
-                buffers[stream_slot] = {address(offset + stream_offset), std::uint32_t(bytes)};
+                buffers[stream_slot] = {gpu_address + stream_offset, std::uint32_t(bytes)};
                 streams[stream_slot] = {binding.stride, a.divisor};
             }
             const auto base = up ? 0u : s.streams[a.stream].offset;
@@ -2281,18 +2362,20 @@ struct Renderer::Impl {
             attrs[loc].type = type;
             attrs[loc].isBgra = bgra;
         }
-        std::uint32_t index_offset = 0;
+        DkGpuAddr index_address = 0;
         if (request.indexed) {
             if (up) {
+                std::uint32_t index_offset = 0;
                 if (!upload(indices, index_bytes, 16, index_offset)) {
                     error = "deko3d index arena exhausted";
                     return false;
                 }
+                index_address = address(index_offset);
             } else {
                 auto snap = native.resources().buffer_snapshot(s.indices);
-                if (!upload_resource(s.indices, snap, index_offset, error))
+                if (!upload_resource(s.indices, snap, index_address, error))
                     return false;
-                index_offset += std::uint32_t(geometry.index.byte_offset);
+                index_address += geometry.index.byte_offset;
             }
         }
         const auto invalidation = (shader_data_dirty ? DkInvalidateFlags_Shader : 0u) |
@@ -2351,7 +2434,7 @@ struct Renderer::Impl {
         if (request.indexed) {
             const auto format =
                 geometry.index.gl_type == 0x1403 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32;
-            const auto addr = address(index_offset);
+            const auto addr = index_address;
             if (bound_index_address != addr || bound_index_format != format) {
                 dkCmdBufBindIdxBuffer(commands, format, addr);
                 bound_index_address = addr;
@@ -2538,7 +2621,8 @@ bool Renderer::present(std::string &error) {
                 "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu jit_cache_hits_total=%llu "
                 "jit_cache_misses_total=%llu "
-                "shaders=%zu images=%zu descriptors=%u samplers=%u "
+                "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
+                "resident_bytes=%zu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
@@ -2552,11 +2636,11 @@ bool Renderer::present(std::string &error) {
                 double(i.metric_acquire_ns) / 1e6, (unsigned long long)i.metric_index_hits,
                 (unsigned long long)i.metric_index_scans, (unsigned long long)jit_cache_hits,
                 (unsigned long long)jit_cache_misses, i.shaders.size(), i.images.size(),
-                i.image_count, i.sampler_count, (unsigned long long)i.metric_vertex[0],
-                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
-                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
-                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
-                (unsigned long long)i.metric_pixel[3]);
+                i.image_count, i.sampler_count, i.resident_buffers.size(), i.resident_bytes,
+                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
+                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
+                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
+                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -2707,6 +2791,10 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
 
 void Renderer::release(std::uint32_t resource) {
     auto &i = *impl_;
+    i.resident_buffers.erase(resource);
+    auto upload = i.uploads.lower_bound({resource, 0});
+    while (upload != i.uploads.end() && upload->first.first == resource)
+        upload = i.uploads.erase(upload);
     auto found = i.images.find(resource);
     if (found == i.images.end())
         return;
