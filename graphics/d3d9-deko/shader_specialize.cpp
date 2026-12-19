@@ -39,6 +39,23 @@ void executeD9(uint count, bool pixel) {
         const auto op = w[0][0];
         if (op == kNop)
             continue;
+        if (op == kIf || op == kIfc) {
+            const auto a = "sourceValue(" + literal(w[2]) + ").x";
+            if (op == kIf)
+                source += "if(" + a + "!=0.0){\n";
+            else
+                source += "if(compareValues(" + std::to_string(w[0][1]) + "u," + a +
+                          ",sourceValue(" + literal(w[3]) + ").x)){\n";
+            continue;
+        }
+        if (op == kElse) {
+            source += "}else{\n";
+            continue;
+        }
+        if (op == kEndif) {
+            source += "}\n";
+            continue;
+        }
         source += "{vec4 a=sourceValue(" + literal(w[2]) + ");";
         if (op == kTexkill) {
             source += "if(any(lessThan(a.xyz,vec3(0.0)))) discard; }\n";

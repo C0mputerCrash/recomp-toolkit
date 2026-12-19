@@ -410,8 +410,8 @@ bool jit_eligible(const ShaderProgram &program, bool pixel) {
         if (!(op <= kM3x2 || (op >= kPow && op <= kMova) || op == kTexkill || op == kTex ||
               op == kExpp || op == kLogp || op == kCnd || op == kCmp || op == kDp2add ||
               op == kDsx || op == kDsy || op == kTexldl) ||
-            op == kLoop || (op >= kEndloop && op <= kBreakc) ||
-            (!pixel && (op == kTexkill || op == kDsx || op == kDsy)))
+            op == kLoop || op == kEndloop || op == kRep || op == kEndrep || op == kBreak ||
+            op == kBreakc || (!pixel && (op == kTexkill || op == kDsx || op == kDsy)))
             return false;
     }
     return true;
