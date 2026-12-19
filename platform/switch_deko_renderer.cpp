@@ -582,6 +582,9 @@ struct Renderer::Impl {
     DkMemBlock swap_memory{};
     std::array<DkImage, 3> swap_images{};
     std::unique_ptr<Image> backbuffer, depthbuffer;
+    bool direct_present = false;
+    int direct_slot = -1;
+    DkImageView direct_view{};
     std::array<std::unique_ptr<Image>, 4> empty_targets;
     std::uint32_t empty_width = 0, empty_height = 0;
     std::map<std::uint32_t, std::unique_ptr<Image>> images;
@@ -1236,8 +1239,8 @@ struct Renderer::Impl {
             return;
         const auto bytes = std::uint32_t(bytes64);
         const auto stride = aligned(bytes, 256);
-        auto memory =
-            block(device, stride * 2, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+        auto memory = block(device, stride * (direct_present ? 1 : 2),
+                            DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
         if (!memory) {
             std::fprintf(stderr, "[deko3d-capture] allocation failed\n");
             return;
@@ -1246,15 +1249,19 @@ struct Renderer::Impl {
         const auto base = dkMemBlockGetGpuAddr(memory);
         DkCopyBuf first{base, 0, 0}, second{base + stride, 0, 0};
         image_barrier();
-        dkCmdBufCopyImageToBuffer(commands, &backbuffer->view, &rect, &first, 0);
-        dkCmdBufCopyImageToBuffer(commands, &swap, &rect, &second, 0);
+        if (direct_present) {
+            dkCmdBufCopyImageToBuffer(commands, &swap, &rect, &first, 0);
+        } else {
+            dkCmdBufCopyImageToBuffer(commands, &backbuffer->view, &rect, &first, 0);
+            dkCmdBufCopyImageToBuffer(commands, &swap, &rect, &second, 0);
+        }
         dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
         pending = true;
         submit();
         dkQueueWaitIdle(queue);
         const auto *pixels = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
-        const auto *scanout = pixels + stride;
-        const bool bgra = backbuffer_format == 21 || backbuffer_format == 22;
+        const auto *scanout = direct_present ? pixels : pixels + stride;
+        const bool bgra = !direct_present && (backbuffer_format == 21 || backbuffer_format == 22);
         std::uint64_t differences = 0;
         for (std::uint32_t p = 0; p < bytes; p += 4) {
             if (pixels[p + (bgra ? 2 : 0)] != scanout[p] || pixels[p + 1] != scanout[p + 1] ||
@@ -1296,11 +1303,12 @@ struct Renderer::Impl {
             }
             return std::fclose(file) == 0 && ok;
         };
-        const bool saved_back = save("backbuffer", pixels, bgra);
+        const bool saved_back = !direct_present && save("backbuffer", pixels, bgra);
         const bool saved_swap = save("swap", scanout, false);
-        std::fprintf(stderr, "[deko3d-capture] frame=%llu rgb_differences=%llu/%u saved=%d/%d\n",
-                     (unsigned long long)frame, (unsigned long long)differences, width * height,
-                     int(saved_back), int(saved_swap));
+        std::fprintf(
+            stderr, "[deko3d-capture] frame=%llu direct=%d rgb_differences=%llu/%u saved=%d/%d\n",
+            (unsigned long long)frame, int(direct_present), (unsigned long long)differences,
+            width * height, int(saved_back), int(saved_swap));
         dkMemBlockDestroy(memory);
     }
     void submit() {
@@ -1636,14 +1644,36 @@ struct Renderer::Impl {
     DkGpuAddr address(std::uint32_t offset) const {
         return dkMemBlockGetGpuAddr(data) + offset;
     }
+    bool backbuffer_view(DkImageView &view, std::string &error) {
+        if (!direct_present) {
+            view = backbuffer->view;
+            return true;
+        }
+        // The acquired image must remain owned until the corresponding present.
+        if (direct_slot < 0) {
+            const auto start = metrics ? os_monotonic_ns() : 0;
+            GpuCall call(*this, "acquire-image");
+            const int slot = dkQueueAcquireImage(queue, swapchain);
+            if (start)
+                metric_acquire_ns += os_monotonic_ns() - start;
+            if (slot < 0 || slot >= 3) {
+                error = "deko3d swapchain acquire failed";
+                return false;
+            }
+            direct_slot = slot;
+            dkImageViewDefaults(&direct_view, &swap_images[slot]);
+            targets_valid = false;
+        }
+        view = direct_view;
+        return true;
+    }
     bool color_view(const d3d9_gl::CpuShadowResources &resources,
                     const d3d9_gl::D3d9ColorView *target, DkImageView &view, std::uint32_t &w,
                     std::uint32_t &h, std::string &error) {
         if (!target) {
-            view = backbuffer->view;
             w = width;
             h = height;
-            return true;
+            return backbuffer_view(view, error);
         }
         if (target->format == d3d9_gl::null_render_target_format) {
             error = "NULL render target has no color image";
@@ -1821,11 +1851,17 @@ struct Renderer::Impl {
             return false;
         }
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
-        backbuffer = std::make_unique<Image>();
-        if (!make_image(*backbuffer, cf, DkImageType_2D, w, h, 1, 1, true)) {
-            error = "backbuffer allocation failed";
-            return false;
+        const char *direct_flag = os_getenv("RECOMP_DEKO3D_DIRECT_PRESENT");
+        direct_present = direct_flag && direct_flag[0] == '1' &&
+                         (color == 21 || color == 22 || color == 32 || color == 33);
+        if (!direct_present) {
+            backbuffer = std::make_unique<Image>();
+            if (!make_image(*backbuffer, cf, DkImageType_2D, w, h, 1, 1, true)) {
+                error = "backbuffer allocation failed";
+                return false;
+            }
         }
+        std::fprintf(stderr, "[deko3d] direct_present=%d\n", int(direct_present));
         if (depth) {
             depthbuffer = std::make_unique<Image>();
             if (!make_image(*depthbuffer, df, DkImageType_2D, w, h, 1, 1, true)) {
@@ -2168,18 +2204,17 @@ struct Renderer::Impl {
                     continue;
                 }
             }
-            Image *image = binding.view
-                               ? resource_image(native.resources(), binding.resource, error)
-                               : backbuffer.get();
-            if (!image)
-                return false;
-            colors[i] = image->view;
             if (binding.view) {
+                Image *image = resource_image(native.resources(), binding.resource, error);
+                if (!image)
+                    return false;
+                colors[i] = image->view;
                 colors[i].mipLevelOffset = std::uint8_t(binding.level);
                 colors[i].mipLevelCount = 1;
                 colors[i].layerOffset = std::uint16_t(binding.face);
                 colors[i].layerCount = 1;
-            }
+            } else if (!backbuffer_view(colors[i], error))
+                return false;
             ptrs[i] = &colors[i];
         }
         unsigned color_count = unsigned(ptrs.size());
@@ -3313,14 +3348,21 @@ bool Renderer::present(std::string &error) {
             i.timing_failed = true;
         }
     }
-    const auto acquire_start = i.metrics ? os_monotonic_ns() : 0;
-    int slot;
-    {
-        Impl::GpuCall call(i, "acquire-image");
-        slot = dkQueueAcquireImage(i.queue, i.swapchain);
+    int slot = i.direct_slot;
+    if (i.direct_present) {
+        DkImageView view;
+        if (!i.backbuffer_view(view, error))
+            return false;
+        slot = i.direct_slot;
+    } else {
+        const auto acquire_start = i.metrics ? os_monotonic_ns() : 0;
+        {
+            Impl::GpuCall call(i, "acquire-image");
+            slot = dkQueueAcquireImage(i.queue, i.swapchain);
+        }
+        if (acquire_start)
+            i.metric_acquire_ns += os_monotonic_ns() - acquire_start;
     }
-    if (acquire_start)
-        i.metric_acquire_ns += os_monotonic_ns() - acquire_start;
     if (slot < 0 || slot >= 3) {
         error = "deko3d swapchain acquire failed";
         return false;
@@ -3334,11 +3376,13 @@ bool Renderer::present(std::string &error) {
                               dkMemBlockGetGpuAddr(i.timing_memory) + 16);
         i.timing_recording = false;
     }
-    i.image_barrier();
-    dkCmdBufBlitImage(i.commands, &i.backbuffer->view, &rect, &dst, &rect, DkBlitFlag_FilterNearest,
-                      0);
-    i.copy_pending = true;
-    i.pending = true;
+    if (!i.direct_present) {
+        i.image_barrier();
+        dkCmdBufBlitImage(i.commands, &i.backbuffer->view, &rect, &dst, &rect,
+                          DkBlitFlag_FilterNearest, 0);
+        i.copy_pending = true;
+        i.pending = true;
+    }
     i.submit();
     if (finish_timing) {
         dkQueueSignalFence(i.queue, &i.timing_fence, true);
@@ -3348,6 +3392,10 @@ bool Renderer::present(std::string &error) {
     {
         Impl::GpuCall call(i, "present-image");
         dkQueuePresentImage(i.queue, i.swapchain, slot);
+    }
+    if (i.direct_present) {
+        i.direct_slot = -1;
+        i.targets_valid = false;
     }
     if (phase.active) {
         i.watchdog_present_ns.store(os_monotonic_ns());
@@ -3635,7 +3683,10 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
     const auto *data = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
     pixels.assign(data, data + bytes);
     dkMemBlockDestroy(memory);
-    if (format == 22)
+    if (!source && i.direct_present && (format == 21 || format == 22))
+        for (std::size_t p = 0; p < pixels.size(); p += 4)
+            std::swap(pixels[p], pixels[p + 2]);
+    if (format == 22 || (!source && i.direct_present && format == 33))
         for (std::size_t p = 3; p < pixels.size(); p += 4)
             pixels[p] = 255;
     return true;
