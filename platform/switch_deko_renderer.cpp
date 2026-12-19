@@ -545,9 +545,33 @@ struct Renderer::Impl {
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
     std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0;
+    std::uint64_t metric_draw_calls = 0, metric_draw_samples = 0, metric_draw_ns = 0;
+    std::uint64_t metric_wait_ns = 0, metric_acquire_ns = 0;
     std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
     int slot = -1;
+
+    struct DrawTiming {
+        Impl &owner;
+        std::uint64_t start = 0;
+        explicit DrawTiming(Impl &owner) : owner(owner) {
+            if (owner.metrics && (owner.metric_draw_calls++ % 64) == 0)
+                start = os_monotonic_ns();
+        }
+        ~DrawTiming() {
+            if (start) {
+                owner.metric_draw_ns += os_monotonic_ns() - start;
+                ++owner.metric_draw_samples;
+            }
+        }
+    };
+
+    template <class Wait> void measure_wait(Wait wait) {
+        const auto start = metrics ? os_monotonic_ns() : 0;
+        wait();
+        if (start)
+            metric_wait_ns += os_monotonic_ns() - start;
+    }
 
     ~Impl() {
 #ifdef RECOMP_D3D9_DEKO3D_JIT
@@ -769,7 +793,7 @@ struct Renderer::Impl {
             submit();
         if (metrics)
             ++metric_waits;
-        dkQueueWaitIdle(queue);
+        measure_wait([&] { dkQueueWaitIdle(queue); });
         fenced = {};
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
@@ -795,8 +819,10 @@ struct Renderer::Impl {
         if (fenced[batch_slot]) {
             if (metrics)
                 ++metric_waits;
-            if (dkFenceWait(&fences[batch_slot], -1) != DkResult_Success)
-                dkQueueWaitIdle(queue);
+            measure_wait([&] {
+                if (dkFenceWait(&fences[batch_slot], -1) != DkResult_Success)
+                    dkQueueWaitIdle(queue);
+            });
             fenced[batch_slot] = false;
         }
         command_memory = command_blocks[batch_slot];
@@ -1781,6 +1807,7 @@ struct Renderer::Impl {
               std::size_t vertex_bytes, const std::uint8_t *indices, std::size_t index_bytes,
               std::string &error) {
         using namespace d3d9_gl;
+        DrawTiming timing(*this);
         if (!request.primitive_count)
             return true;
         if (data_offset > data_size * 3 / 4 || draws >= 512)
@@ -2353,7 +2380,10 @@ bool Renderer::present(std::string &error) {
             i.timing_failed = true;
         }
     }
+    const auto acquire_start = i.metrics ? os_monotonic_ns() : 0;
     int slot = dkQueueAcquireImage(i.queue, i.swapchain);
+    if (acquire_start)
+        i.metric_acquire_ns += os_monotonic_ns() - acquire_start;
     if (slot < 0 || slot >= 3) {
         error = "deko3d swapchain acquire failed";
         return false;
@@ -2394,6 +2424,7 @@ bool Renderer::present(std::string &error) {
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
+                "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu jit_cache_hits_total=%llu "
                 "jit_cache_misses_total=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u "
@@ -2404,18 +2435,24 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
                 (unsigned long long)i.metric_target_binds,
                 (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
-                (unsigned long long)i.metric_index_hits, (unsigned long long)i.metric_index_scans,
-                (unsigned long long)jit_cache_hits, (unsigned long long)jit_cache_misses,
-                i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
-                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
-                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
-                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
-                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
+                i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
+                                      : -1.,
+                (unsigned long long)i.metric_draw_samples, double(i.metric_wait_ns) / 1e6,
+                double(i.metric_acquire_ns) / 1e6, (unsigned long long)i.metric_index_hits,
+                (unsigned long long)i.metric_index_scans, (unsigned long long)jit_cache_hits,
+                (unsigned long long)jit_cache_misses, i.shaders.size(), i.images.size(),
+                i.image_count, i.sampler_count, (unsigned long long)i.metric_vertex[0],
+                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
+                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
+                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
+                (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
             i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
+            i.metric_draw_samples = i.metric_draw_ns = 0;
+            i.metric_wait_ns = i.metric_acquire_ns = 0;
             i.metric_vertex = {};
             i.metric_pixel = {};
             i.timing_ns = 0;

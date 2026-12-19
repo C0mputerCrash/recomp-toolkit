@@ -26,6 +26,9 @@ presentation blits. The sample is taken every 120 frames and read after a fence
 without waiting. A value of `-1` means no completed sample was available.
 Timestamp reports flush the tiled cache, so the sampled frame has measurement
 overhead. `wall_ms` remains the average elapsed time over the reporting interval.
+`draw_cpu_sample_us` samples one in 64 draw calls, including any waits inside
+the call. `batch_wait_ms` and `acquire_ms` accumulate CPU wall time spent
+waiting for batch reuse and acquiring swapchain images over the interval.
 
 ## Offline JIT inspection
 
