@@ -34,14 +34,15 @@ void executeD9(uint count, bool pixel) {
     if(pixel) outputs[0].a=1.0; else outputs[11].x=1.0;
     address=vec4(0.0); loopAddress=0;
 )";
-    std::string loop_id;
+    std::vector<std::string> loops;
     for (std::size_t n = 0; n < program.words.size(); n += 6) {
         const auto *w = program.words.data() + n;
         const auto op = w[0][0];
         if (op == kNop)
             continue;
         if (op == kLoop || op == kRep) {
-            loop_id = std::to_string(n / 6);
+            const auto loop_id = std::to_string(n / 6);
+            loops.push_back(loop_id);
             source += "{vec4 data" + loop_id + "=sourceValue(" + literal(w[op == kLoop ? 3 : 2]) +
                       ");int saved" + loop_id + "=loopAddress;uint count" + loop_id +
                       "=uint(clamp(data" + loop_id + ".x,0.0,255.0));";
@@ -52,11 +53,12 @@ void executeD9(uint count, bool pixel) {
             continue;
         }
         if (op == kEndloop || op == kEndrep) {
+            const auto &loop_id = loops.back();
             if (op == kEndloop)
                 source += "if(iter" + loop_id + "+1u<count" + loop_id + ")loopAddress+=int(data" +
                           loop_id + ".z);";
             source += "}loopAddress=saved" + loop_id + ";}\n";
-            loop_id.clear();
+            loops.pop_back();
             continue;
         }
         if (op == kBreak || op == kBreakc) {

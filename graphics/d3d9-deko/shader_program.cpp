@@ -403,7 +403,7 @@ bool jit_eligible(const ShaderProgram &program, bool pixel) {
     if (program.words.size() % 6 || program.instruction_count() < 3 ||
         program.instruction_count() > 128)
         return false;
-    std::uint32_t loop = 0;
+    std::vector<std::uint32_t> loops;
     for (std::size_t n = 0; n < program.words.size(); n += 6) {
         if (program.words[n][2] & 0xc0000000u)
             return false;
@@ -414,16 +414,16 @@ bool jit_eligible(const ShaderProgram &program, bool pixel) {
             (!pixel && (op == kTexkill || op == kDsx || op == kDsy)))
             return false;
         if (op == kLoop || op == kRep) {
-            if (loop)
+            if (loops.size() >= 8)
                 return false;
-            loop = op;
+            loops.push_back(op);
         } else if (op == kEndloop || op == kEndrep) {
-            if (loop != (op == kEndloop ? kLoop : kRep))
+            if (loops.empty() || loops.back() != (op == kEndloop ? kLoop : kRep))
                 return false;
-            loop = 0;
-        } else if ((op == kBreak || op == kBreakc) && !loop)
+            loops.pop_back();
+        } else if ((op == kBreak || op == kBreakc) && loops.empty())
             return false;
     }
-    return !loop;
+    return loops.empty();
 }
 } // namespace d3d9_deko

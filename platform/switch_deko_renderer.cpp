@@ -28,6 +28,7 @@ namespace {
 constexpr std::uint32_t data_size = 64 * 1024 * 1024;
 constexpr std::uint32_t command_size = 8 * 1024 * 1024;
 constexpr std::uint32_t descriptor_count = 16384;
+constexpr std::uint32_t max_batch_draws = 2048;
 // Fixed vertex constants end with eight 4-row texture transforms. Fixed pixel
 // constants end with eight pairs of bump-mapping vectors.
 constexpr unsigned fixed_vertex_float_count = 80 + 8 * 4;
@@ -1297,7 +1298,6 @@ struct Renderer::Impl {
         std::unique_ptr<Image> owned;
         Image *result;
         if (found != images.end()) {
-            reset_batch();
             result = found->second.get();
         } else {
             owned = std::make_unique<Image>();
@@ -1340,6 +1340,7 @@ struct Renderer::Impl {
             result->view.swizzle[2] = result->view.swizzle[3] = DkImageSwizzle_One;
         }
         const auto faces = type == DkImageType_Cubemap ? 6u : 1u;
+        bool updating_existing = false;
         result->uploaded.resize(std::size_t(faces) * desc.levels);
         for (std::uint32_t face = 0; face < faces; ++face) {
             for (std::uint32_t level = 0; level < desc.levels; ++level) {
@@ -1349,6 +1350,11 @@ struct Renderer::Impl {
                 auto &uploaded = result->uploaded[std::size_t(face) * desc.levels + level];
                 if (uploaded.lock() == snap.bytes)
                     continue;
+                if (!owned && !updating_existing) {
+                    dkCmdBufBarrier(commands, DkBarrier_Full, 0);
+                    pending = true;
+                    updating_existing = true;
+                }
                 TextureUpload plan;
                 const auto &sub = snap.subresource;
                 const bool expand_bump = desc.format == 61 || desc.format == 62;
@@ -1405,6 +1411,8 @@ struct Renderer::Impl {
                 uploaded = snap.bytes;
             }
         }
+        if (updating_existing)
+            dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_Image);
         result->generation = generation;
         // The transfer must complete before this image is sampled.
         result->rendered = true;
@@ -1888,7 +1896,7 @@ struct Renderer::Impl {
         DrawTiming timing(*this);
         if (!request.primitive_count)
             return true;
-        if (data_offset > data_size * 3 / 4 || draws >= 512)
+        if (data_offset > data_size * 3 / 4 || draws >= max_batch_draws)
             rotate_batch();
         const auto &s = native.state().snapshot();
         ShaderProgram fixed_vertex, fixed_pixel;
@@ -2380,7 +2388,7 @@ bool Renderer::draw_inline(const d3d9_gl::NativeD3d9Device &device,
 bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flags,
                      std::uint32_t color, float z, std::uint32_t stencil, const Rect *rects,
                      std::size_t count, std::string &error) {
-    if (impl_->draws >= 512)
+    if (impl_->draws >= max_batch_draws)
         impl_->rotate_batch();
     std::array<DkImageView, 4> colors;
     std::array<const DkImageView *, 4> ptrs{};
