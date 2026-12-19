@@ -255,6 +255,14 @@ void executeD9(uint count, bool pixel) {
     }
     source += "}\n";
     source += pixel ? fragment : vertex;
+    // Keep cached shader sources unchanged when VPOS is unused.
+    if (pixel && !program.ir.misc_input_masks[0]) {
+        constexpr char corrected[] = "v[14]=vec4(gl_FragCoord.xy-vec2(0.5),0.0,0.0);";
+        constexpr char unused[] = "v[14]=vec4(gl_FragCoord.xyz,gl_FragCoord.w);";
+        const auto position = source.rfind(corrected);
+        if (position != std::string::npos)
+            source.replace(position, sizeof(corrected) - 1, unused);
+    }
     return source;
 }
 

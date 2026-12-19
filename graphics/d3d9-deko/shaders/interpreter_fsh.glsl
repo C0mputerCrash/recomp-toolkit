@@ -160,7 +160,7 @@ void main() {
     for(int i=0;i<16;++i) v[i]=vec4(0.0);
     for(int i=0;i<8;++i) t[i]=varyingD9(i+2);
     for(int i=0;i<12;++i) v[i]=varyingD9(i);
-    v[14]=vec4(gl_FragCoord.xyz,gl_FragCoord.w);
+    v[14]=vec4(gl_FragCoord.xy-vec2(0.5),0.0,0.0);
     v[15]=vec4(gl_FrontFacing?1.0:-1.0,0.0,0.0,0.0);
     if(params[5].x>0.5) {
         for(int i=1;i<16;++i) outputs[i]=vec4(0.0);
