@@ -26,6 +26,10 @@ namespace {
 constexpr std::uint32_t data_size = 64 * 1024 * 1024;
 constexpr std::uint32_t command_size = 8 * 1024 * 1024;
 constexpr std::uint32_t descriptor_count = 16384;
+// Fixed vertex constants end with eight 4-row texture transforms. Fixed pixel
+// constants end with eight pairs of bump-mapping vectors.
+constexpr unsigned fixed_vertex_float_count = 80 + 8 * 4;
+constexpr unsigned fixed_pixel_float_count = 8 + 8 * 2;
 
 std::uint32_t aligned(std::uint32_t n, std::uint32_t alignment) {
     return (n + alignment - 1) & ~(alignment - 1);
@@ -471,11 +475,12 @@ struct Renderer::Impl {
     std::map<std::pair<bool, std::uint32_t>, const ShaderProgram *> bound_programs;
     std::uint64_t shader_revision = 0;
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
-    std::map<std::vector<std::uint32_t>, std::uint32_t> sampler_ids;
+    std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
     std::array<Constants, 2> last_constants{};
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
+    std::array<std::size_t, 2> uploaded_float_sizes{};
     std::array<bool, 2> constants_valid{};
     std::unique_ptr<std::array<BlendMatrix, 256>> blend_palette;
     std::uint64_t blend_revision = 0, uploaded_blend_revision = 0;
@@ -645,19 +650,20 @@ struct Renderer::Impl {
         shader_uploads.emplace(&shader, offset);
         return true;
     }
-    bool upload_constants(unsigned stage, const Constants &value, std::uint32_t &offset,
-                          std::uint32_t &state_offset) {
-        constexpr auto float_size = sizeof(value.floats);
-        constexpr auto state_size = sizeof(Constants) - float_size;
+    bool upload_constants(unsigned stage, const Constants &value, std::size_t float_size,
+                          std::uint32_t &offset, std::uint32_t &state_offset) {
+        constexpr auto full_float_size = sizeof(value.floats);
+        constexpr auto state_size = sizeof(Constants) - full_float_size;
         auto &last = last_constants[stage];
-        auto *last_state = reinterpret_cast<std::uint8_t *>(&last) + float_size;
-        const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + float_size;
-        if (!constants_valid[stage] ||
+        auto *last_state = reinterpret_cast<std::uint8_t *>(&last) + full_float_size;
+        const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + full_float_size;
+        if (!constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
             std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0) {
             if (!upload(value.floats.data(), float_size, DK_UNIFORM_BUF_ALIGNMENT,
                         constant_offsets[stage]))
                 return false;
-            last.floats = value.floats;
+            std::memcpy(last.floats.data(), value.floats.data(), float_size);
+            uploaded_float_sizes[stage] = float_size;
         }
         if (!constants_valid[stage] || std::memcmp(last_state, state, state_size) != 0) {
             if (!upload(state, state_size, DK_UNIFORM_BUF_ALIGNMENT, state_offsets[stage]))
@@ -1146,13 +1152,15 @@ struct Renderer::Impl {
     }
 
     void constants(const d3d9_gl::NativeDeviceSnapshot &s, const ShaderProgram &p, bool pixel,
-                   const d3d9_gl::RasterPlan &raster, Constants &out) {
+                   const d3d9_gl::RasterPlan &raster, unsigned float_count, Constants &out) {
         if (pixel)
-            std::copy(s.pixel_float_constants.begin(), s.pixel_float_constants.end(),
-                      out.floats.begin());
+            std::copy_n(s.pixel_float_constants.begin(),
+                        std::min<std::size_t>(float_count * 4, s.pixel_float_constants.size()),
+                        out.floats.begin());
         else
-            std::copy(s.vertex_float_constants.begin(), s.vertex_float_constants.end(),
-                      out.floats.begin());
+            std::copy_n(s.vertex_float_constants.begin(),
+                        std::min<std::size_t>(float_count * 4, s.vertex_float_constants.size()),
+                        out.floats.begin());
         const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
         const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
         std::copy(ints.begin(), ints.end(), out.ints.begin());
@@ -1265,8 +1273,9 @@ struct Renderer::Impl {
                 dkImageDescriptorInitialize(&set[index], &iv, false, false);
                 image_id = index + 1;
             }
-            std::vector<std::uint32_t> key(state.begin() + 1, state.end());
-            key.push_back(desc.format == 75 || desc.format == 77 || desc.format == 80);
+            std::array<std::uint32_t, 12> key{};
+            std::copy(state.begin() + 1, state.end(), key.begin());
+            key.back() = desc.format == 75 || desc.format == 77 || desc.format == 80;
             auto it = sampler_ids.find(key);
             std::uint32_t sampler_id;
             if (it != sampler_ids.end())
@@ -1523,11 +1532,13 @@ struct Renderer::Impl {
         if (!pp)
             return false;
         auto view = native.draw_view();
-        std::map<std::uint32_t, NativeD3d9ResourceView> resource_views;
+        NativeD3d9ResourceView resource_view(native.resources(), 0);
         auto lookup = [&](std::uint32_t id, BufferSnapshotKind) -> const NativeD3d9ResourceView * {
             if (!native.resources().contains(id))
                 return nullptr;
-            return &resource_views.try_emplace(id, native.resources(), id).first->second;
+            // prepare_bound_geometry consumes the view immediately and retains only snapshots.
+            resource_view = NativeD3d9ResourceView(native.resources(), id);
+            return &resource_view;
         };
         BoundGeometry geometry;
         auto plan =
@@ -1554,9 +1565,15 @@ struct Renderer::Impl {
                     std::to_string(rs.value);
             return false;
         }
+        // Relative addressing expands const_limit() to the full shader-visible range.
+        // Fixed-function shaders use their own constant layout.
+        const unsigned vs_float_count =
+            fixed_vs ? fixed_vertex_float_count : std::min(512u, vp->ir.const_limit());
+        const unsigned ps_float_count =
+            fixed_ps ? fixed_pixel_float_count : std::min(512u, pp->ir.const_limit());
         Constants vc{}, pc{};
-        constants(s, *vp, false, raster, vc);
-        constants(s, *pp, true, raster, pc);
+        constants(s, *vp, false, raster, vs_float_count, vc);
+        constants(s, *pp, true, raster, ps_float_count, pc);
         if (fixed_vs) {
             if (!fixed_vertex_constants(native.state(), s, transformed, has_normal, has_color0,
                                         has_color1, tex_dimensions, vc, error))
@@ -1632,9 +1649,12 @@ struct Renderer::Impl {
         if (data_offset > data_size * 3 / 4)
             rotate_batch();
         std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0, vstate = 0, pstate = 0;
+        const auto vs_float_size = std::size_t(vs_float_count) * 4 * sizeof(float);
+        const auto ps_float_size = std::size_t(ps_float_count) * 4 * sizeof(float);
         if ((!fixed_vs && !fast_vs && !jit_vs && !upload_shader(*vp, vcode)) ||
             (!fixed_ps && !fast_ps && !jit_ps && !upload_shader(*pp, pcode)) ||
-            !upload_constants(0, vc, vu, vstate) || !upload_constants(1, pc, pu, pstate)) {
+            !upload_constants(0, vc, vs_float_size, vu, vstate) ||
+            !upload_constants(1, pc, ps_float_size, pu, pstate)) {
             error = "deko3d shader upload arena exhausted";
             return false;
         }
@@ -1753,8 +1773,8 @@ struct Renderer::Impl {
             : pp->writes_depth ? &depth_fragment
                                : &fragment};
         dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, shader_stages, 2);
-        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), sizeof(vc.floats));
-        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), sizeof(pc.floats));
+        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), vs_float_size);
+        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), ps_float_size);
         dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 1, address(vstate),
                                   sizeof(Constants) - sizeof(vc.floats));
         dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 1, address(pstate),
