@@ -63,12 +63,9 @@ std::string g_exe_path;
 std::string g_log_path;
 
 d3d9_gl::SdlGlContext g_gl;
-#if defined(RECOMP_D3D9_DEKO3D)
-SDL_Window *g_deko_window = nullptr;
-#endif
 SDL_Window *switch_window() {
 #if defined(RECOMP_D3D9_DEKO3D)
-    return g_deko_window;
+    return nullptr;
 #else
     return static_cast<SDL_Window *>(g_gl.window());
 #endif
@@ -389,6 +386,53 @@ void open_first_controller() {
     }
 }
 
+#if defined(RECOMP_D3D9_DEKO3D)
+// SDL's Switch video driver creates an EGL surface for every SDL window.
+// The deko3d swapchain owns the native window, so poll touch directly.
+void poll_deko_touch() {
+    HidTouchScreenState state{};
+    const auto count = hidGetTouchScreenStates(&state, 1);
+    const HidTouchState *touch = nullptr;
+    if (count) {
+        for (int n = 0; n < std::min(state.count, 16); ++n) {
+            if (!g_finger_active || state.touches[n].finger_id == g_finger_id) {
+                touch = &state.touches[n];
+                break;
+            }
+        }
+    }
+    if (touch) {
+        if (!g_finger_active) {
+            g_finger_active = true;
+            g_finger_id = touch->finger_id;
+        }
+        post_mouse_move(double(touch->x) * g_guest_w / 1280.0, double(touch->y) * g_guest_h / 720.0,
+                        "touch", 2);
+        post_mouse_button(0, true, "touch");
+    } else if (g_finger_active) {
+        post_mouse_button(0, false, "touch");
+        g_finger_active = false;
+    }
+}
+
+void poll_deko_mouse() {
+    static u64 last_sample = 0;
+    static u32 last_buttons = 0;
+    HidMouseState state{};
+    if (!hidGetMouseStates(&state, 1) || state.sampling_number == last_sample)
+        return;
+    last_sample = state.sampling_number;
+    if (state.delta_x || state.delta_y)
+        post_mouse_move(g_cursor_x + double(state.delta_x) * 2.0 * g_guest_w / 1280.0,
+                        g_cursor_y + double(state.delta_y) * 2.0 * g_guest_h / 720.0, "mouse", 4);
+    constexpr u32 masks[] = {HidMouseButton_Left, HidMouseButton_Right, HidMouseButton_Middle};
+    for (unsigned n = 0; n < std::size(masks); ++n)
+        if ((state.buttons ^ last_buttons) & masks[n])
+            post_mouse_button(int(n), (state.buttons & masks[n]) != 0, "mouse");
+    last_buttons = state.buttons;
+}
+#endif
+
 void pump_sdl_events() {
     if (!appletMainLoop()) {
         g_close_requested.store(true, std::memory_order_release);
@@ -463,6 +507,10 @@ void pump_sdl_events() {
         }
     }
 
+#if defined(RECOMP_D3D9_DEKO3D)
+    poll_deko_touch();
+    poll_deko_mouse();
+#endif
     const uint32_t now_ms = SDL_GetTicks();
     const double dt = g_last_tick_ms ? std::min(0.25, (now_ms - g_last_tick_ms) * 0.001) : 0.0;
     g_last_tick_ms = now_ms;
@@ -496,6 +544,9 @@ void on_tick() {
     const bool docked = switch_system_docked();
     if (was_docked != docked) {
         was_docked = docked;
+#if defined(RECOMP_D3D9_DEKO3D)
+        log_line("[switch] operation mode changed; deko3d owns the native window");
+#else
         auto *window = switch_window();
         if (window) {
             SDL_SetWindowSize(window, docked ? 1920 : 1280, docked ? 1080 : 720);
@@ -508,6 +559,7 @@ void on_tick() {
             log_line("[switch] mode change requested %dx%d drawable=%dx%d", docked ? 1920 : 1280,
                      docked ? 1080 : 720, w, h);
         }
+#endif
     }
     pump_sdl_events();
     const uint32_t now_ms = SDL_GetTicks();
@@ -738,7 +790,12 @@ static int switch_app_main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetMainReady();
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) {
+#if defined(RECOMP_D3D9_DEKO3D)
+    constexpr Uint32 sdl_flags = SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS;
+#else
+    constexpr Uint32 sdl_flags = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS;
+#endif
+    if (SDL_Init(sdl_flags) != 0) {
         log_line("[switch] FAIL SDL_Init: %s", SDL_GetError());
         switch_system_shutdown();
         if (g_log)
@@ -749,18 +806,9 @@ static int switch_app_main(int argc, char **argv) {
 
     std::string error;
 #if defined(RECOMP_D3D9_DEKO3D)
-    g_deko_window = SDL_CreateWindow(RECOMP_GAME_NAME, SDL_WINDOWPOS_CENTERED,
-                                     SDL_WINDOWPOS_CENTERED, switch_system_docked() ? 1920 : 1280,
-                                     switch_system_docked() ? 1080 : 720, SDL_WINDOW_FULLSCREEN);
-    if (!g_deko_window) {
-        log_line("[switch] FAIL SDL_CreateWindow: %s", SDL_GetError());
-        switch_system_shutdown();
-        SDL_Quit();
-        if (g_log)
-            std::fclose(g_log);
-        return 1;
-    }
-    log_line("[switch] deko3d renderer selected");
+    hidInitializeTouchScreen();
+    hidInitializeMouse();
+    log_line("[switch] deko3d renderer selected; native window reserved for swapchain");
 #else
     d3d9_gl::SdlGlConfig gl_cfg{};
     gl_cfg.title = RECOMP_GAME_NAME;
@@ -817,10 +865,7 @@ static int switch_app_main(int argc, char **argv) {
     if (!boot_load(opts)) {
         log_line("[switch] FAIL boot_load: %s", loader_error());
         switch_system_shutdown();
-#if defined(RECOMP_D3D9_DEKO3D)
-        SDL_DestroyWindow(g_deko_window);
-        g_deko_window = nullptr;
-#else
+#if !defined(RECOMP_D3D9_DEKO3D)
         g_gl.shutdown(error);
 #endif
         SDL_Quit();
@@ -839,10 +884,7 @@ static int switch_app_main(int argc, char **argv) {
              host_input_notify_count(), host_input_read_count());
 
     host_audio_shutdown();
-#if defined(RECOMP_D3D9_DEKO3D)
-    SDL_DestroyWindow(g_deko_window);
-    g_deko_window = nullptr;
-#else
+#if !defined(RECOMP_D3D9_DEKO3D)
     d3d9_gl::set_shared_sdl_gl_context(nullptr);
     g_gl.shutdown(error);
 #endif

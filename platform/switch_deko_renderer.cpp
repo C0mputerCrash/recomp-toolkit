@@ -922,13 +922,35 @@ struct Renderer::Impl {
             dkImageInitialize(&swap_images[i], &layout, swap_memory, i * stride);
             list[i] = &swap_images[i];
         }
+        NWindow *window = nwindowGetDefault();
+        if (!nwindowIsValid(window)) {
+            error = "deko3d native window is invalid";
+            return false;
+        }
+        // deko3d 0.5 aborts on swapchain initialization failure. Detect a
+        // conflicting producer before entering that API.
+        if (window->slots_configured) {
+            error = "deko3d native window already has buffers";
+            return false;
+        }
+        const Result dimensions = nwindowSetDimensions(window, w, h);
+        if (R_FAILED(dimensions)) {
+            error =
+                "deko3d native window dimensions failed: " + std::to_string(unsigned(dimensions));
+            return false;
+        }
+        std::fprintf(stderr, "[deko3d] creating swapchain %ux%u slots=%llu connected=%d\n", w, h,
+                     (unsigned long long)window->slots_configured, int(window->is_connected));
+        std::fflush(stderr);
         DkSwapchainMaker sw;
-        dkSwapchainMakerDefaults(&sw, device, nwindowGetDefault(), list, 3);
+        dkSwapchainMakerDefaults(&sw, device, window, list, 3);
         swapchain = dkSwapchainCreate(&sw);
         if (!swapchain) {
             error = "dkSwapchainCreate failed";
             return false;
         }
+        std::fprintf(stderr, "[deko3d] swapchain created\n");
+        std::fflush(stderr);
         const char *uncapped = os_getenv("RECOMP_RENDER_UNCAPPED");
         if (uncapped && uncapped[0] == '1')
             dkSwapchainSetSwapInterval(swapchain, 0);
