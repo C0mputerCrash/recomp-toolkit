@@ -235,7 +235,8 @@ void apply_switch_defaults() {
                   file_exists(g_app_dir + "/startup-movies.flag") ? "0" : "1");
 #if defined(RECOMP_D3D9_DEKO3D)
     os_setenv("RECOMP_D3D9_BACKEND", "deko3d");
-    if (file_exists(g_app_dir + "/deko-metrics.flag"))
+    if (file_exists(g_app_dir + "/deko-metrics.flag") ||
+        file_exists(g_app_dir + "/render-metrics.flag"))
         os_setenv("RECOMP_DEKO3D_METRICS", "1");
     if (file_exists(g_app_dir + "/deko-jit.flag"))
         os_setenv("RECOMP_DEKO3D_JIT", "1");

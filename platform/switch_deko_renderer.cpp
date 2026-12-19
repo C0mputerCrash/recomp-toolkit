@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cmath>
 #include <cstring>
@@ -543,6 +544,10 @@ struct Renderer::Impl {
     std::uint32_t blend_offset = 0;
     bool pending = false;
     bool metrics = false;
+    OsThread *watchdog = nullptr;
+    std::atomic<bool> watchdog_stop{false};
+    std::atomic<const char *> gpu_call{nullptr};
+    std::atomic<std::uint64_t> gpu_call_start{0};
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
     std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0;
@@ -551,6 +556,41 @@ struct Renderer::Impl {
     std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
     int slot = -1;
+
+    struct GpuCall {
+        Impl &owner;
+        bool active;
+        GpuCall(Impl &owner, const char *name) : owner(owner), active(owner.watchdog != nullptr) {
+            if (active) {
+                owner.gpu_call_start.store(os_monotonic_ns());
+                owner.gpu_call.store(name);
+            }
+        }
+        ~GpuCall() {
+            if (active)
+                owner.gpu_call.store(nullptr);
+        }
+    };
+
+    static void *watch_gpu(void *arg) {
+        auto &owner = *static_cast<Impl *>(arg);
+        std::uint64_t last_report = 0;
+        while (!owner.watchdog_stop.load()) {
+            os_sleep_us(1000000);
+            const char *name = owner.gpu_call.load();
+            const auto start = owner.gpu_call_start.load();
+            const auto now = os_monotonic_ns();
+            if (name && start && now >= start && now - start >= 5000000000ull &&
+                now - last_report >= 10000000000ull && owner.gpu_call.load() == name &&
+                owner.gpu_call_start.load() == start) {
+                std::fprintf(stderr, "[deko3d] GPU call stalled: %s for %.1fs\n", name,
+                             double(now - start) / 1e9);
+                std::fflush(stderr);
+                last_report = now;
+            }
+        }
+        return nullptr;
+    }
 
     struct DrawTiming {
         Impl &owner;
@@ -575,6 +615,10 @@ struct Renderer::Impl {
     }
 
     ~Impl() {
+        if (watchdog) {
+            watchdog_stop.store(true);
+            os_thread_join(watchdog);
+        }
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         jit.reset();
 #endif
@@ -785,6 +829,7 @@ struct Renderer::Impl {
         }
     }
     void submit() {
+        GpuCall call(*this, "submit");
         dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
         ++batch_submissions;
         pending = false;
@@ -794,7 +839,10 @@ struct Renderer::Impl {
             submit();
         if (metrics)
             ++metric_waits;
-        measure_wait([&] { dkQueueWaitIdle(queue); });
+        measure_wait([&] {
+            GpuCall call(*this, "queue-wait-idle");
+            dkQueueWaitIdle(queue);
+        });
         fenced = {};
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
@@ -821,6 +869,7 @@ struct Renderer::Impl {
             if (metrics)
                 ++metric_waits;
             measure_wait([&] {
+                GpuCall call(*this, "fence-wait");
                 if (dkFenceWait(&fences[batch_slot], -1) != DkResult_Success)
                     dkQueueWaitIdle(queue);
             });
@@ -1012,6 +1061,14 @@ struct Renderer::Impl {
         const char *jit_flag = os_getenv("RECOMP_DEKO3D_JIT");
         if (jit_flag && jit_flag[0] == '1' && !jit)
             jit = std::make_unique<ShaderJit>();
+        if (jit_flag && jit_flag[0] == '1') {
+            const char *resources = os_getenv("RECOMP_RESOURCES_DIR");
+            if (!resources || !os_directory_contains(resources, "deko-cache")) {
+                std::fprintf(stderr, "[deko3d] JIT enabled but deko-cache directory missing; "
+                                     "using fallback for cache misses\n");
+                std::fflush(stderr);
+            }
+        }
 #endif
         DkImageFormat cf, df;
         if (!w || !h || !image_format(color, cf) || (depth && !image_format(depth, df))) {
@@ -1185,6 +1242,14 @@ struct Renderer::Impl {
         const char *uncapped = os_getenv("RECOMP_RENDER_UNCAPPED");
         if (uncapped && uncapped[0] == '1')
             dkSwapchainSetSwapInterval(swapchain, 0);
+        if (metrics && !watchdog) {
+            watchdog_stop.store(false);
+            watchdog = os_thread_create(watch_gpu, this, 0);
+            if (!watchdog) {
+                std::fprintf(stderr, "[deko3d] GPU watchdog thread creation failed\n");
+                std::fflush(stderr);
+            }
+        }
         error.clear();
         return true;
     }
@@ -2394,7 +2459,11 @@ bool Renderer::present(std::string &error) {
         }
     }
     const auto acquire_start = i.metrics ? os_monotonic_ns() : 0;
-    int slot = dkQueueAcquireImage(i.queue, i.swapchain);
+    int slot;
+    {
+        Impl::GpuCall call(i, "acquire-image");
+        slot = dkQueueAcquireImage(i.queue, i.swapchain);
+    }
     if (acquire_start)
         i.metric_acquire_ns += os_monotonic_ns() - acquire_start;
     if (slot < 0 || slot >= 3) {
@@ -2419,12 +2488,15 @@ bool Renderer::present(std::string &error) {
         dkQueueSignalFence(i.queue, &i.timing_fence, true);
         i.timing_waiting = true;
     }
-    dkQueuePresentImage(i.queue, i.swapchain, slot);
+    {
+        Impl::GpuCall call(i, "present-image");
+        dkQueuePresentImage(i.queue, i.swapchain, slot);
+    }
     if (i.metrics) {
         const auto now = os_monotonic_ns();
         if (!i.metric_start)
             i.metric_start = now;
-        if (++i.metric_frames >= 120) {
+        if (++i.metric_frames >= 120 || now - i.metric_start >= 5000000000ull) {
             const auto elapsed = now - i.metric_start;
             std::uint64_t jit_cache_hits = 0, jit_cache_misses = 0;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
@@ -2594,7 +2666,10 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
     dkCmdBufCopyImageToBuffer(i.commands, &view, &rect, &dst, 0);
     i.pending = true;
     i.submit();
-    dkQueueWaitIdle(i.queue);
+    {
+        Impl::GpuCall call(i, "readback-wait-idle");
+        dkQueueWaitIdle(i.queue);
+    }
     const auto *data = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
     bgra.assign(data, data + bytes);
     dkMemBlockDestroy(memory);
