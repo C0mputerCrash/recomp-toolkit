@@ -466,9 +466,11 @@ struct Renderer::Impl {
     bool timing_recording = false, timing_waiting = false, timing_failed = false;
     std::uint64_t timing_ns = 0;
     std::array<DkMemBlock, 2> command_blocks{}, data_blocks{};
+    std::array<std::vector<DkMemBlock>, 2> command_overflow;
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
     unsigned batch_slot = 0;
+    unsigned batch_submissions = 0;
     DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{}, fast_vertex{},
         fixed_vertex_shader{}, blend_vertex_shader{}, fixed_fragment{};
     DkSwapchain swapchain{};
@@ -555,6 +557,9 @@ struct Renderer::Impl {
             dkMemBlockDestroy(swap_memory);
         if (commands)
             dkCmdBufDestroy(commands);
+        for (auto &batch : command_overflow)
+            for (auto mem : batch)
+                dkMemBlockDestroy(mem);
         for (auto mem : command_blocks)
             if (mem)
                 dkMemBlockDestroy(mem);
@@ -580,6 +585,29 @@ struct Renderer::Impl {
         bound_shaders = {};
         targets_valid = vertices_valid = descriptors_valid = false;
         descriptors_dirty = shader_data_dirty = true;
+    }
+
+    static void add_command_memory(void *user, DkCmdBuf buffer, std::size_t required) {
+        auto &self = *static_cast<Impl *>(user);
+        if (required > UINT32_MAX - DK_MEMBLOCK_ALIGNMENT) {
+            std::fprintf(stderr, "[deko3d] command allocation too large: %zu\n", required);
+            return;
+        }
+        const auto size = std::max(1024u * 1024u, std::uint32_t(required));
+        auto mem =
+            block(self.device, size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        if (!mem) {
+            std::fprintf(stderr, "[deko3d] command allocation failed: %u\n", size);
+            return;
+        }
+        self.command_overflow[self.batch_slot].push_back(mem);
+        dkCmdBufAddMemory(buffer, mem, 0, aligned(size, DK_MEMBLOCK_ALIGNMENT));
+    }
+
+    void release_command_overflow(unsigned slot) {
+        for (auto mem : command_overflow[slot])
+            dkMemBlockDestroy(mem);
+        command_overflow[slot].clear();
     }
     struct IndexContext {
         Impl &renderer;
@@ -710,6 +738,7 @@ struct Renderer::Impl {
     }
     void submit() {
         dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
+        ++batch_submissions;
         pending = false;
         invalidate_bindings();
     }
@@ -722,6 +751,9 @@ struct Renderer::Impl {
         fenced = {};
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
+        for (unsigned n = 0; n < command_overflow.size(); ++n)
+            release_command_overflow(n);
+        batch_submissions = 0;
         data_offset = 0;
         draws = 0;
         uploads.clear();
@@ -749,6 +781,8 @@ struct Renderer::Impl {
         data = data_blocks[batch_slot];
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
+        release_command_overflow(batch_slot);
+        batch_submissions = 0;
         data_offset = 0;
         draws = 0;
         uploads.clear();
@@ -1025,6 +1059,8 @@ struct Renderer::Impl {
         dkShaderInitialize(&blend_vertex_shader, &sm);
         DkCmdBufMaker cm;
         dkCmdBufMakerDefaults(&cm, device);
+        cm.userData = this;
+        cm.cbAddMem = add_command_memory;
         commands = dkCmdBufCreate(&cm);
         if (!commands) {
             error = "dkCmdBufCreate failed";
@@ -2252,6 +2288,8 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
 }
 bool Renderer::present(std::string &error) {
     auto &i = *impl_;
+    if (i.batch_submissions >= 128)
+        i.rotate_batch();
     i.raster_gpu_valid = false;
     if (dkQueueIsInErrorState(i.queue)) {
         error = "deko3d queue entered an error state";
