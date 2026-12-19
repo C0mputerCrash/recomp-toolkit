@@ -107,6 +107,28 @@ static_assert(sizeof(Constants) == 8832);
 
 using Matrix = std::array<float, 16>;
 
+struct alignas(16) BlendMatrix {
+    Matrix camera{}, clip{};
+    std::array<float, 12> normal{};
+};
+static_assert(sizeof(BlendMatrix) == 11 * 16);
+
+bool normal_matrix(const Matrix &m, float *out, bool required) {
+    const float a[] = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]};
+    const float c[] = {
+        a[4] * a[8] - a[5] * a[7], a[5] * a[6] - a[3] * a[8], a[3] * a[7] - a[4] * a[6],
+        a[2] * a[7] - a[1] * a[8], a[0] * a[8] - a[2] * a[6], a[1] * a[6] - a[0] * a[7],
+        a[1] * a[5] - a[2] * a[4], a[2] * a[3] - a[0] * a[5], a[0] * a[4] - a[1] * a[3]};
+    const float det = a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+    std::fill_n(out, 12, 0.f);
+    if (!std::isfinite(det) || std::abs(det) < 1e-20f)
+        return !required;
+    for (unsigned r = 0; r < 3; ++r)
+        for (unsigned col = 0; col < 3; ++col)
+            out[r * 4 + col] = c[r * 3 + col] / det;
+    return true;
+}
+
 Matrix multiply(const Matrix &a, const Matrix &b) {
     Matrix out{};
     for (unsigned r = 0; r < 4; ++r)
@@ -131,29 +153,16 @@ bool fixed_vertex_constants(const d3d9_gl::NativeDeviceState &device,
         error = "missing fixed-function transform";
         return false;
     }
-    if (!transformed && (s.render_states[151] || s.render_states[167])) {
-        error = "fixed-function vertex blending is unsupported";
-        return false;
-    }
     const Matrix world_view = multiply(world, view);
     const Matrix wvp = multiply(world_view, projection);
     std::copy(world_view.begin(), world_view.end(), out.floats.begin());
     std::copy(wvp.begin(), wvp.end(), out.floats.begin() + 16);
-    float a[9] = {world_view[0], world_view[1], world_view[2], world_view[4], world_view[5],
-                  world_view[6], world_view[8], world_view[9], world_view[10]};
-    float cofactor[9] = {
-        a[4] * a[8] - a[5] * a[7], a[5] * a[6] - a[3] * a[8], a[3] * a[7] - a[4] * a[6],
-        a[2] * a[7] - a[1] * a[8], a[0] * a[8] - a[2] * a[6], a[1] * a[6] - a[0] * a[7],
-        a[1] * a[5] - a[2] * a[4], a[2] * a[3] - a[0] * a[5], a[0] * a[4] - a[1] * a[3]};
-    const float det = a[0] * cofactor[0] + a[1] * cofactor[1] + a[2] * cofactor[2];
-    if (!transformed && normal && (!std::isfinite(det) || std::abs(det) < 1e-20f)) {
+    if (!normal_matrix(world_view, out.floats.data() + 8 * 4,
+                       !transformed && normal &&
+                           (!s.render_states[151] || s.render_states[151] == 255))) {
         error = "singular fixed-function normal transform";
         return false;
     }
-    if (std::isfinite(det) && std::abs(det) >= 1e-20f)
-        for (unsigned r = 0; r < 3; ++r)
-            for (unsigned c = 0; c < 3; ++c)
-                out.floats[(8 + r) * 4 + c] = cofactor[r * 3 + c] / det;
     std::copy_n(s.material.begin(), 16, out.floats.begin() + 11 * 4);
     out.floats[16 * 4] = s.material[16];
     const unsigned ambient = s.render_states[139];
@@ -389,7 +398,7 @@ struct Renderer::Impl {
     std::array<bool, 2> fenced{};
     unsigned batch_slot = 0;
     DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{}, fast_vertex{},
-        fixed_vertex_shader{}, fixed_fragment{};
+        fixed_vertex_shader{}, blend_vertex_shader{}, fixed_fragment{};
     DkSwapchain swapchain{};
     DkMemBlock swap_memory{};
     std::array<DkImage, 3> swap_images{};
@@ -406,6 +415,10 @@ struct Renderer::Impl {
     std::array<Constants, 2> last_constants{};
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<bool, 2> constants_valid{};
+    std::unique_ptr<std::array<BlendMatrix, 256>> blend_palette;
+    std::uint64_t blend_revision = 0, uploaded_blend_revision = 0;
+    unsigned blend_count = 0, uploaded_blend_count = 0;
+    std::uint32_t blend_offset = 0;
     bool pending = false;
     bool metrics = false;
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
@@ -470,6 +483,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        uploaded_blend_count = 0;
     }
     void rotate_batch() {
         if (pending)
@@ -493,6 +507,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
         reset_batch();
@@ -517,6 +532,42 @@ struct Renderer::Impl {
         if (!src || !size || !reserve(size, alignment, offset))
             return false;
         std::memcpy(static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset, src, size);
+        return true;
+    }
+    bool upload_blend_palette(const d3d9_gl::NativeDeviceState &device, unsigned count,
+                              std::string &error) {
+        const auto revision = device.snapshot().transform_revision;
+        if (blend_revision != revision || blend_count < count) {
+            if (!blend_palette)
+                blend_palette = std::make_unique<std::array<BlendMatrix, 256>>();
+            Matrix view{}, projection{};
+            if (!device.get_transform(2, view) || !device.get_transform(3, projection)) {
+                error = "missing vertex blend view or projection";
+                return false;
+            }
+            for (unsigned n = 0; n < count; ++n) {
+                Matrix world{};
+                if (!device.get_transform(256 + n, world)) {
+                    error = "missing vertex blend matrix";
+                    return false;
+                }
+                auto &entry = (*blend_palette)[n];
+                entry.camera = multiply(world, view);
+                entry.clip = multiply(entry.camera, projection);
+                normal_matrix(entry.camera, entry.normal.data(), false);
+            }
+            blend_revision = revision;
+            blend_count = count;
+            uploaded_blend_count = 0;
+        }
+        if (uploaded_blend_revision != revision || uploaded_blend_count < count) {
+            if (!upload(blend_palette->data(), count * sizeof(BlendMatrix), 256, blend_offset)) {
+                error = "deko3d vertex blend palette upload exhausted";
+                return false;
+            }
+            uploaded_blend_revision = revision;
+            uploaded_blend_count = count;
+        }
         return true;
     }
     bool upload_shader(const ShaderProgram &shader, std::uint32_t &offset) {
@@ -664,9 +715,10 @@ struct Renderer::Impl {
         const auto fixed_fsize = aligned(sizeof(shaders::fixed_fsh), DK_SHADER_CODE_ALIGNMENT);
         const auto fast_vsize = aligned(sizeof(shaders::fast_vsh), DK_SHADER_CODE_ALIGNMENT);
         const auto fixed_vsize = aligned(sizeof(shaders::fixed_vsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto blend_vsize = aligned(sizeof(shaders::blend_vsh), DK_SHADER_CODE_ALIGNMENT);
         code =
             block(device,
-                  vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize +
+                  vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize + blend_vsize +
                       DK_SHADER_CODE_UNUSABLE_SIZE,
                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
         descriptors = block(device, descriptor_count * sizeof(DkImageDescriptor),
@@ -688,6 +740,8 @@ struct Renderer::Impl {
                     sizeof(shaders::fast_vsh));
         std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize,
                     shaders::fixed_vsh, sizeof(shaders::fixed_vsh));
+        std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize,
+                    shaders::blend_vsh, sizeof(shaders::blend_vsh));
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, code, 0);
         dkShaderInitialize(&vertex, &sm);
@@ -704,6 +758,9 @@ struct Renderer::Impl {
         dkShaderMakerDefaults(&sm, code,
                               vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize);
         dkShaderInitialize(&fixed_vertex_shader, &sm);
+        dkShaderMakerDefaults(&sm, code,
+                              vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize);
+        dkShaderInitialize(&blend_vertex_shader, &sm);
         DkCmdBufMaker cm;
         dkCmdBufMakerDefaults(&cm, device);
         commands = dkCmdBufCreate(&cm);
@@ -1233,6 +1290,9 @@ struct Renderer::Impl {
         ShaderProgram fixed_vertex, fixed_pixel;
         const bool fixed_vs = !s.vertex_shader, fixed_ps = !s.pixel_shader;
         bool has_color0 = false, has_color1 = false, has_normal = false, transformed = false;
+        bool has_weights = false, has_indices = false, has_position2 = false, has_normal2 = false;
+        unsigned index_format = 0, blend_matrices = 0;
+        const unsigned blend_mode = s.render_states[151];
         std::array<unsigned, 8> tex_dimensions{{4, 4, 4, 4, 4, 4, 4, 4}};
         if (fixed_vs) {
             std::vector<NativeVertexElement> elements;
@@ -1241,6 +1301,7 @@ struct Renderer::Impl {
                 return false;
             }
             bool position = false;
+            constexpr unsigned dimensions[] = {1, 2, 3, 4, 4, 4, 2, 4, 4, 2, 4, 2, 4, 3, 3, 2, 4};
             for (const auto &e : elements) {
                 int slot = -1;
                 if ((e.usage == 0 || e.usage == 9) && e.usage_index == 0) {
@@ -1254,17 +1315,35 @@ struct Renderer::Impl {
                 } else if (e.usage == 3 && e.usage_index == 0) {
                     slot = 11;
                     has_normal = true;
-                } else if (e.usage == 1 || e.usage == 2) {
-                    error = "fixed-function vertex blending is unsupported";
-                    return false;
+                } else if (e.usage == 1 && e.usage_index == 0 && blend_mode >= 1 &&
+                           blend_mode <= 3) {
+                    if (e.type >= std::size(dimensions) || dimensions[e.type] < blend_mode) {
+                        error = "invalid fixed-function blend weights";
+                        return false;
+                    }
+                    slot = 12;
+                    has_weights = true;
+                } else if (e.usage == 2 && e.usage_index == 0 && s.render_states[167] &&
+                           blend_mode && blend_mode != 255) {
+                    if (e.type != 4 && e.type != 5) {
+                        error = "invalid fixed-function blend indices";
+                        return false;
+                    }
+                    slot = 13;
+                    has_indices = true;
+                    index_format = e.type == 4 ? 2 : 1;
+                } else if (e.usage == 0 && e.usage_index == 1 && blend_mode == 255) {
+                    slot = 14;
+                    has_position2 = true;
+                } else if (e.usage == 3 && e.usage_index == 1 && blend_mode == 255) {
+                    slot = 15;
+                    has_normal2 = true;
                 } else if (e.usage == 10 && e.usage_index < 2) {
                     slot = 1 + int(e.usage_index);
                     has_color0 |= slot == 1;
                     has_color1 |= slot == 2;
                 } else if (e.usage == 5 && e.usage_index < 8) {
                     slot = 3 + int(e.usage_index);
-                    constexpr unsigned dimensions[] = {1, 2, 3, 4, 4, 4, 2, 4, 4,
-                                                       2, 4, 2, 4, 3, 3, 2, 4};
                     if (e.type >= std::size(dimensions)) {
                         error = "unsupported fixed-function texture coordinate format";
                         return false;
@@ -1276,6 +1355,28 @@ struct Renderer::Impl {
             }
             if (!position) {
                 error = "fixed-function vertex position missing";
+                return false;
+            }
+            if (blend_mode && transformed) {
+                error = "vertex blending with transformed positions";
+                return false;
+            }
+            if (blend_mode >= 1 && blend_mode <= 3)
+                blend_matrices = blend_mode + 1;
+            else if (blend_mode == 256)
+                blend_matrices = 1;
+            else if (blend_mode == 255) {
+                if (!has_position2 && !has_normal2) {
+                    error = "missing tween position or normal";
+                    return false;
+                }
+            } else if (blend_mode) {
+                error = "invalid fixed-function vertex blend mode";
+                return false;
+            }
+            if ((blend_mode >= 1 && blend_mode <= 3 && !has_weights) ||
+                (blend_matrices && s.render_states[167] && !has_indices)) {
+                error = "missing fixed-function blend inputs";
                 return false;
             }
         }
@@ -1350,7 +1451,7 @@ struct Renderer::Impl {
             return false;
         RasterPlan raster;
         auto rs = capture_raster(view, request.type, true, w, h, raster,
-                                 RasterShaderFeatures{true, true});
+                                 RasterShaderFeatures{true, true, fixed_vs && !transformed});
         if (rs.status != RasterStatus::ok) {
             error = "unsupported deko3d raster state " + std::to_string(rs.state) + "=" +
                     std::to_string(rs.value);
@@ -1370,6 +1471,11 @@ struct Renderer::Impl {
             vc.params[25] = float(raster.y);
             vc.params[26] = float(raster.width);
             vc.params[27] = float(raster.height);
+            vc.ints[44] = blend_mode == 256 ? 4 : blend_mode == 255 ? 5 : int(blend_mode);
+            vc.ints[45] = index_format;
+            vc.ints[46] = has_position2;
+            vc.ints[47] = has_normal2;
+            std::memcpy(&vc.params[28], &s.render_states[170], sizeof(float));
         }
         const bool fast_vs = !fixed_vs && vp->fast_vertex.mode != 0;
         if (fast_vs) {
@@ -1428,6 +1534,10 @@ struct Renderer::Impl {
             error = "deko3d shader upload arena exhausted";
             return false;
         }
+        if (blend_matrices &&
+            !upload_blend_palette(native.state(), s.render_states[167] ? 256 : blend_matrices,
+                                  error))
+            return false;
         DkVtxAttribState attrs[16]{};
         DkVtxBufferState streams[16]{};
         DkBufExtents buffers[16]{};
@@ -1529,7 +1639,7 @@ struct Renderer::Impl {
         dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
         raster_state(raster, has_depth);
         const DkShader *shader_stages[] = {jit_vs     ? jit_vs
-                                           : fixed_vs ? &fixed_vertex_shader
+                                           : fixed_vs ? (blend_mode ? &blend_vertex_shader : &fixed_vertex_shader)
                                            : fast_vs  ? &fast_vertex
                                                       : &vertex,
                                            jit_ps             ? jit_ps
@@ -1547,6 +1657,10 @@ struct Renderer::Impl {
         if (!vp->words.empty() && !fast_vs && !jit_vs)
             dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 0, address(vcode),
                                       std::uint32_t(vp->words.size() * sizeof(Word)));
+        if (blend_matrices)
+            dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 1, address(blend_offset),
+                                      (s.render_states[167] ? 256 : blend_matrices) *
+                                          sizeof(BlendMatrix));
         if (!pp->words.empty() && !fast_ps && !jit_ps)
             dkCmdBufBindStorageBuffer(commands, DkStage_Fragment, 0, address(pcode),
                                       std::uint32_t(pp->words.size() * sizeof(Word)));

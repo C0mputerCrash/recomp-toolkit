@@ -19,6 +19,10 @@ std::uint64_t next_shader_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
 }
+std::uint64_t next_transform_revision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
 } // namespace
 
 NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
@@ -521,6 +525,7 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 } // namespace
 
 NativeDeviceState::NativeDeviceState() {
+    state_.transform_revision = next_transform_revision();
     for (std::uint32_t state = 0; state < state_.render_states.size(); ++state) {
         std::uint32_t value = 0;
         if (render_state_default(state, value)) {
@@ -1068,6 +1073,7 @@ bool NativeDeviceState::set_transform(std::uint32_t state, const float *matrix, 
     const auto it = state_.transforms.find(state);
     if (it == state_.transforms.end() || it->second != value) {
         state_.transforms[state] = value;
+        state_.transform_revision = next_transform_revision();
         changed();
     }
     return true;
@@ -1737,6 +1743,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
         state_.scissor = {0, 0, static_cast<std::int32_t>(target_width_),
                           static_cast<std::int32_t>(target_height_)};
     state_.revision = next_revision;
+    state_.transform_revision = next_transform_revision();
 }
 
 bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock &block) const {
@@ -2054,6 +2061,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             auto current = next.transforms.find(index);
             if (current == next.transforms.end() || current->second != value) {
                 next.transforms[index] = value;
+                next.transform_revision = next_transform_revision();
                 differs = true;
             }
         }

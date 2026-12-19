@@ -49,6 +49,7 @@ inline float depth_bias_scale(uint32_t depth_format) {
 struct RasterShaderFeatures {
     bool fog = false;
     bool srgb_write = false;
+    bool vertex_blending = false;
 };
 
 // Current programmable GLSL subset. Capture actual device state after any
@@ -94,7 +95,8 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
         {184, 0}, {194, 0},
     };
     for (const auto &r : required) {
-        if ((features.fog && (r.id == 28 || r.id == 48)) || (features.srgb_write && r.id == 194))
+        if ((features.fog && (r.id == 28 || r.id == 48)) || (features.srgb_write && r.id == 194) ||
+            (features.vertex_blending && (r.id == 167 || r.id == 170)))
             continue;
         const auto v = device.render_state(r.id);
         if (!raster_detail::ok(v))

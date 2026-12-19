@@ -2,6 +2,15 @@
 layout(location=0) in vec4 attributes[16];
 layout(location=0) out vec4 varyings[12];
 
+#ifdef D9_BLEND
+struct BlendMatrix {
+    vec4 camera[4];
+    vec4 clip[4];
+    vec4 normal[3];
+};
+layout(std430, binding=1) readonly buffer BlendPalette { BlendMatrix matrices[]; };
+#endif
+
 vec4 matrix4(vec4 p, int base) {
     return p.x*fc[base]+p.y*fc[base+1]+p.z*fc[base+2]+p.w*fc[base+3];
 }
@@ -27,13 +36,38 @@ void main() {
         varyings[0]=ic[2].z!=0?attributes[1]:vec4(1.0);
         varyings[1]=ic[2].w!=0?attributes[2]:vec4(0.0);
     } else {
-        camera=matrix4(p,0);
-        pos=matrix4(p,4);
         vec3 n=attributes[11].xyz;
-        if(ic[2].y!=0) {
-            normal=n.x*fc[8].xyz+n.y*fc[9].xyz+n.z*fc[10].xyz;
-            if(ic[0].y!=0) normal=safeNormal(normal);
+#ifdef D9_BLEND
+        int mode=ic[11].x;
+        if(mode==5) {
+            if(ic[11].z!=0) p=mix(p,attributes[14],params[7].x);
+            if(ic[11].w!=0) n=mix(n,attributes[15].xyz,params[7].x);
         }
+        if(mode>=1 && mode<=4) {
+            int explicitWeights=mode==4?0:mode, count=explicitWeights+1;
+            vec4 weights=vec4(0.0), indices=attributes[13];
+            if(ic[11].y==2) indices=round(indices.zyxw*255.0);
+            float remaining=1.0;
+            for(int i=0;i<explicitWeights;++i) {
+                weights[i]=attributes[12][i]; remaining-=weights[i];
+            }
+            weights[explicitWeights]=remaining;
+            camera=vec4(0.0); pos=vec4(0.0);
+            for(int i=0;i<count;++i) {
+                int index=ic[11].y!=0?clamp(int(indices[i]),0,255):i;
+                BlendMatrix m=matrices[index];
+                camera+=weights[i]*(p.x*m.camera[0]+p.y*m.camera[1]+p.z*m.camera[2]+p.w*m.camera[3]);
+                pos+=weights[i]*(p.x*m.clip[0]+p.y*m.clip[1]+p.z*m.clip[2]+p.w*m.clip[3]);
+                normal+=weights[i]*(n.x*m.normal[0].xyz+n.y*m.normal[1].xyz+n.z*m.normal[2].xyz);
+            }
+        } else
+#endif
+        {
+            camera=matrix4(p,0);
+            pos=matrix4(p,4);
+            if(ic[2].y!=0) normal=n.x*fc[8].xyz+n.y*fc[9].xyz+n.z*fc[10].xyz;
+        }
+        if(ic[2].y!=0 && ic[0].y!=0) normal=safeNormal(normal);
         if(ic[0].x==0) {
             varyings[0]=ic[2].z!=0?attributes[1]:fc[11];
             varyings[1]=ic[2].w!=0?attributes[2]:vec4(0.0);
