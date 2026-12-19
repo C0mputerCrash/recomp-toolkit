@@ -31,6 +31,10 @@ constexpr std::uint32_t descriptor_count = 16384;
 constexpr std::uint32_t max_batch_draws = 2048;
 constexpr std::size_t resident_buffer_limit = 96 * 1024 * 1024;
 constexpr std::size_t resident_buffer_min = 256 * 1024;
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+constexpr std::size_t jit_code_limit = 32 * 1024 * 1024;
+constexpr std::size_t jit_shader_limit = 256;
+#endif
 // Fixed vertex constants end with eight 4-row texture transforms. Fixed pixel
 // constants end with eight pairs of bump-mapping vectors.
 constexpr unsigned fixed_vertex_float_count = 80 + 8 * 4;
@@ -493,6 +497,8 @@ struct Renderer::Impl {
     struct JitGpu {
         DkMemBlock memory{};
         DkShader shader{};
+        std::size_t allocation_size = 0;
+        std::uint64_t last_used = 0;
         bool failed = false;
         ~JitGpu() {
             if (memory)
@@ -500,7 +506,11 @@ struct Renderer::Impl {
         }
     };
     std::unique_ptr<ShaderJit> jit;
-    std::map<const ShaderProgram *, JitGpu> jit_gpu;
+    std::map<const ShaderProgram *, std::unique_ptr<JitGpu>> jit_gpu;
+    std::array<std::vector<std::unique_ptr<JitGpu>>, 2> retired_jit;
+    std::array<std::size_t, 2> retired_jit_bytes{};
+    std::size_t jit_bytes = 0, jit_count = 0;
+    std::uint64_t jit_clock = 0;
 #endif
     DkDevice device{};
     DkQueue queue{};
@@ -797,6 +807,8 @@ struct Renderer::Impl {
             pins.clear();
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         jit_gpu.clear();
+        for (auto &retired : retired_jit)
+            retired.clear();
 #endif
         images.clear();
         for (auto &retired : retired_images)
@@ -879,6 +891,15 @@ struct Renderer::Impl {
                     free_descriptors.push_back(descriptor - 1);
         retired_images[slot].clear();
         retired_image_bytes[slot] = 0;
+    }
+
+    void release_retired_jit(unsigned slot) {
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        retired_jit[slot].clear();
+        retired_jit_bytes[slot] = 0;
+#else
+        (void)slot;
+#endif
     }
 
     void pin_buffer(const std::shared_ptr<ResidentBuffer> &buffer) {
@@ -1224,8 +1245,10 @@ struct Renderer::Impl {
         });
         for (unsigned n = 0; n < buffer_pins.size(); ++n)
             release_buffer_pins(n);
-        for (unsigned n = 0; n < retired_images.size(); ++n)
+        for (unsigned n = 0; n < retired_images.size(); ++n) {
             release_retired_images(n);
+            release_retired_jit(n);
+        }
         fenced = {};
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
@@ -1260,6 +1283,7 @@ struct Renderer::Impl {
         }
         release_buffer_pins(batch_slot);
         release_retired_images(batch_slot);
+        release_retired_jit(batch_slot);
         command_memory = command_blocks[batch_slot];
         data = data_blocks[batch_slot];
         dkCmdBufClear(commands);
@@ -1966,18 +1990,45 @@ struct Renderer::Impl {
     }
 
 #ifdef RECOMP_D3D9_DEKO3D_JIT
+    void make_jit_room(std::size_t size) {
+        while (jit_count >= jit_shader_limit || jit_bytes + size > jit_code_limit) {
+            auto victim = jit_gpu.end();
+            for (auto it = jit_gpu.begin(); it != jit_gpu.end(); ++it) {
+                if (!it->second->allocation_size)
+                    continue;
+                if (victim == jit_gpu.end() || it->second->last_used < victim->second->last_used)
+                    victim = it;
+            }
+            if (victim == jit_gpu.end())
+                break;
+            auto &gpu = *victim->second;
+            for (auto &bound : bound_shaders)
+                if (bound == &gpu.shader)
+                    bound = nullptr;
+            jit_bytes -= gpu.allocation_size;
+            --jit_count;
+            retired_jit_bytes[batch_slot] += gpu.allocation_size;
+            retired_jit[batch_slot].push_back(std::move(victim->second));
+            jit_gpu.erase(victim);
+            if (retired_jit_bytes[batch_slot] >= jit_code_limit)
+                rotate_batch();
+        }
+    }
+
     const DkShader *jit_shader(const ShaderProgram &program, bool pixel) {
         if (!jit)
             return nullptr;
         auto found = jit_gpu.find(&program);
-        if (found != jit_gpu.end())
-            return found->second.failed ? nullptr : &found->second.shader;
+        if (found != jit_gpu.end()) {
+            found->second->last_used = ++jit_clock;
+            return found->second->failed ? nullptr : &found->second->shader;
+        }
         std::vector<std::uint8_t> bytes;
         std::string error;
         auto status = jit->request(program, pixel, bytes, error);
         if (status == ShaderJit::Status::pending || status == ShaderJit::Status::unsupported)
             return nullptr;
-        auto &gpu = jit_gpu[&program];
+        auto &gpu = *jit_gpu.emplace(&program, std::make_unique<JitGpu>()).first->second;
         gpu.failed = true;
         std::array<std::uint32_t, 6> header{};
         if (status == ShaderJit::Status::ready && bytes.size() >= sizeof(header) &&
@@ -1985,9 +2036,13 @@ struct Renderer::Impl {
             std::memcpy(header.data(), bytes.data(), sizeof(header));
             if (header[0] == 0x48534b44u && header[1] == sizeof(header) && header[5] == 1 &&
                 header[2] <= bytes.size() && header[3] <= bytes.size() - header[2]) {
-                gpu.memory = block(
-                    device, std::uint32_t(bytes.size()) + DK_SHADER_CODE_UNUSABLE_SIZE,
-                    DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+                const auto allocation_size =
+                    aligned(std::uint32_t(bytes.size()) + DK_SHADER_CODE_UNUSABLE_SIZE,
+                            DK_MEMBLOCK_ALIGNMENT);
+                make_jit_room(allocation_size);
+                gpu.memory = block(device, allocation_size,
+                                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached |
+                                       DkMemBlockFlags_Code);
                 if (gpu.memory) {
                     std::memcpy(dkMemBlockGetCpuAddr(gpu.memory), bytes.data(), bytes.size());
                     shader_data_dirty = true;
@@ -1997,6 +2052,15 @@ struct Renderer::Impl {
                     gpu.failed = !dkShaderIsValid(&gpu.shader) ||
                                  dkShaderGetStage(&gpu.shader) !=
                                      (pixel ? DkStage_Fragment : DkStage_Vertex);
+                    if (!gpu.failed) {
+                        gpu.allocation_size = allocation_size;
+                        gpu.last_used = ++jit_clock;
+                        jit_bytes += allocation_size;
+                        ++jit_count;
+                    } else {
+                        dkMemBlockDestroy(gpu.memory);
+                        gpu.memory = nullptr;
+                    }
                 }
             }
         }

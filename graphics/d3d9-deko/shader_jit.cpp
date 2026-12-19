@@ -152,7 +152,7 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
     }
     auto &entry = found->second;
     if (entry.status == Status::ready)
-        dksh = std::move(entry.dksh);
+        dksh = entry.dksh;
     if (entry.status == Status::failed)
         error = entry.error;
     return entry.status;
