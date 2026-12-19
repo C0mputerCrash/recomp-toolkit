@@ -690,8 +690,6 @@ struct Renderer::Impl {
     std::uint32_t blend_offset = 0;
     bool pending = false;
     bool texture_barrier_pending = false;
-    // Buffer-to-image copies run outside the primitive pipeline. DkBarrier_Primitives
-    // does not wait for them; consumers and staging reuse need DkBarrier_Full.
     bool copy_pending = false;
     bool metrics = false;
     OsThread *watchdog = nullptr;
@@ -1199,6 +1197,10 @@ struct Renderer::Impl {
             dkCmdBufBindStorageBuffer(commands, stage, slot, addr, std::uint32_t(size));
             bound = {addr, size};
         }
+    }
+    void image_barrier(std::uint32_t invalidate = 0) {
+        dkCmdBufBarrier(commands, copy_pending ? DkBarrier_Full : DkBarrier_Primitives, invalidate);
+        copy_pending = false;
     }
     void submit() {
         GpuCall call(*this, "submit");
@@ -1896,7 +1898,7 @@ struct Renderer::Impl {
                 if (uploaded.lock() == snap.bytes)
                     continue;
                 if (!owned && !updating_existing) {
-                    dkCmdBufBarrier(commands, DkBarrier_Primitives, 0);
+                    image_barrier();
                     pending = true;
                     updating_existing = true;
                 }
@@ -2827,12 +2829,12 @@ struct Renderer::Impl {
             !bind_textures(native, *pp, true, pc, error))
             return false;
         if (texture_barrier_pending) {
-            dkCmdBufBarrier(commands, copy_pending ? DkBarrier_Full : DkBarrier_Primitives,
-                            DkInvalidateFlags_Image);
-            copy_pending = false;
+            image_barrier(DkInvalidateFlags_Image);
             if (metrics)
                 ++metric_texture_barriers;
             texture_barrier_pending = false;
+        } else if (copy_pending) {
+            image_barrier();
         }
         const DkShader *jit_vs = nullptr, *jit_ps = nullptr;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
@@ -3091,6 +3093,8 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
     if (!has_depth && std::none_of(ptrs.begin(), ptrs.end(), [](auto p) { return p; }))
         return true;
     impl_->raster_gpu_valid = false;
+    if (impl_->copy_pending)
+        impl_->image_barrier();
     const auto vp = device.state().get_viewport();
     impl_->bind_targets(ptrs, has_depth ? &depth : nullptr);
     const float rgba[] = {float((color >> 16) & 255) / 255.f, float((color >> 8) & 255) / 255.f,
@@ -3175,9 +3179,10 @@ bool Renderer::present(std::string &error) {
                               dkMemBlockGetGpuAddr(i.timing_memory) + 16);
         i.timing_recording = false;
     }
-    dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
+    i.image_barrier();
     dkCmdBufBlitImage(i.commands, &i.backbuffer->view, &rect, &dst, &rect, DkBlitFlag_FilterNearest,
                       0);
+    i.copy_pending = true;
     i.pending = true;
     i.submit();
     if (finish_timing) {
@@ -3310,6 +3315,8 @@ bool Renderer::color_fill(const d3d9_gl::CpuShadowResources &resources,
     }
     i.raster_gpu_valid = false;
     i.targets_valid = false;
+    if (i.copy_pending)
+        i.image_barrier();
     const DkImageView *ptr = &view;
     dkCmdBufBindRenderTargets(i.commands, &ptr, 1, nullptr);
     DkScissor sc{r.x, r.y, r.width, r.height};
@@ -3342,9 +3349,10 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
         error = "invalid deko3d StretchRect rectangle";
         return false;
     }
-    dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
+    i.image_barrier();
     dkCmdBufBlitImage(i.commands, &src, &sr, &dst, &dr,
                       filter == 2 ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    i.copy_pending = true;
     i.pending = true;
     if (target)
         i.mark_rendered(target->resource_id);
@@ -3452,7 +3460,7 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
     }
     DkImageRect rect{0, 0, 0, width, height, 1};
     DkCopyBuf dst{dkMemBlockGetGpuAddr(memory), 0, 0};
-    dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
+    i.image_barrier();
     dkCmdBufCopyImageToBuffer(i.commands, &view, &rect, &dst, 0);
     dkCmdBufBarrier(i.commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     i.pending = true;
