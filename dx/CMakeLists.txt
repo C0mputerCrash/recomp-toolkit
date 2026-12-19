@@ -160,6 +160,22 @@ set(RECOMP_GRAPHICS_DIR "${RECOMP_GRAPHICS_DIR}" PARENT_SCOPE)
 add_subdirectory("${RECOMP_GRAPHICS_DIR}/d3d9-gl" "${RECOMP_BUILD_ROOT}/d3d9-gl")
 recomp_optimize(recomp_d3d9_gl 2)
 target_link_libraries(recomp_dx PUBLIC recomp_d3d9_gl)
+if(RECOMP_D3D9_DEKO3D)
+  find_program(RECOMP_UAM NAMES uam uam.exe HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+  set(deko_generated "${CMAKE_CURRENT_BINARY_DIR}/deko-shaders")
+  set(deko_sources "${RECOMP_ROOT}/graphics/d3d9-deko")
+  add_custom_command(OUTPUT "${deko_generated}/embedded.h"
+    COMMAND "${Python3_EXECUTABLE}" "${deko_sources}/build_shaders.py" --uam "${RECOMP_UAM}"
+      --output "${deko_generated}" --header "${deko_generated}/embedded.h"
+    DEPENDS "${deko_sources}/build_shaders.py" "${deko_sources}/shaders/interpreter_common.glsl"
+      "${deko_sources}/shaders/interpreter_vsh.glsl" "${deko_sources}/shaders/interpreter_fsh.glsl"
+    VERBATIM)
+  target_sources(recomp_dx PRIVATE "${RECOMP_ROOT}/platform/switch_deko_renderer.cpp"
+    "${deko_sources}/shader_program.cpp" "${deko_generated}/embedded.h")
+  target_include_directories(recomp_dx PRIVATE "${deko_generated}")
+  target_compile_definitions(recomp_dx PUBLIC RECOMP_D3D9_DEKO3D=1)
+  target_link_libraries(recomp_dx PUBLIC deko3d)
+endif()
 if(NOT RECOMP_D3D9_GL_NATIVE_ONLY)
 set(RECOMP_D3D8_WGPU_DIR "${RECOMP_GRAPHICS_DIR}/d3d8-wgpu")
 if(RECOMP_DEPENDENCIES)

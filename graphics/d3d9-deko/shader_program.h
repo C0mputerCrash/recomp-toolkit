@@ -1,0 +1,33 @@
+#pragma once
+
+#include "../d3d9-gl/glsl_translator.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace d3d9_deko {
+
+// Matches one uvec4 in the UAM shader's std430 instruction buffer.
+using Word = std::array<std::uint32_t, 4>;
+
+struct ShaderProgram {
+    struct FastPixel {
+        std::uint32_t mode = 0, texcoord = 0, color = 0, sampler = 0;
+    } fast_pixel;
+    std::vector<Word> words;
+    std::vector<d3d9_gl::shader_ir::GlslShaderInput> inputs;
+    d3d9_gl::shader_ir::Program ir;
+    bool writes_depth = false;
+    std::uint32_t instruction_count() const {
+        return static_cast<std::uint32_t>(words.size() / 6);
+    }
+};
+
+// Rejects unsupported instructions and malformed control flow before publishing
+// a GPU program. The caller must not submit a draw when compilation fails.
+bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel,
+                    ShaderProgram &out, std::string &error);
+
+} // namespace d3d9_deko

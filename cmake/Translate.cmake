@@ -196,7 +196,12 @@ if(RECOMP_HAVE_GEN)
   # executable of every translation exceeds the arm64 branch range. Other
   # platforms keep the static whole-archive layout.
   set(RECOMP_GEN_AUX_TARGETS "")
-  foreach(key ${RECOMP_AUX_MODULES})
+  # A stub has no auxiliary game images even when the game config lists them.
+  set(aux_modules "")
+  if(RECOMP_REAL_GEN)
+    set(aux_modules ${RECOMP_AUX_MODULES})
+  endif()
+  foreach(key ${aux_modules})
     set(dir "${RECOMP_GEN_DIR}/aux-${key}")
     if(NOT EXISTS "${dir}/table.c")
       message(FATAL_ERROR "Missing auxiliary translation: ${dir}")

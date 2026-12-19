@@ -1,0 +1,98 @@
+#version 460
+#define D9_PIXEL 1
+layout(location=0) in vec4 varyings[12];
+layout(location=0) out vec4 colors[4];
+
+vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
+    uint n=slot&15u, flags=sampleFlags[n>>2u][n&3u], kind=flags&3u;
+    if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
+    uvec2 handle=uvec2(handles[n>>2u][n&3u],0u);
+    if(projected) coord.xyz/=coord.w;
+    float lod=lodBias[n>>2u][n&3u]+(bias?coord.w:0.0);
+    vec4 color;
+    if(kind==1u) color=explicitLod?textureLod(samplerCube(handle),coord.xyz,coord.w):texture(samplerCube(handle),coord.xyz,lod);
+    else if(kind==2u) color=explicitLod?textureLod(sampler3D(handle),coord.xyz,coord.w):texture(sampler3D(handle),coord.xyz,lod);
+    else if(kind==3u) color=vec4(vec3(texture(sampler2DShadow(handle),coord.xyz)),1.0);
+    else {
+        if((flags&16u)!=0u) coord.y=1.0-coord.y;
+        color=explicitLod?textureLod(sampler2D(handle),coord.xy,coord.w):texture(sampler2D(handle),coord.xy,lod);
+    }
+    return (flags&8u)!=0u?vec4(0.0,0.0,0.0,color.a):color;
+}
+
+vec4 fixedArg(uint arg, vec4 textureColor, vec4 diffuse) {
+    uint source=arg&15u;
+    vec4 value=source==0u || source==1u?diffuse:source==2u?textureColor:
+               source==3u?params[7]:source==4u?varyings[1]:params[7];
+    if((arg&32u)!=0u) value=vec4(value.a);
+    if((arg&16u)!=0u) value=vec4(1.0)-value;
+    return value;
+}
+vec4 fixedOp(uint op, vec4 a, vec4 b) {
+    if(op==2u) return a;
+    if(op==3u) return b;
+    if(op==4u) return a*b;
+    if(op==5u) return clamp(2.0*a*b,0.0,1.0);
+    if(op==6u) return clamp(4.0*a*b,0.0,1.0);
+    if(op==7u) return clamp(a+b,0.0,1.0);
+    if(op==8u) return clamp(a+b-0.5,0.0,1.0);
+    if(op==9u) return clamp(2.0*(a+b-0.5),0.0,1.0);
+    if(op==10u) return clamp(a-b,0.0,1.0);
+    if(op==11u) return clamp(a+b*(1.0-a),0.0,1.0);
+    return a;
+}
+
+void main() {
+#ifdef D9_FAST
+    vec4 outputs[4];
+    for(int i=0;i<4;++i) outputs[i]=vec4(0.0);
+    uint mode=uint(params[7].x);
+    if(mode==1u) outputs[0]=varyings[int(params[7].z)];
+    else {
+        outputs[0]=sampleD9(uint(params[7].w),varyings[int(params[7].y)],false,false,false);
+        if(mode==3u) outputs[0]*=varyings[int(params[7].z)];
+    }
+#else
+    for(int i=0;i<16;++i) v[i]=vec4(0.0);
+    for(int i=0;i<8;++i) t[i]=varyings[i+2];
+    for(int i=0;i<14;++i) v[i]=varyings[i];
+    v[14]=vec4(gl_FragCoord.xyz,gl_FragCoord.w);
+    v[15]=vec4(gl_FrontFacing?1.0:-1.0,0.0,0.0,0.0);
+    if(params[5].x>0.5) {
+        for(int i=1;i<16;++i) outputs[i]=vec4(0.0);
+        vec4 diffuse=varyings[0];
+        vec4 tex=(sampleFlags[0].x&4u)!=0u?vec4(1.0):sampleD9(0u,varyings[2],false,false,false);
+        uint op=uint(params[5].y), alphaOp=uint(params[6].x);
+        vec4 rgb=fixedOp(op,fixedArg(uint(params[5].z),tex,diffuse),fixedArg(uint(params[5].w),tex,diffuse));
+        vec4 alpha=fixedOp(alphaOp,fixedArg(uint(params[6].y),tex,diffuse),fixedArg(uint(params[6].z),tex,diffuse));
+        outputs[0]=op==1u?diffuse:vec4(rgb.rgb,alphaOp==1u?diffuse.a:alpha.a);
+    } else executeD9(uint(params[0].z),true);
+    if(params[4].y==1.0) outputs[0]=clamp(r[0],0.0,1.0);
+#endif
+    // params[1] contains alpha-test enable, comparison function, reference.
+    if(params[1].x>0.5) {
+        float a=floor(clamp(outputs[0].a,0.0,1.0)*255.0+0.5);
+        uint f=uint(params[1].y);
+        float ref=params[1].z;
+        bool pass=f==8u || (f==2u && a<ref) || (f==3u && a==ref) ||
+          (f==4u && a<=ref) || (f==5u && a>ref) || (f==6u && a!=ref) || (f==7u && a>=ref);
+        if(!pass) discard;
+    }
+    if(params[1].w>0.5) {
+        float f=varyings[10].x, z=abs(varyings[11].x);
+        if(params[3].x==1.0) f=exp(-params[3].w*z);
+        else if(params[3].x==2.0) {float d=params[3].w*z; f=exp(-d*d);}
+        else if(params[3].x==3.0) f=params[3].z!=params[3].y?(params[3].z-z)/(params[3].z-params[3].y):0.0;
+        outputs[0].rgb=mix(params[2].rgb,outputs[0].rgb,clamp(f,0.0,1.0));
+    }
+    for(int i=0;i<4;++i) {
+        if(params[4].x>0.5) {
+            vec3 c=clamp(outputs[i].rgb,0.0,1.0);
+            outputs[i].rgb=mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));
+        }
+        colors[i]=outputs[i];
+    }
+#ifdef D9_DEPTH
+    gl_FragDepth=outputs[4].x;
+#endif
+}

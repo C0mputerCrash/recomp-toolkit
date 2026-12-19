@@ -138,7 +138,10 @@ struct D3d9Resource;
 struct GuestBuffer;
 struct GuestBufferBudget;
 struct GuestTexture;
-struct D3dxSurfaceData;
+struct D3dxSurfaceData {
+    std::uint32_t width = 0, height = 0, format = 0;
+    std::vector<std::uint8_t> argb;
+};
 struct D3dxConstantTable;
 struct D3dxEffect;
 struct D3dxEffectPool;

@@ -1091,6 +1091,22 @@ void D9_CreateDevice(X86 *c) {
         com_ret(c, bridge_result(c, result.status));
         return;
     }
+#if defined(RECOMP_D3D9_DEKO3D)
+    {
+        std::string error;
+        const uint32_t depth =
+            result.present.enable_auto_depth_stencil ? result.present.auto_depth_stencil_format : 0;
+        if (!dev->d3d9_device->enable_deko_renderer(result.present.width, result.present.height,
+                                                    result.present.format, depth, error)) {
+            com_release(dev);
+            com_ret(c, bridge_result(c, recomp::d3d::Status{recomp::d3d::StatusCode::Unsupported,
+                                                            rust::String(error.c_str())}));
+            return;
+        }
+        LOGW("d3d9: selected experimental deko3d backend (%ux%u)", result.present.width,
+             result.present.height);
+    }
+#else
     if (d3d9_gl_backend_requested()) {
         std::string error;
         const uint32_t depth_format =
@@ -1107,7 +1123,10 @@ void D9_CreateDevice(X86 *c) {
              "partial",
              result.present.width, result.present.height, result.present.format, depth_format);
     }
-    d3d9_log_backend(d3d9_gl_backend_requested() ? "gl" : "wgpu");
+#endif
+    d3d9_log_backend(dev->d3d9_device->deko_enabled() ? "deko3d"
+                     : d3d9_gl_backend_requested()    ? "gl"
+                                                      : "wgpu");
     uint32_t view = com_view(dev, IF_D3DDEVICE9);
     if (!view) {
         com_release(dev);
@@ -5170,6 +5189,22 @@ void Dev_GetRenderTargetData(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
+#if defined(RECOMP_D3D9_DEKO3D)
+    if (dev->d3d9_device->deko_enabled()) {
+        d3d9_gl::D3d9ColorView view;
+        std::string error;
+        const bool backbuffer = src->d3d9_implicit && !src->d3d9_target_depth;
+        if (!backbuffer && !d3d9_gl_color_view(src, view, error)) {
+            com_ret(c, bridge_result(c, recomp::d3d::Status{recomp::d3d::StatusCode::Unsupported,
+                                                            rust::String(error.c_str())}));
+            return;
+        }
+        com_ret(c, bridge_result(c, dev->d3d9_device->deko_get_render_target_data(
+                                        backbuffer ? nullptr : &view, *dst->d3d9_resource,
+                                        dst->d3d9_face, dst->d3d9_level)));
+        return;
+    }
+#endif
     com_ret(c, bridge_result(c, dev->d3d9_device->get_render_target_data(
                                     d3d9_target_id(src), *dst->d3d9_resource, dst->d3d9_face,
                                     dst->d3d9_level)));
@@ -5467,7 +5502,8 @@ void Dev_CreateQuery(X86 *c) {
         com_ret(c, D3DERR_NOTAVAILABLE);
         return;
     }
-    const bool gl_backend = dev->d3d9_device->gl_renderer_enabled();
+    const bool gl_backend =
+        dev->d3d9_device->gl_renderer_enabled() && !dev->d3d9_device->deko_enabled();
     recomp::d3d::ValueResult result =
         gl_backend ? dev->d3d9_device->gl_create_query(type) : dev->d3d9_device->create_query(type);
     if (!out) {
@@ -6826,7 +6862,7 @@ static void query_destroy(ComObj *o) {
     if (o->d3d9_query) {
         if (ComObj *dev = com_get(o->dev_d3d)) {
             if (dev->d3d9_device) {
-                if (dev->d3d9_device->gl_renderer_enabled())
+                if (dev->d3d9_device->gl_renderer_enabled() && !dev->d3d9_device->deko_enabled())
                     dev->d3d9_device->gl_destroy_query(o->d3d9_query);
                 else
                     dev->d3d9_device->destroy_query(o->d3d9_query);
@@ -6848,9 +6884,10 @@ void Query_GetType9(X86 *c) {
         imports_unsupported(c);
         return;
     }
-    recomp::d3d::ValueResult result = dev->d3d9_device->gl_renderer_enabled()
-                                          ? dev->d3d9_device->gl_query_type(q->d3d9_query)
-                                          : dev->d3d9_device->query_type(q->d3d9_query);
+    recomp::d3d::ValueResult result =
+        (dev->d3d9_device->gl_renderer_enabled() && !dev->d3d9_device->deko_enabled())
+            ? dev->d3d9_device->gl_query_type(q->d3d9_query)
+            : dev->d3d9_device->query_type(q->d3d9_query);
     if (!d3d_bridge_ok(result.status)) {
         bridge_result(c, result.status);
         return;
@@ -6864,9 +6901,10 @@ void Query_GetDataSize(X86 *c) {
         imports_unsupported(c);
         return;
     }
-    recomp::d3d::ValueResult kind = dev->d3d9_device->gl_renderer_enabled()
-                                        ? dev->d3d9_device->gl_query_type(q->d3d9_query)
-                                        : dev->d3d9_device->query_type(q->d3d9_query);
+    recomp::d3d::ValueResult kind =
+        (dev->d3d9_device->gl_renderer_enabled() && !dev->d3d9_device->deko_enabled())
+            ? dev->d3d9_device->gl_query_type(q->d3d9_query)
+            : dev->d3d9_device->query_type(q->d3d9_query);
     if (!d3d_bridge_ok(kind.status)) {
         bridge_result(c, kind.status);
         return;
@@ -6895,9 +6933,10 @@ void Query_Issue(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    recomp::d3d::Status result = dev->d3d9_device->gl_renderer_enabled()
-                                     ? dev->d3d9_device->gl_query_issue(q->d3d9_query, flags)
-                                     : dev->d3d9_device->query_issue(q->d3d9_query, flags);
+    recomp::d3d::Status result =
+        (dev->d3d9_device->gl_renderer_enabled() && !dev->d3d9_device->deko_enabled())
+            ? dev->d3d9_device->gl_query_issue(q->d3d9_query, flags)
+            : dev->d3d9_device->query_issue(q->d3d9_query, flags);
     com_ret(c, bridge_result(c, result));
 }
 // (this, pData, dwSize, dwGetDataFlags)
@@ -6930,7 +6969,7 @@ void Query_GetData(X86 *c) {
     uint8_t staged[4]{};
     rust::Slice<uint8_t> out(size ? staged : nullptr, size);
     recomp::d3d::ValueResult result =
-        dev->d3d9_device->gl_renderer_enabled()
+        (dev->d3d9_device->gl_renderer_enabled() && !dev->d3d9_device->deko_enabled())
             ? dev->d3d9_device->gl_query_get_data(q->d3d9_query, out, size, flags)
             : dev->d3d9_device->query_get_data(q->d3d9_query, out, size, flags);
     if (result.status.code != recomp::d3d::StatusCode::Ok) {

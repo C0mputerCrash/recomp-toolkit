@@ -1,0 +1,1502 @@
+#include "../graphics/d3d9-deko/renderer.h"
+#include "../graphics/d3d9-deko/shader_program.h"
+#include "../graphics/d3d9-gl/live_raster.h"
+#include "../graphics/d3d9-gl/texture_upload.h"
+#include "../graphics/d3d9-gl/uniform_buffers.h"
+#include "os.h"
+#include "embedded.h"
+
+#include <deko3d.h>
+#include <switch.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <cstdio>
+#include <map>
+#include <utility>
+#include <vector>
+
+namespace d3d9_deko {
+namespace {
+constexpr std::uint32_t data_size = 64 * 1024 * 1024;
+constexpr std::uint32_t command_size = 8 * 1024 * 1024;
+constexpr std::uint32_t descriptor_count = 16384;
+
+std::uint32_t aligned(std::uint32_t n, std::uint32_t alignment) {
+    return (n + alignment - 1) & ~(alignment - 1);
+}
+
+DkMemBlock block(DkDevice device, std::uint32_t size, std::uint32_t flags) {
+    DkMemBlockMaker maker;
+    dkMemBlockMakerDefaults(&maker, device, aligned(size, DK_MEMBLOCK_ALIGNMENT));
+    maker.flags = flags;
+    return dkMemBlockCreate(&maker);
+}
+
+bool image_format(std::uint32_t format, DkImageFormat &out) {
+    switch (format) {
+    case 21:
+    case 22:
+        out = DkImageFormat_BGRA8_Unorm;
+        return true;
+    case 23:
+        out = DkImageFormat_RGB565_Unorm;
+        return true;
+    case 28:
+        out = DkImageFormat_R8_Unorm;
+        return true;
+    case 0x31545844:
+        out = DkImageFormat_RGBA_BC1;
+        return true;
+    case 0x33545844:
+        out = DkImageFormat_RGBA_BC2;
+        return true;
+    case 0x35545844:
+        out = DkImageFormat_RGBA_BC3;
+        return true;
+    case 111:
+        out = DkImageFormat_R16_Float;
+        return true;
+    case 112:
+        out = DkImageFormat_RG16_Float;
+        return true;
+    case 113:
+        out = DkImageFormat_RGBA16_Float;
+        return true;
+    case 114:
+        out = DkImageFormat_R32_Float;
+        return true;
+    case 115:
+        out = DkImageFormat_RG32_Float;
+        return true;
+    case 116:
+        out = DkImageFormat_RGBA32_Float;
+        return true;
+    case 71:
+        out = DkImageFormat_Z24X8;
+        return true;
+    case 75:
+        out = DkImageFormat_Z24S8;
+        return true;
+    case 77:
+        out = DkImageFormat_Z24X8;
+        return true;
+    case 80:
+        out = DkImageFormat_Z16;
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct alignas(16) Constants {
+    std::array<float, 512 * 4> floats{};
+    std::array<std::int32_t, 16 * 4> ints{};
+    std::array<std::uint32_t, 4 * 4> bools{};
+    std::array<float, 8 * 4> params{};
+    std::array<std::uint32_t, 4 * 4> handles{};
+    std::array<std::uint32_t, 4 * 4> flags{};
+    std::array<float, 4 * 4> bias{};
+};
+static_assert(sizeof(Constants) == 8832);
+
+struct Image {
+    DkMemBlock memory{};
+    DkImage image{};
+    DkImageView view{};
+    std::uint64_t generation = 0;
+    std::array<std::uint32_t, 2> descriptor{};
+    bool rendered = false;
+    ~Image() {
+        if (memory)
+            dkMemBlockDestroy(memory);
+    }
+};
+
+DkCompareOp compare_op(std::uint32_t gl) {
+    return static_cast<DkCompareOp>(gl - 0x0200u + 1u);
+}
+DkStencilOp stencil_op(std::uint32_t gl) {
+    switch (gl) {
+    case 0x1e00:
+        return DkStencilOp_Keep;
+    case 0:
+        return DkStencilOp_Zero;
+    case 0x1e01:
+        return DkStencilOp_Replace;
+    case 0x1e02:
+        return DkStencilOp_Incr;
+    case 0x1e03:
+        return DkStencilOp_Decr;
+    case 0x150a:
+        return DkStencilOp_Invert;
+    case 0x8507:
+        return DkStencilOp_IncrWrap;
+    case 0x8508:
+        return DkStencilOp_DecrWrap;
+    default:
+        return DkStencilOp_Keep;
+    }
+}
+DkBlendFactor blend_factor(std::uint32_t gl) {
+    switch (gl) {
+    case 0:
+        return DkBlendFactor_Zero;
+    case 1:
+        return DkBlendFactor_One;
+    case 0x0300:
+        return DkBlendFactor_SrcColor;
+    case 0x0301:
+        return DkBlendFactor_InvSrcColor;
+    case 0x0302:
+        return DkBlendFactor_SrcAlpha;
+    case 0x0303:
+        return DkBlendFactor_InvSrcAlpha;
+    case 0x0304:
+        return DkBlendFactor_DstAlpha;
+    case 0x0305:
+        return DkBlendFactor_InvDstAlpha;
+    case 0x0306:
+        return DkBlendFactor_DstColor;
+    case 0x0307:
+        return DkBlendFactor_InvDstColor;
+    case 0x0308:
+        return DkBlendFactor_SrcAlphaSaturate;
+    case 0x8001:
+        return DkBlendFactor_ConstColor;
+    case 0x8002:
+        return DkBlendFactor_InvConstColor;
+    case 0x8003:
+        return DkBlendFactor_ConstAlpha;
+    case 0x8004:
+        return DkBlendFactor_InvConstAlpha;
+    default:
+        return DkBlendFactor_One;
+    }
+}
+DkBlendOp blend_op(std::uint32_t gl) {
+    switch (gl) {
+    case 0x800a:
+        return DkBlendOp_Sub;
+    case 0x800b:
+        return DkBlendOp_RevSub;
+    case 0x8007:
+        return DkBlendOp_Min;
+    case 0x8008:
+        return DkBlendOp_Max;
+    default:
+        return DkBlendOp_Add;
+    }
+}
+
+bool vertex_format(const d3d9_gl::AttributeFormat &f, DkVtxAttribSize &size, DkVtxAttribType &type,
+                   bool &bgra) {
+    unsigned n = unsigned(f.components);
+    bgra = n == 0x80e1;
+    if (bgra)
+        n = 4;
+    if (n < 1 || n > 4)
+        return false;
+    const DkVtxAttribSize s32[] = {DkVtxAttribSize_1x32, DkVtxAttribSize_2x32, DkVtxAttribSize_3x32,
+                                   DkVtxAttribSize_4x32};
+    const DkVtxAttribSize s16[] = {DkVtxAttribSize_1x16, DkVtxAttribSize_2x16, DkVtxAttribSize_3x16,
+                                   DkVtxAttribSize_4x16};
+    const DkVtxAttribSize s8[] = {DkVtxAttribSize_1x8, DkVtxAttribSize_2x8, DkVtxAttribSize_3x8,
+                                  DkVtxAttribSize_4x8};
+    switch (f.gl_type) {
+    case 0x1406:
+        size = s32[n - 1];
+        type = DkVtxAttribType_Float;
+        break;
+    case 0x140b:
+        size = s16[n - 1];
+        type = DkVtxAttribType_Float;
+        break;
+    case 0x1401:
+        size = s8[n - 1];
+        type = f.normalized ? DkVtxAttribType_Unorm : DkVtxAttribType_Uscaled;
+        break;
+    case 0x1402:
+        size = s16[n - 1];
+        type = f.normalized ? DkVtxAttribType_Snorm : DkVtxAttribType_Sscaled;
+        break;
+    case 0x1403:
+        size = s16[n - 1];
+        type = f.normalized ? DkVtxAttribType_Unorm : DkVtxAttribType_Uscaled;
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+template <class View> struct RasterView {
+    const View &view;
+    auto render_state(std::uint32_t id) const {
+        auto value = view.render_state(id);
+        if (id == 28 || id == 194)
+            value.value = 0;
+        return value;
+    }
+    auto viewport() const {
+        return view.viewport();
+    }
+    auto scissor() const {
+        return view.scissor();
+    }
+};
+} // namespace
+
+struct Renderer::Impl {
+    DkDevice device{};
+    DkQueue queue{};
+    DkCmdBuf commands{};
+    DkMemBlock command_memory{}, data{}, code{}, descriptors{}, samplers{};
+    std::array<DkMemBlock, 2> command_blocks{}, data_blocks{};
+    std::array<DkFence, 2> fences{};
+    std::array<bool, 2> fenced{};
+    unsigned batch_slot = 0;
+    DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{};
+    DkSwapchain swapchain{};
+    DkMemBlock swap_memory{};
+    std::array<DkImage, 3> swap_images{};
+    std::unique_ptr<Image> backbuffer, depthbuffer;
+    std::map<std::uint32_t, std::unique_ptr<Image>> images;
+    std::vector<std::uint32_t> free_descriptors;
+    std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
+    std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
+    std::map<std::vector<std::uint32_t>, std::uint32_t> sampler_ids;
+    std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
+    std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
+    std::array<Constants, 2> last_constants{};
+    std::array<std::uint32_t, 2> constant_offsets{};
+    std::array<bool, 2> constants_valid{};
+    bool pending = false;
+    bool metrics = false;
+    std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
+                  metric_waits = 0;
+    std::uint32_t width = 0, height = 0, backbuffer_format = 0;
+    int slot = -1;
+
+    ~Impl() {
+        if (queue)
+            dkQueueWaitIdle(queue);
+        images.clear();
+        backbuffer.reset();
+        depthbuffer.reset();
+        if (swapchain)
+            dkSwapchainDestroy(swapchain);
+        if (swap_memory)
+            dkMemBlockDestroy(swap_memory);
+        if (commands)
+            dkCmdBufDestroy(commands);
+        for (auto mem : command_blocks)
+            if (mem)
+                dkMemBlockDestroy(mem);
+        for (auto mem : data_blocks)
+            if (mem)
+                dkMemBlockDestroy(mem);
+        if (code)
+            dkMemBlockDestroy(code);
+        if (descriptors)
+            dkMemBlockDestroy(descriptors);
+        if (samplers)
+            dkMemBlockDestroy(samplers);
+        if (queue)
+            dkQueueDestroy(queue);
+        if (device)
+            dkDeviceDestroy(device);
+    }
+
+    void submit() {
+        dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
+        pending = false;
+    }
+    void reset_batch() {
+        if (pending)
+            submit();
+        if (metrics)
+            ++metric_waits;
+        dkQueueWaitIdle(queue);
+        fenced = {};
+        dkCmdBufClear(commands);
+        dkCmdBufAddMemory(commands, command_memory, 0, command_size);
+        data_offset = 0;
+        draws = 0;
+        uploads.clear();
+        shader_uploads.clear();
+        constants_valid = {};
+    }
+    void rotate_batch() {
+        if (pending)
+            submit();
+        dkQueueSignalFence(queue, &fences[batch_slot], true);
+        fenced[batch_slot] = true;
+        batch_slot ^= 1u;
+        if (fenced[batch_slot]) {
+            if (metrics)
+                ++metric_waits;
+            if (dkFenceWait(&fences[batch_slot], -1) != DkResult_Success)
+                dkQueueWaitIdle(queue);
+            fenced[batch_slot] = false;
+        }
+        command_memory = command_blocks[batch_slot];
+        data = data_blocks[batch_slot];
+        dkCmdBufClear(commands);
+        dkCmdBufAddMemory(commands, command_memory, 0, command_size);
+        data_offset = 0;
+        draws = 0;
+        uploads.clear();
+        shader_uploads.clear();
+        constants_valid = {};
+    }
+    void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
+        reset_batch();
+        for (auto descriptor : it->second->descriptor)
+            if (descriptor)
+                free_descriptors.push_back(descriptor - 1);
+        images.erase(it);
+    }
+    bool reserve(std::size_t size, std::uint32_t alignment, std::uint32_t &offset) {
+        if (size > data_size)
+            return false;
+        auto start = aligned(data_offset, alignment);
+        if (start > data_size || size > data_size - start)
+            return false;
+        offset = start;
+        data_offset = start + std::uint32_t(size);
+        if (metrics)
+            metric_bytes += size;
+        return true;
+    }
+    bool upload(const void *src, std::size_t size, std::uint32_t alignment, std::uint32_t &offset) {
+        if (!src || !size || !reserve(size, alignment, offset))
+            return false;
+        std::memcpy(static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset, src, size);
+        return true;
+    }
+    bool upload_shader(const ShaderProgram &shader, std::uint32_t &offset) {
+        if (shader.words.empty())
+            return false;
+        auto found = shader_uploads.find(&shader);
+        if (found != shader_uploads.end()) {
+            offset = found->second;
+            return true;
+        }
+        if (!upload(shader.words.data(), shader.words.size() * sizeof(Word), 256, offset))
+            return false;
+        shader_uploads.emplace(&shader, offset);
+        return true;
+    }
+    bool upload_constants(unsigned stage, const Constants &value, std::uint32_t &offset) {
+        if (constants_valid[stage] &&
+            std::memcmp(&last_constants[stage], &value, sizeof(value)) == 0) {
+            offset = constant_offsets[stage];
+            return true;
+        }
+        if (!upload(&value, sizeof(value), DK_UNIFORM_BUF_ALIGNMENT, offset))
+            return false;
+        last_constants[stage] = value;
+        constant_offsets[stage] = offset;
+        constants_valid[stage] = true;
+        return true;
+    }
+    DkGpuAddr address(std::uint32_t offset) const {
+        return dkMemBlockGetGpuAddr(data) + offset;
+    }
+    bool color_view(const d3d9_gl::CpuShadowResources &resources,
+                    const d3d9_gl::D3d9ColorView *target, DkImageView &view, std::uint32_t &w,
+                    std::uint32_t &h, std::string &error) {
+        if (!target) {
+            view = backbuffer->view;
+            w = width;
+            h = height;
+            return true;
+        }
+        auto *image = resource_image(resources, target->resource_id, error);
+        if (!image)
+            return false;
+        view = image->view;
+        view.mipLevelOffset = std::uint8_t(target->level);
+        view.mipLevelCount = 1;
+        view.layerOffset = std::uint16_t(target->face);
+        view.layerCount = 1;
+        w = std::max(1u, target->width >> target->level);
+        h = std::max(1u, target->height >> target->level);
+        return true;
+    }
+    bool make_image(Image &out, DkImageFormat format, DkImageType type, std::uint32_t w,
+                    std::uint32_t h, std::uint32_t d, std::uint32_t levels, bool render) {
+        DkImageLayoutMaker maker;
+        dkImageLayoutMakerDefaults(&maker, device);
+        maker.type = type;
+        maker.format = format;
+        const bool color_2d = type == DkImageType_2D && format != DkImageFormat_Z24X8 &&
+                              format != DkImageFormat_Z24S8 && format != DkImageFormat_Z16 &&
+                              format != DkImageFormat_RGBA_BC1 &&
+                              format != DkImageFormat_RGBA_BC2 && format != DkImageFormat_RGBA_BC3;
+        maker.flags = (color_2d ? DkImageFlags_Usage2DEngine : 0) |
+                      (render ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : 0);
+        maker.dimensions[0] = w;
+        maker.dimensions[1] = h;
+        maker.dimensions[2] = d;
+        maker.mipLevels = levels;
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &maker);
+        auto size = dkImageLayoutGetSize(&layout);
+        if (!size || size > UINT32_MAX)
+            return false;
+        out.memory =
+            block(device, std::uint32_t(size), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+        if (!out.memory)
+            return false;
+        dkImageInitialize(&out.image, &layout, out.memory, 0);
+        dkImageViewDefaults(&out.view, &out.image);
+        return true;
+    }
+    bool init(std::uint32_t w, std::uint32_t h, std::uint32_t color, std::uint32_t depth,
+              std::string &error) {
+        const char *metric_flag = os_getenv("RECOMP_DEKO3D_METRICS");
+        metrics = metric_flag && metric_flag[0] == '1';
+        DkImageFormat cf, df;
+        if (!w || !h || !image_format(color, cf) || (depth && !image_format(depth, df))) {
+            error = "unsupported deko3d backbuffer format";
+            return false;
+        }
+        width = w;
+        height = h;
+        backbuffer_format = color;
+        DkDeviceMaker dm;
+        dkDeviceMakerDefaults(&dm);
+        device = dkDeviceCreate(&dm);
+        if (!device) {
+            error = "dkDeviceCreate failed";
+            return false;
+        }
+        DkQueueMaker qm;
+        dkQueueMakerDefaults(&qm, device);
+        qm.flags = DkQueueFlags_Graphics;
+        queue = dkQueueCreate(&qm);
+        if (!queue) {
+            error = "dkQueueCreate failed";
+            return false;
+        }
+        for (unsigned n = 0; n < 2; ++n) {
+            command_blocks[n] = block(device, command_size,
+                                      DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+            data_blocks[n] =
+                block(device, data_size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        }
+        command_memory = command_blocks[0];
+        data = data_blocks[0];
+        if (!command_memory || !data || !command_blocks[1] || !data_blocks[1]) {
+            error = "deko3d batch allocation failed";
+            return false;
+        }
+        const auto vsize = aligned(sizeof(shaders::vsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto fsize = aligned(sizeof(shaders::fsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto dsize = aligned(sizeof(shaders::depth_fsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto fast_size = aligned(sizeof(shaders::fast_fsh), DK_SHADER_CODE_ALIGNMENT);
+        code =
+            block(device, vsize + fsize + dsize + fast_size + DK_SHADER_CODE_UNUSABLE_SIZE,
+                  DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+        descriptors = block(device, descriptor_count * sizeof(DkImageDescriptor),
+                            DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        samplers = block(device, descriptor_count * sizeof(DkSamplerDescriptor),
+                         DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        if (!command_memory || !data || !code || !descriptors || !samplers) {
+            error = "deko3d memory allocation failed";
+            return false;
+        }
+        auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(code));
+        std::memcpy(dst, shaders::vsh, sizeof(shaders::vsh));
+        std::memcpy(dst + vsize, shaders::fsh, sizeof(shaders::fsh));
+        std::memcpy(dst + vsize + fsize, shaders::depth_fsh, sizeof(shaders::depth_fsh));
+        std::memcpy(dst + vsize + fsize + dsize, shaders::fast_fsh, sizeof(shaders::fast_fsh));
+        DkShaderMaker sm;
+        dkShaderMakerDefaults(&sm, code, 0);
+        dkShaderInitialize(&vertex, &sm);
+        dkShaderMakerDefaults(&sm, code, vsize);
+        dkShaderInitialize(&fragment, &sm);
+        dkShaderMakerDefaults(&sm, code, vsize + fsize);
+        dkShaderInitialize(&depth_fragment, &sm);
+        dkShaderMakerDefaults(&sm, code, vsize + fsize + dsize);
+        dkShaderInitialize(&fast_fragment, &sm);
+        DkCmdBufMaker cm;
+        dkCmdBufMakerDefaults(&cm, device);
+        commands = dkCmdBufCreate(&cm);
+        if (!commands) {
+            error = "dkCmdBufCreate failed";
+            return false;
+        }
+        dkCmdBufAddMemory(commands, command_memory, 0, command_size);
+        backbuffer = std::make_unique<Image>();
+        if (!make_image(*backbuffer, cf, DkImageType_2D, w, h, 1, 1, true)) {
+            error = "backbuffer allocation failed";
+            return false;
+        }
+        if (depth) {
+            depthbuffer = std::make_unique<Image>();
+            if (!make_image(*depthbuffer, df, DkImageType_2D, w, h, 1, 1, true)) {
+                error = "depth allocation failed";
+                return false;
+            }
+        }
+        DkImageLayoutMaker im;
+        dkImageLayoutMakerDefaults(&im, device);
+        im.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent |
+                   DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression;
+        im.format = DkImageFormat_RGBA8_Unorm;
+        im.dimensions[0] = w;
+        im.dimensions[1] = h;
+        DkImageLayout layout;
+        dkImageLayoutInitialize(&layout, &im);
+        auto size = dkImageLayoutGetSize(&layout);
+        if (!size || size > UINT32_MAX / 3) {
+            error = "invalid swapchain size";
+            return false;
+        }
+        auto stride = aligned(std::uint32_t(size), dkImageLayoutGetAlignment(&layout));
+        swap_memory = block(device, stride * 3, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+        if (!swap_memory) {
+            error = "swapchain allocation failed";
+            return false;
+        }
+        const DkImage *list[3];
+        for (unsigned i = 0; i < 3; ++i) {
+            dkImageInitialize(&swap_images[i], &layout, swap_memory, i * stride);
+            list[i] = &swap_images[i];
+        }
+        DkSwapchainMaker sw;
+        dkSwapchainMakerDefaults(&sw, device, nwindowGetDefault(), list, 3);
+        swapchain = dkSwapchainCreate(&sw);
+        if (!swapchain) {
+            error = "dkSwapchainCreate failed";
+            return false;
+        }
+        error.clear();
+        return true;
+    }
+
+    bool upload_resource(std::uint32_t id, const d3d9_gl::NativeResourceSnapshot &snapshot,
+                         std::uint32_t &offset, std::string &error) {
+        if (!snapshot) {
+            error = "missing D3D9 buffer snapshot";
+            return false;
+        }
+        auto key = std::make_pair(id, snapshot.generation);
+        auto it = uploads.find(key);
+        if (it != uploads.end()) {
+            offset = it->second;
+            return true;
+        }
+        if (!upload(snapshot.bytes->data(), snapshot.bytes->size(), 16, offset)) {
+            error = "deko3d upload arena exhausted";
+            return false;
+        }
+        uploads.emplace(key, offset);
+        return true;
+    }
+
+    Image *resource_image(const d3d9_gl::CpuShadowResources &resources, std::uint32_t id,
+                          std::string &error) {
+        using namespace d3d9_gl;
+        NativeResourceDescriptor desc;
+        if (!resources.descriptor(id, desc)) {
+            error = "missing D3D9 image";
+            return nullptr;
+        }
+        auto first = resources.texture_snapshot(id, 0, 0);
+        auto found = images.find(id);
+        if (found != images.end() && (!first || found->second->generation == first.generation))
+            return found->second.get();
+        if (found != images.end()) {
+            discard_image(found);
+        }
+        DkImageFormat format;
+        if (!image_format(desc.format, format)) {
+            error = "unsupported D3D9 image format " + std::to_string(desc.format);
+            return nullptr;
+        }
+        DkImageType type = desc.kind == NativeResourceKind::cube     ? DkImageType_Cubemap
+                           : desc.kind == NativeResourceKind::volume ? DkImageType_3D
+                                                                     : DkImageType_2D;
+        auto result = std::make_unique<Image>();
+        struct UploadGuard {
+            Impl &owner;
+            bool committed = false;
+            ~UploadGuard() {
+                if (!committed)
+                    owner.reset_batch();
+            }
+        } guard{*this};
+        if (!make_image(*result, format, type, desc.width, desc.height, desc.depth, desc.levels,
+                        (desc.usage & 3u) != 0 || desc.kind == NativeResourceKind::surface)) {
+            error = "D3D9 image allocation failed";
+            return nullptr;
+        }
+        if (desc.format == 22)
+            result->view.swizzle[3] = DkImageSwizzle_One;
+        if (desc.format == 28) {
+            result->view.swizzle[0] = result->view.swizzle[1] = result->view.swizzle[2] =
+                DkImageSwizzle_Zero;
+            result->view.swizzle[3] = DkImageSwizzle_Red;
+        }
+        for (std::uint32_t face = 0; face < (type == DkImageType_Cubemap ? 6u : 1u); ++face) {
+            for (std::uint32_t level = 0; level < desc.levels; ++level) {
+                auto snap = resources.texture_snapshot(id, face, level);
+                if (!snap)
+                    continue;
+                TextureUpload plan;
+                const auto &sub = snap.subresource;
+                if (!describe_texture(desc.format, sub.width, sub.height, sub.row_pitch, plan)) {
+                    error = "unsupported D3D9 texture upload";
+                    return nullptr;
+                }
+                std::size_t slice = plan.tight_bytes;
+                if (sub.depth > data_size / slice) {
+                    error = "D3D9 texture exceeds upload arena";
+                    return nullptr;
+                }
+                std::uint32_t offset;
+                if (!reserve(slice * sub.depth, 256, offset)) {
+                    rotate_batch();
+                    if (!reserve(slice * sub.depth, 256, offset)) {
+                        error = "D3D9 texture upload arena exhausted";
+                        return nullptr;
+                    }
+                }
+                auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
+                for (std::uint32_t z = 0; z < sub.depth; ++z)
+                    for (std::size_t y = 0; y < plan.rows; ++y)
+                        std::memcpy(dst + z * slice + y * plan.row_bytes,
+                                    snap.bytes->data() + z * sub.slice_pitch + y * sub.row_pitch,
+                                    plan.row_bytes);
+                DkImageView view = result->view;
+                view.mipLevelOffset = std::uint8_t(level);
+                view.mipLevelCount = 1;
+                if (type == DkImageType_Cubemap) {
+                    view.type = DkImageType_2DArray;
+                    view.layerOffset = std::uint16_t(face);
+                    view.layerCount = 1;
+                }
+                DkImageRect rect{0, 0, 0, sub.width, sub.height, sub.depth};
+                DkCopyBuf src{address(offset), 0, 0};
+                dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
+                pending = true;
+            }
+        }
+        result->generation = first ? first.generation : 0;
+        // The transfer must complete before this image is sampled.
+        result->rendered = true;
+        auto *ptr = result.get();
+        images.emplace(id, std::move(result));
+        guard.committed = true;
+        return ptr;
+    }
+
+    bool targets(const d3d9_gl::NativeD3d9Device &native, std::array<DkImageView, 4> &colors,
+                 std::array<const DkImageView *, 4> &ptrs, DkImageView &depth, bool &has_depth,
+                 std::uint32_t &w, std::uint32_t &h, std::string &error) {
+        const auto &state = native.state().snapshot();
+        w = width;
+        h = height;
+        has_depth = false;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto &binding = state.render_targets[i];
+            if (i && !binding.view) {
+                ptrs[i] = nullptr;
+                continue;
+            }
+            Image *image = binding.view
+                               ? resource_image(native.resources(), binding.resource, error)
+                               : backbuffer.get();
+            if (!image)
+                return false;
+            colors[i] = image->view;
+            if (binding.view) {
+                colors[i].mipLevelOffset = std::uint8_t(binding.level);
+                colors[i].mipLevelCount = 1;
+                colors[i].layerOffset = std::uint16_t(binding.face);
+                colors[i].layerCount = 1;
+                if (!i) {
+                    d3d9_gl::NativeResourceDescriptor desc;
+                    if (!native.resources().descriptor(binding.resource, desc))
+                        return false;
+                    w = std::max(1u, desc.width >> binding.level);
+                    h = std::max(1u, desc.height >> binding.level);
+                }
+            }
+            ptrs[i] = &colors[i];
+        }
+        const auto &binding = state.depth_stencil;
+        Image *image = binding.view == d3d9_gl::native_implicit_depth_descriptor_id
+                           ? depthbuffer.get()
+                       : binding.view ? resource_image(native.resources(), binding.resource, error)
+                                      : nullptr;
+        if (image) {
+            depth = image->view;
+            has_depth = true;
+            if (binding.view && binding.view != 0xffffffffu) {
+                depth.mipLevelOffset = std::uint8_t(binding.level);
+                depth.mipLevelCount = 1;
+                depth.layerOffset = std::uint16_t(binding.face);
+                depth.layerCount = 1;
+            }
+        } else if (binding.view && binding.view != 0xffffffffu)
+            return false;
+        return true;
+    }
+
+    const ShaderProgram *program(const std::vector<std::uint32_t> &bytecode, bool pixel,
+                                 std::string &error) {
+        auto key = bytecode;
+        key.insert(key.begin(), pixel ? 1u : 0u);
+        auto it = shaders.find(key);
+        if (it != shaders.end())
+            return &it->second;
+        ShaderProgram compiled;
+        if (!compile_shader(bytecode.data(), bytecode.size(), pixel, compiled, error))
+            return nullptr;
+        return &shaders.emplace(std::move(key), std::move(compiled)).first->second;
+    }
+
+    void constants(const d3d9_gl::NativeDeviceSnapshot &s, const ShaderProgram &p, bool pixel,
+                   const d3d9_gl::RasterPlan &raster, Constants &out) {
+        if (pixel)
+            std::copy(s.pixel_float_constants.begin(), s.pixel_float_constants.end(),
+                      out.floats.begin());
+        else
+            std::copy(s.vertex_float_constants.begin(), s.vertex_float_constants.end(),
+                      out.floats.begin());
+        const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
+        const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
+        std::copy(ints.begin(), ints.end(), out.ints.begin());
+        std::copy(bools.begin(), bools.end(), out.bools.begin());
+        for (const auto &d : p.ir.float_definitions)
+            std::copy(d.second.begin(), d.second.end(), out.floats.begin() + d.first * 4);
+        for (const auto &d : p.ir.int_definitions)
+            std::copy(d.second.begin(), d.second.end(), out.ints.begin() + d.first * 4);
+        for (const auto &d : p.ir.bool_definitions)
+            out.bools[d.first] = d.second;
+        out.params[0] = -1.f / raster.width;
+        out.params[1] = 1.f / raster.height;
+        out.params[2] = float(p.instruction_count());
+        out.params[3] = float(raster.target_height);
+        out.params[4] = float(raster.draw.alpha_test);
+        out.params[5] = float(raster.draw.alpha_func - 0x0200u + 1u);
+        out.params[6] = float(raster.draw.alpha_ref);
+        out.params[17] = float(p.ir.major);
+        if (pixel) {
+            out.params[7] = s.render_states[28] ? 1.f : 0.f;
+            constexpr unsigned shifts[] = {16, 8, 0, 24};
+            for (unsigned n = 0; n < 4; ++n)
+                out.params[8 + n] = float((s.render_states[34] >> shifts[n]) & 255u) / 255.f;
+            out.params[12] = float(s.render_states[35]);
+            for (unsigned n = 0; n < 3; ++n)
+                std::memcpy(&out.params[13 + n], &s.render_states[36 + n], sizeof(float));
+            out.params[16] = s.render_states[194] ? 1.f : 0.f;
+        }
+    }
+
+    bool bind_textures(const d3d9_gl::NativeD3d9Device &native, const ShaderProgram &p, bool pixel,
+                       Constants &c, std::string &error) {
+        using namespace d3d9_gl;
+        const auto view = native.draw_view();
+        for (unsigned n = 0; n < (pixel ? 16u : 4u); ++n) {
+            if (!p.ir.samples(n))
+                continue;
+            const auto stage = pixel ? n : 257u + n;
+            auto texture = view.texture(stage);
+            if (texture.status.code != NativeStatusCode::Ok) {
+                error = "invalid texture binding";
+                return false;
+            }
+            if (!texture.value) {
+                c.flags[n] = 4;
+                continue;
+            }
+            NativeResourceDescriptor desc;
+            if (!native.resources().descriptor(texture.value, desc)) {
+                error = "missing texture descriptor";
+                return false;
+            }
+            Image *image = resource_image(native.resources(), texture.value, error);
+            if (!image)
+                return false;
+            if (image->rendered) {
+                dkCmdBufBarrier(commands, DkBarrier_Primitives, DkInvalidateFlags_Image);
+                image->rendered = false;
+            }
+            std::array<std::uint32_t, 12> state{};
+            for (unsigned k = 1; k <= 11; ++k) {
+                auto v = view.sampler_state(stage, k);
+                if (v.status.code != NativeStatusCode::Ok) {
+                    error = "invalid sampler state";
+                    return false;
+                }
+                state[k] = v.value;
+            }
+            bool srgb = state[11] != 0;
+            auto &image_id = image->descriptor[srgb ? 1 : 0];
+            if (!image_id) {
+                if (free_descriptors.empty() && image_count >= descriptor_count) {
+                    error = "deko3d image descriptors exhausted";
+                    return false;
+                }
+                DkImageView iv = image->view;
+                if (srgb) {
+                    switch (desc.format) {
+                    case 21:
+                    case 22:
+                        iv.format = DkImageFormat_BGRA8_Unorm_sRGB;
+                        break;
+                    case 0x31545844:
+                        iv.format = DkImageFormat_RGBA_BC1_sRGB;
+                        break;
+                    case 0x33545844:
+                        iv.format = DkImageFormat_RGBA_BC2_sRGB;
+                        break;
+                    case 0x35545844:
+                        iv.format = DkImageFormat_RGBA_BC3_sRGB;
+                        break;
+                    default:
+                        error = "unsupported sRGB texture format";
+                        return false;
+                    }
+                }
+                auto *set = static_cast<DkImageDescriptor *>(dkMemBlockGetCpuAddr(descriptors));
+                std::uint32_t index;
+                if (free_descriptors.empty())
+                    index = image_count++;
+                else {
+                    index = free_descriptors.back();
+                    free_descriptors.pop_back();
+                }
+                dkImageDescriptorInitialize(&set[index], &iv, false, false);
+                image_id = index + 1;
+            }
+            std::vector<std::uint32_t> key(state.begin() + 1, state.end());
+            key.push_back(desc.format == 75 || desc.format == 77 || desc.format == 80);
+            auto it = sampler_ids.find(key);
+            std::uint32_t sampler_id;
+            if (it != sampler_ids.end())
+                sampler_id = it->second;
+            else {
+                if (sampler_count >= descriptor_count) {
+                    error = "deko3d sampler descriptors exhausted";
+                    return false;
+                }
+                DkSampler s;
+                dkSamplerDefaults(&s);
+                constexpr DkWrapMode wrap[] = {DkWrapMode_Repeat, DkWrapMode_MirroredRepeat,
+                                               DkWrapMode_ClampToEdge, DkWrapMode_ClampToBorder,
+                                               DkWrapMode_MirrorClampToEdge};
+                for (unsigned k = 0; k < 3; ++k) {
+                    if (state[k + 1] < 1 || state[k + 1] > 5) {
+                        error = "invalid sampler address mode";
+                        return false;
+                    }
+                    s.wrapMode[k] = wrap[state[k + 1] - 1];
+                }
+                s.borderColor[0].value_f = float((state[4] >> 16) & 255) / 255.f;
+                s.borderColor[1].value_f = float((state[4] >> 8) & 255) / 255.f;
+                s.borderColor[2].value_f = float(state[4] & 255) / 255.f;
+                s.borderColor[3].value_f = float(state[4] >> 24) / 255.f;
+                s.magFilter = state[5] == 1 ? DkFilter_Nearest : DkFilter_Linear;
+                s.minFilter = state[6] == 1 ? DkFilter_Nearest : DkFilter_Linear;
+                s.mipFilter = state[7] == 0   ? DkMipFilter_None
+                              : state[7] == 1 ? DkMipFilter_Nearest
+                                              : DkMipFilter_Linear;
+                std::memcpy(&s.lodBias, &state[8], sizeof(float));
+                s.lodClampMin = float(state[9]);
+                s.maxAnisotropy = float(std::max(1u, state[10]));
+                s.compareEnable = desc.format == 75 || desc.format == 77 || desc.format == 80;
+                s.compareOp = DkCompareOp_Lequal;
+                auto *set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
+                dkSamplerDescriptorInitialize(&set[sampler_count], &s);
+                sampler_id = sampler_count++;
+                sampler_ids.emplace(std::move(key), sampler_id);
+            }
+            c.handles[n] = dkMakeTextureHandle(image_id - 1, sampler_id);
+            auto kind = desc.kind == NativeResourceKind::cube                           ? 1u
+                        : desc.kind == NativeResourceKind::volume                       ? 2u
+                        : (desc.format == 75 || desc.format == 77 || desc.format == 80) ? 3u
+                                                                                        : 0u;
+            c.flags[n] = kind;
+        }
+        return true;
+    }
+
+    void raster_state(const d3d9_gl::RasterPlan &r, bool depth) {
+        const auto &s = r.draw;
+        DkViewport vp{float(r.x), float(r.y), float(r.width), float(r.height), r.min_z, r.max_z};
+        DkScissor sc{r.left, r.top, r.right - r.left, r.bottom - r.top};
+        dkCmdBufSetViewports(commands, 0, &vp, 1);
+        dkCmdBufSetScissors(commands, 0, &sc, 1);
+        DkRasterizerState rs;
+        dkRasterizerStateDefaults(&rs);
+        rs.frontFace = s.front_face == 0x0900 ? DkFrontFace_CW : DkFrontFace_CCW;
+        rs.cullMode = !s.cull ? DkFace_None : s.cull_face == 0x0404 ? DkFace_Front : DkFace_Back;
+        rs.depthBiasEnableMask =
+            (s.depth_bias || s.slope_scale_depth_bias) ? DkPolygonFlag_Fill : 0;
+        dkCmdBufBindRasterizerState(commands, &rs);
+        dkCmdBufSetDepthBias(commands, s.depth_bias, 0.f, s.slope_scale_depth_bias);
+        DkColorState cs;
+        dkColorStateDefaults(&cs);
+        cs.blendEnableMask = s.blend ? 15 : 0;
+        dkCmdBufBindColorState(commands, &cs);
+        DkColorWriteState cw;
+        dkColorWriteStateDefaults(&cw);
+        for (unsigned i = 0; i < 4; ++i)
+            dkColorWriteStateSetMask(&cw, i, s.color_mask[i]);
+        dkCmdBufBindColorWriteState(commands, &cw);
+        DkBlendState bs;
+        dkBlendStateDefaults(&bs);
+        dkBlendStateSetFactors(&bs, blend_factor(s.src_rgb), blend_factor(s.dst_rgb),
+                               blend_factor(s.src_alpha), blend_factor(s.dst_alpha));
+        dkBlendStateSetOps(&bs, blend_op(s.rgb_op), blend_op(s.alpha_op));
+        for (unsigned i = 0; i < 4; ++i)
+            dkCmdBufBindBlendState(commands, i, &bs);
+        dkCmdBufSetBlendConst(commands, s.blend_color[0], s.blend_color[1], s.blend_color[2],
+                              s.blend_color[3]);
+        DkDepthStencilState ds;
+        dkDepthStencilStateDefaults(&ds);
+        ds.depthTestEnable = depth && s.depth;
+        ds.depthWriteEnable = depth && s.depth_write;
+        ds.depthCompareOp = compare_op(s.depth_func);
+        ds.stencilTestEnable = depth && s.stencil;
+        ds.stencilFrontCompareOp = compare_op(s.front_stencil.func);
+        ds.stencilBackCompareOp = compare_op(s.back_stencil.func);
+        ds.stencilFrontFailOp = stencil_op(s.front_stencil.fail);
+        ds.stencilFrontDepthFailOp = stencil_op(s.front_stencil.zfail);
+        ds.stencilFrontPassOp = stencil_op(s.front_stencil.pass);
+        ds.stencilBackFailOp = stencil_op(s.back_stencil.fail);
+        ds.stencilBackDepthFailOp = stencil_op(s.back_stencil.zfail);
+        ds.stencilBackPassOp = stencil_op(s.back_stencil.pass);
+        dkCmdBufBindDepthStencilState(commands, &ds);
+        dkCmdBufSetStencil(commands, DkFace_FrontAndBack, std::uint8_t(s.stencil_write_mask),
+                           std::uint8_t(s.stencil_ref), std::uint8_t(s.stencil_read_mask));
+    }
+
+    bool draw(const d3d9_gl::NativeD3d9Device &native, const d3d9_gl::BoundDrawRequest &request,
+              const d3d9_gl::InlineDrawRequest *up, const std::uint8_t *vertices,
+              std::size_t vertex_bytes, const std::uint8_t *indices, std::size_t index_bytes,
+              std::string &error) {
+        using namespace d3d9_gl;
+        if (!request.primitive_count)
+            return true;
+        if (data_offset > data_size * 3 / 4 || draws >= 512)
+            rotate_batch();
+        const auto &s = native.state().snapshot();
+        ShaderProgram fixed_vertex, fixed_pixel;
+        const bool fixed_vs = !s.vertex_shader, fixed_ps = !s.pixel_shader;
+        bool has_color0 = false, has_color1 = false;
+        std::vector<std::uint32_t> vs, ps;
+        if ((!fixed_vs && !native.state().shader_bytecode(false, vs)) ||
+            (!fixed_ps && !native.state().shader_bytecode(true, ps))) {
+            error = "missing D3D9 shader bytecode";
+            return false;
+        }
+        if (fixed_vs) {
+            std::vector<NativeVertexElement> elements;
+            if (!native.state().vertex_declaration(s.declaration, elements)) {
+                error = "deko3d fixed function requires a vertex declaration";
+                return false;
+            }
+            bool position = false;
+            for (const auto &e : elements) {
+                int slot = -1;
+                if (e.usage == 9 && e.usage_index == 0) {
+                    slot = 0;
+                    position = true;
+                } else if (e.usage == 10 && e.usage_index < 2) {
+                    slot = 1 + int(e.usage_index);
+                    has_color0 |= slot == 1;
+                    has_color1 |= slot == 2;
+                } else if (e.usage == 5 && e.usage_index < 8) {
+                    slot = 3 + int(e.usage_index);
+                }
+                if (slot >= 0)
+                    fixed_vertex.inputs.push_back({e.usage, e.usage_index, std::uint32_t(slot)});
+            }
+            if (!position) {
+                error = "deko3d fixed function requires transformed POSITIONT vertices";
+                return false;
+            }
+        }
+        std::array<std::uint32_t, 7> stage{};
+        if (fixed_ps) {
+            for (unsigned n = 1; n <= 6; ++n)
+                if (!native.state().get_texture_stage_state(0, n, stage[n])) {
+                    error = "invalid fixed-function texture stage";
+                    return false;
+                }
+            std::uint32_t next = 1;
+            native.state().get_texture_stage_state(1, 1, next);
+            auto valid_op = [](std::uint32_t op) { return op >= 1 && op <= 11; };
+            auto valid_arg = [](std::uint32_t arg) { return !(arg & ~0x3fu) && (arg & 15u) <= 4; };
+            if (next != 1 || !valid_op(stage[1]) || !valid_op(stage[4]) || !valid_arg(stage[2]) ||
+                !valid_arg(stage[3]) || !valid_arg(stage[5]) || !valid_arg(stage[6])) {
+                error = "unsupported fixed-function texture stages";
+                return false;
+            }
+            fixed_pixel.ir.sampled_slots = 1;
+        }
+        const auto *vp = fixed_vs ? &fixed_vertex : program(vs, false, error);
+        if (!vp)
+            return false;
+        const auto *pp = fixed_ps ? &fixed_pixel : program(ps, true, error);
+        if (!pp)
+            return false;
+        auto view = native.draw_view();
+        std::map<std::uint32_t, NativeD3d9ResourceView> resource_views;
+        auto lookup = [&](std::uint32_t id, BufferSnapshotKind) -> const NativeD3d9ResourceView * {
+            if (!native.resources().contains(id))
+                return nullptr;
+            return &resource_views.try_emplace(id, native.resources(), id).first->second;
+        };
+        BoundGeometry geometry;
+        auto plan =
+            up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices, index_bytes,
+                                         vp->inputs.data(), vp->inputs.size(), geometry)
+               : prepare_bound_geometry(view, lookup, request, vp->inputs.data(), vp->inputs.size(),
+                                        nullptr, geometry);
+        if (plan.status != BoundGeometryStatus::ok) {
+            error = "invalid deko3d geometry " + std::to_string(unsigned(plan.status));
+            return false;
+        }
+        std::array<DkImageView, 4> colors;
+        std::array<const DkImageView *, 4> ptrs{};
+        DkImageView depth{};
+        bool has_depth;
+        std::uint32_t w, h;
+        if (!targets(native, colors, ptrs, depth, has_depth, w, h, error))
+            return false;
+        RasterPlan raster;
+        auto rs =
+            capture_raster(RasterView<decltype(view)>{view}, request.type, true, w, h, raster);
+        if (rs.status != RasterStatus::ok) {
+            error = "unsupported deko3d raster state " + std::to_string(rs.state) + "=" +
+                    std::to_string(rs.value);
+            return false;
+        }
+        Constants vc{}, pc{};
+        constants(s, *vp, false, raster, vc);
+        constants(s, *pp, true, raster, pc);
+        if (fixed_vs) {
+            vc.params[20] = 1;
+            vc.params[21] = has_color0 ? 1.f : 0.f;
+            vc.params[22] = has_color1 ? 1.f : 0.f;
+            vc.params[24] = float(raster.x);
+            vc.params[25] = float(raster.y);
+            vc.params[26] = float(raster.width);
+            vc.params[27] = float(raster.height);
+        }
+        if (fixed_ps) {
+            pc.params[20] = 1;
+            for (unsigned n = 1; n <= 6; ++n)
+                pc.params[20 + n] = float(stage[n]);
+            constexpr unsigned shifts[] = {16, 8, 0, 24};
+            for (unsigned n = 0; n < 4; ++n)
+                pc.params[28 + n] = float((s.render_states[60] >> shifts[n]) & 255u) / 255.f;
+        }
+        const bool fast_ps = !fixed_ps && pp->fast_pixel.mode != 0;
+        if (fast_ps) {
+            const auto &fast = pp->fast_pixel;
+            pc.params[28] = float(fast.mode);
+            pc.params[29] = float(fast.texcoord);
+            pc.params[30] = float(fast.color);
+            pc.params[31] = float(fast.sampler);
+        }
+        if (!bind_textures(native, *vp, false, vc, error) ||
+            !bind_textures(native, *pp, true, pc, error))
+            return false;
+        if (data_offset > data_size * 3 / 4)
+            rotate_batch();
+        std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0;
+        if ((!fixed_vs && !upload_shader(*vp, vcode)) ||
+            (!fixed_ps && !fast_ps && !upload_shader(*pp, pcode)) || !upload_constants(0, vc, vu) ||
+            !upload_constants(1, pc, pu)) {
+            error = "deko3d shader upload arena exhausted";
+            return false;
+        }
+        DkVtxAttribState attrs[16]{};
+        DkVtxBufferState streams[16]{};
+        DkBufExtents buffers[16]{};
+        std::array<int, 16> stream_slots;
+        stream_slots.fill(-1);
+        unsigned stream_count = 0;
+        for (std::size_t i = 0; i < geometry.shader.vertices.count; ++i) {
+            auto stream = geometry.shader.vertices.attributes[i].stream;
+            if (stream >= 16) {
+                error = "deko3d vertex stream out of range";
+                return false;
+            }
+            if (stream_slots[stream] < 0)
+                stream_slots[stream] = int(stream_count++);
+        }
+        // The interpreter reads every input register. Supply a constant stream for
+        // unused attributes whenever not all sixteen streams are in use.
+        if (stream_count < 16) {
+            const float default_attr[4] = {0, 0, 0, 1};
+            std::uint32_t defaults;
+            if (!upload(default_attr, sizeof(default_attr), 16, defaults)) {
+                error = "deko3d attribute arena exhausted";
+                return false;
+            }
+            buffers[stream_count] = {address(defaults), 16};
+            for (auto &a : attrs) {
+                a.bufferId = stream_count;
+                a.size = DkVtxAttribSize_4x32;
+                a.type = DkVtxAttribType_Float;
+            }
+            ++stream_count;
+        }
+        for (std::size_t i = 0; i < geometry.shader.vertices.count; ++i) {
+            const auto &a = geometry.shader.vertices.attributes[i];
+            auto loc = geometry.shader.locations[i];
+            DkVtxAttribSize size;
+            DkVtxAttribType type;
+            bool bgra;
+            if (!vertex_format(a.format, size, type, bgra)) {
+                error = "unsupported deko3d vertex format";
+                return false;
+            }
+            if (loc >= 16) {
+                error = "deko3d vertex location out of range";
+                return false;
+            }
+            const auto stream_slot = unsigned(stream_slots[a.stream]);
+            std::uint32_t offset = 0, stream_offset = 0;
+            std::size_t bytes = 0;
+            if (up) {
+                if (!buffers[0].size) {
+                    if (!upload(vertices, vertex_bytes, 16, offset)) {
+                        error = "deko3d UP upload exhausted";
+                        return false;
+                    }
+                    buffers[0] = {address(offset), std::uint32_t(vertex_bytes)};
+                }
+                streams[0] = {up->stride, 0};
+            } else if (!buffers[stream_slot].size) {
+                const auto &binding = s.streams[a.stream];
+                auto snap = native.resources().buffer_snapshot(binding.resource);
+                if (!upload_resource(binding.resource, snap, offset, error))
+                    return false;
+                stream_offset = binding.offset;
+                bytes = snap.bytes->size() - stream_offset;
+                buffers[stream_slot] = {address(offset + stream_offset), std::uint32_t(bytes)};
+                streams[stream_slot] = {binding.stride, a.divisor};
+            }
+            const auto base = up ? 0u : s.streams[a.stream].offset;
+            if (a.offset < base || a.offset - base >= (1u << 14)) {
+                error = "deko3d vertex offset out of range";
+                return false;
+            }
+            attrs[loc].bufferId = stream_slot;
+            attrs[loc].offset = std::uint32_t(a.offset - base);
+            attrs[loc].size = size;
+            attrs[loc].type = type;
+            attrs[loc].isBgra = bgra;
+        }
+        std::uint32_t index_offset = 0;
+        if (request.indexed) {
+            if (up) {
+                if (!upload(indices, index_bytes, 16, index_offset)) {
+                    error = "deko3d index arena exhausted";
+                    return false;
+                }
+            } else {
+                auto snap = native.resources().buffer_snapshot(s.indices);
+                if (!upload_resource(s.indices, snap, index_offset, error))
+                    return false;
+                index_offset += std::uint32_t(geometry.index.byte_offset);
+            }
+        }
+        dkCmdBufBarrier(commands, DkBarrier_None,
+                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
+                            DkInvalidateFlags_Shader);
+        dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors), image_count);
+        dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), sampler_count);
+        dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
+        raster_state(raster, has_depth);
+        const DkShader *stages[] = {&vertex, fast_ps            ? &fast_fragment
+                                             : pp->writes_depth ? &depth_fragment
+                                                                : &fragment};
+        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
+        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), sizeof(vc));
+        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), sizeof(pc));
+        if (!vp->words.empty())
+            dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 0, address(vcode),
+                                      std::uint32_t(vp->words.size() * sizeof(Word)));
+        if (!pp->words.empty() && !fast_ps)
+            dkCmdBufBindStorageBuffer(commands, DkStage_Fragment, 0, address(pcode),
+                                      std::uint32_t(pp->words.size() * sizeof(Word)));
+        dkCmdBufBindVtxAttribState(commands, attrs, 16);
+        dkCmdBufBindVtxBufferState(commands, streams, stream_count);
+        dkCmdBufBindVtxBuffers(commands, 0, buffers, stream_count);
+        auto prim = static_cast<DkPrimitive>(geometry.primitive.mode);
+        if (request.indexed) {
+            dkCmdBufBindIdxBuffer(commands,
+                                  geometry.index.gl_type == 0x1403 ? DkIdxFormat_Uint16
+                                                                   : DkIdxFormat_Uint32,
+                                  address(index_offset));
+            dkCmdBufDrawIndexed(commands, prim, geometry.primitive.count,
+                                geometry.shader.vertices.instances, 0, geometry.base_vertex, 0);
+        } else
+            dkCmdBufDraw(commands, prim, geometry.primitive.count,
+                         geometry.shader.vertices.instances, geometry.first_vertex, 0);
+        pending = true;
+        ++draws;
+        ++metric_draws;
+        for (const auto &t : s.render_targets)
+            if (t.view) {
+                auto it = images.find(t.resource);
+                if (it != images.end())
+                    it->second->rendered = true;
+            }
+        return true;
+    }
+};
+
+Renderer::Renderer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+Renderer::~Renderer() = default;
+std::unique_ptr<Renderer> Renderer::create(std::uint32_t width, std::uint32_t height,
+                                           std::uint32_t color, std::uint32_t depth,
+                                           std::string &error) {
+    auto impl = std::make_unique<Impl>();
+    if (!impl->init(width, height, color, depth, error))
+        return {};
+    return std::unique_ptr<Renderer>(new Renderer(std::move(impl)));
+}
+
+bool Renderer::draw(const d3d9_gl::NativeD3d9Device &device,
+                    const d3d9_gl::BoundDrawRequest &request, std::string &error) {
+    return impl_->draw(device, request, nullptr, nullptr, 0, nullptr, 0, error);
+}
+bool Renderer::draw_inline(const d3d9_gl::NativeD3d9Device &device,
+                           const d3d9_gl::InlineDrawRequest &request, const std::uint8_t *vertices,
+                           std::size_t vertex_bytes, const std::uint8_t *indices,
+                           std::size_t index_bytes, std::string &error) {
+    d3d9_gl::BoundDrawRequest bound{
+        request.type,       request.primitive_count, request.indexed, 0, 0,
+        request.min_vertex, request.num_vertices};
+    return impl_->draw(device, bound, &request, vertices, vertex_bytes, indices, index_bytes,
+                       error);
+}
+bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flags,
+                     std::uint32_t color, float z, std::uint32_t stencil, const Rect *rects,
+                     std::size_t count, std::string &error) {
+    if (impl_->draws >= 512)
+        impl_->rotate_batch();
+    std::array<DkImageView, 4> colors;
+    std::array<const DkImageView *, 4> ptrs{};
+    DkImageView depth{};
+    bool has_depth;
+    std::uint32_t width, height;
+    if (!impl_->targets(device, colors, ptrs, depth, has_depth, width, height, error))
+        return false;
+    if ((flags & 6u) && !has_depth) {
+        error = "depth clear without depth target";
+        return false;
+    }
+    const auto vp = device.state().get_viewport();
+    dkCmdBufBindRenderTargets(impl_->commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
+    const float rgba[] = {float((color >> 16) & 255) / 255.f, float((color >> 8) & 255) / 255.f,
+                          float(color & 255) / 255.f, float(color >> 24) / 255.f};
+    for (std::size_t n = 0; n < (count ? count : 1); ++n) {
+        std::int64_t left = vp.x, top = vp.y, right = left + vp.width, bottom = top + vp.height;
+        if (count) {
+            left = std::max<std::int64_t>(left, rects[n].left);
+            top = std::max<std::int64_t>(top, rects[n].top);
+            right = std::min<std::int64_t>(right, rects[n].right);
+            bottom = std::min<std::int64_t>(bottom, rects[n].bottom);
+        }
+        left = std::clamp<std::int64_t>(left, 0, width);
+        top = std::clamp<std::int64_t>(top, 0, height);
+        right = std::clamp<std::int64_t>(right, 0, width);
+        bottom = std::clamp<std::int64_t>(bottom, 0, height);
+        if (right <= left || bottom <= top)
+            continue;
+        DkScissor sc{std::uint32_t(left), std::uint32_t(top), std::uint32_t(right - left),
+                     std::uint32_t(bottom - top)};
+        dkCmdBufSetScissors(impl_->commands, 0, &sc, 1);
+        if (flags & 1u)
+            for (unsigned i = 0; i < 4; ++i)
+                if (ptrs[i])
+                    dkCmdBufClearColor(impl_->commands, i, DkColorMask_RGBA, rgba);
+        if (flags & 6u)
+            dkCmdBufClearDepthStencil(impl_->commands, (flags & 2u) != 0, z, (flags & 4u) ? 255 : 0,
+                                      std::uint8_t(stencil));
+    }
+    impl_->pending = true;
+    ++impl_->draws;
+    for (const auto &t : device.state().snapshot().render_targets)
+        if (t.view) {
+            auto it = impl_->images.find(t.resource);
+            if (it != impl_->images.end())
+                it->second->rendered = true;
+        }
+    return true;
+}
+bool Renderer::present(std::string &error) {
+    auto &i = *impl_;
+    if (dkQueueIsInErrorState(i.queue)) {
+        error = "deko3d queue entered an error state";
+        return false;
+    }
+    int slot = dkQueueAcquireImage(i.queue, i.swapchain);
+    if (slot < 0 || slot >= 3) {
+        error = "deko3d swapchain acquire failed";
+        return false;
+    }
+    DkImageView dst;
+    dkImageViewDefaults(&dst, &i.swap_images[slot]);
+    DkImageRect rect{0, 0, 0, i.width, i.height, 1};
+    dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
+    dkCmdBufBlitImage(i.commands, &i.backbuffer->view, &rect, &dst, &rect, DkBlitFlag_FilterNearest,
+                      0);
+    i.pending = true;
+    i.submit();
+    dkQueuePresentImage(i.queue, i.swapchain, slot);
+    if (i.metrics) {
+        const auto now = os_monotonic_ns();
+        if (!i.metric_start)
+            i.metric_start = now;
+        if (++i.metric_frames >= 120) {
+            const auto elapsed = now - i.metric_start;
+            std::fprintf(stderr,
+                         "[deko3d] frames=%llu wall_ms=%.3f draws=%llu upload_bytes=%llu "
+                         "batch_waits=%llu shaders=%zu images=%zu descriptors=%u samplers=%u\n",
+                         (unsigned long long)i.metric_frames,
+                         double(elapsed) / (1e6 * i.metric_frames),
+                         (unsigned long long)i.metric_draws, (unsigned long long)i.metric_bytes,
+                         (unsigned long long)i.metric_waits, i.shaders.size(), i.images.size(),
+                         i.image_count, i.sampler_count);
+            std::fflush(stderr);
+            i.metric_start = now;
+            i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
+        }
+    }
+    return true;
+}
+
+namespace {
+bool image_rect(const Rect *rect, std::uint32_t w, std::uint32_t h, DkImageRect &out) {
+    if (!rect) {
+        out = {0, 0, 0, w, h, 1};
+        return true;
+    }
+    if (rect->left < 0 || rect->top < 0 || rect->right <= rect->left || rect->bottom <= rect->top ||
+        std::uint32_t(rect->right) > w || std::uint32_t(rect->bottom) > h)
+        return false;
+    out = {std::uint32_t(rect->left),
+           std::uint32_t(rect->top),
+           0,
+           std::uint32_t(rect->right - rect->left),
+           std::uint32_t(rect->bottom - rect->top),
+           1};
+    return true;
+}
+} // namespace
+
+bool Renderer::color_fill(const d3d9_gl::CpuShadowResources &resources,
+                          const d3d9_gl::D3d9ColorView *target, const Rect *rect,
+                          std::uint32_t color, std::string &error) {
+    auto &i = *impl_;
+    DkImageView view;
+    std::uint32_t w, h;
+    DkImageRect r;
+    if (!i.color_view(resources, target, view, w, h, error))
+        return false;
+    if (!image_rect(rect, w, h, r)) {
+        error = "invalid deko3d ColorFill rectangle";
+        return false;
+    }
+    const DkImageView *ptr = &view;
+    dkCmdBufBindRenderTargets(i.commands, &ptr, 1, nullptr);
+    DkScissor sc{r.x, r.y, r.width, r.height};
+    dkCmdBufSetScissors(i.commands, 0, &sc, 1);
+    const float rgba[] = {float((color >> 16) & 255) / 255.f, float((color >> 8) & 255) / 255.f,
+                          float(color & 255) / 255.f, float(color >> 24) / 255.f};
+    dkCmdBufClearColor(i.commands, 0, DkColorMask_RGBA, rgba);
+    i.pending = true;
+    return true;
+}
+
+bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
+                            const d3d9_gl::D3d9ColorView *source, const Rect *source_rect,
+                            const d3d9_gl::D3d9ColorView *target, const Rect *target_rect,
+                            std::uint32_t filter, std::string &error) {
+    auto &i = *impl_;
+    DkImageView src, dst;
+    std::uint32_t sw, sh, dw, dh;
+    DkImageRect sr, dr;
+    if (filter > 2) {
+        error = "invalid deko3d StretchRect filter";
+        return false;
+    }
+    if (!i.color_view(resources, source, src, sw, sh, error) ||
+        !i.color_view(resources, target, dst, dw, dh, error))
+        return false;
+    if (!image_rect(source_rect, sw, sh, sr) || !image_rect(target_rect, dw, dh, dr)) {
+        error = "invalid deko3d StretchRect rectangle";
+        return false;
+    }
+    dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
+    dkCmdBufBlitImage(i.commands, &src, &sr, &dst, &dr,
+                      filter == 2 ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
+    i.pending = true;
+    return true;
+}
+
+bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
+                          const d3d9_gl::D3d9ColorView *source, std::uint32_t &width,
+                          std::uint32_t &height, std::vector<std::uint8_t> &bgra,
+                          std::string &error) {
+    auto &i = *impl_;
+    DkImageView view;
+    const auto format = source ? source->format : i.backbuffer_format;
+    if (format != 21 && format != 22) {
+        error = "deko3d readback requires a 32-bit BGRA target";
+        return false;
+    }
+    if (!i.color_view(resources, source, view, width, height, error))
+        return false;
+    const auto bytes = std::uint64_t(width) * height * 4;
+    if (!bytes || bytes > data_size) {
+        error = "deko3d readback exceeds staging size";
+        return false;
+    }
+    auto memory = block(i.device, std::uint32_t(bytes),
+                        DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+    if (!memory) {
+        error = "deko3d readback allocation failed";
+        return false;
+    }
+    DkImageRect rect{0, 0, 0, width, height, 1};
+    DkCopyBuf dst{dkMemBlockGetGpuAddr(memory), 0, 0};
+    dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
+    dkCmdBufCopyImageToBuffer(i.commands, &view, &rect, &dst, 0);
+    i.pending = true;
+    i.submit();
+    dkQueueWaitIdle(i.queue);
+    const auto *data = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
+    bgra.assign(data, data + bytes);
+    dkMemBlockDestroy(memory);
+    if (format == 22)
+        for (std::size_t p = 3; p < bgra.size(); p += 4)
+            bgra[p] = 255;
+    return true;
+}
+
+void Renderer::release(std::uint32_t resource) {
+    auto &i = *impl_;
+    auto found = i.images.find(resource);
+    if (found == i.images.end())
+        return;
+    i.discard_image(found);
+}
+} // namespace d3d9_deko

@@ -928,6 +928,7 @@ def parse_args(argv, system=None):
     game_config.add_game_args(parser)
     parser.add_argument("--stub", action="store_true",
                         help="Link the hosts against a stub translation (no game code; CI's build)")
+    parser.add_argument("--deko3d", action="store_true", help="Build the experimental Switch deko3d renderer")
     parser.add_argument("--video", action="store_true",
                         help="Enable FFmpeg video support in the desktop build")
     parser.add_argument("--no-vkd3d", action="store_true",
@@ -1153,6 +1154,7 @@ def main():
             "-DRECOMP_VIDEO=ON",
             "-DRECOMP_D3D9_GL_NATIVE_ONLY=ON",
             "-DRECOMP_D3D8_WGPU=OFF",
+            "-DRECOMP_D3D9_DEKO3D=" + ("ON" if args.deko3d else "OFF"),
         ]
         if os.name == "nt":
             host_cc = shutil.which("gcc") or shutil.which("clang")

@@ -205,13 +205,6 @@ struct Device {};
 struct Storage {};
 struct Device7State {};
 struct Resource {};
-struct D3dxSurfaceData {
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t format = 0;
-    std::vector<uint8_t> argb;
-};
-
 struct GuestBufferBudget {
     d3d9_gl::NativeGuestBufferBudget native;
 };

@@ -18,6 +18,9 @@
 #include "../graphics/d3d9-gl/glsl_translator.h"
 #include "../graphics/d3d9-gl/render_target_cache.h"
 #include "../graphics/d3d9-gl/native_device.h"
+#if defined(RECOMP_D3D9_DEKO3D)
+#include "../graphics/d3d9-deko/renderer.h"
+#endif
 #include "../graphics/d3d9-gl/guest_buffer_shadow.h"
 #include "../graphics/d3d9-gl/native_render_target.h"
 #include "../graphics/d3d9-gl/color_target_format.h"
@@ -123,6 +126,30 @@ struct D3d9HostDevice {
     bool native_target_state_valid = true;
     bool native_present_available = true;
     bool gl_renderer = false;
+#if defined(RECOMP_D3D9_DEKO3D)
+    std::unique_ptr<d3d9_deko::Renderer> deko_renderer;
+    bool deko_enabled() const {
+        return bool(deko_renderer);
+    }
+    bool enable_deko_renderer(uint32_t width, uint32_t height, uint32_t color, uint32_t depth,
+                              std::string &error) {
+        native_device.state().set_target_size(width, height);
+        native_device.state().set_depth_stencil(
+            {depth ? d3d9_gl::native_implicit_depth_descriptor_id : 0u, 0, 0, 0, false});
+        deko_renderer = d3d9_deko::Renderer::create(width, height, color, depth, error);
+        return bool(deko_renderer);
+    }
+    static d3d9_deko::Rect deko_rect(const recomp::d3d::D3d9Rect &r) {
+        return {r.left, r.top, r.right, r.bottom};
+    }
+    recomp::d3d::Status deko_get_render_target_data(const d3d9_gl::D3d9ColorView *source,
+                                                    D3d9HostResource &destination, uint32_t face,
+                                                    uint32_t level);
+#else
+    bool deko_enabled() const {
+        return false;
+    }
+#endif
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
     uint64_t gl_present_trace_frame = 0;
     uint32_t gl_present_trace_captures = 0;
@@ -173,7 +200,7 @@ struct D3d9HostDevice {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         std::lock_guard<std::mutex> lock(gl_device_mutex);
 #endif
-        return gl_renderer;
+        return gl_renderer || deko_enabled();
     }
 
     bool enable_gl_renderer(uint32_t width, uint32_t height, uint32_t color_format,
@@ -937,6 +964,18 @@ struct D3d9HostDevice {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         using Code = recomp::d3d::StatusCode;
         std::lock_guard<std::mutex> lock(gl_device_mutex);
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            std::string error;
+            d3d9_deko::Rect r{};
+            if (rect)
+                r = deko_rect(*rect);
+            bool ok =
+                deko_renderer->color_fill(native_device.resources(), backbuffer ? nullptr : &view,
+                                          rect ? &r : nullptr, color, error);
+            return gl_failure(ok ? Code::Ok : Code::Backend, error);
+        }
+#endif
         if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session ||
             !gl_render_target_cache)
             return gl_failure(Code::Unsupported, "D3D9 GL ColorFill device unavailable");
@@ -1013,6 +1052,21 @@ struct D3d9HostDevice {
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
         using Code = recomp::d3d::StatusCode;
         std::lock_guard<std::mutex> lock(gl_device_mutex);
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            std::string error;
+            d3d9_deko::Rect sr{}, dr{};
+            if (source_rect)
+                sr = deko_rect(*source_rect);
+            if (destination_rect)
+                dr = deko_rect(*destination_rect);
+            bool ok = deko_renderer->stretch_rect(
+                native_device.resources(), source_backbuffer ? nullptr : &source_view,
+                source_rect ? &sr : nullptr, destination_backbuffer ? nullptr : &destination_view,
+                destination_rect ? &dr : nullptr, filter, error);
+            return gl_failure(ok ? Code::Ok : Code::Backend, error);
+        }
+#endif
         if (!gl_renderer || !gl_context || !gl_frame_device || !gl_session ||
             !gl_render_target_cache)
             return gl_failure(Code::Unsupported,
@@ -1303,6 +1357,18 @@ struct D3d9HostDevice {
     template <class Lookup>
     recomp::d3d::Status clear(Lookup lookup, uint32_t flags, uint32_t color, float z,
                               uint32_t stencil, rust::Slice<const recomp::d3d::D3d9Rect> rects) {
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            std::vector<d3d9_deko::Rect> converted;
+            for (const auto &r : rects)
+                converted.push_back({r.left, r.top, r.right, r.bottom});
+            std::string error;
+            const bool ok = deko_renderer->clear(native_device, flags, color, z, stencil,
+                                                 converted.data(), converted.size(), error);
+            return gl_failure(ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend,
+                              error);
+        }
+#endif
         if (gl_renderer_enabled())
             return gl_clear(lookup, flags, color, z, stencil, rects);
         return recomp::d3d::d3d9_clear(*value, flags, color, z, stencil, rects);
@@ -2600,6 +2666,18 @@ struct D3d9HostDevice {
     }
     template <class Lookup>
     recomp::d3d::Status draw_gl_bound(Lookup lookup, const d3d9_gl::BoundDrawRequest &request) {
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            std::string error;
+            const bool ok = native_uniform_state_valid && native_geometry_state_valid &&
+                            native_shader_state_valid && native_target_state_valid &&
+                            deko_renderer->draw(native_device, request, error);
+            return gl_failure(ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend,
+                              ok              ? ""
+                              : error.empty() ? "invalid native D3D9 state"
+                                              : error);
+        }
+#endif
         return draw_gl_operation(
             lookup, request,
             [&](const auto &geometry_lookup, const auto &draw_request, const auto &vertex_variant,
@@ -2612,6 +2690,20 @@ struct D3d9HostDevice {
     recomp::d3d::Status draw_gl_inline(Lookup lookup, const d3d9_gl::InlineDrawRequest &request,
                                        rust::Slice<const uint8_t> vertices,
                                        rust::Slice<const uint8_t> indices) {
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            std::string error;
+            const bool ok =
+                native_uniform_state_valid && native_geometry_state_valid &&
+                native_shader_state_valid && native_target_state_valid &&
+                deko_renderer->draw_inline(native_device, request, vertices.data(), vertices.size(),
+                                           indices.data(), indices.size(), error);
+            return gl_failure(ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend,
+                              ok              ? ""
+                              : error.empty() ? "invalid native D3D9 state"
+                                              : error);
+        }
+#endif
         const d3d9_gl::BoundDrawRequest state_request{
             request.type,       request.primitive_count, request.indexed, 0, 0,
             request.min_vertex, request.num_vertices};
@@ -2759,6 +2851,17 @@ struct D3d9HostDevice {
             native_shader_state_valid = true;
             native_geometry_state_valid = true;
             native_target_state_valid = true;
+#if defined(RECOMP_D3D9_DEKO3D)
+            if (deko_renderer) {
+                deko_renderer.reset();
+                std::string error;
+                const auto &p = result.present;
+                if (!enable_deko_renderer(
+                        p.width, p.height, p.format,
+                        p.enable_auto_depth_stencil ? p.auto_depth_stencil_format : 0, error))
+                    result.status = gl_failure(recomp::d3d::StatusCode::Backend, error);
+            }
+#endif
         }
         return result;
     }
@@ -2785,6 +2888,26 @@ struct D3d9HostDevice {
         bool direct = false;
         if (direct_presented)
             *direct_presented = false;
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            recomp::d3d::D3d9FrameResult frame{};
+            std::string error;
+            const bool ok = src_rect.empty() && dst_rect.empty() && deko_renderer->present(error);
+            if (!src_rect.empty() || !dst_rect.empty())
+                error = "deko3d present rectangles unsupported";
+            frame.status = gl_failure(
+                ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend, error);
+            const auto params = effective_present();
+            frame.width = params.width;
+            frame.height = params.height;
+            if (ok) {
+                recomp::d3d::d3d9_note_gl_present(*value);
+                if (direct_presented)
+                    *direct_presented = true;
+            }
+            return frame;
+        }
+#endif
         if (gl_renderer_enabled()) {
             auto frame = gl_present(src_rect, dst_rect, direct);
             if (direct_presented)
@@ -3951,6 +4074,10 @@ inline recomp::d3d::Status D3d9HostDevice::register_resource(uint32_t id,
 }
 
 inline void D3d9HostDevice::unregister_resource(uint32_t id, D3d9HostResource &resource) {
+#if defined(RECOMP_D3D9_DEKO3D)
+    if (deko_renderer)
+        deko_renderer->release(id);
+#endif
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
     std::lock_guard<std::mutex> lock(gl_device_mutex);
     for (auto &binding : gl_color_target_bindings)
@@ -3979,7 +4106,8 @@ inline void D3d9HostDevice::commit_resource_reset(uint32_t id, D3d9HostResource 
 #endif
     recomp::d3d::d3d9_commit_resource_reset(*value, id, *resource.value);
 #if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
-    if (gl_renderer && !resource.refresh_native_shadows(native_device.resources(), id))
+    if ((gl_renderer || deko_enabled()) &&
+        !resource.refresh_native_shadows(native_device.resources(), id))
         LOGW("d3d9: could not refresh native GL CPU shadow after resource reset id=%u", id);
     queue_gl_texture_release_unlocked(id);
 #endif
@@ -4029,6 +4157,29 @@ inline recomp::d3d::Status D3d9HostDevice::get_render_target_data(uint32_t src,
         destination.mark_native_texture_shadow_dirty();
     return result;
 }
+
+#if defined(RECOMP_D3D9_DEKO3D)
+inline recomp::d3d::Status
+D3d9HostDevice::deko_get_render_target_data(const d3d9_gl::D3d9ColorView *source,
+                                            D3d9HostResource &destination, uint32_t face,
+                                            uint32_t level) {
+    using Code = recomp::d3d::StatusCode;
+    std::lock_guard<std::mutex> lock(gl_device_mutex);
+    if (!deko_renderer)
+        return gl_failure(Code::Unsupported, "deko3d renderer unavailable");
+    recomp::d3d::D3dxSurfaceData pixels;
+    std::string error;
+    if (!deko_renderer->read_color(native_device.resources(), source, pixels.width, pixels.height,
+                                   pixels.argb, error))
+        return gl_failure(Code::Backend, error);
+    pixels.format = 21;
+    const auto result = recomp::d3d::d3d9_d3dx_surface_store(*value, *destination.value, face,
+                                                             level, {}, false, pixels, 0);
+    if (result.code == Code::Ok)
+        destination.mark_native_texture_shadow_dirty();
+    return result;
+}
+#endif
 
 inline recomp::d3d::D3dxSurfaceReadResult
 D3d9HostDevice::d3dx_surface_read(D3d9HostResource &resource, uint32_t face, uint32_t level,

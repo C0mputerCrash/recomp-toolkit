@@ -1,0 +1,171 @@
+// Shared by the offline UAM-compiled vertex and fragment shaders.
+// Instructions are six uvec4 records. Register types and opcodes match shader_ir.h.
+layout(std430, binding=0) readonly buffer Code { uvec4 code[]; };
+layout(std140, binding=0) uniform Constants {
+    vec4 fc[512];
+    ivec4 ic[16];
+    uvec4 bc[4];
+    vec4 params[8];
+    uvec4 handles[4];
+    uvec4 sampleFlags[4];
+    vec4 lodBias[4];
+};
+
+#ifndef D9_FAST
+vec4 r[32], v[16], t[8], address;
+vec4 outputs[16];
+
+vec4 sourceValue(uvec4 s) {
+    uint type=s.x, index=s.y;
+    vec4 a=vec4(0.0);
+    if(type==0u && index<32u) a=r[index];
+    else if(type==1u && index<16u) a=v[index];
+    else if(type==2u) {
+        int i=int(index);
+        if((s.w & 256u)!=0u) i+=int(address[(s.w>>9u)&3u]);
+        a=fc[clamp(i,0,511)];
+    }
+    else if(type==3u) a=index<8u?t[index]:address;
+    else if(type==18u) a=address;
+    else if(type==7u && index<16u) a=vec4(ic[index]);
+    else if(type==14u && index<16u) a=vec4((bc[index>>2u][index&3u]!=0u)?1.0:0.0);
+    uvec4 sw=(uvec4(s.z)>>uvec4(0u,2u,4u,6u))&3u;
+    a=vec4(a[sw.x],a[sw.y],a[sw.z],a[sw.w]);
+    uint m=s.w&255u;
+    if(m==1u) return -a;
+    if(m==2u) return a-0.5;
+    if(m==3u) return -(a-0.5);
+    if(m==4u) return 2.0*a-1.0;
+    if(m==5u) return -(2.0*a-1.0);
+    if(m==6u) return 1.0-a;
+    if(m==7u) return 2.0*a;
+    if(m==8u) return -2.0*a;
+    if(m==9u) return vec4(a.xy/a.z,a.zw);
+    if(m==10u) return vec4(a.xy/a.w,a.zw);
+    if(m==11u) return abs(a);
+    if(m==12u) return -abs(a);
+    if(m==13u) return vec4(equal(a,vec4(0.0)));
+    return a;
+}
+
+vec4 arithmetic(uint op, vec4 a, vec4 b, vec4 c) {
+    switch(op) {
+    case 1u: case 46u: return a;
+    case 2u: return a+b;
+    case 3u: return a-b;
+    case 4u: return a*b+c;
+    case 5u: return a*b;
+    case 6u: return vec4(1.0/a.x);
+    case 7u: return vec4(inversesqrt(abs(a.x)));
+    case 8u: return vec4(dot(a.xyz,b.xyz));
+    case 9u: return vec4(dot(a,b));
+    case 10u: return min(a,b);
+    case 11u: return max(a,b);
+    case 12u: return vec4(lessThan(a,b));
+    case 13u: return vec4(greaterThanEqual(a,b));
+    case 14u: case 78u: return vec4(exp2(a.x));
+    case 15u: case 79u: return vec4(log2(abs(a.x)));
+    case 16u: return vec4(1.0,max(a.x,0.0),a.x>0.0 && a.y>0.0?pow(a.y,clamp(a.w,-127.9961,127.9961)):0.0,1.0);
+    case 17u: return vec4(1.0,a.y*b.y,a.z,b.w);
+    case 18u: return mix(c,b,a);
+    case 19u: return fract(a);
+    case 32u: return vec4(abs(a.x)==0.0?(b.x==0.0?1.0:0.0):pow(abs(a.x),b.x));
+    case 33u: return vec4(cross(a.xyz,b.xyz),0.0);
+    case 34u: return sign(a);
+    case 35u: return abs(a);
+    case 36u: return length(a.xyz)>0.0?a/length(a.xyz):vec4(0.0);
+    case 37u: return vec4(cos(a.x),sin(a.x),0.0,0.0);
+    case 80u: return a.w>0.5?b:c;
+    case 88u: return mix(c,b,greaterThanEqual(a,vec4(0.0)));
+    case 90u: return vec4(dot(a.xy,b.xy)+c.x);
+    default: return vec4(0.0);
+    }
+}
+
+bool compareValues(uint control, float a, float b) {
+    switch(control) {
+    case 1u: return a>b;
+    case 2u: return a==b;
+    case 3u: return a>=b;
+    case 4u: return a<b;
+    case 5u: return a!=b;
+    case 6u: return a<=b;
+    default: return false;
+    }
+}
+
+vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias);
+
+void executeD9(uint count, bool pixel) {
+    for(int i=0;i<32;++i) r[i]=vec4(0.0);
+    for(int i=0;i<16;++i) outputs[i]=vec4(0.0);
+    if(pixel) outputs[0].a=1.0; else outputs[11].x=1.0;
+    address=vec4(0.0);
+    uint loopPc[8], loopEnd[8], loopRemaining[8];
+    int depth=0;
+    uint pc=0u;
+    // The CPU validates control flow and bounds the instruction budget.
+    for(uint step=0u;step<65536u && pc<count;++step) {
+        uint base=pc*6u;
+        uvec4 h=code[base], d=code[base+1u];
+        uint op=h.x;
+        if(op==38u) {
+            vec4 n=sourceValue(code[base+2u]);
+            uint repeats=uint(clamp(n.x,0.0,255.0));
+            if(repeats==0u || depth>=8) {pc=h.w; continue;}
+            loopPc[depth]=pc+1u; loopEnd[depth]=h.w; loopRemaining[depth]=repeats; ++depth;
+            ++pc; continue;
+        }
+        if(op==39u) {
+            if(depth>0) {--loopRemaining[depth-1]; if(loopRemaining[depth-1]>0u) {pc=loopPc[depth-1];continue;} --depth;}
+            ++pc; continue;
+        }
+        if(op==40u || op==41u) {
+            float a=sourceValue(code[base+2u]).x;
+            bool cond=op==40u?a!=0.0:compareValues(h.y,a,sourceValue(code[base+3u]).x);
+            pc=cond?pc+1u:h.w; continue;
+        }
+        if(op==42u) {pc=h.w;continue;}
+        if(op==43u || op==0u) {++pc;continue;}
+        if(op==44u || op==45u) {
+            bool take=op==44u || compareValues(h.y,sourceValue(code[base+2u]).x,sourceValue(code[base+3u]).x);
+            if(take && depth>0) {pc=loopEnd[--depth];continue;}
+            ++pc;continue;
+        }
+        vec4 a=sourceValue(code[base+2u]), b=sourceValue(code[base+3u]), c=sourceValue(code[base+4u]);
+        vec4 value;
+        if(op>=20u && op<=24u) {
+            uint rows=(op==20u || op==22u)?4u:(op==24u?2u:3u);
+            bool four=op==20u || op==21u;
+            value=vec4(0.0);
+            for(uint row=0u;row<rows;++row) {
+                uvec4 s=code[base+3u]; s.y+=row;
+                vec4 m=sourceValue(s);
+                value[row]=four?dot(a,m):dot(a.xyz,m.xyz);
+            }
+        } else if(op==66u || op==95u) {
+            uint slot=d.w>>16u;
+            value=sampleD9(slot,a,op==95u,h.y==2u,h.y==1u);
+        }
+#ifdef D9_PIXEL
+        else if(op==65u) {
+            if(any(lessThan(a.xyz,vec3(0.0)))) discard;
+            ++pc;continue;
+        } else if(op==91u) value=dFdx(a);
+        else if(op==92u) value=dFdy(a);
+#endif
+        else value=arithmetic(op,a,b,c);
+        int shift=int(d.w<<24u)>>24;
+        value*=exp2(float(shift));
+        if((d.w&256u)!=0u) value=clamp(value,0.0,1.0);
+        if(d.x==3u && !pixel) value=sign(value)*floor(abs(value)+0.5);
+        for(uint k=0u;k<4u;++k) if((d.z&(1u<<k))!=0u) {
+            if(d.x==0u && d.y<32u) r[d.y][k]=value[k];
+            else if(d.x==3u && pixel && d.y<8u) t[d.y][k]=value[k];
+            else if(d.x==3u) address[k]=value[k];
+            else if(d.x==4u && d.y<16u) outputs[d.y][k]=value[k];
+        }
+        ++pc;
+    }
+}
+#endif

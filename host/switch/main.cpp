@@ -63,6 +63,16 @@ std::string g_exe_path;
 std::string g_log_path;
 
 d3d9_gl::SdlGlContext g_gl;
+#if defined(RECOMP_D3D9_DEKO3D)
+SDL_Window *g_deko_window = nullptr;
+#endif
+SDL_Window *switch_window() {
+#if defined(RECOMP_D3D9_DEKO3D)
+    return g_deko_window;
+#else
+    return static_cast<SDL_Window *>(g_gl.window());
+#endif
+}
 SDL_GameController *g_controller = nullptr;
 std::atomic<bool> g_close_requested{false};
 bool g_close_sent = false;
@@ -225,7 +235,13 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_SKIP_STARTUP_BINK",
                   file_exists(g_app_dir + "/startup-movies.flag") ? "0" : "1");
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
+#if defined(RECOMP_D3D9_DEKO3D)
         os_setenv("RECOMP_D3D9_BACKEND", "gl");
+    if (file_exists(g_app_dir + "/deko-metrics.flag"))
+        os_setenv("RECOMP_DEKO3D_METRICS", "1");
+#else
+        os_setenv("RECOMP_D3D9_BACKEND", "gl");
+#endif
     if (!os_getenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES"))
         os_setenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES", "1");
     os_setenv("RECOMP_PROFILE_DIR", (g_app_dir + "/profile").c_str());
@@ -333,7 +349,7 @@ void post_mouse_button(int button, bool down, const char *source) {
 }
 
 void post_sdl_mouse_position(int x, int y) {
-    auto *window = static_cast<SDL_Window *>(g_gl.window());
+    auto *window = switch_window();
     int w = 0, h = 0;
     if (window)
         SDL_GetWindowSize(window, &w, &h);
@@ -476,11 +492,15 @@ void on_tick() {
     const bool docked = switch_system_docked();
     if (was_docked != docked) {
         was_docked = docked;
-        auto *window = static_cast<SDL_Window *>(g_gl.window());
+        auto *window = switch_window();
         if (window) {
             SDL_SetWindowSize(window, docked ? 1920 : 1280, docked ? 1080 : 720);
             int w = 0, h = 0;
+#if defined(RECOMP_D3D9_DEKO3D)
+            SDL_GetWindowSize(window, &w, &h);
+#else
             SDL_GL_GetDrawableSize(window, &w, &h);
+#endif
             log_line("[switch] mode change requested %dx%d drawable=%dx%d", docked ? 1920 : 1280,
                      docked ? 1080 : 720, w, h);
         }
@@ -719,6 +739,21 @@ static int switch_app_main(int argc, char **argv) {
     }
     open_first_controller();
 
+    std::string error;
+#if defined(RECOMP_D3D9_DEKO3D)
+    g_deko_window = SDL_CreateWindow(RECOMP_GAME_NAME, SDL_WINDOWPOS_CENTERED,
+                                     SDL_WINDOWPOS_CENTERED, switch_system_docked() ? 1920 : 1280,
+                                     switch_system_docked() ? 1080 : 720, SDL_WINDOW_FULLSCREEN);
+    if (!g_deko_window) {
+        log_line("[switch] FAIL SDL_CreateWindow: %s", SDL_GetError());
+        switch_system_shutdown();
+        SDL_Quit();
+        if (g_log)
+            std::fclose(g_log);
+        return 1;
+    }
+    log_line("[switch] deko3d renderer selected");
+#else
     d3d9_gl::SdlGlConfig gl_cfg{};
     gl_cfg.title = RECOMP_GAME_NAME;
     gl_cfg.width = switch_system_docked() ? 1920 : 1280;
@@ -731,7 +766,6 @@ static int switch_app_main(int argc, char **argv) {
     gl_cfg.fullscreen = true;
     gl_cfg.double_buffer = true;
 
-    std::string error;
     auto gl_ops = d3d9_gl::default_sdl_gl_ops();
     gl_ops.swap_window = switch_swap_window;
     if (!g_gl.initialize(gl_cfg, gl_ops, error)) {
@@ -753,6 +787,7 @@ static int switch_app_main(int argc, char **argv) {
                  kDefaultHeight);
         g_gl.release_current(error);
     }
+#endif
 
     BootOptions opts{};
     opts.exe = g_exe_path.c_str();
@@ -771,7 +806,12 @@ static int switch_app_main(int argc, char **argv) {
     if (!boot_load(opts)) {
         log_line("[switch] FAIL boot_load: %s", loader_error());
         switch_system_shutdown();
+#if defined(RECOMP_D3D9_DEKO3D)
+        SDL_DestroyWindow(g_deko_window);
+        g_deko_window = nullptr;
+#else
         g_gl.shutdown(error);
+#endif
         SDL_Quit();
         if (g_log)
             std::fclose(g_log);
@@ -788,8 +828,13 @@ static int switch_app_main(int argc, char **argv) {
              host_input_notify_count(), host_input_read_count());
 
     host_audio_shutdown();
+#if defined(RECOMP_D3D9_DEKO3D)
+    SDL_DestroyWindow(g_deko_window);
+    g_deko_window = nullptr;
+#else
     d3d9_gl::set_shared_sdl_gl_context(nullptr);
     g_gl.shutdown(error);
+#endif
     if (g_controller) {
         SDL_GameControllerClose(g_controller);
         g_controller = nullptr;

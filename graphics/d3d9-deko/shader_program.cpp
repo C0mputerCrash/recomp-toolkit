@@ -1,0 +1,276 @@
+#include "shader_program.h"
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+namespace d3d9_deko {
+namespace {
+using namespace d3d9_gl::shader_ir;
+
+// Canonical varying slots match the GPU shaders: color0/1, texcoord0..7, fog.
+int semantic(std::uint32_t usage, std::uint32_t index) {
+    if (usage == 10 && index < 2)
+        return int(index);
+    if (usage == 5 && index < 8)
+        return int(index + 2);
+    if (usage == 11 && index == 0)
+        return 10;
+    return -1;
+}
+
+struct Block {
+    std::uint32_t opcode;
+    std::size_t at;
+    std::vector<std::size_t> breaks;
+    bool has_else = false;
+};
+
+bool supported(std::uint32_t op) {
+    return op <= kM3x2 || (op >= kPow && op <= kMova) || op == kTexkill || op == kTex ||
+           op == kExpp || op == kLogp || op == kCnd || op == kCmp || op == kDp2add || op == kDsx ||
+           op == kDsy || op == kTexldl;
+}
+int varying_slot(const Program &p, const Source &s) {
+    if (s.modifier || s.relative || s.swizzle != 0xe4)
+        return -1;
+    if (s.type == kAddress && p.major == 2 && s.index < 8)
+        return int(s.index + 2);
+    if (s.type != kInput)
+        return -1;
+    if (p.major == 2)
+        return s.index < 2 ? int(s.index) : -1;
+    for (const auto &d : p.inputs)
+        if (d.type == kInput && d.index == s.index)
+            return semantic(d.usage, d.usage_index);
+    return -1;
+}
+
+ShaderProgram::FastPixel classify_pixel(const Program &p) {
+    ShaderProgram::FastPixel fast{};
+    if (p.major < 2 || p.code.empty() || p.code.size() > 2)
+        return fast;
+    auto full_write = [](const Instruction &i) {
+        return !i.coissue && i.destination.mask == 15 && !i.destination.saturate &&
+               !i.destination.shift;
+    };
+    auto output = [&](const Instruction &i) {
+        return full_write(i) && i.destination.type == kColorOut && i.destination.index == 0;
+    };
+    const auto &first = p.code[0];
+    if (p.code.size() == 1 && first.opcode == kMov && output(first) && first.source_count == 1) {
+        int color = varying_slot(p, first.sources[0]);
+        if (color >= 0) {
+            fast.mode = 1;
+            fast.color = unsigned(color);
+        }
+        return fast;
+    }
+    if (first.opcode != kTex || first.control || first.source_count != 2 || !full_write(first) ||
+        first.sources[1].type != kSampler || first.sources[1].index >= 16)
+        return fast;
+    int coord = varying_slot(p, first.sources[0]);
+    if (coord < 0)
+        return fast;
+    fast.texcoord = unsigned(coord);
+    fast.sampler = first.sources[1].index;
+    if (p.code.size() == 1 && output(first)) {
+        fast.mode = 2;
+        return fast;
+    }
+    if (p.code.size() != 2 || first.destination.type != kTemp || !output(p.code[1]) ||
+        p.code[1].opcode != kMul || p.code[1].source_count != 2)
+        return {};
+    const auto &a = p.code[1].sources[0];
+    const auto &b = p.code[1].sources[1];
+    auto temp = [&](const Source &s) {
+        return s.type == kTemp && s.index == first.destination.index && s.swizzle == 0xe4 &&
+               !s.modifier && !s.relative;
+    };
+    int color = temp(a) ? varying_slot(p, b) : temp(b) ? varying_slot(p, a) : -1;
+    if (color >= 0) {
+        fast.mode = 3;
+        fast.color = unsigned(color);
+    }
+    return fast;
+}
+
+} // namespace
+
+bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel,
+                    ShaderProgram &out, std::string &error) {
+    ShaderProgram result;
+    if (!decode(bytecode, count, pixel, &result.ir, &error))
+        return false;
+    const auto &p = result.ir;
+    if (p.code.size() > 65535) {
+        error = "D3D9 shader exceeds instruction limit";
+        return false;
+    }
+    std::array<int, 16> inputs{}, outputs{};
+    inputs.fill(-1);
+    outputs.fill(-1);
+    for (const auto &d : p.inputs) {
+        if (d.type != kInput)
+            continue;
+        if (d.index >= inputs.size()) {
+            error = "input register out of range";
+            return false;
+        }
+        if (pixel && p.major >= 3)
+            inputs[d.index] = semantic(d.usage, d.usage_index);
+        else
+            inputs[d.index] = int(d.index);
+        if (inputs[d.index] < 0) {
+            error = "unsupported pixel input semantic";
+            return false;
+        }
+        if (!pixel)
+            result.inputs.push_back({d.usage, d.usage_index, d.index});
+    }
+    for (const auto &d : p.outputs) {
+        const int slot = (d.usage == 0 || d.usage == 9) ? -2 : semantic(d.usage, d.usage_index);
+        if (d.index >= outputs.size() || slot == -1) {
+            error = "unsupported vertex output semantic";
+            return false;
+        }
+        outputs[d.index] = slot == -2 ? 0 : slot + 1;
+    }
+    std::vector<Block> blocks;
+    result.words.resize(p.code.size() * 6);
+    auto jump = [&](std::size_t at, std::size_t target) {
+        result.words[at * 6][3] = std::uint32_t(target);
+    };
+    for (std::size_t at = 0; at < p.code.size(); ++at) {
+        const auto &i = p.code[at];
+        if (!supported(i.opcode) || i.coissue) {
+            error = "unsupported D3D9 opcode or coissue at instruction " + std::to_string(at) +
+                    " (opcode " + std::to_string(i.opcode) + ")";
+            return false;
+        }
+        auto *w = result.words.data() + at * 6;
+        w[0] = {i.opcode, i.control, i.source_count, 0};
+        auto d = i.destination;
+        std::uint32_t type = d.type, index = d.index;
+        if (i.opcode == kTexkill) {
+            type = kTemp;
+            index = 0;
+        } else if (pixel && (type == kColorOut || type == kDepthOut)) {
+            index = type == kDepthOut ? 4 : index;
+            result.writes_depth |= type == kDepthOut;
+            type = kRasterOut;
+        } else if (!pixel &&
+                   (type == kRasterOut || type == kAttributeOut || type == kTexcoordOut)) {
+            if (type == kRasterOut) {
+                if (index > 1) {
+                    error = "point-size output unsupported";
+                    return false;
+                }
+                index = index == 0 ? 0 : 11;
+            } else if (type == kAttributeOut)
+                index += 1;
+            else if (p.major >= 3) {
+                if (index >= outputs.size() || outputs[index] < 0) {
+                    error = "undeclared vertex output";
+                    return false;
+                }
+                index = std::uint32_t(outputs[index]);
+            } else
+                index += 3;
+            type = kRasterOut;
+        }
+        std::uint32_t slot = 0;
+        if (i.opcode == kTex || i.opcode == kTexldl) {
+            slot = p.major >= 2 && i.source_count > 1 ? i.sources[1].index : d.index;
+            if (slot >= (pixel ? 16u : 4u)) {
+                error = "sampler out of range";
+                return false;
+            }
+            auto kind = p.samplers.find(slot);
+            const auto k = kind == p.samplers.end() ? 2u : kind->second;
+            slot |= (k == 3 ? 1u : k == 4 ? 2u : 0u) << 4;
+        }
+        w[1] = {type, index, d.mask,
+                (std::uint32_t(d.shift) & 255u) | (d.saturate ? 256u : 0u) | (slot << 16)};
+        for (std::size_t n = 0; n < i.sources.size(); ++n) {
+            auto s = i.sources[n];
+            if (s.type == kMiscType) {
+                s.type = kInput;
+                s.index = 14 + s.index;
+            } else if (s.type == kInput && pixel) {
+                if (s.index >= inputs.size() || inputs[s.index] < 0) {
+                    error = "undeclared pixel input";
+                    return false;
+                }
+                s.index = std::uint32_t(inputs[s.index]);
+            } else if (s.type == kAddress && !pixel)
+                s.type = 18;
+            w[n + 2] = {s.type, s.index, s.swizzle,
+                        s.modifier | (s.relative ? 256u | (s.relative_component << 9) : 0u)};
+        }
+        // PS 1.1–1.3 TEX reads the destination texture register implicitly.
+        if (pixel && p.major == 1 && i.opcode == kTex && i.source_count == 0)
+            w[2] = {kAddress, d.index, 0xe4u, 0};
+        switch (i.opcode) {
+        case kRep:
+        case kIf:
+        case kIfc:
+            if (blocks.size() >= 8) {
+                error = "control flow nesting exceeds limit";
+                return false;
+            }
+            blocks.push_back({i.opcode, at, {}, false});
+            break;
+        case kElse:
+            if (blocks.empty() || blocks.back().opcode == kRep || blocks.back().has_else) {
+                error = "unmatched ELSE";
+                return false;
+            }
+            jump(blocks.back().at, at + 1);
+            blocks.back().at = at;
+            blocks.back().has_else = true;
+            break;
+        case kEndif:
+            if (blocks.empty() || blocks.back().opcode == kRep) {
+                error = "unmatched ENDIF";
+                return false;
+            }
+            jump(blocks.back().at, at + 1);
+            blocks.pop_back();
+            break;
+        case kEndrep:
+            if (blocks.empty() || blocks.back().opcode != kRep) {
+                error = "unmatched ENDREP";
+                return false;
+            }
+            jump(blocks.back().at, at + 1);
+            for (auto b : blocks.back().breaks)
+                jump(b, at + 1);
+            blocks.pop_back();
+            break;
+        case kBreak:
+        case kBreakc: {
+            auto it = std::find_if(blocks.rbegin(), blocks.rend(),
+                                   [](const Block &b) { return b.opcode == kRep; });
+            if (it == blocks.rend()) {
+                error = "BREAK outside REP";
+                return false;
+            }
+            it->breaks.push_back(at);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    if (!blocks.empty()) {
+        error = "unterminated shader control flow";
+        return false;
+    }
+    if (pixel)
+        result.fast_pixel = classify_pixel(p);
+    out = std::move(result);
+    error.clear();
+    return true;
+}
+} // namespace d3d9_deko
