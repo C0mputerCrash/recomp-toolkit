@@ -1,5 +1,10 @@
 # deko3d renderer
 
+For visual diagnosis, place `deko-capture.flag` beside the NRO. At frames 120,
+1200 and 3600 the renderer saves paired backbuffer and swapchain BMPs beside the
+NRO and logs their RGB difference count. Capturing waits for the GPU and writes
+to the SD card, so disable the flag for timing measurements.
+
 Build the experimental Switch renderer with `tools/build.py --target switch --deko3d`.
 The OpenGL renderer remains the default. The deko3d renderer uses precompiled UAM
 shaders for fixed function, common shaders and a general D3D9 interpreter.

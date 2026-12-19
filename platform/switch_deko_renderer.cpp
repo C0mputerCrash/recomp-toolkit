@@ -452,9 +452,12 @@ bool vertex_format(const d3d9_gl::AttributeFormat &f, DkVtxAttribSize &size, DkV
         type = f.normalized ? DkVtxAttribType_Unorm : DkVtxAttribType_Uscaled;
         break;
     case 0x8368:
+        size = DkVtxAttribSize_10_10_10_2;
+        type = f.normalized ? DkVtxAttribType_Unorm : DkVtxAttribType_Uscaled;
+        break;
     case 0x8d9f:
         size = DkVtxAttribSize_10_10_10_2;
-        type = f.normalized ? DkVtxAttribType_Snorm : DkVtxAttribType_Uscaled;
+        type = f.normalized ? DkVtxAttribType_Snorm : DkVtxAttribType_Sscaled;
         break;
     default:
         return false;
@@ -674,7 +677,7 @@ struct Renderer::Impl {
     bool default_attribute_valid = false;
     std::uint32_t bound_image_count = 0, bound_sampler_count = 0;
     bool targets_valid = false, vertices_valid = false, descriptors_valid = false;
-    bool descriptors_dirty = true, shader_data_dirty = true;
+    bool descriptors_dirty = true, shader_data_dirty = true, cpu_l2_dirty = true;
     std::array<std::uint32_t, 256> raster_states{};
     std::bitset<256> raster_valid_states{};
     d3d9_gl::NativeViewport raster_viewport{};
@@ -692,6 +695,8 @@ struct Renderer::Impl {
     bool texture_barrier_pending = false;
     bool copy_pending = false;
     bool metrics = false;
+    bool capture = false;
+    std::uint64_t capture_frame = 0, capture_session = 0;
     OsThread *watchdog = nullptr;
     std::atomic<bool> watchdog_stop{false};
     std::atomic<std::uint64_t> watchdog_present_ns{0}, watchdog_frames{0}, watchdog_draws{0};
@@ -1202,6 +1207,94 @@ struct Renderer::Impl {
         dkCmdBufBarrier(commands, copy_pending ? DkBarrier_Full : DkBarrier_Primitives, invalidate);
         copy_pending = false;
     }
+    void invalidate_cpu_writes() {
+        if (cpu_l2_dirty) {
+            dkCmdBufBarrier(commands, DkBarrier_None, DkInvalidateFlags_L2Cache);
+            cpu_l2_dirty = false;
+        }
+    }
+    void capture_images(const DkImageView &swap) {
+        if (!capture)
+            return;
+        const auto frame = ++capture_frame;
+        if (frame != 120 && frame != 1200 && frame != 3600)
+            return;
+        if (backbuffer_format != 21 && backbuffer_format != 22 && backbuffer_format != 32 &&
+            backbuffer_format != 33)
+            return;
+        const char *root = os_getenv("RECOMP_RESOURCES_DIR");
+        const auto bytes64 = std::uint64_t(width) * height * 4;
+        if (!root || !*root || !bytes64 || bytes64 > 64u * 1024u * 1024u)
+            return;
+        const auto bytes = std::uint32_t(bytes64);
+        const auto stride = aligned(bytes, 256);
+        auto memory =
+            block(device, stride * 2, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+        if (!memory) {
+            std::fprintf(stderr, "[deko3d-capture] allocation failed\n");
+            return;
+        }
+        DkImageRect rect{0, 0, 0, width, height, 1};
+        const auto base = dkMemBlockGetGpuAddr(memory);
+        DkCopyBuf first{base, 0, 0}, second{base + stride, 0, 0};
+        image_barrier();
+        dkCmdBufCopyImageToBuffer(commands, &backbuffer->view, &rect, &first, 0);
+        dkCmdBufCopyImageToBuffer(commands, &swap, &rect, &second, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        pending = true;
+        submit();
+        dkQueueWaitIdle(queue);
+        const auto *pixels = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
+        const auto *scanout = pixels + stride;
+        const bool bgra = backbuffer_format == 21 || backbuffer_format == 22;
+        std::uint64_t differences = 0;
+        for (std::uint32_t p = 0; p < bytes; p += 4) {
+            if (pixels[p + (bgra ? 2 : 0)] != scanout[p] || pixels[p + 1] != scanout[p + 1] ||
+                pixels[p + (bgra ? 0 : 2)] != scanout[p + 2])
+                ++differences;
+        }
+        auto save = [&](const char *name, const std::uint8_t *src, bool source_bgra) {
+            const auto path = std::string(root) + "/deko-frame-" + std::to_string(capture_session) +
+                              "-" + std::to_string(frame) + "-" + name + ".bmp";
+            auto *file = std::fopen(path.c_str(), "wb");
+            if (!file)
+                return false;
+            std::array<std::uint8_t, 54> header{};
+            header[0] = 'B';
+            header[1] = 'M';
+            auto put = [&](unsigned offset, std::uint32_t value, unsigned size) {
+                for (unsigned n = 0; n < size; ++n)
+                    header[offset + n] = std::uint8_t(value >> (8 * n));
+            };
+            put(2, 54 + bytes, 4);
+            put(10, 54, 4);
+            put(14, 40, 4);
+            put(18, width, 4);
+            put(22, 0u - height, 4);
+            put(26, 1, 2);
+            put(28, 32, 2);
+            put(34, bytes, 4);
+            bool ok = std::fwrite(header.data(), 1, header.size(), file) == header.size();
+            std::vector<std::uint8_t> row(std::size_t(width) * 4);
+            for (std::uint32_t y = 0; ok && y < height; ++y) {
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    const auto *p = src + (std::size_t(y) * width + x) * 4;
+                    row[x * 4] = p[source_bgra ? 0 : 2];
+                    row[x * 4 + 1] = p[1];
+                    row[x * 4 + 2] = p[source_bgra ? 2 : 0];
+                    row[x * 4 + 3] = 255;
+                }
+                ok = std::fwrite(row.data(), 1, row.size(), file) == row.size();
+            }
+            return std::fclose(file) == 0 && ok;
+        };
+        const bool saved_back = save("backbuffer", pixels, bgra);
+        const bool saved_swap = save("swap", scanout, false);
+        std::fprintf(stderr, "[deko3d-capture] frame=%llu rgb_differences=%llu/%u saved=%d/%d\n",
+                     (unsigned long long)frame, (unsigned long long)differences, width * height,
+                     int(saved_back), int(saved_swap));
+        dkMemBlockDestroy(memory);
+    }
     void submit() {
         GpuCall call(*this, "submit");
         if (copy_pending) {
@@ -1338,6 +1431,7 @@ struct Renderer::Impl {
             release_command_overflow(n);
         batch_submissions = 0;
         data_offset = 0;
+        cpu_l2_dirty = true;
         draws = 0;
         uploads.clear();
         shader_uploads.clear();
@@ -1373,6 +1467,7 @@ struct Renderer::Impl {
         release_command_overflow(batch_slot);
         batch_submissions = 0;
         data_offset = 0;
+        cpu_l2_dirty = true;
         draws = 0;
         uploads.clear();
         shader_uploads.clear();
@@ -1552,6 +1647,8 @@ struct Renderer::Impl {
               std::string &error) {
         const char *metric_flag = os_getenv("RECOMP_DEKO3D_METRICS");
         metrics = metric_flag && metric_flag[0] == '1';
+        const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
+        capture = capture_flag && capture_flag[0] == '1';
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         const char *jit_flag = os_getenv("RECOMP_DEKO3D_JIT");
         if (jit_flag && jit_flag[0] == '1' && !jit)
@@ -1792,6 +1889,7 @@ struct Renderer::Impl {
                         resident_bytes += allocation;
                         std::memcpy(dkMemBlockGetCpuAddr(memory), snapshot.bytes->data(), size);
                         shader_data_dirty = true;
+                        cpu_l2_dirty = true;
                         if (metrics)
                             metric_bytes += size;
                         resident =
@@ -1955,6 +2053,7 @@ struct Renderer::Impl {
                     const auto height = std::min<std::size_t>(sub.height - y, rows * row_scale);
                     DkImageRect rect{0, y, first_z, sub.width, std::uint32_t(height), depth};
                     DkCopyBuf src{address(offset), 0, 0};
+                    invalidate_cpu_writes();
                     dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
                     pending = true;
                     copy_pending = true;
@@ -2135,6 +2234,7 @@ struct Renderer::Impl {
                 if (gpu.memory) {
                     std::memcpy(dkMemBlockGetCpuAddr(gpu.memory), bytes.data(), bytes.size());
                     shader_data_dirty = true;
+                    cpu_l2_dirty = true;
                     DkShaderMaker maker;
                     dkShaderMakerDefaults(&maker, gpu.memory, 0);
                     dkShaderInitialize(&gpu.shader, &maker);
@@ -2383,6 +2483,7 @@ struct Renderer::Impl {
                 }
                 dkImageDescriptorInitialize(&set[index], &iv, false, false);
                 descriptors_dirty = true;
+                cpu_l2_dirty = true;
                 image_id = index + 1;
             }
             std::array<std::uint32_t, 12> key{};
@@ -2430,6 +2531,7 @@ struct Renderer::Impl {
                 auto *set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
                 dkSamplerDescriptorInitialize(&set[sampler_count], &s);
                 descriptors_dirty = true;
+                cpu_l2_dirty = true;
                 sampler_id = sampler_count++;
                 sampler_ids.emplace(std::move(key), sampler_id);
             }
@@ -2959,9 +3061,11 @@ struct Renderer::Impl {
         }
         phase.set("draw-commands");
         const auto invalidation = (shader_data_dirty ? DkInvalidateFlags_Shader : 0u) |
-                                  (descriptors_dirty ? DkInvalidateFlags_Descriptors : 0u);
+                                  (descriptors_dirty ? DkInvalidateFlags_Descriptors : 0u) |
+                                  (cpu_l2_dirty ? DkInvalidateFlags_L2Cache : 0u);
         if (invalidation) {
             dkCmdBufBarrier(commands, DkBarrier_None, invalidation);
+            cpu_l2_dirty = false;
             if (metrics)
                 ++metric_flushes;
         }
@@ -3189,6 +3293,7 @@ bool Renderer::present(std::string &error) {
         dkQueueSignalFence(i.queue, &i.timing_fence, true);
         i.timing_waiting = true;
     }
+    i.capture_images(dst);
     {
         Impl::GpuCall call(i, "present-image");
         dkQueuePresentImage(i.queue, i.swapchain, slot);

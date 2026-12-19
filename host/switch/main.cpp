@@ -240,6 +240,8 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_DEKO3D_METRICS", "1");
     if (file_exists(g_app_dir + "/deko-jit.flag"))
         os_setenv("RECOMP_DEKO3D_JIT", "1");
+    if (file_exists(g_app_dir + "/deko-capture.flag"))
+        os_setenv("RECOMP_DEKO3D_CAPTURE", "1");
     if (file_exists(g_app_dir + "/deko-runtime-uam.flag"))
         os_setenv("RECOMP_DEKO3D_RUNTIME_UAM", "1");
     if (file_exists(g_app_dir + "/deko-shader-dump.flag"))
