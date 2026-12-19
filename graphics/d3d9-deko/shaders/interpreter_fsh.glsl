@@ -14,7 +14,12 @@ vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias
     vec4 color;
     if(kind==1u) color=explicitLod?textureLod(samplerCube(handle),coord.xyz,coord.w):texture(samplerCube(handle),coord.xyz,lod);
     else if(kind==2u) color=explicitLod?textureLod(sampler3D(handle),coord.xyz,coord.w):texture(sampler3D(handle),coord.xyz,lod);
-    else if(kind==3u) color=vec4(vec3(texture(sampler2DShadow(handle),coord.xyz)),1.0);
+    else if(kind==3u) {
+        vec3 depthCoord=vec3(coord.xy,clamp(coord.z,0.0,1.0));
+        float depth=explicitLod?textureLod(sampler2DShadow(handle),depthCoord,coord.w):
+                                textureGrad(sampler2DShadow(handle),depthCoord,vec2(0.0),vec2(0.0));
+        color=vec4(vec3(depth),1.0);
+    }
     else {
         if((flags&16u)!=0u) coord.y=1.0-coord.y;
         color=explicitLod?textureLod(sampler2D(handle),coord.xy,coord.w):texture(sampler2D(handle),coord.xy,lod);

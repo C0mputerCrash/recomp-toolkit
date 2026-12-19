@@ -17,6 +17,8 @@ vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias
     vec4 color;
     if(kind==1u) color=textureLod(samplerCube(handle),coord.xyz,coord.w);
     else if(kind==2u) color=textureLod(sampler3D(handle),coord.xyz,coord.w);
+    else if(kind==3u) color=vec4(vec3(textureLod(sampler2DShadow(handle),
+                                             vec3(coord.xy,clamp(coord.z,0.0,1.0)),coord.w)),1.0);
     else color=textureLod(sampler2D(handle),coord.xy,coord.w);
     return (flags&8u)!=0u?vec4(0.0,0.0,0.0,color.a):color;
 }
