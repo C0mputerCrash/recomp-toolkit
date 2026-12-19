@@ -599,6 +599,11 @@ struct Renderer::Impl {
                 free_descriptors.push_back(descriptor - 1);
         images.erase(it);
     }
+    void mark_rendered(std::uint32_t resource) {
+        const auto it = images.find(resource);
+        if (it != images.end())
+            it->second->rendered = true;
+    }
     bool reserve(std::size_t size, std::uint32_t alignment, std::uint32_t &offset) {
         if (size > data_size)
             return false;
@@ -702,6 +707,10 @@ struct Renderer::Impl {
             w = width;
             h = height;
             return true;
+        }
+        if (target->format == d3d9_gl::null_render_target_format) {
+            error = "NULL render target has no color image";
+            return false;
         }
         auto *image = resource_image(resources, target->resource_id, error);
         if (!image)
@@ -977,6 +986,13 @@ struct Renderer::Impl {
             result->view.swizzle[2] = DkImageSwizzle_One;
             result->view.swizzle[3] = DkImageSwizzle_One;
         }
+        if (desc.format == 111 || desc.format == 114) {
+            result->view.swizzle[1] = result->view.swizzle[2] = result->view.swizzle[3] =
+                DkImageSwizzle_One;
+        }
+        if (desc.format == 112 || desc.format == 115) {
+            result->view.swizzle[2] = result->view.swizzle[3] = DkImageSwizzle_One;
+        }
         for (std::uint32_t face = 0; face < (type == DkImageType_Cubemap ? 6u : 1u); ++face) {
             for (std::uint32_t level = 0; level < desc.levels; ++level) {
                 auto snap = resources.texture_snapshot(id, face, level);
@@ -1059,6 +1075,25 @@ struct Renderer::Impl {
                 ptrs[i] = nullptr;
                 continue;
             }
+            if (binding.view) {
+                d3d9_gl::NativeResourceDescriptor desc;
+                if (!native.resources().descriptor(binding.resource, desc)) {
+                    error = "missing deko3d render target descriptor";
+                    return false;
+                }
+                if (!i) {
+                    w = std::max(1u, desc.width >> binding.level);
+                    h = std::max(1u, desc.height >> binding.level);
+                } else if (w != std::max(1u, desc.width >> binding.level) ||
+                           h != std::max(1u, desc.height >> binding.level)) {
+                    error = "deko3d render target dimensions do not match";
+                    return false;
+                }
+                if (desc.format == d3d9_gl::null_render_target_format) {
+                    ptrs[i] = nullptr;
+                    continue;
+                }
+            }
             Image *image = binding.view
                                ? resource_image(native.resources(), binding.resource, error)
                                : backbuffer.get();
@@ -1070,13 +1105,6 @@ struct Renderer::Impl {
                 colors[i].mipLevelCount = 1;
                 colors[i].layerOffset = std::uint16_t(binding.face);
                 colors[i].layerCount = 1;
-                if (!i) {
-                    d3d9_gl::NativeResourceDescriptor desc;
-                    if (!native.resources().descriptor(binding.resource, desc))
-                        return false;
-                    w = std::max(1u, desc.width >> binding.level);
-                    h = std::max(1u, desc.height >> binding.level);
-                }
             }
             ptrs[i] = &colors[i];
         }
@@ -1249,6 +1277,18 @@ struct Renderer::Impl {
                 }
                 state[k] = v.value;
             }
+            std::uint32_t texture_lod = 0;
+            if (!desc.levels || !native.resources().get_texture_lod(texture.value, texture_lod)) {
+                error = "invalid deko3d texture LOD";
+                return false;
+            }
+            state[9] = std::min(desc.levels - 1, std::max(state[9], texture_lod));
+            float lod_bias;
+            std::memcpy(&lod_bias, &state[8], sizeof(lod_bias));
+            if (!std::isfinite(lod_bias)) {
+                error = "invalid deko3d sampler LOD bias";
+                return false;
+            }
             bool srgb = state[11] != 0;
             auto &image_id = image->descriptor[srgb ? 1 : 0];
             if (!image_id) {
@@ -1322,12 +1362,16 @@ struct Renderer::Impl {
                 s.borderColor[3].value_f = float(state[4] >> 24) / 255.f;
                 s.magFilter = state[5] == 1 ? DkFilter_Nearest : DkFilter_Linear;
                 s.minFilter = state[6] == 1 ? DkFilter_Nearest : DkFilter_Linear;
-                s.mipFilter = state[7] == 0   ? DkMipFilter_None
-                              : state[7] == 1 ? DkMipFilter_Nearest
-                                              : DkMipFilter_Linear;
-                std::memcpy(&s.lodBias, &state[8], sizeof(float));
+                s.mipFilter = state[7] == 0 && state[9] == 0 ? DkMipFilter_None
+                              : state[7] == 0                ? DkMipFilter_Nearest
+                              : state[7] == 1                ? DkMipFilter_Nearest
+                                                             : DkMipFilter_Linear;
+                s.lodBias = state[7] ? lod_bias : 0.f;
                 s.lodClampMin = float(state[9]);
-                s.maxAnisotropy = float(std::max(1u, state[10]));
+                if (!state[7])
+                    s.lodClampMax = s.lodClampMin;
+                if (state[5] == 3 || state[6] == 3)
+                    s.maxAnisotropy = float(std::max(1u, state[10]));
                 s.compareEnable = desc.format == 75 || desc.format == 77 || desc.format == 80;
                 s.compareOp = DkCompareOp_Lequal;
                 auto *set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
@@ -1419,7 +1463,7 @@ struct Renderer::Impl {
         DkDepthStencilState ds;
         dkDepthStencilStateDefaults(&ds);
         ds.depthTestEnable = depth && s.depth;
-        ds.depthWriteEnable = depth && s.depth_write;
+        ds.depthWriteEnable = depth && s.depth && s.depth_write;
         ds.depthCompareOp = compare_op(s.depth_func);
         ds.stencilTestEnable = depth && s.stencil;
         ds.stencilFrontCompareOp = compare_op(s.front_stencil.func);
@@ -1615,6 +1659,8 @@ struct Renderer::Impl {
         std::uint32_t w, h;
         if (!targets(native, colors, ptrs, depth, has_depth, w, h, error))
             return false;
+        if (!has_depth && std::none_of(ptrs.begin(), ptrs.end(), [](auto p) { return p; }))
+            return true;
         RasterPlan raster;
         auto rs =
             capture_cached_raster(view, s, request.type, w, h, fixed_vs && !transformed, raster);
@@ -1880,11 +1926,10 @@ struct Renderer::Impl {
             ++metric_pixel[fixed_ps ? 0 : fast_ps ? 1 : jit_ps ? 3 : 2];
         }
         for (const auto &t : s.render_targets)
-            if (t.view) {
-                auto it = images.find(t.resource);
-                if (it != images.end())
-                    it->second->rendered = true;
-            }
+            if (t.view)
+                mark_rendered(t.resource);
+        if (s.depth_stencil.view)
+            mark_rendered(s.depth_stencil.resource);
         return true;
     }
 };
@@ -1930,6 +1975,8 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
         error = "depth clear without depth target";
         return false;
     }
+    if (!has_depth && std::none_of(ptrs.begin(), ptrs.end(), [](auto p) { return p; }))
+        return true;
     impl_->raster_gpu_valid = false;
     const auto vp = device.state().get_viewport();
     dkCmdBufBindRenderTargets(impl_->commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
@@ -1962,12 +2009,13 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
     }
     impl_->pending = true;
     ++impl_->draws;
-    for (const auto &t : device.state().snapshot().render_targets)
-        if (t.view) {
-            auto it = impl_->images.find(t.resource);
-            if (it != impl_->images.end())
-                it->second->rendered = true;
-        }
+    const auto &state = device.state().snapshot();
+    if (flags & 1u)
+        for (const auto &t : state.render_targets)
+            if (t.view)
+                impl_->mark_rendered(t.resource);
+    if ((flags & 6u) && state.depth_stencil.view)
+        impl_->mark_rendered(state.depth_stencil.resource);
     return true;
 }
 bool Renderer::present(std::string &error) {
@@ -2078,6 +2126,15 @@ bool Renderer::color_fill(const d3d9_gl::CpuShadowResources &resources,
     DkImageView view;
     std::uint32_t w, h;
     DkImageRect r;
+    if (target && target->format == d3d9_gl::null_render_target_format) {
+        w = std::max(1u, target->width >> target->level);
+        h = std::max(1u, target->height >> target->level);
+        if (!image_rect(rect, w, h, r)) {
+            error = "invalid deko3d ColorFill rectangle";
+            return false;
+        }
+        return true;
+    }
     if (!i.color_view(resources, target, view, w, h, error))
         return false;
     if (!image_rect(rect, w, h, r)) {
@@ -2093,6 +2150,8 @@ bool Renderer::color_fill(const d3d9_gl::CpuShadowResources &resources,
                           float(color & 255) / 255.f, float(color >> 24) / 255.f};
     dkCmdBufClearColor(i.commands, 0, DkColorMask_RGBA, rgba);
     i.pending = true;
+    if (target)
+        i.mark_rendered(target->resource_id);
     return true;
 }
 
@@ -2120,6 +2179,8 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
     dkCmdBufBlitImage(i.commands, &src, &sr, &dst, &dr,
                       filter == 2 ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
     i.pending = true;
+    if (target)
+        i.mark_rendered(target->resource_id);
     return true;
 }
 
