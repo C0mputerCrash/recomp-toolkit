@@ -973,8 +973,9 @@ static void d3d9_log_backend(const char *selected) {
     const char *requested = os_getenv("RECOMP_D3D9_BACKEND");
     fprintf(stderr, "[d3d9] backend=%s requested=%s\n", selected,
             requested && *requested ? requested : "unset");
-    if (requested && *requested && strcmp(requested, "gl") != 0 && strcmp(requested, "wgpu") != 0)
-        LOGW("d3d9: RECOMP_D3D9_BACKEND=%s is not gl or wgpu; rendering with %s", requested,
+    if (requested && *requested && strcmp(requested, "gl") != 0 && strcmp(requested, "wgpu") != 0 &&
+        strcmp(requested, "deko3d") != 0)
+        LOGW("d3d9: RECOMP_D3D9_BACKEND=%s is not gl, wgpu or deko3d; rendering with %s", requested,
              selected);
 }
 

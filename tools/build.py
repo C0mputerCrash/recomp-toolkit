@@ -929,6 +929,8 @@ def parse_args(argv, system=None):
     parser.add_argument("--stub", action="store_true",
                         help="Link the hosts against a stub translation (no game code; CI's build)")
     parser.add_argument("--deko3d", action="store_true", help="Build the experimental Switch deko3d renderer")
+    parser.add_argument("--deko3d-jit", action="store_true",
+                        help="Enable the experimental runtime UAM shader compiler (implies --deko3d)")
     parser.add_argument("--video", action="store_true",
                         help="Enable FFmpeg video support in the desktop build")
     parser.add_argument("--no-vkd3d", action="store_true",
@@ -963,6 +965,8 @@ def parse_args(argv, system=None):
                         help="Android: push the configured game install minus [bundle].exclude before launch")
     parser.add_argument("--console", action="store_true", help="After launching on the device, stream its console")
     args = parser.parse_args(argv)
+    if args.deko3d_jit and args.target != "switch":
+        parser.error("--deko3d-jit requires --target switch")
     if args.target == "d3d9-gl-tests":
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
@@ -1138,6 +1142,13 @@ def main():
             sys.exit(f"missing devkitPro toolchain: {toolchain}")
         msys_bin = _msys2_bin(cmake)
         build_dir = build_dir_for(args.build_root, "switch-stub" if args.stub else "switch")
+        uam_source = None
+        if args.deko3d_jit:
+            from fetch_deko_uam import fetch_deko_uam
+            try:
+                uam_source = fetch_deko_uam(args.build_root)
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                sys.exit(f"Runtime UAM source unavailable: {error}")
         translate_mode = "STUB" if args.stub else "AUTO"
         cfg_cmd = [
             "cmake" if msys_bin else cmake,
@@ -1154,8 +1165,11 @@ def main():
             "-DRECOMP_VIDEO=ON",
             "-DRECOMP_D3D9_GL_NATIVE_ONLY=ON",
             "-DRECOMP_D3D8_WGPU=OFF",
-            "-DRECOMP_D3D9_DEKO3D=" + ("ON" if args.deko3d else "OFF"),
+            "-DRECOMP_D3D9_DEKO3D=" + ("ON" if args.deko3d or args.deko3d_jit else "OFF"),
+            "-DRECOMP_D3D9_DEKO3D_JIT=" + ("ON" if args.deko3d_jit else "OFF"),
         ]
+        if uam_source:
+            cfg_cmd.append(f"-DRECOMP_DEKO_UAM_SOURCE={_cmake_path(cmake, uam_source)}")
         if os.name == "nt":
             host_cc = shutil.which("gcc") or shutil.which("clang")
             if not host_cc:

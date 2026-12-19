@@ -234,12 +234,14 @@ void apply_switch_defaults() {
     if (!os_getenv("RECOMP_SKIP_STARTUP_BINK"))
         os_setenv("RECOMP_SKIP_STARTUP_BINK",
                   file_exists(g_app_dir + "/startup-movies.flag") ? "0" : "1");
-    if (!os_getenv("RECOMP_D3D9_BACKEND"))
 #if defined(RECOMP_D3D9_DEKO3D)
-        os_setenv("RECOMP_D3D9_BACKEND", "gl");
+    os_setenv("RECOMP_D3D9_BACKEND", "deko3d");
     if (file_exists(g_app_dir + "/deko-metrics.flag"))
         os_setenv("RECOMP_DEKO3D_METRICS", "1");
+    if (file_exists(g_app_dir + "/deko-jit.flag"))
+        os_setenv("RECOMP_DEKO3D_JIT", "1");
 #else
+    if (!os_getenv("RECOMP_D3D9_BACKEND"))
         os_setenv("RECOMP_D3D9_BACKEND", "gl");
 #endif
     if (!os_getenv("RECOMP_D3D9_LIMIT_DISPLAY_MODES"))

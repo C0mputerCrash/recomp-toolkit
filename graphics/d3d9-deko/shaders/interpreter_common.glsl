@@ -100,6 +100,7 @@ bool compareValues(uint control, float a, float b) {
 
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias);
 
+#ifndef D9_JIT
 void executeD9(uint count, bool pixel) {
     for(int i=0;i<32;++i) r[i]=vec4(0.0);
     for(int i=0;i<16;++i) outputs[i]=vec4(0.0);
@@ -187,4 +188,5 @@ void executeD9(uint count, bool pixel) {
         ++pc;
     }
 }
+#endif
 #endif

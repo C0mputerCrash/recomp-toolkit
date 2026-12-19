@@ -164,9 +164,31 @@ if(RECOMP_D3D9_DEKO3D)
   find_program(RECOMP_UAM NAMES uam uam.exe HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
   set(deko_generated "${CMAKE_CURRENT_BINARY_DIR}/deko-shaders")
   set(deko_sources "${RECOMP_ROOT}/graphics/d3d9-deko")
-  add_custom_command(OUTPUT "${deko_generated}/embedded.h"
+  set(deko_outputs "${deko_generated}/embedded.h")
+  set(deko_jit_args)
+  if(RECOMP_D3D9_DEKO3D_JIT)
+    if(NOT EXISTS "${RECOMP_DEKO_UAM_SOURCE}/CMakeLists.txt")
+      message(FATAL_ERROR "Set RECOMP_DEKO_UAM_SOURCE to the pinned runtime UAM source")
+    endif()
+    function(add_recomp_uam)
+      set(NX_ROOT "${RECOMP_DEKO_UAM_SOURCE}")
+      add_subdirectory("${RECOMP_DEKO_UAM_SOURCE}" "${RECOMP_BUILD_ROOT}/deko-uam")
+    endfunction()
+    add_recomp_uam()
+    set(deko_uam_isolated "${RECOMP_BUILD_ROOT}/deko-uam/libuam_isolated.a")
+    add_custom_command(OUTPUT "${deko_uam_isolated}"
+      COMMAND "${Python3_EXECUTABLE}" "${RECOMP_ROOT}/tools/isolate_deko_uam.py"
+        --nm "${CMAKE_NM}" --objcopy "${CMAKE_OBJCOPY}" --ranlib "${CMAKE_RANLIB}"
+        --input "$<TARGET_FILE:uamlib>" --output "${deko_uam_isolated}"
+      DEPENDS uamlib "${RECOMP_ROOT}/tools/isolate_deko_uam.py" VERBATIM)
+    add_custom_target(recomp_uam_isolated DEPENDS "${deko_uam_isolated}")
+    add_dependencies(recomp_dx recomp_uam_isolated)
+    list(APPEND deko_outputs "${deko_generated}/jit_sources.h")
+    list(APPEND deko_jit_args --jit-header "${deko_generated}/jit_sources.h")
+  endif()
+  add_custom_command(OUTPUT ${deko_outputs}
     COMMAND "${Python3_EXECUTABLE}" "${deko_sources}/build_shaders.py" --uam "${RECOMP_UAM}"
-      --output "${deko_generated}" --header "${deko_generated}/embedded.h"
+      --output "${deko_generated}" --header "${deko_generated}/embedded.h" ${deko_jit_args}
     DEPENDS "${deko_sources}/build_shaders.py" "${deko_sources}/shaders/interpreter_common.glsl"
       "${deko_sources}/shaders/fast_vsh.glsl"
       "${deko_sources}/shaders/fixed_vsh.glsl"
@@ -177,6 +199,12 @@ if(RECOMP_D3D9_DEKO3D)
   target_include_directories(recomp_dx PRIVATE "${deko_generated}")
   target_compile_definitions(recomp_dx PUBLIC RECOMP_D3D9_DEKO3D=1)
   target_link_libraries(recomp_dx PUBLIC deko3d)
+  if(RECOMP_D3D9_DEKO3D_JIT)
+    target_sources(recomp_dx PRIVATE "${deko_sources}/shader_jit.cpp" "${deko_generated}/jit_sources.h")
+    target_include_directories(recomp_dx PRIVATE "${RECOMP_DEKO_UAM_SOURCE}")
+    target_link_libraries(recomp_dx PRIVATE "${deko_uam_isolated}")
+    target_compile_definitions(recomp_dx PRIVATE RECOMP_D3D9_DEKO3D_JIT=1)
+  endif()
 endif()
 if(NOT RECOMP_D3D9_GL_NATIVE_ONLY)
 set(RECOMP_D3D8_WGPU_DIR "${RECOMP_GRAPHICS_DIR}/d3d8-wgpu")

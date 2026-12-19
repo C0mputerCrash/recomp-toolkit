@@ -5,6 +5,9 @@
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "os.h"
 #include "embedded.h"
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+#include "../graphics/d3d9-deko/shader_jit.h"
+#endif
 
 #include <deko3d.h>
 #include <switch.h>
@@ -375,6 +378,19 @@ template <class View> struct RasterView {
 } // namespace
 
 struct Renderer::Impl {
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+    struct JitGpu {
+        DkMemBlock memory{};
+        DkShader shader{};
+        bool failed = false;
+        ~JitGpu() {
+            if (memory)
+                dkMemBlockDestroy(memory);
+        }
+    };
+    std::unique_ptr<ShaderJit> jit;
+    std::map<const ShaderProgram *, JitGpu> jit_gpu;
+#endif
     DkDevice device{};
     DkQueue queue{};
     DkCmdBuf commands{};
@@ -405,13 +421,19 @@ struct Renderer::Impl {
     bool metrics = false;
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
-    std::array<std::uint64_t, 3> metric_vertex{}, metric_pixel{};
+    std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
     int slot = -1;
 
     ~Impl() {
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        jit.reset();
+#endif
         if (queue)
             dkQueueWaitIdle(queue);
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        jit_gpu.clear();
+#endif
         images.clear();
         backbuffer.reset();
         depthbuffer.reset();
@@ -600,6 +622,11 @@ struct Renderer::Impl {
               std::string &error) {
         const char *metric_flag = os_getenv("RECOMP_DEKO3D_METRICS");
         metrics = metric_flag && metric_flag[0] == '1';
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        const char *jit_flag = os_getenv("RECOMP_DEKO3D_JIT");
+        if (jit_flag && jit_flag[0] == '1' && !jit)
+            jit = std::make_unique<ShaderJit>();
+#endif
         DkImageFormat cf, df;
         if (!w || !h || !image_format(color, cf) || (depth && !image_format(depth, df))) {
             error = "unsupported deko3d backbuffer format";
@@ -907,6 +934,49 @@ struct Renderer::Impl {
             return false;
         return true;
     }
+
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+    const DkShader *jit_shader(const ShaderProgram &program, bool pixel) {
+        if (!jit)
+            return nullptr;
+        auto found = jit_gpu.find(&program);
+        if (found != jit_gpu.end())
+            return found->second.failed ? nullptr : &found->second.shader;
+        std::vector<std::uint8_t> bytes;
+        std::string error;
+        auto status = jit->request(program, pixel, bytes, error);
+        if (status == ShaderJit::Status::pending || status == ShaderJit::Status::unsupported)
+            return nullptr;
+        auto &gpu = jit_gpu[&program];
+        gpu.failed = true;
+        std::array<std::uint32_t, 6> header{};
+        if (status == ShaderJit::Status::ready && bytes.size() >= sizeof(header) &&
+            bytes.size() <= 1024 * 1024) {
+            std::memcpy(header.data(), bytes.data(), sizeof(header));
+            if (header[0] == 0x48534b44u && header[1] == sizeof(header) && header[5] == 1 &&
+                header[2] <= bytes.size() && header[3] <= bytes.size() - header[2]) {
+                gpu.memory = block(
+                    device, std::uint32_t(bytes.size()) + DK_SHADER_CODE_UNUSABLE_SIZE,
+                    DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
+                if (gpu.memory) {
+                    std::memcpy(dkMemBlockGetCpuAddr(gpu.memory), bytes.data(), bytes.size());
+                    DkShaderMaker maker;
+                    dkShaderMakerDefaults(&maker, gpu.memory, 0);
+                    dkShaderInitialize(&gpu.shader, &maker);
+                    gpu.failed = !dkShaderIsValid(&gpu.shader) ||
+                                 dkShaderGetStage(&gpu.shader) !=
+                                     (pixel ? DkStage_Fragment : DkStage_Vertex);
+                }
+            }
+        }
+        if (gpu.failed) {
+            std::fprintf(stderr, "[deko3d-jit] fallback: %.512s\n",
+                         error.empty() ? "invalid DKSH or allocation failed" : error.c_str());
+            return nullptr;
+        }
+        return &gpu.shader;
+    }
+#endif
 
     const ShaderProgram *program(const d3d9_gl::NativeDeviceState &state, bool pixel,
                                  std::string &error) {
@@ -1346,11 +1416,18 @@ struct Renderer::Impl {
         if (!bind_textures(native, *vp, false, vc, error) ||
             !bind_textures(native, *pp, true, pc, error))
             return false;
+        const DkShader *jit_vs = nullptr, *jit_ps = nullptr;
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        if (!fixed_vs && !fast_vs)
+            jit_vs = jit_shader(*vp, false);
+        if (!fixed_ps && !fast_ps)
+            jit_ps = jit_shader(*pp, true);
+#endif
         if (data_offset > data_size * 3 / 4)
             rotate_batch();
         std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0, vstate = 0, pstate = 0;
-        if ((!fixed_vs && !fast_vs && !upload_shader(*vp, vcode)) ||
-            (!fixed_ps && !fast_ps && !upload_shader(*pp, pcode)) ||
+        if ((!fixed_vs && !fast_vs && !jit_vs && !upload_shader(*vp, vcode)) ||
+            (!fixed_ps && !fast_ps && !jit_ps && !upload_shader(*pp, pcode)) ||
             !upload_constants(0, vc, vu, vstate) || !upload_constants(1, pc, pu, pstate)) {
             error = "deko3d shader upload arena exhausted";
             return false;
@@ -1455,10 +1532,12 @@ struct Renderer::Impl {
         dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), sampler_count);
         dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
         raster_state(raster, has_depth);
-        const DkShader *shader_stages[] = {fixed_vs  ? &fixed_vertex_shader
-                                           : fast_vs ? &fast_vertex
-                                                     : &vertex,
-                                           fixed_ps           ? &fixed_fragment
+        const DkShader *shader_stages[] = {jit_vs     ? jit_vs
+                                           : fixed_vs ? &fixed_vertex_shader
+                                           : fast_vs  ? &fast_vertex
+                                                      : &vertex,
+                                           jit_ps             ? jit_ps
+                                           : fixed_ps         ? &fixed_fragment
                                            : fast_ps          ? &fast_fragment
                                            : pp->writes_depth ? &depth_fragment
                                                               : &fragment};
@@ -1469,10 +1548,10 @@ struct Renderer::Impl {
                                   sizeof(Constants) - sizeof(vc.floats));
         dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 1, address(pstate),
                                   sizeof(Constants) - sizeof(pc.floats));
-        if (!vp->words.empty() && !fast_vs)
+        if (!vp->words.empty() && !fast_vs && !jit_vs)
             dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 0, address(vcode),
                                       std::uint32_t(vp->words.size() * sizeof(Word)));
-        if (!pp->words.empty() && !fast_ps)
+        if (!pp->words.empty() && !fast_ps && !jit_ps)
             dkCmdBufBindStorageBuffer(commands, DkStage_Fragment, 0, address(pcode),
                                       std::uint32_t(pp->words.size() * sizeof(Word)));
         dkCmdBufBindVtxAttribState(commands, attrs, 16);
@@ -1493,8 +1572,8 @@ struct Renderer::Impl {
         ++draws;
         ++metric_draws;
         if (metrics) {
-            ++metric_vertex[fixed_vs ? 0 : fast_vs ? 1 : 2];
-            ++metric_pixel[fixed_ps ? 0 : fast_ps ? 1 : 2];
+            ++metric_vertex[fixed_vs ? 0 : fast_vs ? 1 : jit_vs ? 3 : 2];
+            ++metric_pixel[fixed_ps ? 0 : fast_ps ? 1 : jit_ps ? 3 : 2];
         }
         for (const auto &t : s.render_targets)
             if (t.view) {
@@ -1616,14 +1695,16 @@ bool Renderer::present(std::string &error) {
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu shaders=%zu images=%zu descriptors=%u samplers=%u "
-                "vs_fixed/fast/interp=%llu/%llu/%llu ps_fixed/fast/interp=%llu/%llu/%llu\n",
+                "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
+                "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
                 (unsigned long long)i.metric_draws, (unsigned long long)i.metric_bytes,
                 (unsigned long long)i.metric_waits, i.shaders.size(), i.images.size(),
                 i.image_count, i.sampler_count, (unsigned long long)i.metric_vertex[0],
                 (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
-                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
-                (unsigned long long)i.metric_pixel[2]);
+                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
+                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
+                (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;

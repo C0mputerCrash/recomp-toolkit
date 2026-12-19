@@ -31,6 +31,7 @@ endforeach()
 
 set(RECOMP_SWITCH OFF)
 option(RECOMP_D3D9_DEKO3D "Use the experimental native deko3d renderer on Switch" OFF)
+option(RECOMP_D3D9_DEKO3D_JIT "Compile specialized deko3d shaders at runtime with UAM" OFF)
 if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
   set(RECOMP_SWITCH ON)
   set(RECOMP_D3D9_GL_NATIVE_ONLY ON CACHE BOOL "Build recomp_dx using only the native C++ D3D9-GL backend without Rust or Cargo" FORCE)

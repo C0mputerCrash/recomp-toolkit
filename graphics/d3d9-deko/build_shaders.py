@@ -10,10 +10,24 @@ def main():
     parser.add_argument("--uam", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--header", type=Path)
+    parser.add_argument("--jit-header", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     sources = Path(__file__).parent / "shaders"
     common = (sources / "interpreter_common.glsl").read_text(encoding="utf-8")
+    if args.jit_header:
+        def raw_string(name, value):
+            if ')D9JIT"' in value:
+                raise ValueError("GLSL contains the JIT header delimiter")
+            return f'inline constexpr char {name}[] = R"D9JIT({value})D9JIT";\n'
+
+        parts = ["#pragma once\nnamespace d3d9_deko::jit_sources {\n", raw_string("common", common)]
+        for stage in ("vsh", "fsh"):
+            source = (sources / f"interpreter_{stage}.glsl").read_text(encoding="utf-8")
+            parts.append(raw_string(stage, source.split("\n", 1)[1]))
+        parts.append("}\n")
+        args.jit_header.parent.mkdir(parents=True, exist_ok=True)
+        args.jit_header.write_text("".join(parts), encoding="utf-8")
     for stage, suffix, source_suffix, depth in (("vert", "vsh", "vsh", False),
                                                 ("frag", "fsh", "fsh", False),
                                                 ("frag", "depth_fsh", "fsh", True),
