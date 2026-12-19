@@ -400,7 +400,7 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
 }
 bool jit_eligible(const ShaderProgram &program, bool pixel) {
     using namespace d3d9_gl::shader_ir;
-    if (program.words.size() % 6 || program.instruction_count() < 3 ||
+    if (program.words.size() % 6 || program.instruction_count() == 0 ||
         program.instruction_count() > 128)
         return false;
     std::vector<std::uint32_t> loops;
