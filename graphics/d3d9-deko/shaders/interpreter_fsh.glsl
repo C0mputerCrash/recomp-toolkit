@@ -74,7 +74,12 @@ vec4 fixedStages() {
     vec4 current=varyings[0], temp=vec4(0.0);
     vec2 bumpOffset=vec2(0.0);
     float bumpLuminance=1.0;
-    for(int stage=0;stage<8;++stage) {
+#ifdef D9_SINGLE_STAGE
+    const int stageCount=1;
+#else
+    const int stageCount=8;
+#endif
+    for(int stage=0;stage<stageCount;++stage) {
         ivec4 x=ic[stage*2], y=ic[stage*2+1];
         if(x.x<=1) break;
         uint flags=bc[stage>>2][stage&3];

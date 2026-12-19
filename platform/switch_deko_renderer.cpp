@@ -477,7 +477,7 @@ struct Renderer::Impl {
     unsigned batch_slot = 0;
     unsigned batch_submissions = 0;
     DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{}, fast_vertex{},
-        fixed_vertex_shader{}, blend_vertex_shader{}, fixed_fragment{};
+        fixed_vertex_shader{}, blend_vertex_shader{}, fixed_fragment{}, single_fragment{};
     DkSwapchain swapchain{};
     DkMemBlock swap_memory{};
     std::array<DkImage, 3> swap_images{};
@@ -1161,10 +1161,11 @@ struct Renderer::Impl {
         const auto fast_vsize = aligned(sizeof(shaders::fast_vsh), DK_SHADER_CODE_ALIGNMENT);
         const auto fixed_vsize = aligned(sizeof(shaders::fixed_vsh), DK_SHADER_CODE_ALIGNMENT);
         const auto blend_vsize = aligned(sizeof(shaders::blend_vsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto single_fsize = aligned(sizeof(shaders::single_fsh), DK_SHADER_CODE_ALIGNMENT);
         code =
             block(device,
                   vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize +
-                      blend_vsize + DK_SHADER_CODE_UNUSABLE_SIZE,
+                      blend_vsize + single_fsize + DK_SHADER_CODE_UNUSABLE_SIZE,
                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
         descriptors = block(device, descriptor_count * sizeof(DkImageDescriptor),
                             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -1188,6 +1189,9 @@ struct Renderer::Impl {
         std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize +
                         fixed_vsize,
                     shaders::blend_vsh, sizeof(shaders::blend_vsh));
+        const auto single_offset = vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize +
+                                   fixed_vsize + blend_vsize;
+        std::memcpy(dst + single_offset, shaders::single_fsh, sizeof(shaders::single_fsh));
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, code, 0);
         dkShaderInitialize(&vertex, &sm);
@@ -1207,6 +1211,8 @@ struct Renderer::Impl {
         dkShaderMakerDefaults(
             &sm, code, vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize);
         dkShaderInitialize(&blend_vertex_shader, &sm);
+        dkShaderMakerDefaults(&sm, code, single_offset);
+        dkShaderInitialize(&single_fragment, &sm);
         DkCmdBufMaker cm;
         dkCmdBufMakerDefaults(&cm, device);
         cm.userData = this;
@@ -2409,7 +2415,7 @@ struct Renderer::Impl {
             : fast_vs  ? &fast_vertex
                        : &vertex,
             jit_ps             ? jit_ps
-            : fixed_ps         ? &fixed_fragment
+            : fixed_ps         ? (stage_count <= 1 ? &single_fragment : &fixed_fragment)
             : fast_ps          ? &fast_fragment
             : pp->writes_depth ? &depth_fragment
                                : &fragment};

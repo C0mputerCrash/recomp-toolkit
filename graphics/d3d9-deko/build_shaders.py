@@ -28,14 +28,18 @@ def main():
         parts.append("}\n")
         args.jit_header.parent.mkdir(parents=True, exist_ok=True)
         args.jit_header.write_text("".join(parts), encoding="utf-8")
-    for stage, suffix, source_suffix, depth in (("vert", "vsh", "vsh", False),
-                                                ("frag", "fsh", "fsh", False),
-                                                ("frag", "depth_fsh", "fsh", True),
-                                                ("frag", "fast_fsh", "fsh", False),
-                                                ("frag", "fixed_fsh", "fsh", False),
-                                                ("vert", "fast_vsh", "fast_vsh", False),
-                                                ("vert", "fixed_vsh", "fixed_vsh", False),
-                                                ("vert", "blend_vsh", "fixed_vsh", False)):
+    variants = (
+        ("vert", "vsh", "vsh", False),
+        ("frag", "fsh", "fsh", False),
+        ("frag", "depth_fsh", "fsh", True),
+        ("frag", "fast_fsh", "fsh", False),
+        ("frag", "fixed_fsh", "fsh", False),
+        ("frag", "single_fsh", "fsh", False),
+        ("vert", "fast_vsh", "fast_vsh", False),
+        ("vert", "fixed_vsh", "fixed_vsh", False),
+        ("vert", "blend_vsh", "fixed_vsh", False),
+    )
+    for stage, suffix, source_suffix, depth in variants:
         filename = (f"{source_suffix}.glsl" if source_suffix in ("fast_vsh", "fixed_vsh")
                     else f"interpreter_{source_suffix}.glsl")
         source = (sources / filename).read_text(encoding="utf-8")
@@ -43,10 +47,12 @@ def main():
         define = "#define D9_PIXEL 1\n" if stage == "frag" else ""
         if depth:
             define += "#define D9_DEPTH 1\n"
-        if suffix in ("fast_fsh", "fixed_fsh"):
+        if suffix in ("fast_fsh", "fixed_fsh", "single_fsh"):
             define += "#define D9_FAST 1\n"
-        if suffix == "fixed_fsh":
+        if suffix in ("fixed_fsh", "single_fsh"):
             define += "#define D9_FIXED 1\n"
+        if suffix == "single_fsh":
+            define += "#define D9_SINGLE_STAGE 1\n"
         if suffix in ("fast_vsh", "fixed_vsh", "blend_vsh"):
             define += "#define D9_FAST_VERTEX 1\n"
         if suffix == "blend_vsh":
@@ -58,7 +64,7 @@ def main():
                         str(combined)], check=True)
     if args.header:
         parts = ["#pragma once\n#include <cstdint>\nnamespace d3d9_deko::shaders {\n"]
-        for suffix in ("vsh", "fsh", "depth_fsh", "fast_fsh", "fixed_fsh", "fast_vsh", "fixed_vsh", "blend_vsh"):
+        for _, suffix, _, _ in variants:
             data = (args.output / f"interpreter_{suffix}.dksh").read_bytes()
             parts.append(f"alignas(256) inline constexpr std::uint8_t {suffix}[] = {{\n")
             parts.extend(",".join(str(x) for x in data[i:i+32]) + ",\n" for i in range(0, len(data), 32))
