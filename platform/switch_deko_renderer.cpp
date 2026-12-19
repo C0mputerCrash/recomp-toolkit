@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <cstdio>
@@ -482,6 +483,14 @@ struct Renderer::Impl {
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<std::size_t, 2> uploaded_float_sizes{};
     std::array<bool, 2> constants_valid{};
+    std::array<std::uint32_t, 256> raster_states{};
+    std::bitset<256> raster_valid_states{};
+    d3d9_gl::NativeViewport raster_viewport{};
+    d3d9_gl::NativeScissor raster_scissor{};
+    d3d9_gl::RasterPlan cached_raster{};
+    std::uint32_t raster_primitive = 0, raster_width = 0, raster_height = 0;
+    bool raster_blending = false, raster_cached = false, raster_gpu_valid = false,
+         raster_gpu_depth = false;
     std::unique_ptr<std::array<BlendMatrix, 256>> blend_palette;
     std::uint64_t blend_revision = 0, uploaded_blend_revision = 0;
     unsigned blend_count = 0, uploaded_blend_count = 0;
@@ -550,6 +559,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        raster_gpu_valid = false;
         uploaded_blend_count = 0;
     }
     void rotate_batch() {
@@ -574,6 +584,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        raster_gpu_valid = false;
         uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
@@ -1326,6 +1337,45 @@ struct Renderer::Impl {
         return true;
     }
 
+    d3d9_gl::RasterResult capture_cached_raster(const d3d9_gl::NativeDrawDeviceView &view,
+                                                const d3d9_gl::NativeDeviceSnapshot &s,
+                                                std::uint32_t primitive, std::uint32_t w,
+                                                std::uint32_t h, bool blending,
+                                                d3d9_gl::RasterPlan &out) {
+        const auto &v = s.viewport;
+        const auto &c = s.scissor;
+        const bool same_view = v.x == raster_viewport.x && v.y == raster_viewport.y &&
+                               v.width == raster_viewport.width &&
+                               v.height == raster_viewport.height &&
+                               v.min_z == raster_viewport.min_z && v.max_z == raster_viewport.max_z;
+        const bool same_scissor = c.left == raster_scissor.left && c.top == raster_scissor.top &&
+                                  c.right == raster_scissor.right &&
+                                  c.bottom == raster_scissor.bottom;
+        if (raster_cached && primitive == raster_primitive && w == raster_width &&
+            h == raster_height && blending == raster_blending && same_view && same_scissor &&
+            s.render_states == raster_states && s.render_state_valid == raster_valid_states) {
+            out = cached_raster;
+            return {};
+        }
+        raster_gpu_valid = false;
+        raster_cached = false;
+        auto result =
+            d3d9_gl::capture_raster(view, primitive, true, w, h, out, {true, true, blending});
+        if (result.status != d3d9_gl::RasterStatus::ok)
+            return result;
+        raster_states = s.render_states;
+        raster_valid_states = s.render_state_valid;
+        raster_viewport = v;
+        raster_scissor = c;
+        raster_primitive = primitive;
+        raster_width = w;
+        raster_height = h;
+        raster_blending = blending;
+        cached_raster = out;
+        raster_cached = true;
+        return result;
+    }
+
     void raster_state(const d3d9_gl::RasterPlan &r, bool depth) {
         const auto &s = r.draw;
         DkViewport vp{float(r.x), float(r.y), float(r.width), float(r.height), r.min_z, r.max_z};
@@ -1558,8 +1608,8 @@ struct Renderer::Impl {
         if (!targets(native, colors, ptrs, depth, has_depth, w, h, error))
             return false;
         RasterPlan raster;
-        auto rs = capture_raster(view, request.type, true, w, h, raster,
-                                 RasterShaderFeatures{true, true, fixed_vs && !transformed});
+        auto rs =
+            capture_cached_raster(view, s, request.type, w, h, fixed_vs && !transformed, raster);
         if (rs.status != RasterStatus::ok) {
             error = "unsupported deko3d raster state " + std::to_string(rs.state) + "=" +
                     std::to_string(rs.value);
@@ -1761,7 +1811,11 @@ struct Renderer::Impl {
         dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors), image_count);
         dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), sampler_count);
         dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
-        raster_state(raster, has_depth);
+        if (!raster_gpu_valid || raster_gpu_depth != has_depth) {
+            raster_state(raster, has_depth);
+            raster_gpu_valid = true;
+            raster_gpu_depth = has_depth;
+        }
         const DkShader *shader_stages[] = {
             jit_vs     ? jit_vs
             : fixed_vs ? (blend_mode ? &blend_vertex_shader : &fixed_vertex_shader)
@@ -1861,6 +1915,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
         error = "depth clear without depth target";
         return false;
     }
+    impl_->raster_gpu_valid = false;
     const auto vp = device.state().get_viewport();
     dkCmdBufBindRenderTargets(impl_->commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
     const float rgba[] = {float((color >> 16) & 255) / 255.f, float((color >> 8) & 255) / 255.f,
@@ -1902,6 +1957,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
 }
 bool Renderer::present(std::string &error) {
     auto &i = *impl_;
+    i.raster_gpu_valid = false;
     if (dkQueueIsInErrorState(i.queue)) {
         error = "deko3d queue entered an error state";
         return false;
@@ -2013,6 +2069,7 @@ bool Renderer::color_fill(const d3d9_gl::CpuShadowResources &resources,
         error = "invalid deko3d ColorFill rectangle";
         return false;
     }
+    i.raster_gpu_valid = false;
     const DkImageView *ptr = &view;
     dkCmdBufBindRenderTargets(i.commands, &ptr, 1, nullptr);
     DkScissor sc{r.x, r.y, r.width, r.height};
@@ -2043,6 +2100,7 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
         error = "invalid deko3d StretchRect rectangle";
         return false;
     }
+    i.raster_gpu_valid = false;
     dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
     dkCmdBufBlitImage(i.commands, &src, &sr, &dst, &dr,
                       filter == 2 ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
