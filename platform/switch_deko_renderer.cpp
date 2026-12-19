@@ -1786,7 +1786,7 @@ struct Renderer::Impl {
                 if (uploaded.lock() == snap.bytes)
                     continue;
                 if (!owned && !updating_existing) {
-                    dkCmdBufBarrier(commands, DkBarrier_Full, 0);
+                    dkCmdBufBarrier(commands, DkBarrier_Primitives, 0);
                     pending = true;
                     updating_existing = true;
                 }
@@ -1866,8 +1866,6 @@ struct Renderer::Impl {
                 uploaded = snap.bytes;
             }
         }
-        if (updating_existing)
-            dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_Image);
         result->generation = generation;
         // The transfer must complete before this image is sampled.
         result->rendered = true;
@@ -3303,6 +3301,7 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
     DkCopyBuf dst{dkMemBlockGetGpuAddr(memory), 0, 0};
     dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
     dkCmdBufCopyImageToBuffer(i.commands, &view, &rect, &dst, 0);
+    dkCmdBufBarrier(i.commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
     i.pending = true;
     i.submit();
     {
