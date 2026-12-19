@@ -22,7 +22,7 @@ void main() {
     gl_Position=pos;
     gl_Position.xy+=params[0].xy*gl_Position.w;
     for(int i=0;i<11;++i) {
-        int src=ic[2+(i>>2)][i&3];
+        int src=uniformComponent(ic[2+(i>>2)],i&3);
         varyings[i]=src>=0?readSource(src):(i==10?vec4(1.0,0.0,0.0,0.0):vec4(0.0));
     }
     varyings[11]=vec4(pos.z);

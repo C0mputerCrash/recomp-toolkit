@@ -6,11 +6,11 @@ layout(location=0) out vec4 colors[4];
 vec4 texcoordD9(uint slot) { return varyings[slot+2u]; }
 
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
-    uint n=slot&15u, flags=sampleFlags[n>>2u][n&3u], kind=flags&3u;
+    uint n=slot&15u, flags=uniformComponent(sampleFlags[n>>2u],n&3u), kind=flags&3u;
     if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
-    uvec2 handle=uvec2(handles[n>>2u][n&3u],0u);
+    uvec2 handle=uvec2(uniformComponent(handles[n>>2u],n&3u),0u);
     if(projected) coord.xyz/=coord.w;
-    float lod=lodBias[n>>2u][n&3u]+(bias?coord.w:0.0);
+    float lod=uniformComponent(lodBias[n>>2u],n&3u)+(bias?coord.w:0.0);
     vec4 color;
     if(kind==1u) color=explicitLod?textureLod(samplerCube(handle),coord.xyz,coord.w):texture(samplerCube(handle),coord.xyz,lod);
     else if(kind==2u) color=explicitLod?textureLod(sampler3D(handle),coord.xyz,coord.w):texture(sampler3D(handle),coord.xyz,lod);
@@ -87,7 +87,7 @@ vec4 fixedStages() {
     for(int stage=0;stage<stageCount;++stage) {
         ivec4 x=ic[stage*2], y=ic[stage*2+1];
         if(x.x<=1) break;
-        uint flags=bc[stage>>2][stage&3];
+        uint flags=uniformComponent(bc[stage>>2],uint(stage&3));
         vec4 tex=vec4(1.0);
         if((flags&0x10000u)!=0u) {
             vec4 uv=varyings[stage+2];

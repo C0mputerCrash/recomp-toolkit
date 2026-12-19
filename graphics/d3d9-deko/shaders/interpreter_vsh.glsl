@@ -10,9 +10,9 @@ vec4 readAttribute(int index) {
 }
 
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
-    uint n=slot&15u, flags=sampleFlags[n>>2u][n&3u], kind=flags&3u;
+    uint n=slot&15u, flags=uniformComponent(sampleFlags[n>>2u],n&3u), kind=flags&3u;
     if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
-    uvec2 handle=uvec2(handles[n>>2u][n&3u],0u);
+    uvec2 handle=uvec2(uniformComponent(handles[n>>2u],n&3u),0u);
     if(projected) coord.xyz/=coord.w;
     vec4 color;
     if(kind==1u) color=textureLod(samplerCube(handle),coord.xyz,coord.w);

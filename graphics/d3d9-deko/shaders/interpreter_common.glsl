@@ -13,6 +13,16 @@ layout(std140, binding=1) uniform DrawState {
     vec4 lodBias[4];
 };
 
+uint uniformComponent(uvec4 v, uint i) {
+    return i==0u?v.x:i==1u?v.y:i==2u?v.z:v.w;
+}
+int uniformComponent(ivec4 v, int i) {
+    return i==0?v.x:i==1?v.y:i==2?v.z:v.w;
+}
+float uniformComponent(vec4 v, uint i) {
+    return i==0u?v.x:i==1u?v.y:i==2u?v.z:v.w;
+}
+
 #if !defined(D9_FAST) && !defined(D9_FAST_VERTEX)
 vec4 r[32], v[16], t[8], address;
 vec4 outputs[16];
@@ -32,9 +42,10 @@ vec4 sourceValue(uvec4 s) {
     else if(type==3u) a=index<8u?t[index]:address;
     else if(type==18u) a=address;
     else if(type==7u && index<16u) a=vec4(ic[index]);
-    else if(type==14u && index<16u) a=vec4((bc[index>>2u][index&3u]!=0u)?1.0:0.0);
+    else if(type==14u && index<16u) a=vec4((uniformComponent(bc[index>>2u],index&3u)!=0u)?1.0:0.0);
     uvec4 sw=(uvec4(s.z)>>uvec4(0u,2u,4u,6u))&3u;
-    a=vec4(a[sw.x],a[sw.y],a[sw.z],a[sw.w]);
+    a=vec4(uniformComponent(a,sw.x),uniformComponent(a,sw.y),
+           uniformComponent(a,sw.z),uniformComponent(a,sw.w));
     uint m=s.w&255u;
     if(m==1u) return -a;
     if(m==2u) return a-0.5;
