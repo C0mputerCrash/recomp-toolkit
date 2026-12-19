@@ -314,6 +314,7 @@ struct Image {
     DkMemBlock memory{};
     DkImage image{};
     DkImageView view{};
+    DkImageFormat format = DkImageFormat_None;
     std::uint64_t generation = 0;
     std::vector<std::weak_ptr<const std::vector<std::uint8_t>>> uploaded;
     std::array<std::uint32_t, 2> descriptor{};
@@ -605,7 +606,7 @@ struct Renderer::Impl {
     std::uint32_t raster_primitive = 0, raster_width = 0, raster_height = 0;
     std::uint64_t raster_revision = 0;
     bool raster_blending = false, raster_cached = false, raster_gpu_valid = false,
-         raster_gpu_depth = false;
+         raster_gpu_depth = false, raster_gpu_stencil = false;
     std::unique_ptr<std::array<BlendMatrix, 256>> blend_palette;
     std::uint64_t blend_revision = 0, uploaded_blend_revision = 0;
     unsigned blend_count = 0, uploaded_blend_count = 0;
@@ -1174,6 +1175,7 @@ struct Renderer::Impl {
             return false;
         dkImageInitialize(&out.image, &layout, out.memory, 0);
         dkImageViewDefaults(&out.view, &out.image);
+        out.format = format;
         return true;
     }
     bool init(std::uint32_t w, std::uint32_t h, std::uint32_t color, std::uint32_t depth,
@@ -1593,11 +1595,12 @@ struct Renderer::Impl {
 
     bool targets(const d3d9_gl::NativeD3d9Device &native, std::array<DkImageView, 4> &colors,
                  std::array<const DkImageView *, 4> &ptrs, DkImageView &depth, bool &has_depth,
-                 std::uint32_t &w, std::uint32_t &h, std::string &error) {
+                 bool &has_stencil, std::uint32_t &w, std::uint32_t &h, std::string &error) {
         const auto &state = native.state().snapshot();
         w = width;
         h = height;
         has_depth = false;
+        has_stencil = false;
         for (unsigned i = 0; i < 4; ++i) {
             const auto &binding = state.render_targets[i];
             if (i && !binding.view) {
@@ -1668,6 +1671,7 @@ struct Renderer::Impl {
         if (image) {
             depth = image->view;
             has_depth = true;
+            has_stencil = image->format == DkImageFormat_Z24S8;
             if (binding.view && binding.view != 0xffffffffu) {
                 depth.mipLevelOffset = std::uint8_t(binding.level);
                 depth.mipLevelCount = 1;
@@ -2059,7 +2063,7 @@ struct Renderer::Impl {
         return result;
     }
 
-    void raster_state(const d3d9_gl::RasterPlan &r, bool depth) {
+    void raster_state(const d3d9_gl::RasterPlan &r, bool depth, bool stencil) {
         const auto &s = r.draw;
         DkViewport vp{float(r.x), float(r.y), float(r.width), float(r.height), r.min_z, r.max_z};
         DkScissor sc{r.left, r.top, r.right - r.left, r.bottom - r.top};
@@ -2096,7 +2100,7 @@ struct Renderer::Impl {
         ds.depthTestEnable = depth && s.depth;
         ds.depthWriteEnable = depth && s.depth && s.depth_write;
         ds.depthCompareOp = compare_op(s.depth_func);
-        ds.stencilTestEnable = depth && s.stencil;
+        ds.stencilTestEnable = stencil && s.stencil;
         ds.stencilFrontCompareOp = compare_op(s.front_stencil.func);
         ds.stencilBackCompareOp = compare_op(s.back_stencil.func);
         ds.stencilFrontFailOp = stencil_op(s.front_stencil.fail);
@@ -2294,9 +2298,9 @@ struct Renderer::Impl {
         std::array<DkImageView, 4> colors;
         std::array<const DkImageView *, 4> ptrs{};
         DkImageView depth{};
-        bool has_depth;
+        bool has_depth, has_stencil;
         std::uint32_t w, h;
-        if (!targets(native, colors, ptrs, depth, has_depth, w, h, error))
+        if (!targets(native, colors, ptrs, depth, has_depth, has_stencil, w, h, error))
             return false;
         if (!has_depth && std::none_of(ptrs.begin(), ptrs.end(), [](auto p) { return p; }))
             return true;
@@ -2547,10 +2551,12 @@ struct Renderer::Impl {
         }
         descriptors_valid = true;
         bind_targets(ptrs, has_depth ? &depth : nullptr);
-        if (!raster_gpu_valid || raster_gpu_depth != has_depth) {
-            raster_state(raster, has_depth);
+        if (!raster_gpu_valid || raster_gpu_depth != has_depth ||
+            raster_gpu_stencil != has_stencil) {
+            raster_state(raster, has_depth, has_stencil);
             raster_gpu_valid = true;
             raster_gpu_depth = has_depth;
+            raster_gpu_stencil = has_stencil;
         }
         const DkShader *shader_stages[] = {
             jit_vs     ? jit_vs
@@ -2645,12 +2651,16 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
     std::array<DkImageView, 4> colors;
     std::array<const DkImageView *, 4> ptrs{};
     DkImageView depth{};
-    bool has_depth;
+    bool has_depth, has_stencil;
     std::uint32_t width, height;
-    if (!impl_->targets(device, colors, ptrs, depth, has_depth, width, height, error))
+    if (!impl_->targets(device, colors, ptrs, depth, has_depth, has_stencil, width, height, error))
         return false;
     if ((flags & 6u) && !has_depth) {
         error = "depth clear without depth target";
+        return false;
+    }
+    if ((flags & 4u) && !has_stencil) {
+        error = "stencil clear without stencil target";
         return false;
     }
     if (!has_depth && std::none_of(ptrs.begin(), ptrs.end(), [](auto p) { return p; }))
