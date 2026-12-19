@@ -1800,37 +1800,6 @@ struct Renderer::Impl {
                     error = "unsupported D3D9 texture upload";
                     return nullptr;
                 }
-                if (expand_bump && sub.width > data_size / 8 / sub.height) {
-                    error = "expanded D3D9 bump texture exceeds upload arena";
-                    return nullptr;
-                }
-                std::size_t slice =
-                    expand_bump ? std::size_t(sub.width) * sub.height * 8 : plan.tight_bytes;
-                if (sub.depth > data_size / slice) {
-                    error = "D3D9 texture exceeds upload arena";
-                    return nullptr;
-                }
-                std::uint32_t offset;
-                if (!reserve(slice * sub.depth, 256, offset)) {
-                    rotate_batch();
-                    if (!reserve(slice * sub.depth, 256, offset)) {
-                        error = "D3D9 texture upload arena exhausted";
-                        return nullptr;
-                    }
-                }
-                auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
-                for (std::uint32_t z = 0; z < sub.depth; ++z)
-                    for (std::size_t y = 0; y < plan.rows; ++y) {
-                        auto *target =
-                            dst + z * slice +
-                            y * (expand_bump ? std::size_t(sub.width) * 8 : plan.row_bytes);
-                        const auto *source =
-                            snap.bytes->data() + z * sub.slice_pitch + y * sub.row_pitch;
-                        if (expand_bump)
-                            expand_bump_row(desc.format, source, target, sub.width);
-                        else
-                            std::memcpy(target, source, plan.row_bytes);
-                    }
                 DkImageView view = result->view;
                 view.mipLevelOffset = std::uint8_t(level);
                 view.mipLevelCount = 1;
@@ -1839,10 +1808,61 @@ struct Renderer::Impl {
                     view.layerOffset = std::uint16_t(face);
                     view.layerCount = 1;
                 }
-                DkImageRect rect{0, 0, 0, sub.width, sub.height, sub.depth};
-                DkCopyBuf src{address(offset), 0, 0};
-                dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
-                pending = true;
+                const std::size_t row_bytes =
+                    expand_bump ? std::size_t(sub.width) * 8 : plan.row_bytes;
+                if (!sub.depth || !row_bytes || row_bytes > data_size ||
+                    snap.bytes->size() < plan.source_bytes ||
+                    (sub.depth > 1 && sub.slice_pitch > (snap.bytes->size() - plan.source_bytes) /
+                                                            (sub.depth - 1))) {
+                    error = "invalid D3D9 texture upload size";
+                    return nullptr;
+                }
+                auto upload_region = [&](std::size_t first_row, std::size_t rows,
+                                         std::uint32_t first_z, std::uint32_t depth) {
+                    const auto slice = row_bytes * rows;
+                    std::uint32_t offset;
+                    if (!reserve(slice * depth, 256, offset)) {
+                        rotate_batch();
+                        if (!reserve(slice * depth, 256, offset))
+                            return false;
+                    }
+                    auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
+                    for (std::uint32_t z = 0; z < depth; ++z)
+                        for (std::size_t y = 0; y < rows; ++y) {
+                            auto *target = dst + z * slice + y * row_bytes;
+                            const auto *source = snap.bytes->data() +
+                                                 (first_z + z) * std::size_t(sub.slice_pitch) +
+                                                 (first_row + y) * sub.row_pitch;
+                            if (expand_bump)
+                                expand_bump_row(desc.format, source, target, sub.width);
+                            else
+                                std::memcpy(target, source, plan.row_bytes);
+                        }
+                    const auto row_scale = plan.compressed ? 4u : 1u;
+                    const auto y = std::uint32_t(first_row * row_scale);
+                    const auto height = std::min<std::size_t>(sub.height - y, rows * row_scale);
+                    DkImageRect rect{0, y, first_z, sub.width, std::uint32_t(height), depth};
+                    DkCopyBuf src{address(offset), 0, 0};
+                    dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
+                    pending = true;
+                    return true;
+                };
+                const bool fits = plan.rows <= data_size / row_bytes &&
+                                  sub.depth <= data_size / (row_bytes * plan.rows);
+                if (fits) {
+                    if (!upload_region(0, plan.rows, 0, sub.depth)) {
+                        error = "D3D9 texture upload arena exhausted";
+                        return nullptr;
+                    }
+                } else {
+                    const auto chunk_rows = std::max<std::size_t>(1, (data_size / 4) / row_bytes);
+                    for (std::uint32_t z = 0; z < sub.depth; ++z)
+                        for (std::size_t row = 0; row < plan.rows; row += chunk_rows)
+                            if (!upload_region(row, std::min(chunk_rows, plan.rows - row), z, 1)) {
+                                error = "D3D9 texture upload arena exhausted";
+                                return nullptr;
+                            }
+                }
                 uploaded = snap.bytes;
             }
         }
