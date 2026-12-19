@@ -614,6 +614,8 @@ struct Renderer::Impl {
     bool metrics = false;
     OsThread *watchdog = nullptr;
     std::atomic<bool> watchdog_stop{false};
+    std::atomic<std::uint64_t> watchdog_present_ns{0}, watchdog_frames{0}, watchdog_draws{0};
+    std::atomic<const char *> watchdog_phase{nullptr};
     std::atomic<const char *> gpu_call{nullptr};
     std::atomic<std::uint64_t> gpu_call_start{0};
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
@@ -641,9 +643,26 @@ struct Renderer::Impl {
         }
     };
 
+    struct RenderPhase {
+        Impl &owner;
+        bool active;
+        RenderPhase(Impl &owner, const char *phase)
+            : owner(owner), active(owner.watchdog != nullptr) {
+            set(phase);
+        }
+        void set(const char *phase) {
+            if (active)
+                owner.watchdog_phase.store(phase);
+        }
+        ~RenderPhase() {
+            set("between-render-calls");
+        }
+    };
+
     static void *watch_gpu(void *arg) {
         auto &owner = *static_cast<Impl *>(arg);
         std::uint64_t last_report = 0;
+        std::uint64_t last_progress_report = 0;
         while (!owner.watchdog_stop.load()) {
             os_sleep_us(1000000);
             const char *name = owner.gpu_call.load();
@@ -656,6 +675,20 @@ struct Renderer::Impl {
                              double(now - start) / 1e9);
                 std::fflush(stderr);
                 last_report = now;
+            }
+            const auto present = owner.watchdog_present_ns.load();
+            if (present && now >= present && now - present >= 15000000000ull &&
+                now - last_progress_report >= 10000000000ull) {
+                const char *phase = owner.watchdog_phase.load();
+                const char *call = owner.gpu_call.load();
+                std::fprintf(
+                    stderr,
+                    "[deko3d] no present for %.1fs frames=%llu draws=%llu phase=%s gpu_call=%s\n",
+                    double(now - present) / 1e9, (unsigned long long)owner.watchdog_frames.load(),
+                    (unsigned long long)owner.watchdog_draws.load(), phase ? phase : "unknown",
+                    call ? call : "none");
+                std::fflush(stderr);
+                last_progress_report = now;
             }
         }
         return nullptr;
@@ -1338,6 +1371,8 @@ struct Renderer::Impl {
         if (uncapped && uncapped[0] == '1')
             dkSwapchainSetSwapInterval(swapchain, 0);
         if (metrics && !watchdog) {
+            watchdog_present_ns.store(os_monotonic_ns());
+            watchdog_phase.store("between-render-calls");
             watchdog_stop.store(false);
             watchdog = os_thread_create(watch_gpu, this, 0);
             if (!watchdog) {
@@ -2067,6 +2102,9 @@ struct Renderer::Impl {
               std::size_t vertex_bytes, const std::uint8_t *indices, std::size_t index_bytes,
               std::string &error) {
         using namespace d3d9_gl;
+        RenderPhase phase(*this, "draw-prepare");
+        if (phase.active)
+            ++watchdog_draws;
         DrawTiming timing(*this);
         if (!request.primitive_count)
             return true;
@@ -2213,6 +2251,7 @@ struct Renderer::Impl {
                     return false;
                 }
         }
+        phase.set("draw-shaders");
         const auto *vp = fixed_vs ? &fixed_vertex : program(native.state(), false, error);
         if (!vp)
             return false;
@@ -2343,6 +2382,7 @@ struct Renderer::Impl {
             pc.params[30] = float(fast.color);
             pc.params[31] = float(fast.sampler);
         }
+        phase.set("draw-textures");
         if (!bind_textures(native, *vp, false, vc, error) ||
             !bind_textures(native, *pp, true, pc, error))
             return false;
@@ -2375,6 +2415,7 @@ struct Renderer::Impl {
             !upload_blend_palette(native.state(), s.render_states[167] ? 256 : blend_matrices,
                                   error))
             return false;
+        phase.set("draw-geometry");
         DkVtxAttribState attrs[16]{};
         DkVtxBufferState streams[16]{};
         DkBufExtents buffers[16]{};
@@ -2472,6 +2513,7 @@ struct Renderer::Impl {
                 index_address += geometry.index.byte_offset;
             }
         }
+        phase.set("draw-commands");
         const auto invalidation = (shader_data_dirty ? DkInvalidateFlags_Shader : 0u) |
                                   (descriptors_dirty ? DkInvalidateFlags_Descriptors : 0u);
         if (invalidation) {
@@ -2584,6 +2626,7 @@ bool Renderer::draw_inline(const d3d9_gl::NativeD3d9Device &device,
 bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flags,
                      std::uint32_t color, float z, std::uint32_t stencil, const Rect *rects,
                      std::size_t count, std::string &error) {
+    Impl::RenderPhase phase(*impl_, "clear");
     if (impl_->draws >= max_batch_draws)
         impl_->rotate_batch();
     std::array<DkImageView, 4> colors;
@@ -2642,6 +2685,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
 }
 bool Renderer::present(std::string &error) {
     auto &i = *impl_;
+    Impl::RenderPhase phase(i, "present");
     if (i.batch_submissions >= 128)
         i.rotate_batch();
     if (dkQueueIsInErrorState(i.queue)) {
@@ -2695,6 +2739,10 @@ bool Renderer::present(std::string &error) {
     {
         Impl::GpuCall call(i, "present-image");
         dkQueuePresentImage(i.queue, i.swapchain, slot);
+    }
+    if (phase.active) {
+        i.watchdog_present_ns.store(os_monotonic_ns());
+        ++i.watchdog_frames;
     }
     if (i.metrics) {
         const auto now = os_monotonic_ns();
