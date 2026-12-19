@@ -38,7 +38,8 @@ class Renderer {
                       std::uint32_t filter, std::string &error);
     bool read_color(const d3d9_gl::CpuShadowResources &resources,
                     const d3d9_gl::D3d9ColorView *source, std::uint32_t &width,
-                    std::uint32_t &height, std::vector<std::uint8_t> &bgra, std::string &error);
+                    std::uint32_t &height, std::uint32_t &format, std::vector<std::uint8_t> &pixels,
+                    std::string &error);
     void release(std::uint32_t resource);
 
   private:

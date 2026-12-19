@@ -1189,6 +1189,9 @@ D3dxSurfaceReadResult d3d9_d3dx_surface_read(D3d9Device &device, D3d9Resource &r
 Status d3d9_d3dx_surface_store(D3d9Device &device, D3d9Resource &resource, std::uint32_t face,
                                std::uint32_t level, const D3d9Rect &rect, bool rect_present,
                                const D3dxSurfaceData &snapshot, std::uint32_t filter);
+Status d3d9_store_render_target_data(D3d9Resource &resource, std::uint32_t face,
+                                     std::uint32_t level, std::uint32_t width, std::uint32_t height,
+                                     std::uint32_t format, const std::vector<std::uint8_t> &bytes);
 D3dxBytesResult d3d9_d3dx_save_surface(D3d9Device &device, D3d9Resource &resource,
                                        std::uint32_t face, std::uint32_t level,
                                        const D3d9Rect &rect, bool rect_present,

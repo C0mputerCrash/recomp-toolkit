@@ -4168,13 +4168,21 @@ D3d9HostDevice::deko_get_render_target_data(const d3d9_gl::D3d9ColorView *source
     if (!deko_renderer)
         return gl_failure(Code::Unsupported, "deko3d renderer unavailable");
     recomp::d3d::D3dxSurfaceData pixels;
+    uint32_t format = 0;
     std::string error;
     if (!deko_renderer->read_color(native_device.resources(), source, pixels.width, pixels.height,
-                                   pixels.argb, error))
+                                   format, pixels.argb, error))
         return gl_failure(Code::Backend, error);
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    const auto result = recomp::d3d::d3d9_store_render_target_data(
+        *destination.value, face, level, pixels.width, pixels.height, format, pixels.argb);
+#else
+    if (format != 21 && format != 22)
+        return gl_failure(Code::Unsupported, "deko3d readback format unavailable on this bridge");
     pixels.format = 21;
     const auto result = recomp::d3d::d3d9_d3dx_surface_store(*value, *destination.value, face,
                                                              level, {}, false, pixels, 0);
+#endif
     if (result.code == Code::Ok)
         destination.mark_native_texture_shadow_dirty();
     return result;

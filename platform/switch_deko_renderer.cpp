@@ -3027,19 +3027,20 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
 
 bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
                           const d3d9_gl::D3d9ColorView *source, std::uint32_t &width,
-                          std::uint32_t &height, std::vector<std::uint8_t> &bgra,
-                          std::string &error) {
+                          std::uint32_t &height, std::uint32_t &format,
+                          std::vector<std::uint8_t> &pixels, std::string &error) {
     auto &i = *impl_;
     DkImageView view;
-    const auto format = source ? source->format : i.backbuffer_format;
-    if (format != 21 && format != 22) {
-        error = "deko3d readback requires a 32-bit BGRA target";
+    format = source ? source->format : i.backbuffer_format;
+    const auto layout = d3d9_gl::color_target_format(format);
+    if (!layout) {
+        error = "unsupported deko3d color readback format";
         return false;
     }
     if (!i.color_view(resources, source, view, width, height, error))
         return false;
-    const auto bytes = std::uint64_t(width) * height * 4;
-    if (!bytes || bytes > data_size) {
+    const auto bytes = std::uint64_t(width) * height * layout.bytes;
+    if (!bytes || bytes > 256ull * 1024 * 1024) {
         error = "deko3d readback exceeds staging size";
         return false;
     }
@@ -3060,11 +3061,11 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
         dkQueueWaitIdle(i.queue);
     }
     const auto *data = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
-    bgra.assign(data, data + bytes);
+    pixels.assign(data, data + bytes);
     dkMemBlockDestroy(memory);
     if (format == 22)
-        for (std::size_t p = 3; p < bgra.size(); p += 4)
-            bgra[p] = 255;
+        for (std::size_t p = 3; p < pixels.size(); p += 4)
+            pixels[p] = 255;
     return true;
 }
 

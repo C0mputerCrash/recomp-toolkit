@@ -2679,6 +2679,22 @@ Status d3d9_d3dx_surface_store(D3d9Device &, D3d9Resource &resource, uint32_t fa
     ++lvl->generation;
     return ok_status();
 }
+
+Status d3d9_store_render_target_data(D3d9Resource &resource, uint32_t face, uint32_t level,
+                                     uint32_t width, uint32_t height, uint32_t format,
+                                     const std::vector<uint8_t> &bytes) {
+    auto *dst = resource.find_level(face, level);
+    const auto dst_format =
+        resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format;
+    uint32_t pitch = 0, slice_pitch = 0;
+    if (!dst || dst_format != format || dst->width != width || dst->height != height ||
+        dst->depth != 1 || !format_layout(format, width, height, pitch, slice_pitch) ||
+        dst->pitch != pitch || dst->slice_pitch != slice_pitch || bytes.size() != slice_pitch)
+        return err_status(StatusCode::InvalidArgument, "incompatible render target readback");
+    dst->bytes = bytes;
+    ++dst->generation;
+    return ok_status();
+}
 D3dxBytesResult d3d9_d3dx_save_surface(D3d9Device &, D3d9Resource &, uint32_t, uint32_t,
                                        const D3d9Rect &, bool, uint32_t) {
     return {
