@@ -643,6 +643,13 @@ struct Renderer::Impl {
     std::array<GeometryEntry, 128> geometry_cache{};
     std::uint64_t geometry_epoch = 1, metric_geometry_hits = 0, metric_geometry_misses = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
+    struct ConstantUpload {
+        std::array<std::uint8_t, 1024> bytes{};
+        std::uint64_t hash = 0;
+        std::uint32_t size = 0, offset = 0;
+    };
+    std::array<ConstantUpload, 256> constant_uploads{};
+    std::uint64_t metric_constant_hits = 0, metric_constant_misses = 0;
     std::array<Constants, 2> last_constants{};
     struct DrawConstants {
         Constants value{};
@@ -711,7 +718,8 @@ struct Renderer::Impl {
     std::array<std::string, 2> progress_paths;
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
-    std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0;
+    std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0,
+                  metric_shader_flushes = 0;
     std::uint64_t metric_texture_barriers = 0;
     std::uint64_t metric_draw_calls = 0, metric_draw_samples = 0, metric_draw_ns = 0;
     std::uint64_t metric_wait_ns = 0, metric_acquire_ns = 0;
@@ -1435,6 +1443,8 @@ struct Renderer::Impl {
         draws = 0;
         uploads.clear();
         shader_uploads.clear();
+        for (auto &entry : constant_uploads)
+            entry.size = 0;
         constants_valid = {};
         default_attribute_valid = false;
         invalidate_bindings();
@@ -1471,6 +1481,8 @@ struct Renderer::Impl {
         draws = 0;
         uploads.clear();
         shader_uploads.clear();
+        for (auto &entry : constant_uploads)
+            entry.size = 0;
         constants_valid = {};
         default_attribute_valid = false;
         invalidate_bindings();
@@ -1504,10 +1516,9 @@ struct Renderer::Impl {
         return true;
     }
     bool upload(const void *src, std::size_t size, std::uint32_t alignment, std::uint32_t &offset) {
-        if (!src || !size || !reserve(size, alignment, offset))
+        if (!src || !size || !reserve(size, std::max(alignment, 256u), offset))
             return false;
         std::memcpy(static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset, src, size);
-        shader_data_dirty = true;
         return true;
     }
     bool upload_blend_palette(const d3d9_gl::NativeDeviceState &device, unsigned count,
@@ -1541,6 +1552,7 @@ struct Renderer::Impl {
                 error = "deko3d vertex blend palette upload exhausted";
                 return false;
             }
+            shader_data_dirty = true;
             uploaded_blend_revision = revision;
             uploaded_blend_count = count;
         }
@@ -1556,7 +1568,45 @@ struct Renderer::Impl {
         }
         if (!upload(shader.words.data(), shader.words.size() * sizeof(Word), 256, offset))
             return false;
+        shader_data_dirty = true;
         shader_uploads.emplace(&shader, offset);
+        return true;
+    }
+    bool upload_cached_constants(const void *src, std::size_t size, std::uint32_t &offset) {
+        if (size > constant_uploads[0].bytes.size()) {
+            if (!upload(src, size, DK_UNIFORM_BUF_ALIGNMENT, offset))
+                return false;
+            shader_data_dirty = true;
+            return true;
+        }
+        const auto *bytes = static_cast<const std::uint8_t *>(src);
+        std::uint64_t hash = 14695981039346656037ull;
+        std::size_t pos = 0;
+        for (; pos + sizeof(std::uint64_t) <= size; pos += sizeof(std::uint64_t)) {
+            std::uint64_t word;
+            std::memcpy(&word, bytes + pos, sizeof(word));
+            hash = (hash ^ word) * 1099511628211ull;
+        }
+        for (; pos < size; ++pos)
+            hash = (hash ^ bytes[pos]) * 1099511628211ull;
+        hash ^= hash >> 32;
+        auto &entry = constant_uploads[hash & (constant_uploads.size() - 1)];
+        if (entry.size == size && entry.hash == hash &&
+            !std::memcmp(entry.bytes.data(), src, size)) {
+            offset = entry.offset;
+            if (metrics)
+                ++metric_constant_hits;
+            return true;
+        }
+        if (!upload(src, size, DK_UNIFORM_BUF_ALIGNMENT, offset))
+            return false;
+        shader_data_dirty = true;
+        entry.hash = hash;
+        entry.size = std::uint32_t(size);
+        entry.offset = offset;
+        std::memcpy(entry.bytes.data(), src, size);
+        if (metrics)
+            ++metric_constant_misses;
         return true;
     }
     bool upload_constants(unsigned stage, const Constants &value, std::size_t float_size,
@@ -1568,14 +1618,13 @@ struct Renderer::Impl {
         const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + full_float_size;
         if (!constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
             std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0) {
-            if (!upload(value.floats.data(), float_size, DK_UNIFORM_BUF_ALIGNMENT,
-                        constant_offsets[stage]))
+            if (!upload_cached_constants(value.floats.data(), float_size, constant_offsets[stage]))
                 return false;
             std::memcpy(last.floats.data(), value.floats.data(), float_size);
             uploaded_float_sizes[stage] = float_size;
         }
         if (!constants_valid[stage] || std::memcmp(last_state, state, state_size) != 0) {
-            if (!upload(state, state_size, DK_UNIFORM_BUF_ALIGNMENT, state_offsets[stage]))
+            if (!upload_cached_constants(state, state_size, state_offsets[stage]))
                 return false;
             std::memcpy(last_state, state, state_size);
         }
@@ -1888,7 +1937,6 @@ struct Renderer::Impl {
                         buffer->memory = memory;
                         resident_bytes += allocation;
                         std::memcpy(dkMemBlockGetCpuAddr(memory), snapshot.bytes->data(), size);
-                        shader_data_dirty = true;
                         cpu_l2_dirty = true;
                         if (metrics)
                             metric_bytes += size;
@@ -3065,9 +3113,12 @@ struct Renderer::Impl {
                                   (cpu_l2_dirty ? DkInvalidateFlags_L2Cache : 0u);
         if (invalidation) {
             dkCmdBufBarrier(commands, DkBarrier_None, invalidation);
-            cpu_l2_dirty = false;
-            if (metrics)
+            if (metrics) {
                 ++metric_flushes;
+                if (shader_data_dirty)
+                    ++metric_shader_flushes;
+            }
+            cpu_l2_dirty = false;
         }
         descriptors_dirty = shader_data_dirty = false;
         if (!descriptors_valid || bound_image_count != image_count) {
@@ -3319,6 +3370,8 @@ bool Renderer::present(std::string &error) {
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
+                "shader_flushes=%llu "
+                "constant_hits/misses=%llu/%llu "
                 "texture_barriers=%llu "
                 "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu geometry_hits=%llu geometry_misses=%llu "
@@ -3334,6 +3387,9 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
                 (unsigned long long)i.metric_target_binds,
                 (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
+                (unsigned long long)i.metric_shader_flushes,
+                (unsigned long long)i.metric_constant_hits,
+                (unsigned long long)i.metric_constant_misses,
                 (unsigned long long)i.metric_texture_barriers,
                 i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
                                       : -1.,
@@ -3356,6 +3412,8 @@ bool Renderer::present(std::string &error) {
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
             i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
+            i.metric_shader_flushes = 0;
+            i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_texture_barriers = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
             i.metric_geometry_hits = i.metric_geometry_misses = 0;
