@@ -690,6 +690,9 @@ struct Renderer::Impl {
     std::uint32_t blend_offset = 0;
     bool pending = false;
     bool texture_barrier_pending = false;
+    // Buffer-to-image copies run outside the primitive pipeline. DkBarrier_Primitives
+    // does not wait for them; consumers and staging reuse need DkBarrier_Full.
+    bool copy_pending = false;
     bool metrics = false;
     OsThread *watchdog = nullptr;
     std::atomic<bool> watchdog_stop{false};
@@ -1199,6 +1202,10 @@ struct Renderer::Impl {
     }
     void submit() {
         GpuCall call(*this, "submit");
+        if (copy_pending) {
+            dkCmdBufBarrier(commands, DkBarrier_Full, 0);
+            copy_pending = false;
+        }
         dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
         ++submission_serial;
         ++batch_submissions;
@@ -1948,6 +1955,7 @@ struct Renderer::Impl {
                     DkCopyBuf src{address(offset), 0, 0};
                     dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
                     pending = true;
+                    copy_pending = true;
                     return true;
                 };
                 const bool fits = plan.rows <= data_size / row_bytes &&
@@ -2819,7 +2827,9 @@ struct Renderer::Impl {
             !bind_textures(native, *pp, true, pc, error))
             return false;
         if (texture_barrier_pending) {
-            dkCmdBufBarrier(commands, DkBarrier_Primitives, DkInvalidateFlags_Image);
+            dkCmdBufBarrier(commands, copy_pending ? DkBarrier_Full : DkBarrier_Primitives,
+                            DkInvalidateFlags_Image);
+            copy_pending = false;
             if (metrics)
                 ++metric_texture_barriers;
             texture_barrier_pending = false;
