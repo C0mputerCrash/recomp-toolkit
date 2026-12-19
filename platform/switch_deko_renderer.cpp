@@ -505,6 +505,9 @@ struct Renderer::Impl {
         std::size_t size = 0;
     };
     std::array<UniformBinding, 4> bound_uniforms{};
+    std::array<UniformBinding, 3> bound_storage{};
+    DkGpuAddr bound_index_address = 0;
+    DkIdxFormat bound_index_format = DkIdxFormat_Uint16;
     std::array<const DkShader *, 2> bound_shaders{};
     std::array<DkImageView, 5> bound_targets{};
     std::array<DkVtxAttribState, 16> bound_attributes{};
@@ -582,6 +585,8 @@ struct Renderer::Impl {
 
     void invalidate_bindings() {
         bound_uniforms = {};
+        bound_storage = {};
+        bound_index_address = 0;
         bound_shaders = {};
         targets_valid = vertices_valid = descriptors_valid = false;
         descriptors_dirty = shader_data_dirty = true;
@@ -733,6 +738,15 @@ struct Renderer::Impl {
         auto &bound = bound_uniforms[key];
         if (bound.address != addr || bound.size != size) {
             dkCmdBufBindUniformBuffer(commands, stage, slot, addr, size);
+            bound = {addr, size};
+        }
+    }
+    void bind_storage(unsigned key, DkStage stage, unsigned slot, std::uint32_t offset,
+                      std::size_t size) {
+        const auto addr = address(offset);
+        auto &bound = bound_storage[key];
+        if (bound.address != addr || bound.size != size) {
+            dkCmdBufBindStorageBuffer(commands, stage, slot, addr, std::uint32_t(size));
             bound = {addr, size};
         }
     }
@@ -2164,22 +2178,23 @@ struct Renderer::Impl {
         bind_uniform(2, DkStage_Vertex, 1, vstate, sizeof(Constants) - sizeof(vc.floats));
         bind_uniform(3, DkStage_Fragment, 1, pstate, sizeof(Constants) - sizeof(pc.floats));
         if (!vp->words.empty() && !fast_vs && !jit_vs)
-            dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 0, address(vcode),
-                                      std::uint32_t(vp->words.size() * sizeof(Word)));
+            bind_storage(0, DkStage_Vertex, 0, vcode, vp->words.size() * sizeof(Word));
         if (blend_matrices)
-            dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 1, address(blend_offset),
-                                      (s.render_states[167] ? 256 : blend_matrices) *
-                                          sizeof(BlendMatrix));
+            bind_storage(1, DkStage_Vertex, 1, blend_offset,
+                         (s.render_states[167] ? 256 : blend_matrices) * sizeof(BlendMatrix));
         if (!pp->words.empty() && !fast_ps && !jit_ps)
-            dkCmdBufBindStorageBuffer(commands, DkStage_Fragment, 0, address(pcode),
-                                      std::uint32_t(pp->words.size() * sizeof(Word)));
+            bind_storage(2, DkStage_Fragment, 0, pcode, pp->words.size() * sizeof(Word));
         bind_vertices(attrs, streams, buffers, stream_count);
         auto prim = static_cast<DkPrimitive>(geometry.primitive.mode);
         if (request.indexed) {
-            dkCmdBufBindIdxBuffer(commands,
-                                  geometry.index.gl_type == 0x1403 ? DkIdxFormat_Uint16
-                                                                   : DkIdxFormat_Uint32,
-                                  address(index_offset));
+            const auto format =
+                geometry.index.gl_type == 0x1403 ? DkIdxFormat_Uint16 : DkIdxFormat_Uint32;
+            const auto addr = address(index_offset);
+            if (bound_index_address != addr || bound_index_format != format) {
+                dkCmdBufBindIdxBuffer(commands, format, addr);
+                bound_index_address = addr;
+                bound_index_format = format;
+            }
             dkCmdBufDrawIndexed(commands, prim, geometry.primitive.count,
                                 geometry.shader.vertices.instances, 0, geometry.base_vertex, 0);
         } else
