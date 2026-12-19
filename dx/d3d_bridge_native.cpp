@@ -354,6 +354,7 @@ D3d9CreateResult d3d9_create_device(D3d9Device &device, const D3d9DeviceRequest 
     if (pp.enable_auto_depth_stencil && pp.auto_depth_stencil_format == kFmtUnknown)
         pp.auto_depth_stencil_format = kFmtD24S8;
 
+    device.synced_destination = nullptr;
     device.created = true;
     device.in_scene = false;
     device.adapter = request.adapter;
@@ -3751,27 +3752,38 @@ AdapterInfoResult adapter_info() {
 }
 
 void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &dst) {
+    const auto source_revision = src.native.state().snapshot().revision;
+    if (src.synced_destination == &dst && src.synced_source_revision == source_revision &&
+        src.synced_destination_revision == dst.state().snapshot().revision)
+        return;
     auto snap = src.native.state().snapshot();
     const auto &cur = dst.state().snapshot();
     snap.render_targets = cur.render_targets;
     snap.depth_stencil = cur.depth_stencil;
     dst.state().restore_snapshot(snap);
+    bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);
         if (handle != 0) {
             const auto &map = pixel ? src.ps_code : src.vs_code;
-            if (const auto it = map.find(handle); it != map.end())
-                dst.state().set_shader(pixel, handle, it->second.data(), it->second.size());
+            const auto it = map.find(handle);
+            synced = it != map.end() &&
+                     dst.state().set_shader(pixel, handle, it->second.data(), it->second.size()) &&
+                     synced;
         }
-        dst.state().bind_shader(pixel, handle);
+        synced = dst.state().bind_shader(pixel, handle) && synced;
     }
     const uint32_t decl = src.native.state().get_declaration();
     if (decl != 0) {
         std::vector<d3d9_gl::NativeVertexElement> elems;
-        if (src.native.state().vertex_declaration(decl, elems) && !elems.empty())
-            dst.state().register_vertex_declaration(decl, elems.data(), elems.size());
+        synced = src.native.state().vertex_declaration(decl, elems) && !elems.empty() &&
+                 dst.state().register_vertex_declaration(decl, elems.data(), elems.size()) &&
+                 synced;
     }
-    dst.state().set_fvf_declaration(decl, src.native.state().get_fvf());
+    synced = dst.state().set_fvf_declaration(decl, src.native.state().get_fvf()) && synced;
+    src.synced_destination = synced ? &dst : nullptr;
+    src.synced_source_revision = source_revision;
+    src.synced_destination_revision = dst.state().snapshot().revision;
 }
 
 } // namespace recomp::d3d

@@ -74,6 +74,8 @@ struct D3d9Resource {
 
 struct D3d9Device {
     d3d9_gl::NativeD3d9Device native;
+    mutable const d3d9_gl::NativeD3d9Device *synced_destination = nullptr;
+    mutable uint64_t synced_source_revision = 0, synced_destination_revision = 0;
     bool created = false;
     bool in_scene = false;
     uint32_t adapter = 0;
