@@ -23,6 +23,7 @@ enum RegisterType : std::uint32_t {
     kDepthOut = 9,
     kSampler = 10,
     kConstBool = 14,
+    kLoopRegister = 15,
     kMiscType = 17,
 };
 
@@ -52,6 +53,8 @@ enum Opcode : std::uint32_t {
     kM3x4 = 22,
     kM3x3 = 23,
     kM3x2 = 24,
+    kLoop = 27,
+    kEndloop = 29,
     kDcl = 31,
     kPow = 32,
     kCrs = 33,

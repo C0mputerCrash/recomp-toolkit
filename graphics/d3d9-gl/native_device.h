@@ -323,6 +323,10 @@ class NativeDeviceState {
     bool bind_shader(bool pixel, std::uint32_t handle);
     std::uint32_t get_shader(bool pixel) const;
     bool shader_bytecode(bool pixel, std::vector<std::uint32_t> &out) const;
+    const std::vector<std::uint32_t> *shader_bytecode_view(bool pixel) const;
+    std::uint64_t shader_revision() const {
+        return shader_revision_;
+    }
     bool set_float_constants(bool pixel, std::uint32_t start, const float *values,
                              std::size_t register_count);
     bool set_int_constants(bool pixel, std::uint32_t start, const std::int32_t *values,
@@ -366,6 +370,7 @@ class NativeDeviceState {
     std::uint32_t target_width_ = 0, target_height_ = 0;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pixel_shaders_;
+    std::uint64_t shader_revision_ = 0;
     std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> declarations_;
     std::optional<NativeStateBlock> recording_block_;
     std::uint32_t next_declaration_ = 1;

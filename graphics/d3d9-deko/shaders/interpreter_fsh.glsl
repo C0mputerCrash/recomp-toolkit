@@ -42,16 +42,76 @@ vec4 fixedOp(uint op, vec4 a, vec4 b) {
     return a;
 }
 
+#ifdef D9_FIXED
+vec4 stageArg(int arg, int stage, vec4 tex, vec4 current, vec4 temp) {
+    int source=arg&15;
+    vec4 v=source==0?varyings[0]:source==1?current:source==2?tex:
+           source==3?params[7]:source==4?varyings[1]:source==5?temp:fc[stage];
+    if((arg&32)!=0) v=vec4(v.a);
+    if((arg&16)!=0) v=vec4(1.0)-v;
+    return v;
+}
+vec4 stageOp(int op, vec4 a, vec4 b, vec4 c, vec4 tex, vec4 current) {
+    if(op<=1) return current;
+    if(op<=11) return fixedOp(uint(op),a,b);
+    if(op==12) return mix(b,a,varyings[0].a);
+    if(op==13) return mix(b,a,tex.a);
+    if(op==14) return mix(b,a,params[7].a);
+    if(op==15) return a+b*(1.0-tex.a);
+    if(op==16) return mix(b,a,current.a);
+    if(op==18) return a+b*a.a;
+    if(op==19) return a*b+vec4(a.a);
+    if(op==20) return a+b*(1.0-a.a);
+    if(op==21) return (vec4(1.0)-a)*b+vec4(a.a);
+    if(op==24) return vec4(dot(2.0*a.rgb-1.0,2.0*b.rgb-1.0));
+    if(op==25) return a*b+c;
+    if(op==26) return mix(b,a,c);
+    return current;
+}
+vec4 fixedStages() {
+    vec4 current=varyings[0], temp=vec4(0.0);
+    for(int stage=0;stage<8;++stage) {
+        ivec4 x=ic[stage*2], y=ic[stage*2+1];
+        if(x.x<=1) break;
+        uint flags=bc[stage>>2][stage&3];
+        vec4 tex=vec4(1.0);
+        if((flags&0x10000u)!=0u) {
+            vec4 uv=varyings[stage+2];
+            int count=int(flags&7u);
+            if((flags&0x100u)!=0u && count>=2 && count<=4) {
+                float q=uv[count-1];
+                uv.xyz/=q;
+            }
+            tex=sampleD9(uint(stage),uv,false,false,false);
+        }
+        vec4 a=stageArg(x.y,stage,tex,current,temp), b=stageArg(x.z,stage,tex,current,temp);
+        vec4 c=stageArg(y.z,stage,tex,current,temp);
+        vec4 rgb=stageOp(x.x,a,b,c,tex,current);
+        vec4 aa=stageArg(y.x,stage,tex,current,temp), ab=stageArg(y.y,stage,tex,current,temp);
+        vec4 ac=stageArg(y.w&255,stage,tex,current,temp);
+        vec4 alpha=stageOp(x.w,aa,ab,ac,tex,current);
+        vec4 result=clamp(vec4(rgb.rgb,alpha.a),0.0,1.0);
+        if((y.w>>8)==5) temp=result; else current=result;
+    }
+    if(params[4].z>0.5) current.rgb=clamp(current.rgb+varyings[1].rgb,0.0,1.0);
+    return current;
+}
+#endif
+
 void main() {
 #ifdef D9_FAST
     vec4 outputs[4];
     for(int i=0;i<4;++i) outputs[i]=vec4(0.0);
+#ifdef D9_FIXED
+    outputs[0]=fixedStages();
+#else
     uint mode=uint(params[7].x);
     if(mode==1u) outputs[0]=varyings[int(params[7].z)];
     else {
         outputs[0]=sampleD9(uint(params[7].w),varyings[int(params[7].y)],false,false,false);
         if(mode==3u) outputs[0]*=varyings[int(params[7].z)];
     }
+#endif
 #else
     for(int i=0;i<16;++i) v[i]=vec4(0.0);
     for(int i=0;i<8;++i) t[i]=varyings[i+2];

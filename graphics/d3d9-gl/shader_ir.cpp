@@ -95,6 +95,7 @@ bool operand_count(std::uint32_t op, std::uint32_t major, std::uint32_t minor, b
     switch (op) {
     case kNop:
     case kEndrep:
+    case kEndloop:
     case kElse:
     case kEndif:
     case kBreak:
@@ -180,6 +181,7 @@ bool operand_count(std::uint32_t op, std::uint32_t major, std::uint32_t minor, b
         return true;
     case kIfc:
     case kBreakc:
+    case kLoop:
         *count = 2;
         return true;
     case kDcl:
@@ -501,14 +503,16 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
         } else if (inst.control != 0 && !(op == kTex && inst.control <= 2))
             return fail("instruction control is not implemented");
         std::uint32_t expected = 0;
-        if (op == kRep || op == kIf)
+        if (op == kLoop)
+            expected = 2;
+        else if (op == kRep || op == kIf)
             expected = 1;
         else if (comparison)
             expected = 2;
-        else if (op == kEndrep || op == kElse || op == kEndif || op == kBreak)
+        else if (op == kEndrep || op == kEndloop || op == kElse || op == kEndif || op == kBreak)
             expected = 0;
-        if (op == kRep || op == kIf || comparison || op == kEndrep || op == kElse || op == kEndif ||
-            op == kBreak) {
+        if (op == kLoop || op == kEndloop || op == kRep || op == kIf || comparison ||
+            op == kEndrep || op == kElse || op == kEndif || op == kBreak) {
             std::size_t k = at;
             for (; k < instruction_end && inst.source_count < 4;) {
                 if (k >= instruction_end)
@@ -519,15 +523,24 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
                         return fail("relative address token exceeds instruction");
                     const auto addr = source(words[k++]);
                     std::uint32_t component = 0;
-                    if (addr.type != kAddress || addr.index != 0 ||
-                        !uniform_component(addr.swizzle, &component))
+                    if (addr.type == kLoopRegister && addr.index == 0)
+                        component = 4;
+                    else if (addr.type != kAddress || addr.index != 0 ||
+                             !uniform_component(addr.swizzle, &component))
                         return fail("relative address token is invalid");
                     s.relative_component = component;
                 }
-                if (s.relative && (pixel || s.type != kConst))
-                    return fail("relative addressing only supports vertex float constants");
+                if (s.relative && (s.type != kConst || (pixel && s.relative_component != 4)))
+                    return fail(
+                        "relative addressing requires a float constant and address register");
                 std::string why;
-                if (!check_register(s.type, s.index, pixel, p.major, p.minor, false, &why))
+                if (op == kLoop) {
+                    if ((inst.source_count == 0 && (s.type != kLoopRegister || s.index != 0)) ||
+                        (inst.source_count == 1 && s.type != kConstInt))
+                        return fail("LOOP requires aL and an integer constant");
+                }
+                if (!(op == kLoop && inst.source_count == 0) &&
+                    !check_register(s.type, s.index, pixel, p.major, p.minor, false, &why))
                     return fail(why);
                 if (s.type == kConst) {
                     if (s.relative)
@@ -583,13 +596,15 @@ bool decode(const std::uint32_t *words, std::size_t size, bool pixel, Program *o
                     return fail("relative address token exceeds instruction");
                 const auto addr = source(words[k++]);
                 std::uint32_t component = 0;
-                if (addr.type != kAddress || addr.index != 0 ||
-                    !uniform_component(addr.swizzle, &component))
+                if (addr.type == kLoopRegister && addr.index == 0)
+                    component = 4;
+                else if (addr.type != kAddress || addr.index != 0 ||
+                         !uniform_component(addr.swizzle, &component))
                     return fail("relative address token is invalid");
                 s.relative_component = component;
             }
-            if (s.relative && (pixel || s.type != kConst))
-                return fail("relative addressing only supports vertex float constants");
+            if (s.relative && (s.type != kConst || (pixel && s.relative_component != 4)))
+                return fail("relative addressing requires a float constant and address register");
             std::string why;
             if (!check_register(s.type, s.index, pixel, p.major, p.minor, false, &why))
                 return fail(why);

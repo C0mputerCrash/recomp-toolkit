@@ -17,14 +17,23 @@ def main():
     for stage, suffix, source_suffix, depth in (("vert", "vsh", "vsh", False),
                                                 ("frag", "fsh", "fsh", False),
                                                 ("frag", "depth_fsh", "fsh", True),
-                                                ("frag", "fast_fsh", "fsh", False)):
-        source = (sources / f"interpreter_{source_suffix}.glsl").read_text(encoding="utf-8")
+                                                ("frag", "fast_fsh", "fsh", False),
+                                                ("frag", "fixed_fsh", "fsh", False),
+                                                ("vert", "fast_vsh", "fast_vsh", False),
+                                                ("vert", "fixed_vsh", "fixed_vsh", False)):
+        filename = (f"{source_suffix}.glsl" if source_suffix in ("fast_vsh", "fixed_vsh")
+                    else f"interpreter_{source_suffix}.glsl")
+        source = (sources / filename).read_text(encoding="utf-8")
         version, rest = source.split("\n", 1)
         define = "#define D9_PIXEL 1\n" if stage == "frag" else ""
         if depth:
             define += "#define D9_DEPTH 1\n"
-        if suffix == "fast_fsh":
+        if suffix in ("fast_fsh", "fixed_fsh"):
             define += "#define D9_FAST 1\n"
+        if suffix == "fixed_fsh":
+            define += "#define D9_FIXED 1\n"
+        if suffix in ("fast_vsh", "fixed_vsh"):
+            define += "#define D9_FAST_VERTEX 1\n"
         combined = args.output / f"interpreter_{suffix}.glsl"
         extensions = "#extension GL_ARB_bindless_texture : require\n"
         combined.write_text(version + "\n" + extensions + define + common + "\n" + rest, encoding="utf-8")
@@ -32,7 +41,7 @@ def main():
                         str(combined)], check=True)
     if args.header:
         parts = ["#pragma once\n#include <cstdint>\nnamespace d3d9_deko::shaders {\n"]
-        for suffix in ("vsh", "fsh", "depth_fsh", "fast_fsh"):
+        for suffix in ("vsh", "fsh", "depth_fsh", "fast_fsh", "fixed_fsh", "fast_vsh", "fixed_vsh"):
             data = (args.output / f"interpreter_{suffix}.dksh").read_bytes()
             parts.append(f"alignas(256) inline constexpr std::uint8_t {suffix}[] = {{\n")
             parts.extend(",".join(str(x) for x in data[i:i+32]) + ",\n" for i in range(0, len(data), 32))

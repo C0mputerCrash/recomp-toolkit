@@ -5,6 +5,7 @@
 #include "texture_upload.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -12,6 +13,13 @@
 #include <new>
 
 namespace d3d9_gl {
+
+namespace {
+std::uint64_t next_shader_revision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
+} // namespace
 
 NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
                                                        std::size_t byte_size, std::uint32_t format,
@@ -1531,7 +1539,10 @@ bool NativeDeviceState::set_shader(bool pixel, std::uint32_t handle, const std::
         std::vector<std::uint32_t> code(bytecode, bytecode + word_count);
         const auto existing = shaders.find(handle);
         const bool changed_code = existing == shaders.end() || existing->second != code;
+        if (!changed_code)
+            return true;
         shaders[handle] = std::move(code);
+        shader_revision_ = next_shader_revision();
         const std::uint32_t active = pixel ? state_.pixel_shader : state_.vertex_shader;
         if (changed_code && active == handle)
             changed();
@@ -1545,6 +1556,7 @@ bool NativeDeviceState::destroy_shader(bool pixel, std::uint32_t handle) {
     auto &shaders = pixel ? pixel_shaders_ : vertex_shaders_;
     if (!handle || shaders.erase(handle) == 0)
         return false;
+    shader_revision_ = next_shader_revision();
     auto &active = pixel ? state_.pixel_shader : state_.vertex_shader;
     if (active == handle) {
         active = 0;
@@ -1581,16 +1593,21 @@ std::uint32_t NativeDeviceState::get_shader(bool pixel) const {
     return pixel ? state_.pixel_shader : state_.vertex_shader;
 }
 
-bool NativeDeviceState::shader_bytecode(bool pixel, std::vector<std::uint32_t> &out) const {
+const std::vector<std::uint32_t> *NativeDeviceState::shader_bytecode_view(bool pixel) const {
     const std::uint32_t active = pixel ? state_.pixel_shader : state_.vertex_shader;
     const auto &shaders = pixel ? pixel_shaders_ : vertex_shaders_;
     const auto it = shaders.find(active);
-    if (!active || it == shaders.end()) {
+    return !active || it == shaders.end() ? nullptr : &it->second;
+}
+
+bool NativeDeviceState::shader_bytecode(bool pixel, std::vector<std::uint32_t> &out) const {
+    const auto *code = shader_bytecode_view(pixel);
+    if (!code) {
         out.clear();
         return false;
     }
     try {
-        out = it->second;
+        out = *code;
         return true;
     } catch (const std::bad_alloc &) {
         out.clear();

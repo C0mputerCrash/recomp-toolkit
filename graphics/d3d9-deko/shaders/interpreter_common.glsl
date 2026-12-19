@@ -3,6 +3,8 @@
 layout(std430, binding=0) readonly buffer Code { uvec4 code[]; };
 layout(std140, binding=0) uniform Constants {
     vec4 fc[512];
+};
+layout(std140, binding=1) uniform DrawState {
     ivec4 ic[16];
     uvec4 bc[4];
     vec4 params[8];
@@ -11,9 +13,10 @@ layout(std140, binding=0) uniform Constants {
     vec4 lodBias[4];
 };
 
-#ifndef D9_FAST
+#if !defined(D9_FAST) && !defined(D9_FAST_VERTEX)
 vec4 r[32], v[16], t[8], address;
 vec4 outputs[16];
+int loopAddress;
 
 vec4 sourceValue(uvec4 s) {
     uint type=s.x, index=s.y;
@@ -22,7 +25,8 @@ vec4 sourceValue(uvec4 s) {
     else if(type==1u && index<16u) a=v[index];
     else if(type==2u) {
         int i=int(index);
-        if((s.w & 256u)!=0u) i+=int(address[(s.w>>9u)&3u]);
+        if((s.w & 256u)!=0u)
+            i+=(s.w&2048u)!=0u?loopAddress:int(address[(s.w>>9u)&3u]);
         a=fc[clamp(i,0,511)];
     }
     else if(type==3u) a=index<8u?t[index]:address;
@@ -101,7 +105,9 @@ void executeD9(uint count, bool pixel) {
     for(int i=0;i<16;++i) outputs[i]=vec4(0.0);
     if(pixel) outputs[0].a=1.0; else outputs[11].x=1.0;
     address=vec4(0.0);
-    uint loopPc[8], loopEnd[8], loopRemaining[8];
+    loopAddress=0;
+    uint loopPc[8], loopEnd[8], loopRemaining[8], loopKind[8];
+    int loopSaved[8], loopStep[8];
     int depth=0;
     uint pc=0u;
     // The CPU validates control flow and bounds the instruction budget.
@@ -109,15 +115,26 @@ void executeD9(uint count, bool pixel) {
         uint base=pc*6u;
         uvec4 h=code[base], d=code[base+1u];
         uint op=h.x;
-        if(op==38u) {
-            vec4 n=sourceValue(code[base+2u]);
+        if(op==27u || op==38u) {
+            vec4 n=sourceValue(code[base+(op==27u?3u:2u)]);
             uint repeats=uint(clamp(n.x,0.0,255.0));
             if(repeats==0u || depth>=8) {pc=h.w; continue;}
-            loopPc[depth]=pc+1u; loopEnd[depth]=h.w; loopRemaining[depth]=repeats; ++depth;
+            loopPc[depth]=pc+1u; loopEnd[depth]=h.w; loopRemaining[depth]=repeats;
+            loopKind[depth]=op; loopSaved[depth]=loopAddress; loopStep[depth]=int(n.z);
+            if(op==27u) loopAddress=int(n.y);
+            ++depth;
             ++pc; continue;
         }
-        if(op==39u) {
-            if(depth>0) {--loopRemaining[depth-1]; if(loopRemaining[depth-1]>0u) {pc=loopPc[depth-1];continue;} --depth;}
+        if(op==29u || op==39u) {
+            if(depth>0) {
+                int d=depth-1;
+                --loopRemaining[d];
+                if(loopRemaining[d]>0u) {
+                    if(loopKind[d]==27u) loopAddress+=loopStep[d];
+                    pc=loopPc[d];continue;
+                }
+                loopAddress=loopSaved[d]; --depth;
+            }
             ++pc; continue;
         }
         if(op==40u || op==41u) {
@@ -129,7 +146,9 @@ void executeD9(uint count, bool pixel) {
         if(op==43u || op==0u) {++pc;continue;}
         if(op==44u || op==45u) {
             bool take=op==44u || compareValues(h.y,sourceValue(code[base+2u]).x,sourceValue(code[base+3u]).x);
-            if(take && depth>0) {pc=loopEnd[--depth];continue;}
+            if(take && depth>0) {
+                --depth; pc=loopEnd[depth]; loopAddress=loopSaved[depth]; continue;
+            }
             ++pc;continue;
         }
         vec4 a=sourceValue(code[base+2u]), b=sourceValue(code[base+3u]), c=sourceValue(code[base+4u]);

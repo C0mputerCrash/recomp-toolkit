@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -100,6 +101,131 @@ struct alignas(16) Constants {
     std::array<float, 4 * 4> bias{};
 };
 static_assert(sizeof(Constants) == 8832);
+
+using Matrix = std::array<float, 16>;
+
+Matrix multiply(const Matrix &a, const Matrix &b) {
+    Matrix out{};
+    for (unsigned r = 0; r < 4; ++r)
+        for (unsigned c = 0; c < 4; ++c)
+            for (unsigned k = 0; k < 4; ++k)
+                out[r * 4 + c] += a[r * 4 + k] * b[k * 4 + c];
+    return out;
+}
+
+void transform_vector(const Matrix &m, const float *v, float w, float *out) {
+    for (unsigned c = 0; c < 3; ++c)
+        out[c] = v[0] * m[c] + v[1] * m[4 + c] + v[2] * m[8 + c] + w * m[12 + c];
+}
+
+bool fixed_vertex_constants(const d3d9_gl::NativeDeviceState &device,
+                            const d3d9_gl::NativeDeviceSnapshot &s, bool transformed, bool normal,
+                            bool color0, bool color1, const std::array<unsigned, 8> &tex_dimensions,
+                            Constants &out, std::string &error) {
+    Matrix world{}, view{}, projection{};
+    if (!device.get_transform(256, world) || !device.get_transform(2, view) ||
+        !device.get_transform(3, projection)) {
+        error = "missing fixed-function transform";
+        return false;
+    }
+    if (!transformed && (s.render_states[151] || s.render_states[167])) {
+        error = "fixed-function vertex blending is unsupported";
+        return false;
+    }
+    const Matrix world_view = multiply(world, view);
+    const Matrix wvp = multiply(world_view, projection);
+    std::copy(world_view.begin(), world_view.end(), out.floats.begin());
+    std::copy(wvp.begin(), wvp.end(), out.floats.begin() + 16);
+    float a[9] = {world_view[0], world_view[1], world_view[2], world_view[4], world_view[5],
+                  world_view[6], world_view[8], world_view[9], world_view[10]};
+    float cofactor[9] = {
+        a[4] * a[8] - a[5] * a[7], a[5] * a[6] - a[3] * a[8], a[3] * a[7] - a[4] * a[6],
+        a[2] * a[7] - a[1] * a[8], a[0] * a[8] - a[2] * a[6], a[1] * a[6] - a[0] * a[7],
+        a[1] * a[5] - a[2] * a[4], a[2] * a[3] - a[0] * a[5], a[0] * a[4] - a[1] * a[3]};
+    const float det = a[0] * cofactor[0] + a[1] * cofactor[1] + a[2] * cofactor[2];
+    if (!transformed && normal && (!std::isfinite(det) || std::abs(det) < 1e-20f)) {
+        error = "singular fixed-function normal transform";
+        return false;
+    }
+    if (std::isfinite(det) && std::abs(det) >= 1e-20f)
+        for (unsigned r = 0; r < 3; ++r)
+            for (unsigned c = 0; c < 3; ++c)
+                out.floats[(8 + r) * 4 + c] = cofactor[r * 3 + c] / det;
+    std::copy_n(s.material.begin(), 16, out.floats.begin() + 11 * 4);
+    out.floats[16 * 4] = s.material[16];
+    const unsigned ambient = s.render_states[139];
+    constexpr unsigned shifts[] = {16, 8, 0, 24};
+    for (unsigned c = 0; c < 4; ++c)
+        out.floats[15 * 4 + c] = float((ambient >> shifts[c]) & 255u) / 255.f;
+    out.ints[0] = s.render_states[137] != 0;
+    out.ints[1] = s.render_states[143] != 0;
+    out.ints[2] = s.render_states[29] != 0;
+    out.ints[3] = s.render_states[142] != 0;
+    out.ints[4] = s.render_states[145];
+    out.ints[5] = s.render_states[147];
+    out.ints[6] = s.render_states[146];
+    out.ints[7] = s.render_states[148];
+    out.ints[8] = s.render_states[141] != 0;
+    out.ints[9] = normal;
+    out.ints[10] = color0;
+    out.ints[11] = color1;
+    unsigned count = 0;
+    for (const auto &enabled : s.light_enabled) {
+        if (!enabled.second)
+            continue;
+        const auto light = s.lights.find(enabled.first);
+        if (light == s.lights.end() || count >= 8) {
+            if (!transformed && out.ints[0]) {
+                error = "missing light or more than eight fixed-function lights";
+                return false;
+            }
+            continue;
+        }
+        const auto &v = light->second.values;
+        float *dst = out.floats.data() + (17 + 7 * count++) * 4;
+        transform_vector(view, v.data() + 12, 1, dst);
+        dst[3] = float(light->second.type);
+        transform_vector(view, v.data() + 15, 0, dst + 4);
+        dst[7] = v[18];
+        std::copy_n(v.begin(), 4, dst + 8);
+        std::copy_n(v.begin() + 4, 4, dst + 12);
+        std::copy_n(v.begin() + 8, 4, dst + 16);
+        dst[20] = v[20];
+        dst[21] = v[21];
+        dst[22] = v[22];
+        dst[23] = v[19];
+        dst[24] = std::cos(v[23] * .5f);
+        dst[25] = std::cos(v[24] * .5f);
+    }
+    out.params[23] = float(count);
+    out.params[16] = s.render_states[48] ? 1.f : 0.f;
+    for (unsigned c = 0; c < 3; ++c)
+        std::memcpy(&out.params[12 + c + 1], &s.render_states[36 + c], sizeof(float));
+    out.params[12] = float(s.render_states[140]);
+    std::memcpy(&out.params[15], &s.render_states[38], sizeof(float));
+    out.params[11] = s.render_states[28] ? 1.f : 0.f;
+    for (unsigned stage = 0; stage < 8; ++stage) {
+        const unsigned coord = s.texture_stage_states[stage][11];
+        const unsigned flags = s.texture_stage_states[stage][24];
+        const unsigned source = coord & 0xffffu, generation = coord >> 16;
+        if ((!generation && source >= 8) || generation > 4 || (flags & ~0x107u) ||
+            (flags & 7u) > 4 || ((flags & 0x100u) && (flags & 7u) < 2)) {
+            error = "unsupported fixed-function texture coordinates";
+            return false;
+        }
+        out.ints[12 + stage * 4] = std::int32_t(source < 8 ? source : 0);
+        out.ints[13 + stage * 4] = std::int32_t(generation);
+        out.ints[14 + stage * 4] = std::int32_t(flags);
+        out.ints[15 + stage * 4] = std::int32_t(tex_dimensions[source < 8 ? source : 0]);
+        Matrix texture{};
+        if (!device.get_transform(16 + stage, texture)) {
+            error = "missing fixed-function texture transform";
+            return false;
+        }
+        std::copy(texture.begin(), texture.end(), out.floats.begin() + (80 + stage * 4) * 4);
+    }
+    return true;
+}
 
 struct Image {
     DkMemBlock memory{};
@@ -257,7 +383,8 @@ struct Renderer::Impl {
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
     unsigned batch_slot = 0;
-    DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{};
+    DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{}, fast_vertex{},
+        fixed_vertex_shader{}, fixed_fragment{};
     DkSwapchain swapchain{};
     DkMemBlock swap_memory{};
     std::array<DkImage, 3> swap_images{};
@@ -265,17 +392,20 @@ struct Renderer::Impl {
     std::map<std::uint32_t, std::unique_ptr<Image>> images;
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
+    std::map<std::pair<bool, std::uint32_t>, const ShaderProgram *> bound_programs;
+    std::uint64_t shader_revision = 0;
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::vector<std::uint32_t>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
     std::array<Constants, 2> last_constants{};
-    std::array<std::uint32_t, 2> constant_offsets{};
+    std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<bool, 2> constants_valid{};
     bool pending = false;
     bool metrics = false;
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
+    std::array<std::uint64_t, 3> metric_vertex{}, metric_pixel{};
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
     int slot = -1;
 
@@ -389,16 +519,27 @@ struct Renderer::Impl {
         shader_uploads.emplace(&shader, offset);
         return true;
     }
-    bool upload_constants(unsigned stage, const Constants &value, std::uint32_t &offset) {
-        if (constants_valid[stage] &&
-            std::memcmp(&last_constants[stage], &value, sizeof(value)) == 0) {
-            offset = constant_offsets[stage];
-            return true;
+    bool upload_constants(unsigned stage, const Constants &value, std::uint32_t &offset,
+                          std::uint32_t &state_offset) {
+        constexpr auto float_size = sizeof(value.floats);
+        constexpr auto state_size = sizeof(Constants) - float_size;
+        auto &last = last_constants[stage];
+        auto *last_state = reinterpret_cast<std::uint8_t *>(&last) + float_size;
+        const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + float_size;
+        if (!constants_valid[stage] ||
+            std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0) {
+            if (!upload(value.floats.data(), float_size, DK_UNIFORM_BUF_ALIGNMENT,
+                        constant_offsets[stage]))
+                return false;
+            last.floats = value.floats;
         }
-        if (!upload(&value, sizeof(value), DK_UNIFORM_BUF_ALIGNMENT, offset))
-            return false;
-        last_constants[stage] = value;
-        constant_offsets[stage] = offset;
+        if (!constants_valid[stage] || std::memcmp(last_state, state, state_size) != 0) {
+            if (!upload(state, state_size, DK_UNIFORM_BUF_ALIGNMENT, state_offsets[stage]))
+                return false;
+            std::memcpy(last_state, state, state_size);
+        }
+        offset = constant_offsets[stage];
+        state_offset = state_offsets[stage];
         constants_valid[stage] = true;
         return true;
     }
@@ -498,8 +639,13 @@ struct Renderer::Impl {
         const auto fsize = aligned(sizeof(shaders::fsh), DK_SHADER_CODE_ALIGNMENT);
         const auto dsize = aligned(sizeof(shaders::depth_fsh), DK_SHADER_CODE_ALIGNMENT);
         const auto fast_size = aligned(sizeof(shaders::fast_fsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto fixed_fsize = aligned(sizeof(shaders::fixed_fsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto fast_vsize = aligned(sizeof(shaders::fast_vsh), DK_SHADER_CODE_ALIGNMENT);
+        const auto fixed_vsize = aligned(sizeof(shaders::fixed_vsh), DK_SHADER_CODE_ALIGNMENT);
         code =
-            block(device, vsize + fsize + dsize + fast_size + DK_SHADER_CODE_UNUSABLE_SIZE,
+            block(device,
+                  vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize +
+                      DK_SHADER_CODE_UNUSABLE_SIZE,
                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
         descriptors = block(device, descriptor_count * sizeof(DkImageDescriptor),
                             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -514,6 +660,12 @@ struct Renderer::Impl {
         std::memcpy(dst + vsize, shaders::fsh, sizeof(shaders::fsh));
         std::memcpy(dst + vsize + fsize, shaders::depth_fsh, sizeof(shaders::depth_fsh));
         std::memcpy(dst + vsize + fsize + dsize, shaders::fast_fsh, sizeof(shaders::fast_fsh));
+        std::memcpy(dst + vsize + fsize + dsize + fast_size, shaders::fixed_fsh,
+                    sizeof(shaders::fixed_fsh));
+        std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize, shaders::fast_vsh,
+                    sizeof(shaders::fast_vsh));
+        std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize,
+                    shaders::fixed_vsh, sizeof(shaders::fixed_vsh));
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, code, 0);
         dkShaderInitialize(&vertex, &sm);
@@ -523,6 +675,13 @@ struct Renderer::Impl {
         dkShaderInitialize(&depth_fragment, &sm);
         dkShaderMakerDefaults(&sm, code, vsize + fsize + dsize);
         dkShaderInitialize(&fast_fragment, &sm);
+        dkShaderMakerDefaults(&sm, code, vsize + fsize + dsize + fast_size);
+        dkShaderInitialize(&fixed_fragment, &sm);
+        dkShaderMakerDefaults(&sm, code, vsize + fsize + dsize + fast_size + fixed_fsize);
+        dkShaderInitialize(&fast_vertex, &sm);
+        dkShaderMakerDefaults(&sm, code,
+                              vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize);
+        dkShaderInitialize(&fixed_vertex_shader, &sm);
         DkCmdBufMaker cm;
         dkCmdBufMakerDefaults(&cm, device);
         commands = dkCmdBufCreate(&cm);
@@ -749,17 +908,32 @@ struct Renderer::Impl {
         return true;
     }
 
-    const ShaderProgram *program(const std::vector<std::uint32_t> &bytecode, bool pixel,
+    const ShaderProgram *program(const d3d9_gl::NativeDeviceState &state, bool pixel,
                                  std::string &error) {
-        auto key = bytecode;
+        if (shader_revision != state.shader_revision()) {
+            bound_programs.clear();
+            shader_revision = state.shader_revision();
+        }
+        const auto binding = std::make_pair(pixel, state.get_shader(pixel));
+        const auto bound = bound_programs.find(binding);
+        if (bound != bound_programs.end())
+            return bound->second;
+        const auto *bytecode = state.shader_bytecode_view(pixel);
+        if (!bytecode) {
+            error = "missing D3D9 shader bytecode";
+            return nullptr;
+        }
+        auto key = *bytecode;
         key.insert(key.begin(), pixel ? 1u : 0u);
         auto it = shaders.find(key);
-        if (it != shaders.end())
-            return &it->second;
-        ShaderProgram compiled;
-        if (!compile_shader(bytecode.data(), bytecode.size(), pixel, compiled, error))
-            return nullptr;
-        return &shaders.emplace(std::move(key), std::move(compiled)).first->second;
+        if (it == shaders.end()) {
+            ShaderProgram compiled;
+            if (!compile_shader(bytecode->data(), bytecode->size(), pixel, compiled, error))
+                return nullptr;
+            it = shaders.emplace(std::move(key), std::move(compiled)).first;
+        }
+        bound_programs.emplace(binding, &it->second);
+        return &it->second;
     }
 
     void constants(const d3d9_gl::NativeDeviceSnapshot &s, const ShaderProgram &p, bool pixel,
@@ -992,13 +1166,8 @@ struct Renderer::Impl {
         const auto &s = native.state().snapshot();
         ShaderProgram fixed_vertex, fixed_pixel;
         const bool fixed_vs = !s.vertex_shader, fixed_ps = !s.pixel_shader;
-        bool has_color0 = false, has_color1 = false;
-        std::vector<std::uint32_t> vs, ps;
-        if ((!fixed_vs && !native.state().shader_bytecode(false, vs)) ||
-            (!fixed_ps && !native.state().shader_bytecode(true, ps))) {
-            error = "missing D3D9 shader bytecode";
-            return false;
-        }
+        bool has_color0 = false, has_color1 = false, has_normal = false, transformed = false;
+        std::array<unsigned, 8> tex_dimensions{{4, 4, 4, 4, 4, 4, 4, 4}};
         if (fixed_vs) {
             std::vector<NativeVertexElement> elements;
             if (!native.state().vertex_declaration(s.declaration, elements)) {
@@ -1008,46 +1177,85 @@ struct Renderer::Impl {
             bool position = false;
             for (const auto &e : elements) {
                 int slot = -1;
-                if (e.usage == 9 && e.usage_index == 0) {
+                if ((e.usage == 0 || e.usage == 9) && e.usage_index == 0) {
                     slot = 0;
+                    if (position) {
+                        error = "multiple fixed-function positions";
+                        return false;
+                    }
                     position = true;
+                    transformed = e.usage == 9;
+                } else if (e.usage == 3 && e.usage_index == 0) {
+                    slot = 11;
+                    has_normal = true;
+                } else if (e.usage == 1 || e.usage == 2) {
+                    error = "fixed-function vertex blending is unsupported";
+                    return false;
                 } else if (e.usage == 10 && e.usage_index < 2) {
                     slot = 1 + int(e.usage_index);
                     has_color0 |= slot == 1;
                     has_color1 |= slot == 2;
                 } else if (e.usage == 5 && e.usage_index < 8) {
                     slot = 3 + int(e.usage_index);
+                    constexpr unsigned dimensions[] = {1, 2, 3, 4, 4, 4, 2, 4, 4,
+                                                       2, 4, 2, 4, 3, 3, 2, 4};
+                    if (e.type >= std::size(dimensions)) {
+                        error = "unsupported fixed-function texture coordinate format";
+                        return false;
+                    }
+                    tex_dimensions[e.usage_index] = dimensions[e.type];
                 }
                 if (slot >= 0)
                     fixed_vertex.inputs.push_back({e.usage, e.usage_index, std::uint32_t(slot)});
             }
             if (!position) {
-                error = "deko3d fixed function requires transformed POSITIONT vertices";
+                error = "fixed-function vertex position missing";
                 return false;
             }
         }
-        std::array<std::uint32_t, 7> stage{};
+        std::array<std::array<std::uint32_t, 9>, 8> stages{};
+        unsigned stage_count = 0;
         if (fixed_ps) {
-            for (unsigned n = 1; n <= 6; ++n)
-                if (!native.state().get_texture_stage_state(0, n, stage[n])) {
-                    error = "invalid fixed-function texture stage";
+            constexpr unsigned states[] = {1, 2, 3, 4, 5, 6, 26, 27, 28};
+            auto valid_op = [](unsigned op) {
+                return (op >= 1 && op <= 16) || (op >= 18 && op <= 21) || (op >= 24 && op <= 26);
+            };
+            auto valid_arg = [](unsigned arg) { return !(arg & ~0x3fu) && (arg & 15u) <= 6; };
+            auto uses_texture = [](unsigned op, unsigned a, unsigned b, unsigned c) {
+                if (op == 1)
+                    return false;
+                if (op == 2)
+                    return (a & 15u) == 2;
+                if (op == 3)
+                    return (b & 15u) == 2;
+                return op == 13 || op == 15 || (a & 15u) == 2 || (b & 15u) == 2 ||
+                       ((op == 25 || op == 26) && (c & 15u) == 2);
+            };
+            for (; stage_count < 8; ++stage_count) {
+                auto &stage = stages[stage_count];
+                for (unsigned n = 0; n < std::size(states); ++n)
+                    if (!native.state().get_texture_stage_state(stage_count, states[n], stage[n])) {
+                        error = "invalid fixed-function texture stage";
+                        return false;
+                    }
+                if (stage[0] == 1)
+                    break;
+                if (!valid_op(stage[0]) || !valid_op(stage[3]) ||
+                    !std::all_of(stage.begin() + 1, stage.begin() + 3, valid_arg) ||
+                    !std::all_of(stage.begin() + 4, stage.begin() + 8, valid_arg) ||
+                    (stage[8] != 1 && stage[8] != 5)) {
+                    error = "unsupported fixed-function texture operation";
                     return false;
                 }
-            std::uint32_t next = 1;
-            native.state().get_texture_stage_state(1, 1, next);
-            auto valid_op = [](std::uint32_t op) { return op >= 1 && op <= 11; };
-            auto valid_arg = [](std::uint32_t arg) { return !(arg & ~0x3fu) && (arg & 15u) <= 4; };
-            if (next != 1 || !valid_op(stage[1]) || !valid_op(stage[4]) || !valid_arg(stage[2]) ||
-                !valid_arg(stage[3]) || !valid_arg(stage[5]) || !valid_arg(stage[6])) {
-                error = "unsupported fixed-function texture stages";
-                return false;
+                if (uses_texture(stage[0], stage[1], stage[2], stage[6]) ||
+                    uses_texture(stage[3], stage[4], stage[5], stage[7]))
+                    fixed_pixel.ir.sampled_slots |= std::uint16_t(1u << stage_count);
             }
-            fixed_pixel.ir.sampled_slots = 1;
         }
-        const auto *vp = fixed_vs ? &fixed_vertex : program(vs, false, error);
+        const auto *vp = fixed_vs ? &fixed_vertex : program(native.state(), false, error);
         if (!vp)
             return false;
-        const auto *pp = fixed_ps ? &fixed_pixel : program(ps, true, error);
+        const auto *pp = fixed_ps ? &fixed_pixel : program(native.state(), true, error);
         if (!pp)
             return false;
         auto view = native.draw_view();
@@ -1086,7 +1294,10 @@ struct Renderer::Impl {
         constants(s, *vp, false, raster, vc);
         constants(s, *pp, true, raster, pc);
         if (fixed_vs) {
-            vc.params[20] = 1;
+            if (!fixed_vertex_constants(native.state(), s, transformed, has_normal, has_color0,
+                                        has_color1, tex_dimensions, vc, error))
+                return false;
+            vc.params[20] = transformed ? 1.f : 2.f;
             vc.params[21] = has_color0 ? 1.f : 0.f;
             vc.params[22] = has_color1 ? 1.f : 0.f;
             vc.params[24] = float(raster.x);
@@ -1094,13 +1305,35 @@ struct Renderer::Impl {
             vc.params[26] = float(raster.width);
             vc.params[27] = float(raster.height);
         }
+        const bool fast_vs = !fixed_vs && vp->fast_vertex.mode != 0;
+        if (fast_vs) {
+            const auto &fast = vp->fast_vertex;
+            vc.ints[0] = std::int32_t(fast.mode);
+            vc.ints[1] = std::int32_t(fast.position);
+            std::copy(fast.rows.begin(), fast.rows.end(), vc.ints.begin() + 4);
+            std::copy(fast.varyings.begin(), fast.varyings.end(), vc.ints.begin() + 8);
+        }
         if (fixed_ps) {
-            pc.params[20] = 1;
-            for (unsigned n = 1; n <= 6; ++n)
-                pc.params[20 + n] = float(stage[n]);
             constexpr unsigned shifts[] = {16, 8, 0, 24};
+            pc.ints.fill(0);
+            pc.bools.fill(0);
             for (unsigned n = 0; n < 4; ++n)
                 pc.params[28 + n] = float((s.render_states[60] >> shifts[n]) & 255u) / 255.f;
+            pc.params[18] = s.render_states[29] ? 1.f : 0.f;
+            for (unsigned n = 0; n < stage_count; ++n) {
+                const auto &stage = stages[n];
+                auto *dst = pc.ints.data() + n * 8;
+                for (unsigned k = 0; k < 7; ++k)
+                    dst[k] = std::int32_t(stage[k]);
+                dst[7] = std::int32_t(stage[7] | (stage[8] << 8));
+                const unsigned transform =
+                    fixed_vs && !transformed ? s.texture_stage_states[n][24] : 0;
+                pc.bools[n] =
+                    transform | ((fixed_pixel.ir.sampled_slots & (1u << n)) ? 0x10000u : 0u);
+                const unsigned color = s.texture_stage_states[n][32];
+                for (unsigned k = 0; k < 4; ++k)
+                    pc.floats[n * 4 + k] = float((color >> shifts[k]) & 255u) / 255.f;
+            }
         }
         const bool fast_ps = !fixed_ps && pp->fast_pixel.mode != 0;
         if (fast_ps) {
@@ -1115,10 +1348,10 @@ struct Renderer::Impl {
             return false;
         if (data_offset > data_size * 3 / 4)
             rotate_batch();
-        std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0;
-        if ((!fixed_vs && !upload_shader(*vp, vcode)) ||
-            (!fixed_ps && !fast_ps && !upload_shader(*pp, pcode)) || !upload_constants(0, vc, vu) ||
-            !upload_constants(1, pc, pu)) {
+        std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0, vstate = 0, pstate = 0;
+        if ((!fixed_vs && !fast_vs && !upload_shader(*vp, vcode)) ||
+            (!fixed_ps && !fast_ps && !upload_shader(*pp, pcode)) ||
+            !upload_constants(0, vc, vu, vstate) || !upload_constants(1, pc, pu, pstate)) {
             error = "deko3d shader upload arena exhausted";
             return false;
         }
@@ -1222,13 +1455,21 @@ struct Renderer::Impl {
         dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), sampler_count);
         dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
         raster_state(raster, has_depth);
-        const DkShader *stages[] = {&vertex, fast_ps            ? &fast_fragment
-                                             : pp->writes_depth ? &depth_fragment
-                                                                : &fragment};
-        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
-        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), sizeof(vc));
-        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), sizeof(pc));
-        if (!vp->words.empty())
+        const DkShader *shader_stages[] = {fixed_vs  ? &fixed_vertex_shader
+                                           : fast_vs ? &fast_vertex
+                                                     : &vertex,
+                                           fixed_ps           ? &fixed_fragment
+                                           : fast_ps          ? &fast_fragment
+                                           : pp->writes_depth ? &depth_fragment
+                                                              : &fragment};
+        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, shader_stages, 2);
+        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), sizeof(vc.floats));
+        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), sizeof(pc.floats));
+        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 1, address(vstate),
+                                  sizeof(Constants) - sizeof(vc.floats));
+        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 1, address(pstate),
+                                  sizeof(Constants) - sizeof(pc.floats));
+        if (!vp->words.empty() && !fast_vs)
             dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 0, address(vcode),
                                       std::uint32_t(vp->words.size() * sizeof(Word)));
         if (!pp->words.empty() && !fast_ps)
@@ -1251,6 +1492,10 @@ struct Renderer::Impl {
         pending = true;
         ++draws;
         ++metric_draws;
+        if (metrics) {
+            ++metric_vertex[fixed_vs ? 0 : fast_vs ? 1 : 2];
+            ++metric_pixel[fixed_ps ? 0 : fast_ps ? 1 : 2];
+        }
         for (const auto &t : s.render_targets)
             if (t.view) {
                 auto it = images.find(t.resource);
@@ -1367,17 +1612,23 @@ bool Renderer::present(std::string &error) {
             i.metric_start = now;
         if (++i.metric_frames >= 120) {
             const auto elapsed = now - i.metric_start;
-            std::fprintf(stderr,
-                         "[deko3d] frames=%llu wall_ms=%.3f draws=%llu upload_bytes=%llu "
-                         "batch_waits=%llu shaders=%zu images=%zu descriptors=%u samplers=%u\n",
-                         (unsigned long long)i.metric_frames,
-                         double(elapsed) / (1e6 * i.metric_frames),
-                         (unsigned long long)i.metric_draws, (unsigned long long)i.metric_bytes,
-                         (unsigned long long)i.metric_waits, i.shaders.size(), i.images.size(),
-                         i.image_count, i.sampler_count);
+            std::fprintf(
+                stderr,
+                "[deko3d] frames=%llu wall_ms=%.3f draws=%llu upload_bytes=%llu "
+                "batch_waits=%llu shaders=%zu images=%zu descriptors=%u samplers=%u "
+                "vs_fixed/fast/interp=%llu/%llu/%llu ps_fixed/fast/interp=%llu/%llu/%llu\n",
+                (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
+                (unsigned long long)i.metric_draws, (unsigned long long)i.metric_bytes,
+                (unsigned long long)i.metric_waits, i.shaders.size(), i.images.size(),
+                i.image_count, i.sampler_count, (unsigned long long)i.metric_vertex[0],
+                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
+                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
+                (unsigned long long)i.metric_pixel[2]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
+            i.metric_vertex = {};
+            i.metric_pixel = {};
         }
     }
     return true;

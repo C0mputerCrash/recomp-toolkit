@@ -13,6 +13,11 @@ namespace d3d9_deko {
 using Word = std::array<std::uint32_t, 4>;
 
 struct ShaderProgram {
+    struct FastVertex {
+        std::uint32_t mode = 0, position = 0;
+        std::array<std::int32_t, 4> rows{};
+        std::array<std::int32_t, 11> varyings{{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}};
+    } fast_vertex;
     struct FastPixel {
         std::uint32_t mode = 0, texcoord = 0, color = 0, sampler = 0;
     } fast_pixel;

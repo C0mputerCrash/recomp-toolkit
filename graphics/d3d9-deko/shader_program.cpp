@@ -27,9 +27,9 @@ struct Block {
 };
 
 bool supported(std::uint32_t op) {
-    return op <= kM3x2 || (op >= kPow && op <= kMova) || op == kTexkill || op == kTex ||
-           op == kExpp || op == kLogp || op == kCnd || op == kCmp || op == kDp2add || op == kDsx ||
-           op == kDsy || op == kTexldl;
+    return op <= kM3x2 || op == kLoop || op == kEndloop || (op >= kPow && op <= kMova) ||
+           op == kTexkill || op == kTex || op == kExpp || op == kLogp || op == kCnd || op == kCmp ||
+           op == kDp2add || op == kDsx || op == kDsy || op == kTexldl;
 }
 int varying_slot(const Program &p, const Source &s) {
     if (s.modifier || s.relative || s.swizzle != 0xe4)
@@ -93,6 +93,65 @@ ShaderProgram::FastPixel classify_pixel(const Program &p) {
         fast.color = unsigned(color);
     }
     return fast;
+}
+
+ShaderProgram::FastVertex classify_vertex(const std::vector<Word> &words) {
+    ShaderProgram::FastVertex fast{};
+    auto source = [](const Word &s) -> int {
+        if (s[2] != 0xe4 || s[3])
+            return -1;
+        if (s[0] == kInput && s[1] < 16)
+            return int(s[1]);
+        if (s[0] == kConst && s[1] < 512)
+            return int(s[1] + 16);
+        return -1;
+    };
+    unsigned position_mask = 0;
+    bool written[11]{};
+    for (std::size_t n = 0; n < words.size(); n += 6) {
+        const auto &h = words[n];
+        const auto &d = words[n + 1];
+        const auto &a = words[n + 2];
+        const auto &b = words[n + 3];
+        if (h[0] == kNop)
+            continue;
+        if (h[1] || d[0] != kRasterOut || d[3] || !d[2] || d[2] > 15)
+            return {};
+        int src = source(a);
+        if (src < 0)
+            return {};
+        if (d[1] == 0) {
+            if (h[0] == kMov && d[2] == 15 && !position_mask) {
+                fast.mode = 1;
+                fast.position = unsigned(src);
+                position_mask = 15;
+            } else if (h[0] == kM4x4 && d[2] == 15 && !position_mask && b[0] == kConst &&
+                       b[1] <= 508 && b[2] == 0xe4 && !b[3]) {
+                fast.mode = 2;
+                fast.position = unsigned(src);
+                for (unsigned k = 0; k < 4; ++k)
+                    fast.rows[k] = std::int32_t(b[1] + k);
+                position_mask = 15;
+            } else if (h[0] == kDp4 && (d[2] & (d[2] - 1)) == 0 && !(position_mask & d[2]) &&
+                       b[0] == kConst && b[1] < 512 && b[2] == 0xe4 && !b[3] &&
+                       (!position_mask || (fast.mode == 2 && fast.position == unsigned(src)))) {
+                unsigned component = 0;
+                while ((1u << component) != d[2])
+                    ++component;
+                fast.mode = 2;
+                fast.position = unsigned(src);
+                fast.rows[component] = std::int32_t(b[1]);
+                position_mask |= d[2];
+            } else
+                return {};
+        } else {
+            if (d[1] > 11 || h[0] != kMov || d[2] != 15 || written[d[1] - 1])
+                return {};
+            written[d[1] - 1] = true;
+            fast.varyings[d[1] - 1] = src;
+        }
+    }
+    return position_mask == 15 ? fast : ShaderProgram::FastVertex{};
 }
 
 } // namespace
@@ -212,6 +271,7 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
         if (pixel && p.major == 1 && i.opcode == kTex && i.source_count == 0)
             w[2] = {kAddress, d.index, 0xe4u, 0};
         switch (i.opcode) {
+        case kLoop:
         case kRep:
         case kIf:
         case kIfc:
@@ -222,7 +282,8 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             blocks.push_back({i.opcode, at, {}, false});
             break;
         case kElse:
-            if (blocks.empty() || blocks.back().opcode == kRep || blocks.back().has_else) {
+            if (blocks.empty() || blocks.back().opcode == kRep || blocks.back().opcode == kLoop ||
+                blocks.back().has_else) {
                 error = "unmatched ELSE";
                 return false;
             }
@@ -231,7 +292,7 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             blocks.back().has_else = true;
             break;
         case kEndif:
-            if (blocks.empty() || blocks.back().opcode == kRep) {
+            if (blocks.empty() || blocks.back().opcode == kRep || blocks.back().opcode == kLoop) {
                 error = "unmatched ENDIF";
                 return false;
             }
@@ -239,8 +300,9 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             blocks.pop_back();
             break;
         case kEndrep:
-            if (blocks.empty() || blocks.back().opcode != kRep) {
-                error = "unmatched ENDREP";
+        case kEndloop:
+            if (blocks.empty() || blocks.back().opcode != (i.opcode == kEndrep ? kRep : kLoop)) {
+                error = "unmatched ENDREP or ENDLOOP";
                 return false;
             }
             jump(blocks.back().at, at + 1);
@@ -250,8 +312,9 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             break;
         case kBreak:
         case kBreakc: {
-            auto it = std::find_if(blocks.rbegin(), blocks.rend(),
-                                   [](const Block &b) { return b.opcode == kRep; });
+            auto it = std::find_if(blocks.rbegin(), blocks.rend(), [](const Block &b) {
+                return b.opcode == kRep || b.opcode == kLoop;
+            });
             if (it == blocks.rend()) {
                 error = "BREAK outside REP";
                 return false;
@@ -269,6 +332,8 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
     }
     if (pixel)
         result.fast_pixel = classify_pixel(p);
+    else
+        result.fast_vertex = classify_vertex(result.words);
     out = std::move(result);
     error.clear();
     return true;

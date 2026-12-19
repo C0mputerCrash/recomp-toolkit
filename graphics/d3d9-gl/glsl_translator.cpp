@@ -106,9 +106,12 @@ struct Emitter {
                     return "d9_c" + std::to_string(s.index) + "()";
                 return bank() + '[' + std::to_string(s.index) + ']';
             }
-            const auto idx =
-                "clamp(int(a0." + std::string(1, kComponent[s.relative_component & 3u]) + ") + " +
-                std::to_string(s.index) + ", 0, " + std::to_string(p.const_limit() - 1) + ")";
+            const auto address =
+                s.relative_component == 4
+                    ? std::string("aL")
+                    : "int(a0." + std::string(1, kComponent[s.relative_component & 3u]) + ")";
+            const auto idx = "clamp(" + address + " + " + std::to_string(s.index) + ", 0, " +
+                             std::to_string(p.const_limit() - 1) + ")";
             return p.float_definitions.empty() ? bank() + '[' + idx + ']' : "d9_const(" + idx + ')';
         }
         case kAddress:
@@ -548,6 +551,24 @@ struct Emitter {
                 continue;
             }
             switch (i.opcode) {
+            case kLoop: {
+                if (i.sources[1].type != kConstInt) {
+                    fail("LOOP parameters are not an integer constant");
+                    return at;
+                }
+                const auto id = std::to_string(serial++);
+                body += "{int saved_al" + id + "=aL; ivec4 lp" + id + "=ivec4(" +
+                        src(i.sources[1]) + "); aL=lp" + id + ".y; for(int li" + id + "=0; li" +
+                        id + "<clamp(lp" + id + ".x,0,255); ++li" + id + ",aL+=lp" + id + ".z){\n";
+                const auto stop = sequence(at + 1, {kEndloop}, loops + 1);
+                if (stop >= p.code.size())
+                    fail("LOOP lacks ENDLOOP");
+                else
+                    at = stop;
+                body += "} aL=saved_al" + id + ";}\n";
+                ++at;
+                break;
+            }
             case kRep: {
                 if (i.sources[0].type != kConstInt) {
                     fail("REP count is not an integer constant");
@@ -603,6 +624,7 @@ struct Emitter {
                 ++at;
                 break;
             case kEndrep:
+            case kEndloop:
             case kElse:
             case kEndif:
                 fail("unexpected control instruction");
@@ -704,11 +726,12 @@ float d9_pow(float x,float y){float a=abs(x);return a==0.0?(y==0.0?1.0:0.0):pow(
         for (unsigned i = 0; i < 12; ++i)
             result.source += "layout(location=" + stage(i) + ") smooth out " +
                              (i >= 10 ? "float" : "vec4") + " d9_v" + stage(i) + ";\n";
-        result.source += "void main(){ vec4 r[32]; for(int i=0;i<32;++i)r[i]=vec4(0.0); vec4 "
-                         "a0=vec4(0.0),opos=vec4(0.0),ofog=vec4(1.0),opsize=vec4(1.0); vec4 od[2]; "
-                         "od[0]=od[1]=vec4(0.0); vec4 ot[8]; for(int i=0;i<8;++i)ot[i]=vec4(0.0); "
-                         "vec4 ov[12]; for(int i=0;i<12;++i)ov[i]=vec4(0.0); vec4 vv[16]; "
-                         "for(int i=0;i<16;++i)vv[i]=vec4(0.0);\n";
+        result.source +=
+            "void main(){ int aL=0; vec4 r[32]; for(int i=0;i<32;++i)r[i]=vec4(0.0); vec4 "
+            "a0=vec4(0.0),opos=vec4(0.0),ofog=vec4(1.0),opsize=vec4(1.0); vec4 od[2]; "
+            "od[0]=od[1]=vec4(0.0); vec4 ot[8]; for(int i=0;i<8;++i)ot[i]=vec4(0.0); "
+            "vec4 ov[12]; for(int i=0;i<12;++i)ov[i]=vec4(0.0); vec4 vv[16]; "
+            "for(int i=0;i<16;++i)vv[i]=vec4(0.0);\n";
         for (auto i : inputs)
             result.source +=
                 "vv[" + stage(i) +
@@ -801,7 +824,7 @@ float d9_pow(float x,float y){float a=abs(x);return a==0.0?(y==0.0?1.0:0.0):pow(
             result.source += "vec3 d9_linear_to_srgb(vec3 c){c=clamp(c,vec3(0.0),vec3(1.0));vec3 "
                              "lo=12.92*c;vec3 hi=1.055*pow(c,vec3(1.0/2.4))-0.055;return "
                              "mix(hi,lo,lessThanEqual(c,vec3(0.0031308)));}\n";
-        result.source += "void main(){vec4 r[32];for(int i=0;i<32;++i)r[i]=vec4(0.0);vec4 "
+        result.source += "void main(){int aL=0;vec4 r[32];for(int i=0;i<32;++i)r[i]=vec4(0.0);vec4 "
                          "tc[8]=vec4[8](d9_v2,d9_v3,d9_v4,d9_v5,d9_v6,d9_v7,d9_v8,d9_v9);vec4 "
                          "t[8]=tc;vec4 iv[16];for(int i=0;i<16;++i)iv[i]=vec4(0.0);\n";
         if (p.major >= 3) {

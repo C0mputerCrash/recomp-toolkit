@@ -168,6 +168,8 @@ if(RECOMP_D3D9_DEKO3D)
     COMMAND "${Python3_EXECUTABLE}" "${deko_sources}/build_shaders.py" --uam "${RECOMP_UAM}"
       --output "${deko_generated}" --header "${deko_generated}/embedded.h"
     DEPENDS "${deko_sources}/build_shaders.py" "${deko_sources}/shaders/interpreter_common.glsl"
+      "${deko_sources}/shaders/fast_vsh.glsl"
+      "${deko_sources}/shaders/fixed_vsh.glsl"
       "${deko_sources}/shaders/interpreter_vsh.glsl" "${deko_sources}/shaders/interpreter_fsh.glsl"
     VERBATIM)
   target_sources(recomp_dx PRIVATE "${RECOMP_ROOT}/platform/switch_deko_renderer.cpp"
