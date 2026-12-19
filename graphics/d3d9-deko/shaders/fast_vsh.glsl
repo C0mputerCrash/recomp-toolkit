@@ -25,5 +25,5 @@ void main() {
         int src=ic[2+(i>>2)][i&3];
         varyings[i]=src>=0?readSource(src):(i==10?vec4(1.0,0.0,0.0,0.0):vec4(0.0));
     }
-    varyings[11]=vec4(pos.w);
+    varyings[11]=vec4(pos.z);
 }

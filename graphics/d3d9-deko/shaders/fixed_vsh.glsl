@@ -149,7 +149,7 @@ void main() {
             fog=params[3].z!=params[3].y?(params[3].z-z)/(params[3].z-params[3].y):0.0;
     }
     varyings[10]=vec4(clamp(fog,0.0,1.0));
-    varyings[11]=vec4(params[5].x==1.0?p.z:pos.w);
+    varyings[11]=vec4(params[5].x==1.0?p.z:pos.z);
     gl_Position=pos;
     if(params[5].x!=1.0) gl_Position.xy+=params[0].xy*gl_Position.w;
 }

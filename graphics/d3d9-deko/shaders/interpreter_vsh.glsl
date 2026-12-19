@@ -29,5 +29,5 @@ void main() {
     gl_Position=outputs[0];
     gl_Position.xy+=params[0].xy*gl_Position.w;
     for(int i=0;i<11;++i) varyings[i]=outputs[i+1];
-    varyings[11]=vec4(gl_Position.w);
+    varyings[11]=vec4(gl_Position.z);
 }
