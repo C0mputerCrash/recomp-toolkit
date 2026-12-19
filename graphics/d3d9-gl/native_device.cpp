@@ -15,6 +15,26 @@
 namespace d3d9_gl {
 
 namespace {
+template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &bits, Fn &&visit) {
+    if (bits.none())
+        return;
+    for (std::size_t base = 0; base < N; base += 64) {
+        auto word = ((bits >> base) & std::bitset<N>(UINT64_MAX)).to_ullong();
+        while (word) {
+            auto scan = word;
+            std::size_t index = base;
+            for (unsigned step = 32; step; step >>= 1) {
+                if (!(scan & ((1ull << step) - 1))) {
+                    scan >>= step;
+                    index += step;
+                }
+            }
+            visit(index);
+            word &= word - 1;
+        }
+    }
+}
+
 std::uint64_t next_shader_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
@@ -1911,19 +1931,18 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
             captured_light_enabled = state_.light_enabled;
         }
         auto &values = block.values;
-        for (std::uint32_t state = 0; state < values.render_state_valid.size(); ++state)
-            if (values.render_state_valid.test(state))
-                values.render_states[state] = state_.render_states[state];
-        for (std::uint32_t stage = 0; stage < values.sampler_state_valid.size(); ++stage)
-            for (std::uint32_t state = 0; state < values.sampler_state_valid[stage].size(); ++state)
-                if (values.sampler_state_valid[stage].test(state))
-                    values.sampler_states[stage][state] = state_.sampler_states[stage][state];
-        for (std::uint32_t stage = 0; stage < values.texture_stage_state_valid.size(); ++stage)
-            for (std::uint32_t state = 0; state < values.texture_stage_state_valid[stage].size();
-                 ++state)
-                if (values.texture_stage_state_valid[stage].test(state))
-                    values.texture_stage_states[stage][state] =
-                        state_.texture_stage_states[stage][state];
+        visit_set_bits(values.render_state_valid, [&](std::size_t state) {
+            values.render_states[state] = state_.render_states[state];
+        });
+        for (std::size_t stage = 0; stage < values.sampler_state_valid.size(); ++stage)
+            visit_set_bits(values.sampler_state_valid[stage], [&](std::size_t state) {
+                values.sampler_states[stage][state] = state_.sampler_states[stage][state];
+            });
+        for (std::size_t stage = 0; stage < values.texture_stage_state_valid.size(); ++stage)
+            visit_set_bits(values.texture_stage_state_valid[stage], [&](std::size_t state) {
+                values.texture_stage_states[stage][state] =
+                    state_.texture_stage_states[stage][state];
+            });
         for (std::uint32_t stage = 0; stage < block.textures.size(); ++stage)
             if (block.textures.test(stage))
                 values.textures[stage] = state_.textures[stage];
@@ -1978,28 +1997,28 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
             values.vertex_shader = state_.vertex_shader;
         if (block.pixel_shader)
             values.pixel_shader = state_.pixel_shader;
-        for (std::uint32_t index = 0; index < block.vertex_float_constants.size(); ++index)
-            if (block.vertex_float_constants.test(index))
-                std::copy_n(state_.vertex_float_constants.begin() + index * 4, 4,
-                            values.vertex_float_constants.begin() + index * 4);
-        for (std::uint32_t index = 0; index < block.pixel_float_constants.size(); ++index)
-            if (block.pixel_float_constants.test(index))
-                std::copy_n(state_.pixel_float_constants.begin() + index * 4, 4,
-                            values.pixel_float_constants.begin() + index * 4);
-        for (std::uint32_t index = 0; index < block.vertex_int_constants.size(); ++index)
-            if (block.vertex_int_constants.test(index))
-                std::copy_n(state_.vertex_int_constants.begin() + index * 4, 4,
-                            values.vertex_int_constants.begin() + index * 4);
-        for (std::uint32_t index = 0; index < block.pixel_int_constants.size(); ++index)
-            if (block.pixel_int_constants.test(index))
-                std::copy_n(state_.pixel_int_constants.begin() + index * 4, 4,
-                            values.pixel_int_constants.begin() + index * 4);
-        for (std::uint32_t index = 0; index < block.vertex_bool_constants.size(); ++index)
-            if (block.vertex_bool_constants.test(index))
-                values.vertex_bool_constants[index] = state_.vertex_bool_constants[index];
-        for (std::uint32_t index = 0; index < block.pixel_bool_constants.size(); ++index)
-            if (block.pixel_bool_constants.test(index))
-                values.pixel_bool_constants[index] = state_.pixel_bool_constants[index];
+        visit_set_bits(block.vertex_float_constants, [&](std::size_t index) {
+            std::copy_n(state_.vertex_float_constants.begin() + index * 4, 4,
+                        values.vertex_float_constants.begin() + index * 4);
+        });
+        visit_set_bits(block.pixel_float_constants, [&](std::size_t index) {
+            std::copy_n(state_.pixel_float_constants.begin() + index * 4, 4,
+                        values.pixel_float_constants.begin() + index * 4);
+        });
+        visit_set_bits(block.vertex_int_constants, [&](std::size_t index) {
+            std::copy_n(state_.vertex_int_constants.begin() + index * 4, 4,
+                        values.vertex_int_constants.begin() + index * 4);
+        });
+        visit_set_bits(block.pixel_int_constants, [&](std::size_t index) {
+            std::copy_n(state_.pixel_int_constants.begin() + index * 4, 4,
+                        values.pixel_int_constants.begin() + index * 4);
+        });
+        visit_set_bits(block.vertex_bool_constants, [&](std::size_t index) {
+            values.vertex_bool_constants[index] = state_.vertex_bool_constants[index];
+        });
+        visit_set_bits(block.pixel_bool_constants, [&](std::size_t index) {
+            values.pixel_bool_constants[index] = state_.pixel_bool_constants[index];
+        });
         return true;
     } catch (const std::bad_alloc &) {
         return false;
@@ -2008,39 +2027,42 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
 
 bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
     try {
-        std::size_t active_lights = 0;
-        if (block.all_lights) {
-            for (const auto &[index, enabled] : block.values.light_enabled)
-                active_lights += enabled;
-        } else {
-            for (const auto &[index, value] : state_.light_enabled) {
-                const auto it = block.values.light_enabled.find(index);
-                active_lights += (it != block.values.light_enabled.end() ? it->second : value);
-            }
-            for (const auto &[index, value] : block.values.light_enabled)
-                if (state_.light_enabled.find(index) == state_.light_enabled.end())
-                    active_lights += value;
-        }
-        if (active_lights > 8)
-            return false;
-
         std::map<std::uint32_t, NativeLight> next_lights;
         std::map<std::uint32_t, bool> next_light_enabled;
-        if (block.all_lights) {
-            next_lights = block.values.lights;
-            next_light_enabled = block.values.light_enabled;
-            for (const auto &[index, enabled] : next_light_enabled)
-                if (enabled && next_lights.find(index) == next_lights.end())
-                    next_lights.emplace(index, default_native_light());
-        } else if (!block.values.lights.empty() || !block.values.light_enabled.empty()) {
-            next_lights = state_.lights;
-            next_light_enabled = state_.light_enabled;
-            for (const auto &[index, value] : block.values.lights)
-                next_lights[index] = value;
-            for (const auto &[index, value] : block.values.light_enabled) {
-                next_light_enabled[index] = value;
-                if (value && next_lights.find(index) == next_lights.end())
-                    next_lights.emplace(index, default_native_light());
+        if (block.all_lights || !block.values.lights.empty() ||
+            !block.values.light_enabled.empty()) {
+            std::size_t active_lights = 0;
+            if (block.all_lights) {
+                for (const auto &[index, enabled] : block.values.light_enabled)
+                    active_lights += enabled;
+            } else {
+                for (const auto &[index, value] : state_.light_enabled) {
+                    const auto it = block.values.light_enabled.find(index);
+                    active_lights += (it != block.values.light_enabled.end() ? it->second : value);
+                }
+                for (const auto &[index, value] : block.values.light_enabled)
+                    if (state_.light_enabled.find(index) == state_.light_enabled.end())
+                        active_lights += value;
+            }
+            if (active_lights > 8)
+                return false;
+
+            if (block.all_lights) {
+                next_lights = block.values.lights;
+                next_light_enabled = block.values.light_enabled;
+                for (const auto &[index, enabled] : next_light_enabled)
+                    if (enabled && next_lights.find(index) == next_lights.end())
+                        next_lights.emplace(index, default_native_light());
+            } else {
+                next_lights = state_.lights;
+                next_light_enabled = state_.light_enabled;
+                for (const auto &[index, value] : block.values.lights)
+                    next_lights[index] = value;
+                for (const auto &[index, value] : block.values.light_enabled) {
+                    next_light_enabled[index] = value;
+                    if (value && next_lights.find(index) == next_lights.end())
+                        next_lights.emplace(index, default_native_light());
+                }
             }
         }
 
@@ -2052,30 +2074,24 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                 differs = true;
             }
         };
-        for (std::uint32_t state = 0; state < block.values.render_state_valid.size(); ++state)
-            if (block.values.render_state_valid.test(state)) {
-                differs |= !next.render_state_valid.test(state);
-                assign(next.render_states[state], block.values.render_states[state]);
-                next.render_state_valid.set(state);
-            }
-        for (std::uint32_t stage = 0; stage < block.values.sampler_state_valid.size(); ++stage)
-            for (std::uint32_t state = 0; state < block.values.sampler_state_valid[stage].size();
-                 ++state)
-                if (block.values.sampler_state_valid[stage].test(state)) {
-                    assign(next.sampler_states[stage][state],
-                           block.values.sampler_states[stage][state]);
-                    next.sampler_state_valid[stage].set(state);
-                }
-        for (std::uint32_t stage = 0; stage < block.values.texture_stage_state_valid.size();
-             ++stage)
-            for (std::uint32_t state = 0;
-                 state < block.values.texture_stage_state_valid[stage].size(); ++state)
-                if (block.values.texture_stage_state_valid[stage].test(state)) {
-                    differs |= !next.texture_stage_state_valid[stage].test(state);
-                    assign(next.texture_stage_states[stage][state],
-                           block.values.texture_stage_states[stage][state]);
-                    next.texture_stage_state_valid[stage].set(state);
-                }
+        visit_set_bits(block.values.render_state_valid, [&](std::size_t state) {
+            differs |= !next.render_state_valid.test(state);
+            assign(next.render_states[state], block.values.render_states[state]);
+            next.render_state_valid.set(state);
+        });
+        for (std::size_t stage = 0; stage < block.values.sampler_state_valid.size(); ++stage)
+            visit_set_bits(block.values.sampler_state_valid[stage], [&](std::size_t state) {
+                assign(next.sampler_states[stage][state],
+                       block.values.sampler_states[stage][state]);
+                next.sampler_state_valid[stage].set(state);
+            });
+        for (std::size_t stage = 0; stage < block.values.texture_stage_state_valid.size(); ++stage)
+            visit_set_bits(block.values.texture_stage_state_valid[stage], [&](std::size_t state) {
+                differs |= !next.texture_stage_state_valid[stage].test(state);
+                assign(next.texture_stage_states[stage][state],
+                       block.values.texture_stage_states[stage][state]);
+                next.texture_stage_state_valid[stage].set(state);
+            });
         for (std::uint32_t stage = 0; stage < block.textures.size(); ++stage)
             if (block.textures.test(stage))
                 assign(next.textures[stage], block.values.textures[stage]);
@@ -2170,33 +2186,32 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                     : 0u;
             assign(next.pixel_shader, ps);
         }
-        for (std::uint32_t index = 0; index < block.vertex_float_constants.size(); ++index)
-            if (block.vertex_float_constants.test(index))
-                for (std::size_t component = 0; component < 4; ++component)
-                    assign(next.vertex_float_constants[index * 4 + component],
-                           block.values.vertex_float_constants[index * 4 + component]);
-        for (std::uint32_t index = 0; index < block.pixel_float_constants.size(); ++index)
-            if (block.pixel_float_constants.test(index))
-                for (std::size_t component = 0; component < 4; ++component)
-                    assign(next.pixel_float_constants[index * 4 + component],
-                           block.values.pixel_float_constants[index * 4 + component]);
-        for (std::uint32_t index = 0; index < block.vertex_int_constants.size(); ++index)
-            if (block.vertex_int_constants.test(index))
-                for (std::size_t component = 0; component < 4; ++component)
-                    assign(next.vertex_int_constants[index * 4 + component],
-                           block.values.vertex_int_constants[index * 4 + component]);
-        for (std::uint32_t index = 0; index < block.pixel_int_constants.size(); ++index)
-            if (block.pixel_int_constants.test(index))
-                for (std::size_t component = 0; component < 4; ++component)
-                    assign(next.pixel_int_constants[index * 4 + component],
-                           block.values.pixel_int_constants[index * 4 + component]);
-        for (std::uint32_t index = 0; index < block.vertex_bool_constants.size(); ++index)
-            if (block.vertex_bool_constants.test(index))
-                assign(next.vertex_bool_constants[index],
-                       block.values.vertex_bool_constants[index]);
-        for (std::uint32_t index = 0; index < block.pixel_bool_constants.size(); ++index)
-            if (block.pixel_bool_constants.test(index))
-                assign(next.pixel_bool_constants[index], block.values.pixel_bool_constants[index]);
+        visit_set_bits(block.vertex_float_constants, [&](std::size_t index) {
+            for (std::size_t component = 0; component < 4; ++component)
+                assign(next.vertex_float_constants[index * 4 + component],
+                       block.values.vertex_float_constants[index * 4 + component]);
+        });
+        visit_set_bits(block.pixel_float_constants, [&](std::size_t index) {
+            for (std::size_t component = 0; component < 4; ++component)
+                assign(next.pixel_float_constants[index * 4 + component],
+                       block.values.pixel_float_constants[index * 4 + component]);
+        });
+        visit_set_bits(block.vertex_int_constants, [&](std::size_t index) {
+            for (std::size_t component = 0; component < 4; ++component)
+                assign(next.vertex_int_constants[index * 4 + component],
+                       block.values.vertex_int_constants[index * 4 + component]);
+        });
+        visit_set_bits(block.pixel_int_constants, [&](std::size_t index) {
+            for (std::size_t component = 0; component < 4; ++component)
+                assign(next.pixel_int_constants[index * 4 + component],
+                       block.values.pixel_int_constants[index * 4 + component]);
+        });
+        visit_set_bits(block.vertex_bool_constants, [&](std::size_t index) {
+            assign(next.vertex_bool_constants[index], block.values.vertex_bool_constants[index]);
+        });
+        visit_set_bits(block.pixel_bool_constants, [&](std::size_t index) {
+            assign(next.pixel_bool_constants[index], block.values.pixel_bool_constants[index]);
+        });
         if (differs) {
             if (block.values.render_state_valid.any() || block.viewport || block.scissor)
                 next.raster_revision = next_raster_revision();

@@ -3637,7 +3637,6 @@ bool touched_keys(const D3dxEffect &effect, bool skip_shader, EffectKeys &keys, 
 
 bool capture_effect_snapshot(const D3d9Device &device, const EffectKeys &keys,
                              d3d9_gl::NativeStateBlock &block, FxError &err) {
-    block = {};
     block.type = 1u;
     const auto &st = device.native.state();
     for (uint32_t rs : keys.render) {
@@ -4580,10 +4579,11 @@ ValueResult d3dx_effect_begin(D3dxEffect &effect, D3d9Device &device, uint32_t f
         }
         if (!it->second.ok)
             return {failed("ID3DXEffect::Begin", it->second.error), 0u};
-        d3d9_gl::NativeStateBlock snap{};
-        if (!capture_effect_snapshot(device, it->second.keys, snap, err))
+        auto &snap = effect.saved.emplace();
+        if (!capture_effect_snapshot(device, it->second.keys, snap, err)) {
+            effect.saved.reset();
             return {failed("ID3DXEffect::Begin", err), 0u};
-        effect.saved = std::move(snap);
+        }
     }
     effect.begin_flags = flags;
     effect.started = true;
