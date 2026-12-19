@@ -514,6 +514,21 @@ struct Renderer::Impl {
     std::array<std::vector<DkMemBlock>, 2> command_overflow;
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
+    struct QueryRun {
+        DkMemBlock reports{};
+        DkFence fence{};
+        std::uint64_t serial = 0;
+        std::uint32_t value = 0;
+        bool recording = false, ended = false, ready = false;
+        ~QueryRun() {
+            if (reports)
+                dkMemBlockDestroy(reports);
+        }
+    };
+    std::map<std::uint32_t, std::unique_ptr<QueryRun>> queries;
+    std::vector<std::unique_ptr<QueryRun>> retired_queries;
+    std::uint32_t active_query = 0;
+    std::uint64_t submission_serial = 1;
     unsigned batch_slot = 0;
     unsigned batch_submissions = 0;
     DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{}, fast_vertex{},
@@ -748,6 +763,8 @@ struct Renderer::Impl {
 #endif
         if (queue)
             dkQueueWaitIdle(queue);
+        queries.clear();
+        retired_queries.clear();
         resident_buffers.clear();
         for (auto &pins : buffer_pins)
             pins.clear();
@@ -1062,8 +1079,85 @@ struct Renderer::Impl {
     void submit() {
         GpuCall call(*this, "submit");
         dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
+        ++submission_serial;
         ++batch_submissions;
         pending = false;
+    }
+    void finish_query(QueryRun &run) {
+        dkCmdBufSignalFence(commands, &run.fence, true);
+        run.serial = submission_serial;
+        run.recording = false;
+        run.ended = true;
+        pending = true;
+    }
+    bool query_complete(QueryRun &run) {
+        return run.ended && run.serial < submission_serial &&
+               dkFenceWait(&run.fence, 0) == DkResult_Success;
+    }
+    void collect_queries() {
+        retired_queries.erase(std::remove_if(retired_queries.begin(), retired_queries.end(),
+                                             [&](const auto &run) { return query_complete(*run); }),
+                              retired_queries.end());
+    }
+    void retire_query(std::uint32_t handle) {
+        auto it = queries.find(handle);
+        if (it == queries.end())
+            return;
+        auto &run = *it->second;
+        if (run.recording) {
+            active_query = 0;
+            finish_query(run);
+        }
+        if (!query_complete(run))
+            retired_queries.push_back(std::move(it->second));
+        queries.erase(it);
+    }
+    bool issue_query(std::uint32_t handle, std::uint32_t kind, std::uint32_t flags,
+                     std::string &error) {
+        collect_queries();
+        if ((kind != 8 && kind != 9) || (kind == 8 && flags != 1) ||
+            (kind == 9 && flags != 1 && flags != 2)) {
+            error = "invalid deko3d query type or flags";
+            return false;
+        }
+        if (kind == 9 && flags == 1) {
+            auto it = queries.find(handle);
+            if (active_query != handle || it == queries.end() || !it->second->recording) {
+                error = "deko3d occlusion query is not active";
+                return false;
+            }
+            auto &run = *it->second;
+            dkCmdBufReportCounter(commands, DkCounter_SamplesPassed,
+                                  dkMemBlockGetGpuAddr(run.reports) + 16);
+            finish_query(run);
+            active_query = 0;
+            return true;
+        }
+        if (kind == 9 && active_query) {
+            error = "another deko3d occlusion query is active";
+            return false;
+        }
+        auto run = std::make_unique<QueryRun>();
+        if (kind == 9) {
+            run->reports =
+                block(device, 32, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+            if (!run->reports) {
+                error = "deko3d query allocation failed";
+                return false;
+            }
+        }
+        retire_query(handle);
+        auto &record = *queries.emplace(handle, std::move(run)).first->second;
+        if (kind == 9) {
+            dkCmdBufReportCounter(commands, DkCounter_SamplesPassed,
+                                  dkMemBlockGetGpuAddr(record.reports));
+            record.recording = true;
+            active_query = handle;
+            pending = true;
+        } else {
+            finish_query(record);
+        }
+        return true;
     }
     void reset_batch() {
         if (pending)
@@ -3023,6 +3117,65 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
     if (target)
         i.mark_rendered(target->resource_id);
     return true;
+}
+
+bool Renderer::issue_query(std::uint32_t handle, std::uint32_t kind, std::uint32_t flags,
+                           std::string &error) {
+    return impl_->issue_query(handle, kind, flags, error);
+}
+
+bool Renderer::query_data(std::uint32_t handle, std::uint32_t kind, bool flush, bool &ready,
+                          std::uint32_t &value, std::string &error) {
+    auto &i = *impl_;
+    i.collect_queries();
+    ready = false;
+    value = 0;
+    auto it = i.queries.find(handle);
+    if (it == i.queries.end()) {
+        ready = true;
+        value = kind == 8 ? 1 : 0;
+        return true;
+    }
+    auto &run = *it->second;
+    if (run.recording)
+        return true;
+    if (run.ready) {
+        ready = true;
+        value = run.value;
+        return true;
+    }
+    if (flush) {
+        if (i.pending)
+            i.submit();
+        dkQueueFlush(i.queue);
+    }
+    if (!run.ended || run.serial >= i.submission_serial)
+        return true;
+    const auto result = dkFenceWait(&run.fence, 0);
+    if (result == DkResult_Timeout)
+        return true;
+    if (result != DkResult_Success) {
+        error = "deko3d query fence failed";
+        return false;
+    }
+    ready = true;
+    if (kind == 8) {
+        value = 1;
+    } else {
+        const auto *reports =
+            static_cast<const volatile std::uint64_t *>(dkMemBlockGetCpuAddr(run.reports));
+        const auto begin = reports[0], end = reports[2];
+        const auto samples = end - begin;
+        value = samples > UINT32_MAX ? UINT32_MAX : std::uint32_t(samples);
+    }
+    run.ready = true;
+    run.value = value;
+    return true;
+}
+
+void Renderer::release_query(std::uint32_t handle) {
+    impl_->retire_query(handle);
+    impl_->collect_queries();
 }
 
 bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,

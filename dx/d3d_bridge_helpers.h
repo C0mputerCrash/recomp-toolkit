@@ -2780,6 +2780,10 @@ struct D3d9HostDevice {
                 result.value};
     }
     recomp::d3d::Status destroy_query(uint32_t handle) {
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer)
+            deko_renderer->release_query(handle);
+#endif
         return recomp::d3d::d3d9_destroy_query(*value, handle);
     }
     recomp::d3d::Status gl_destroy_query(uint32_t handle) {
@@ -2804,6 +2808,17 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_query_data_size(kind);
     }
     recomp::d3d::Status query_issue(uint32_t handle, uint32_t flags) {
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            const auto kind = recomp::d3d::d3d9_query_type(*value, handle);
+            if (kind.status.code != recomp::d3d::StatusCode::Ok)
+                return kind.status;
+            std::string error;
+            if (!deko_renderer->issue_query(handle, kind.value, flags, error))
+                return gl_failure(recomp::d3d::StatusCode::InvalidArgument, error);
+            return gl_failure(recomp::d3d::StatusCode::Ok, {});
+        }
+#endif
         return recomp::d3d::d3d9_query_issue(*value, handle, flags);
     }
     recomp::d3d::Status gl_query_issue(uint32_t handle, uint32_t flags) {
@@ -2815,6 +2830,26 @@ struct D3d9HostDevice {
     }
     recomp::d3d::ValueResult query_get_data(uint32_t handle, rust::Slice<uint8_t> data,
                                             uint32_t size, uint32_t flags) {
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer) {
+            if ((size != 0 && size != 4) || (flags & ~1u) || (size && data.size() < size))
+                return {gl_failure(recomp::d3d::StatusCode::InvalidArgument,
+                                   "invalid deko3d query data arguments"),
+                        0};
+            const auto kind = recomp::d3d::d3d9_query_type(*value, handle);
+            if (kind.status.code != recomp::d3d::StatusCode::Ok)
+                return {kind.status, 0};
+            bool ready = false;
+            uint32_t result = 0;
+            std::string error;
+            if (!deko_renderer->query_data(handle, kind.value, (flags & 1u) != 0, ready, result,
+                                           error))
+                return {gl_failure(recomp::d3d::StatusCode::Backend, error), 0};
+            if (ready && size)
+                std::memcpy(data.data(), &result, sizeof(result));
+            return {gl_failure(recomp::d3d::StatusCode::Ok, {}), ready ? 1u : 0u};
+        }
+#endif
         return recomp::d3d::d3d9_query_get_data(*value, handle, data, size, flags);
     }
     recomp::d3d::ValueResult gl_query_get_data(uint32_t handle, rust::Slice<uint8_t> data,

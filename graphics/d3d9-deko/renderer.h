@@ -40,6 +40,11 @@ class Renderer {
                     const d3d9_gl::D3d9ColorView *source, std::uint32_t &width,
                     std::uint32_t &height, std::uint32_t &format, std::vector<std::uint8_t> &pixels,
                     std::string &error);
+    bool issue_query(std::uint32_t handle, std::uint32_t kind, std::uint32_t flags,
+                     std::string &error);
+    bool query_data(std::uint32_t handle, std::uint32_t kind, bool flush, bool &ready,
+                    std::uint32_t &value, std::string &error);
+    void release_query(std::uint32_t handle);
     void release(std::uint32_t resource);
 
   private:
