@@ -1,14 +1,28 @@
 #include "shader_program.h"
+#include "shader_specialize.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace {
+
+bool read_source(const std::filesystem::path &path, std::string &source, bool remove_version) {
+    std::ifstream input(path);
+    if (!input)
+        return false;
+    if (remove_version) {
+        std::string version;
+        std::getline(input, version);
+    }
+    source.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    return !input.bad();
+}
 
 std::uint32_t word_at(const std::vector<std::uint8_t> &data, std::size_t offset) {
     return std::uint32_t(data[offset]) | (std::uint32_t(data[offset + 1]) << 8) |
@@ -37,11 +51,26 @@ bool shader_end(const std::vector<std::uint8_t> &data, std::size_t start, std::s
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        std::cerr << "Usage: d3d9_deko_shader_report <directory-of-binary-files>\n";
+    if (argc != 2 && argc != 4) {
+        std::cerr << "Usage: d3d9_deko_shader_report <corpus> [<shader-sources> <output>]\n";
         return 2;
     }
     std::error_code ec;
+    std::string common, vertex, fragment;
+    if (argc == 4) {
+        const std::filesystem::path sources(argv[2]);
+        if (!read_source(sources / "interpreter_common.glsl", common, false) ||
+            !read_source(sources / "interpreter_vsh.glsl", vertex, true) ||
+            !read_source(sources / "interpreter_fsh.glsl", fragment, true)) {
+            std::cerr << "Cannot read shader sources\n";
+            return 2;
+        }
+        std::filesystem::create_directories(argv[3], ec);
+        if (ec) {
+            std::cerr << "Cannot create output directory: " << ec.message() << '\n';
+            return 2;
+        }
+    }
     std::filesystem::directory_iterator files(argv[1], ec);
     if (ec) {
         std::cerr << "Cannot open directory: " << ec.message() << '\n';
@@ -91,7 +120,24 @@ int main(int argc, char **argv) {
                     ++accepted[pixel];
                     fast[pixel] +=
                         pixel ? program.fast_pixel.mode != 0 : program.fast_vertex.mode != 0;
-                    jit[pixel] += d3d9_deko::jit_eligible(program, pixel);
+                    const bool eligible = d3d9_deko::jit_eligible(program, pixel);
+                    jit[pixel] += eligible;
+                    if (argc == 4 && eligible) {
+                        const auto source = d3d9_deko::specialize(program, pixel, common.c_str(),
+                                                                  vertex.c_str(), fragment.c_str());
+                        const auto name = std::string(pixel ? "ps-" : "vs-") +
+                                          std::to_string(accepted[pixel]) +
+                                          (pixel ? ".frag" : ".vert");
+                        std::ofstream output(std::filesystem::path(argv[3]) / name,
+                                             std::ios::binary | std::ios::trunc);
+                        output << source;
+                        if (!output) {
+                            std::cerr << "Cannot write " << name << '\n';
+                            return 2;
+                        }
+                        std::cout << "exported " << name << " from "
+                                  << entry.path().filename().string() << " offset=" << pos << '\n';
+                    }
                 }
             }
             pos = end - 1;

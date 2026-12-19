@@ -47,7 +47,8 @@ if(RECOMP_D3D9_GL_BUILD_TESTS)
   add_subdirectory(tests)
   if(NOT CMAKE_CROSSCOMPILING)
     add_executable(d3d9_deko_shader_report ../d3d9-deko/shader_report.cpp
-                                          ../d3d9-deko/shader_program.cpp)
+                                          ../d3d9-deko/shader_program.cpp
+                                          ../d3d9-deko/shader_specialize.cpp)
     target_link_libraries(d3d9_deko_shader_report PRIVATE recomp_d3d9_gl)
   endif()
 endif()

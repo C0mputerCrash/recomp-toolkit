@@ -25,3 +25,19 @@ presentation blits. The sample is taken every 120 frames and read after a fence
 without waiting. A value of `-1` means no completed sample was available.
 Timestamp reports flush the tiled cache, so the sampled frame has measurement
 overhead. `wall_ms` remains the average elapsed time over the reporting interval.
+
+## Offline JIT inspection
+
+The host `d3d9_deko_shader_report` target can export the same GLSL source used
+by the runtime specializer. Pass the shader source directory and a fresh output
+directory after the corpus directory.
+
+```text
+d3d9_deko_shader_report <corpus> <graphics/d3d9-deko/shaders> <output>
+uam -s vert -o shader.dksh <output>/vs-1.vert
+uam -s frag -o shader.dksh <output>/ps-1.frag
+```
+
+The report prints each exported file's corpus filename and byte offset. The
+devkitPro host UAM checks source compilation. The Switch runtime uses a pinned
+UAM fork, so host success alone does not establish runtime or GPU correctness.
