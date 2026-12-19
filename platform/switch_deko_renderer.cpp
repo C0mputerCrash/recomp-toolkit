@@ -740,7 +740,6 @@ struct Renderer::Impl {
         dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
         ++batch_submissions;
         pending = false;
-        invalidate_bindings();
     }
     void reset_batch() {
         if (pending)
@@ -2290,7 +2289,6 @@ bool Renderer::present(std::string &error) {
     auto &i = *impl_;
     if (i.batch_submissions >= 128)
         i.rotate_batch();
-    i.raster_gpu_valid = false;
     if (dkQueueIsInErrorState(i.queue)) {
         error = "deko3d queue entered an error state";
         return false;
@@ -2452,8 +2450,6 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
         error = "invalid deko3d StretchRect rectangle";
         return false;
     }
-    i.raster_gpu_valid = false;
-    i.invalidate_bindings();
     dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
     dkCmdBufBlitImage(i.commands, &src, &sr, &dst, &dr,
                       filter == 2 ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
