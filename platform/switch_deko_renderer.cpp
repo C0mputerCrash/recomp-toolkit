@@ -497,6 +497,15 @@ struct Renderer::Impl {
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
     std::array<Constants, 2> last_constants{};
+    struct DrawConstants {
+        Constants value{};
+        const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
+        const ShaderProgram *program = nullptr;
+        std::uint64_t revision = 0;
+        std::array<std::uint32_t, 7> raster{};
+        unsigned float_count = 0;
+    };
+    std::array<DrawConstants, 2> draw_constants{};
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<std::size_t, 2> uploaded_float_sizes{};
     std::array<bool, 2> constants_valid{};
@@ -1502,6 +1511,29 @@ struct Renderer::Impl {
         }
     }
 
+    Constants &prepare_constants(const d3d9_gl::NativeDeviceSnapshot &s, const ShaderProgram &p,
+                                 bool pixel, bool fixed, const d3d9_gl::RasterPlan &raster,
+                                 unsigned float_count) {
+        auto &cache = draw_constants[pixel ? 1 : 0];
+        const std::array<std::uint32_t, 7> key{raster.width,           raster.height,
+                                               raster.target_height,   raster.draw.alpha_test,
+                                               raster.draw.alpha_func, raster.draw.alpha_ref,
+                                               raster.target_width};
+        if (fixed || cache.device != &s || cache.program != &p || cache.revision != s.revision ||
+            cache.raster != key || cache.float_count != float_count) {
+            cache.value = {};
+            constants(s, p, pixel, raster, float_count, cache.value);
+            cache.device = fixed ? nullptr : &s;
+            cache.program = fixed ? nullptr : &p;
+            cache.revision = s.revision;
+            cache.raster = key;
+            cache.float_count = float_count;
+        }
+        cache.value.handles.fill(0);
+        cache.value.flags.fill(0);
+        return cache.value;
+    }
+
     bool bind_textures(const d3d9_gl::NativeD3d9Device &native, const ShaderProgram &p, bool pixel,
                        Constants &c, std::string &error) {
         using namespace d3d9_gl;
@@ -1941,9 +1973,8 @@ struct Renderer::Impl {
             fixed_vs ? fixed_vertex_float_count : std::min(512u, vp->ir.const_limit());
         const unsigned ps_float_count =
             fixed_ps ? fixed_pixel_float_count : std::min(512u, pp->ir.const_limit());
-        Constants vc{}, pc{};
-        constants(s, *vp, false, raster, vs_float_count, vc);
-        constants(s, *pp, true, raster, ps_float_count, pc);
+        auto &vc = prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count);
+        auto &pc = prepare_constants(s, *pp, true, fixed_ps, raster, ps_float_count);
         unsigned packed_mask = 0;
         for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n) {
             const auto format = geometry.shader.vertices.attributes[n].format.gl_type;
