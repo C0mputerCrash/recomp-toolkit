@@ -52,3 +52,6 @@ python tools/check_deko_jit_corpus.py --report <report-exe> --compiler <deko-uam
 
 The checker records source mappings and compilation results. It validates DKSH
 headers, but does not execute shaders on the GPU.
+Add `--resident` to compile the entire corpus in one process with the same
+resident frontend setting as the Switch worker. Per-shader times are written to
+`resident-timings.tsv`.

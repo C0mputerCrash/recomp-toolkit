@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--resident", action="store_true", help="Compile in one persistent UAM process")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -31,6 +32,30 @@ def main():
         return 1
     shaders = sorted([*args.output.glob("*.vert"), *args.output.glob("*.frag")])
     compiler = str(args.compiler.resolve())
+
+    if args.resident:
+        compiled = args.output / "resident"
+        run = subprocess.run([compiler, "--batch", str(args.output.resolve()), str(compiled.resolve())],
+                             capture_output=True, text=True, errors="replace", timeout=600)
+        (args.output / "resident-timings.tsv").write_text(run.stdout, encoding="utf-8")
+        (args.output / "resident-errors.log").write_text(run.stderr, encoding="utf-8")
+        timings = {}
+        for line in run.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) == 3:
+                timings[fields[0]] = (fields[1], fields[2] == "1")
+        results = []
+        for source in shaders:
+            output = compiled / source.with_suffix(".dksh").name
+            data = output.read_bytes() if output.exists() else b""
+            valid = len(data) >= 24 and struct.unpack_from("<2I", data) == (0x48534b44, 24)
+            ms, ok = timings.get(source.name, (None, False))
+            results.append({"shader": source.name, "milliseconds": ms, "bytes": len(data),
+                            "valid_header": valid, "exit": 0 if ok and valid else 1})
+        (args.output / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+        failed = sum(r["exit"] != 0 for r in results)
+        print(f"Compiled {len(results) - failed}/{len(results)} shaders in resident mode")
+        return int(not results or failed != 0 or run.returncode != 0)
 
     def compile_shader(source):
         output = source.with_suffix(".dksh")
