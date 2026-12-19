@@ -54,7 +54,7 @@ struct AttributeFormat {
 
 // D3D9 shader inputs are floating-point; use VertexAttribPointer, not
 // VertexAttribIPointer. D3DCOLOR is packed BGRA with normalization.
-inline bool attribute_format(uint8_t type, AttributeFormat &out) {
+inline bool attribute_format(uint8_t type, AttributeFormat &out, bool packed_3 = false) {
     constexpr AttributeFormat formats[] = {
         {4, 0x1406, 1, false},  {8, 0x1406, 2, false},     {12, 0x1406, 3, false},
         {16, 0x1406, 4, false}, {4, 0x1401, 0x80e1, true}, {4, 0x1401, 4, false},
@@ -65,8 +65,11 @@ inline bool attribute_format(uint8_t type, AttributeFormat &out) {
         out = formats[type];
         return true;
     }
-    // D3D UDEC3/DEC3N do not have a directly equivalent GL 3.3
-    // vertex format; require a conversion path instead of misdecoding.
+    // The native deko3d path supplies the missing W component in its vertex shader.
+    if (packed_3 && (type == 13 || type == 14)) {
+        out = {4, type == 13 ? 0x8368u : 0x8d9fu, 4, type == 14};
+        return true;
+    }
     if (type == 15 || type == 16) {
         out = {type == 15 ? 4u : 8u, 0x140b, type == 15 ? 2 : 4, false};
         return true;
@@ -140,7 +143,7 @@ struct VertexPlan {
 // Plan only nonempty draws; first/last are effective vertex indices.
 inline bool vertex_plan(const VertexElement *elements, size_t count,
                         const std::array<Stream, 16> &streams, bool indexed, uint32_t first,
-                        uint32_t last, VertexPlan &out) {
+                        uint32_t last, VertexPlan &out, bool packed_3 = false) {
     constexpr uint32_t indexed_data = 0x40000000, instance_data = 0x80000000;
     constexpr uint32_t mask = 0x3fffffff;
     if (!elements || count < 2 || count > 17 || first > last)
@@ -164,7 +167,7 @@ inline bool vertex_plan(const VertexElement *elements, size_t count,
             return false;
         const auto &s = streams[e.stream];
         Attribute a;
-        if (!s.bound || s.stride > INT32_MAX || !attribute_format(e.type, a.format))
+        if (!s.bound || s.stride > INT32_MAX || !attribute_format(e.type, a.format, packed_3))
             return false;
         for (size_t j = 0; j < p.count; ++j)
             if (p.attributes[j].usage == e.usage && p.attributes[j].usage_index == e.usage_index)

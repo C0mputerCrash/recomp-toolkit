@@ -89,7 +89,7 @@ template <class Device, class Lookup, class Input>
 BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
                                            const BoundDrawRequest &request, const Input *inputs,
                                            size_t input_count, BufferGenerationCache *cache,
-                                           BoundGeometry &out) {
+                                           BoundGeometry &out, bool packed_3 = false) {
     out = {};
     using Status = BoundGeometryStatus;
     BoundGeometry plan;
@@ -164,7 +164,7 @@ BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
 
     VertexPlan vertices;
     if (!vertex_plan(decl.data(), elements.elements.size(), streams, request.indexed, first, last,
-                     vertices))
+                     vertices, packed_3))
         return {Status::invalid_declaration};
     if (bind_shader_inputs(vertices, inputs, input_count, plan.shader) != ShaderVertexResult::ok)
         return {Status::invalid_shader_inputs};
@@ -204,7 +204,7 @@ BoundGeometryResult prepare_inline_geometry(const Device &device, const InlineDr
                                             const uint8_t *vertices, size_t vertex_bytes,
                                             const uint8_t *indices, size_t index_bytes,
                                             const Input *inputs, size_t input_count,
-                                            BoundGeometry &out) {
+                                            BoundGeometry &out, bool packed_3 = false) {
     out = {};
     using Status = BoundGeometryStatus;
     BoundGeometry plan;
@@ -248,7 +248,7 @@ BoundGeometryResult prepare_inline_geometry(const Device &device, const InlineDr
     streams[0] = {vertex_bytes, 0, request.stride, 1, true};
     VertexPlan vertices_plan;
     if (!vertex_plan(decl.data(), elements.elements.size(), streams, request.indexed, first, last,
-                     vertices_plan))
+                     vertices_plan, packed_3))
         return {Status::invalid_declaration};
     if (bind_shader_inputs(vertices_plan, inputs, input_count, plan.shader) !=
         ShaderVertexResult::ok)

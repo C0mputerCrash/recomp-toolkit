@@ -2,8 +2,14 @@
 layout(location=0) in vec4 attributes[16];
 layout(location=0) out vec4 varyings[12];
 
+vec4 readAttribute(int index) {
+    vec4 value=attributes[index];
+    if((uint(params[7].w)&(1u<<uint(index)))!=0u) value.w=1.0;
+    return value;
+}
+
 vec4 readSource(int index) {
-    return index<16?attributes[index]:fc[index-16];
+    return index<16?readAttribute(index):fc[index-16];
 }
 
 void main() {

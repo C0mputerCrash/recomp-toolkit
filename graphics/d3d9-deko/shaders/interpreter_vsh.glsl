@@ -3,6 +3,12 @@
 layout(location=0) in vec4 attributes[16];
 layout(location=0) out vec4 varyings[12];
 
+vec4 readAttribute(int index) {
+    vec4 value=attributes[index];
+    if((uint(params[7].w)&(1u<<uint(index)))!=0u) value.w=1.0;
+    return value;
+}
+
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
     uint n=slot&15u, flags=sampleFlags[n>>2u][n&3u], kind=flags&3u;
     if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
@@ -16,7 +22,7 @@ vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias
 }
 
 void main() {
-    for(int i=0;i<16;++i) v[i]=attributes[i];
+    for(int i=0;i<16;++i) v[i]=readAttribute(i);
     executeD9(uint(params[0].z),false);
     gl_Position=outputs[0];
     gl_Position.xy+=params[0].xy*gl_Position.w;

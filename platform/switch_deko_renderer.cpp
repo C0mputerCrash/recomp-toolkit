@@ -430,6 +430,11 @@ bool vertex_format(const d3d9_gl::AttributeFormat &f, DkVtxAttribSize &size, DkV
         size = s16[n - 1];
         type = f.normalized ? DkVtxAttribType_Unorm : DkVtxAttribType_Uscaled;
         break;
+    case 0x8368:
+    case 0x8d9f:
+        size = DkVtxAttribSize_10_10_10_2;
+        type = f.normalized ? DkVtxAttribType_Snorm : DkVtxAttribType_Uscaled;
+        break;
     default:
         return false;
     }
@@ -1596,9 +1601,9 @@ struct Renderer::Impl {
         BoundGeometry geometry;
         auto plan =
             up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices, index_bytes,
-                                         vp->inputs.data(), vp->inputs.size(), geometry)
+                                         vp->inputs.data(), vp->inputs.size(), geometry, true)
                : prepare_bound_geometry(view, lookup, request, vp->inputs.data(), vp->inputs.size(),
-                                        nullptr, geometry);
+                                        nullptr, geometry, true);
         if (plan.status != BoundGeometryStatus::ok) {
             error = "invalid deko3d geometry " + std::to_string(unsigned(plan.status));
             return false;
@@ -1627,6 +1632,13 @@ struct Renderer::Impl {
         Constants vc{}, pc{};
         constants(s, *vp, false, raster, vs_float_count, vc);
         constants(s, *pp, true, raster, ps_float_count, pc);
+        unsigned packed_mask = 0;
+        for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n) {
+            const auto format = geometry.shader.vertices.attributes[n].format.gl_type;
+            if (format == 0x8368 || format == 0x8d9f)
+                packed_mask |= 1u << geometry.shader.locations[n];
+        }
+        vc.params[31] = float(packed_mask);
         if (fixed_vs) {
             if (!fixed_vertex_constants(native.state(), s, transformed, has_normal, has_color0,
                                         has_color1, tex_dimensions, vc, error))

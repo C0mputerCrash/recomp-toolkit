@@ -2,6 +2,12 @@
 layout(location=0) in vec4 attributes[16];
 layout(location=0) out vec4 varyings[12];
 
+vec4 readAttribute(int index) {
+    vec4 value=attributes[index];
+    if((uint(params[7].w)&(1u<<uint(index)))!=0u) value.w=1.0;
+    return value;
+}
+
 #ifdef D9_BLEND
 struct BlendMatrix {
     vec4 camera[4];
@@ -20,36 +26,36 @@ vec3 safeNormal(vec3 p) {
 }
 vec4 material(int source, vec4 fallback) {
     if(ic[2].x!=0) {
-        if(source==1 && ic[2].z!=0) return attributes[1];
-        if(source==2 && ic[2].w!=0) return attributes[2];
+        if(source==1 && ic[2].z!=0) return readAttribute(1);
+        if(source==2 && ic[2].w!=0) return readAttribute(2);
     }
     return fallback;
 }
 
 void main() {
-    vec4 p=attributes[0], camera=vec4(0.0), pos;
+    vec4 p=readAttribute(0), camera=vec4(0.0), pos;
     vec3 normal=vec3(0.0);
     if(params[5].x==1.0) {
         vec2 xy=(p.xy-params[6].xy+vec2(0.5))*2.0/params[6].zw;
         float w=p.w!=0.0?1.0/p.w:1.0;
         pos=vec4((xy.x-1.0)*w,(1.0-xy.y)*w,p.z*w,w);
-        varyings[0]=ic[2].z!=0?attributes[1]:vec4(1.0);
-        varyings[1]=ic[2].w!=0?attributes[2]:vec4(0.0);
+        varyings[0]=ic[2].z!=0?readAttribute(1):vec4(1.0);
+        varyings[1]=ic[2].w!=0?readAttribute(2):vec4(0.0);
     } else {
-        vec3 n=attributes[11].xyz;
+        vec3 n=readAttribute(11).xyz;
 #ifdef D9_BLEND
         int mode=ic[11].x;
         if(mode==5) {
-            if(ic[11].z!=0) p=mix(p,attributes[14],params[7].x);
-            if(ic[11].w!=0) n=mix(n,attributes[15].xyz,params[7].x);
+            if(ic[11].z!=0) p=mix(p,readAttribute(14),params[7].x);
+            if(ic[11].w!=0) n=mix(n,readAttribute(15).xyz,params[7].x);
         }
         if(mode>=1 && mode<=4) {
             int explicitWeights=mode==4?0:mode, count=explicitWeights+1;
-            vec4 weights=vec4(0.0), indices=attributes[13];
+            vec4 weights=vec4(0.0), indices=readAttribute(13);
             if(ic[11].y==2) indices=round(indices.zyxw*255.0);
             float remaining=1.0;
             for(int i=0;i<explicitWeights;++i) {
-                weights[i]=attributes[12][i]; remaining-=weights[i];
+                weights[i]=readAttribute(12)[i]; remaining-=weights[i];
             }
             weights[explicitWeights]=remaining;
             camera=vec4(0.0); pos=vec4(0.0);
@@ -69,8 +75,8 @@ void main() {
         }
         if(ic[2].y!=0 && ic[0].y!=0) normal=safeNormal(normal);
         if(ic[0].x==0) {
-            varyings[0]=ic[2].z!=0?attributes[1]:fc[11];
-            varyings[1]=ic[2].w!=0?attributes[2]:vec4(0.0);
+            varyings[0]=ic[2].z!=0?readAttribute(1):fc[11];
+            varyings[1]=ic[2].w!=0?readAttribute(2):vec4(0.0);
         } else {
             vec4 diffuse=material(ic[1].x,fc[11]);
             vec4 ambient=material(ic[1].y,fc[12]);
@@ -111,7 +117,7 @@ void main() {
     }
     for(int stage=0;stage<8;++stage) {
         ivec4 cfg=ic[3+stage];
-        vec4 uv=attributes[3+cfg.x];
+        vec4 uv=readAttribute(3+cfg.x);
         if(params[5].x!=1.0) {
             if(cfg.y==1) uv=vec4(normal,1.0);
             else if(cfg.y==2) uv=camera;
@@ -136,7 +142,7 @@ void main() {
     float fog=1.0;
     if(params[2].w>0.5 && params[3].x!=0.0) {
         float z=params[4].x>0.5?length(camera.xyz):abs(camera.z);
-        if(params[5].x==1.0 && ic[2].w!=0) fog=attributes[2].a;
+        if(params[5].x==1.0 && ic[2].w!=0) fog=readAttribute(2).a;
         else if(params[3].x==1.0) fog=exp(-params[3].w*z);
         else if(params[3].x==2.0) {float d=params[3].w*z; fog=exp(-d*d);}
         else if(params[3].x==3.0)
