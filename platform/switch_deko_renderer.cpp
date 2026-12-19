@@ -47,6 +47,10 @@ DkMemBlock block(DkDevice device, std::uint32_t size, std::uint32_t flags) {
     return dkMemBlockCreate(&maker);
 }
 
+bool depth_format(std::uint32_t format) {
+    return format == 71 || format == 75 || format == 77 || format == 80;
+}
+
 bool image_format(std::uint32_t format, DkImageFormat &out) {
     switch (format) {
     case 21:
@@ -107,7 +111,7 @@ bool image_format(std::uint32_t format, DkImageFormat &out) {
         out = DkImageFormat_RGBA32_Float;
         return true;
     case 71:
-        out = DkImageFormat_Z24X8;
+        out = DkImageFormat_ZF32;
         return true;
     case 75:
         out = DkImageFormat_Z24S8;
@@ -1174,8 +1178,8 @@ struct Renderer::Impl {
         maker.type = type;
         maker.format = format;
         const bool color_2d = type == DkImageType_2D && format != DkImageFormat_Z24X8 &&
-                              format != DkImageFormat_Z24S8 && format != DkImageFormat_Z16 &&
-                              format != DkImageFormat_RGBA_BC1 &&
+                              format != DkImageFormat_Z24S8 && format != DkImageFormat_ZF32 &&
+                              format != DkImageFormat_Z16 && format != DkImageFormat_RGBA_BC1 &&
                               format != DkImageFormat_RGBA_BC2 && format != DkImageFormat_RGBA_BC3;
         maker.flags = (color_2d ? DkImageFlags_Usage2DEngine : 0) |
                       (render ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : 0);
@@ -1972,7 +1976,7 @@ struct Renderer::Impl {
             }
             std::array<std::uint32_t, 12> key{};
             std::copy(state.begin() + 1, state.end(), key.begin());
-            key.back() = desc.format == 75 || desc.format == 77 || desc.format == 80;
+            key.back() = depth_format(desc.format);
             auto it = sampler_ids.find(key);
             std::uint32_t sampler_id;
             if (it != sampler_ids.end())
@@ -2010,7 +2014,7 @@ struct Renderer::Impl {
                     s.lodClampMax = s.lodClampMin;
                 if (state[5] == 3 || state[6] == 3)
                     s.maxAnisotropy = float(std::max(1u, state[10]));
-                s.compareEnable = desc.format == 75 || desc.format == 77 || desc.format == 80;
+                s.compareEnable = depth_format(desc.format);
                 s.compareOp = DkCompareOp_Lequal;
                 auto *set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
                 dkSamplerDescriptorInitialize(&set[sampler_count], &s);
@@ -2019,10 +2023,10 @@ struct Renderer::Impl {
                 sampler_ids.emplace(std::move(key), sampler_id);
             }
             c.handles[n] = dkMakeTextureHandle(image_id - 1, sampler_id);
-            auto kind = desc.kind == NativeResourceKind::cube                           ? 1u
-                        : desc.kind == NativeResourceKind::volume                       ? 2u
-                        : (desc.format == 75 || desc.format == 77 || desc.format == 80) ? 3u
-                                                                                        : 0u;
+            auto kind = desc.kind == NativeResourceKind::cube     ? 1u
+                        : desc.kind == NativeResourceKind::volume ? 2u
+                        : depth_format(desc.format)               ? 3u
+                                                                  : 0u;
             c.flags[n] = kind;
             cached = {texture.value,
                       texture_lod,
