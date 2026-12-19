@@ -197,7 +197,7 @@ void executeD9(uint count, bool pixel) {
             }
         } else if(op==66u || op==95u) {
             uint slot=d.w>>16u;
-            value=sampleD9(slot,a,op==95u,h.y==2u,h.y==1u);
+            value=sampleD9(slot,a,op==95u,h.y==1u,h.y==2u);
         }
 #ifdef D9_PIXEL
         else if(op==65u) {

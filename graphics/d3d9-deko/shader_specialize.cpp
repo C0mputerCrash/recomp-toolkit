@@ -237,8 +237,8 @@ void executeD9(uint count, bool pixel) {
         } else if (op == kTex || op == kTexldl) {
             const auto slot = w[1][3] >> 16;
             source += "value=sampleD9(" + std::to_string(slot) + "u,a," +
-                      (op == kTexldl ? "true" : "false") + ',' + (w[0][1] == 2 ? "true" : "false") +
-                      ',' + (w[0][1] == 1 ? "true" : "false") + ");";
+                      (op == kTexldl ? "true" : "false") + ',' + (w[0][1] == 1 ? "true" : "false") +
+                      ',' + (w[0][1] == 2 ? "true" : "false") + ");";
         } else if (op == kDsx || op == kDsy) {
             source += op == kDsx ? "value=dFdx(a);" : "value=dFdy(a);";
         } else {
