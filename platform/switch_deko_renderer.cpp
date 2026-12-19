@@ -569,6 +569,19 @@ struct Renderer::Impl {
     };
     std::array<IndexRangeEntry, 256> index_ranges{};
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
+    struct GeometryEntry {
+        const d3d9_gl::NativeDeviceState *owner = nullptr;
+        std::uint64_t epoch = 0, index_generation = 0;
+        std::uint32_t declaration = 0, indices = 0;
+        d3d9_gl::BoundDrawRequest request{};
+        std::array<d3d9_gl::NativeStreamBinding, 16> streams{};
+        std::vector<d3d9_gl::NativeVertexElement> elements;
+        std::array<d3d9_gl::shader_ir::GlslShaderInput, 16> inputs{};
+        std::size_t input_count = 0;
+        d3d9_gl::BoundGeometry plan{};
+    };
+    std::array<GeometryEntry, 128> geometry_cache{};
+    std::uint64_t geometry_epoch = 1, metric_geometry_hits = 0, metric_geometry_misses = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
     std::array<Constants, 2> last_constants{};
     struct DrawConstants {
@@ -870,6 +883,85 @@ struct Renderer::Impl {
         entry = {snapshot.bytes,     index.format,         request.start,       count,
                  request.min_vertex, request.num_vertices, request.base_vertex, range};
         return true;
+    }
+
+    d3d9_gl::BoundGeometryResult bound_geometry(const d3d9_gl::NativeD3d9Device &native,
+                                                const d3d9_gl::BoundDrawRequest &request,
+                                                const ShaderProgram &shader,
+                                                d3d9_gl::BoundGeometry &out) {
+        using namespace d3d9_gl;
+        const auto &state = native.state();
+        const auto &s = state.snapshot();
+        const auto declaration = state.declarations().find(s.declaration);
+        const auto generation = request.indexed ? native.resources().generation(s.indices) : 0;
+        auto hash = s.declaration * 16777619u ^ request.start;
+        hash = (hash ^ request.type) * 16777619u ^ request.primitive_count;
+        hash = (hash ^ std::uint32_t(request.base_vertex)) * 16777619u ^ s.indices;
+        auto &entry = geometry_cache[hash & (geometry_cache.size() - 1)];
+        auto same_request = [&] {
+            const auto &r = entry.request;
+            return r.type == request.type && r.primitive_count == request.primitive_count &&
+                   r.indexed == request.indexed && r.start == request.start &&
+                   r.base_vertex == request.base_vertex && r.min_vertex == request.min_vertex &&
+                   r.num_vertices == request.num_vertices;
+        };
+        auto same_stream = [](const NativeStreamBinding &a, const NativeStreamBinding &b) {
+            return a.resource == b.resource && a.offset == b.offset && a.stride == b.stride &&
+                   a.frequency == b.frequency;
+        };
+        auto same_element = [](const NativeVertexElement &a, const NativeVertexElement &b) {
+            return a.stream == b.stream && a.offset == b.offset && a.type == b.type &&
+                   a.method == b.method && a.usage == b.usage && a.usage_index == b.usage_index;
+        };
+        bool same = entry.owner == &state && entry.epoch == geometry_epoch &&
+                    entry.declaration == s.declaration && entry.indices == s.indices &&
+                    entry.index_generation == generation && same_request() &&
+                    entry.input_count == shader.inputs.size() &&
+                    declaration != state.declarations().end() &&
+                    entry.elements.size() == declaration->second.size() &&
+                    std::equal(entry.streams.begin(), entry.streams.end(), s.streams.begin(),
+                               same_stream) &&
+                    std::equal(entry.elements.begin(), entry.elements.end(),
+                               declaration->second.begin(), same_element);
+        for (std::size_t n = 0; same && n < entry.input_count; ++n) {
+            const auto &a = entry.inputs[n], &b = shader.inputs[n];
+            same = a.usage == b.usage && a.usage_index == b.usage_index &&
+                   a.register_index == b.register_index;
+        }
+        if (same) {
+            out = entry.plan;
+            if (metrics)
+                ++metric_geometry_hits;
+            return {};
+        }
+        if (metrics)
+            ++metric_geometry_misses;
+        NativeD3d9ResourceView resource_view(native.resources(), 0);
+        auto lookup = [&](std::uint32_t id, BufferSnapshotKind) -> const NativeD3d9ResourceView * {
+            if (!native.resources().contains(id))
+                return nullptr;
+            resource_view = NativeD3d9ResourceView(native.resources(), id);
+            return &resource_view;
+        };
+        IndexContext context{*this, native.resources()};
+        const auto result = prepare_bound_geometry(native.draw_view(), lookup, request,
+                                                   shader.inputs.data(), shader.inputs.size(),
+                                                   nullptr, out, true, resolve_indices, &context);
+        if (result.status == BoundGeometryStatus::ok && declaration != state.declarations().end() &&
+            shader.inputs.size() <= entry.inputs.size()) {
+            entry.owner = &state;
+            entry.epoch = geometry_epoch;
+            entry.declaration = s.declaration;
+            entry.indices = s.indices;
+            entry.index_generation = generation;
+            entry.request = request;
+            entry.streams = s.streams;
+            entry.elements = declaration->second;
+            entry.input_count = shader.inputs.size();
+            std::copy(shader.inputs.begin(), shader.inputs.end(), entry.inputs.begin());
+            entry.plan = out;
+        }
+        return result;
     }
     static bool same_view(const DkImageView &a, const DkImageView &b) {
         if (a.pImage != b.pImage)
@@ -2300,21 +2392,11 @@ struct Renderer::Impl {
         if (!pp)
             return false;
         auto view = DrawDeviceView(native.state());
-        NativeD3d9ResourceView resource_view(native.resources(), 0);
-        IndexContext index_context{*this, native.resources()};
-        auto lookup = [&](std::uint32_t id, BufferSnapshotKind) -> const NativeD3d9ResourceView * {
-            if (!native.resources().contains(id))
-                return nullptr;
-            // prepare_bound_geometry consumes the view immediately and retains only snapshots.
-            resource_view = NativeD3d9ResourceView(native.resources(), id);
-            return &resource_view;
-        };
         BoundGeometry geometry;
         auto plan =
             up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices, index_bytes,
                                          vp->inputs.data(), vp->inputs.size(), geometry, true)
-               : prepare_bound_geometry(view, lookup, request, vp->inputs.data(), vp->inputs.size(),
-                                        nullptr, geometry, true, resolve_indices, &index_context);
+               : bound_geometry(native, request, *vp, geometry);
         if (plan.status != BoundGeometryStatus::ok) {
             error = "invalid deko3d geometry " + std::to_string(unsigned(plan.status));
             return false;
@@ -2810,7 +2892,8 @@ bool Renderer::present(std::string &error) {
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
                 "texture_barriers=%llu "
                 "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
-                "index_hits=%llu index_scans=%llu jit_cache_hits_total=%llu "
+                "index_hits=%llu index_scans=%llu geometry_hits=%llu geometry_misses=%llu "
+                "jit_cache_hits_total=%llu "
                 "jit_cache_misses_total=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
                 "resident_bytes=%zu "
@@ -2826,7 +2909,9 @@ bool Renderer::present(std::string &error) {
                                       : -1.,
                 (unsigned long long)i.metric_draw_samples, double(i.metric_wait_ns) / 1e6,
                 double(i.metric_acquire_ns) / 1e6, (unsigned long long)i.metric_index_hits,
-                (unsigned long long)i.metric_index_scans, (unsigned long long)jit_cache_hits,
+                (unsigned long long)i.metric_index_scans,
+                (unsigned long long)i.metric_geometry_hits,
+                (unsigned long long)i.metric_geometry_misses, (unsigned long long)jit_cache_hits,
                 (unsigned long long)jit_cache_misses, i.shaders.size(), i.images.size(),
                 i.image_count, i.sampler_count, i.resident_buffers.size(), i.resident_bytes,
                 (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
@@ -2839,6 +2924,7 @@ bool Renderer::present(std::string &error) {
             i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
             i.metric_texture_barriers = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
+            i.metric_geometry_hits = i.metric_geometry_misses = 0;
             i.metric_draw_samples = i.metric_draw_ns = 0;
             i.metric_wait_ns = i.metric_acquire_ns = 0;
             i.metric_vertex = {};
@@ -2984,6 +3070,7 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
 
 void Renderer::release(std::uint32_t resource) {
     auto &i = *impl_;
+    ++i.geometry_epoch;
     for (auto &binding : i.texture_bindings)
         if (binding.resource == resource)
             binding = {};
