@@ -1369,6 +1369,15 @@ bool NativeDeviceState::register_vertex_declaration(std::uint32_t handle,
                                                     std::size_t count) {
     if (handle == 0 || !elements || count == 0 || count > 64)
         return false;
+    const auto existing = declarations_.find(handle);
+    if (existing != declarations_.end() && existing->second.size() == count &&
+        std::equal(existing->second.begin(), existing->second.end(), elements,
+                   [](const NativeVertexElement &a, const NativeVertexElement &b) {
+                       return a.stream == b.stream && a.offset == b.offset && a.type == b.type &&
+                              a.method == b.method && a.usage == b.usage &&
+                              a.usage_index == b.usage_index;
+                   }))
+        return true;
     try {
         std::vector<NativeVertexElement> declaration(elements, elements + count);
         declarations_.insert_or_assign(handle, std::move(declaration));
@@ -1561,21 +1570,20 @@ bool NativeDeviceState::set_shader(bool pixel, std::uint32_t handle, const std::
                                    std::size_t word_count) {
     if (!handle || !bytecode || !word_count)
         return false;
+    auto &shaders = pixel ? pixel_shaders_ : vertex_shaders_;
+    const auto existing = shaders.find(handle);
+    if (existing != shaders.end() && existing->second.size() == word_count &&
+        std::equal(existing->second.begin(), existing->second.end(), bytecode))
+        return true;
     shader_ir::Program program;
     std::string error;
     if (!shader_ir::decode(bytecode, word_count, pixel, &program, &error))
         return false;
     try {
-        auto &shaders = pixel ? pixel_shaders_ : vertex_shaders_;
-        std::vector<std::uint32_t> code(bytecode, bytecode + word_count);
-        const auto existing = shaders.find(handle);
-        const bool changed_code = existing == shaders.end() || existing->second != code;
-        if (!changed_code)
-            return true;
-        shaders[handle] = std::move(code);
+        shaders[handle] = std::vector<std::uint32_t>(bytecode, bytecode + word_count);
         shader_revision_ = next_shader_revision();
         const std::uint32_t active = pixel ? state_.pixel_shader : state_.vertex_shader;
-        if (changed_code && active == handle)
+        if (active == handle)
             changed();
         return true;
     } catch (const std::bad_alloc &) {
