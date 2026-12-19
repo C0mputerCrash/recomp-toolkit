@@ -39,6 +39,7 @@ TARGETS = {
     "switch-host-probe": [],
     "switch-os-probe": [],
     "d3d9-gl-tests": [],
+    "deko-uam-host": [],
     "app": ["recomp_app"],
     "smoke": ["recomp_smoke"],
     "headless": ["recomp_headless"],
@@ -967,6 +968,17 @@ def parse_args(argv, system=None):
     args = parser.parse_args(argv)
     if args.deko3d_jit and args.target != "switch":
         parser.error("--deko3d-jit requires --target switch")
+    if args.target == "deko-uam-host":
+        if args.jobs < 1:
+            parser.error("--jobs must be at least 1")
+        if any((args.game, args.game_dir, args.regenerate, args.stub, args.diff_harness,
+                args.translator_harness, args.renderer_consumer, args.compositor_consumer,
+                args.stack_return_report, args.produce_analysis_facts, args.guest_pgo != "off",
+                args.config != "Release")):
+            parser.error("--target deko-uam-host is an isolated native Release build")
+        if args.build_root is None:
+            args.build_root = ROOT / "build/deko-uam-host"
+        return args, parser
     if args.target == "d3d9-gl-tests":
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
@@ -1085,6 +1097,32 @@ def regenerate_selection(value, cfg, parser):
 def main():
     """Check inputs, translate under the build lock when needed, then configure and build."""
     args, parser = parse_args(sys.argv[1:])
+    if args.target == "deko-uam-host":
+        from fetch_deko_uam import fetch_deko_uam
+
+        try:
+            cmake = native_cmake_tool("cmake")
+            cc, cxx = shutil.which("gcc"), shutil.which("g++")
+            if not cc or not cxx:
+                raise ValueError("deko-uam-host requires native GCC and G++")
+            ninja = Path(cc).with_name("ninja.exe" if os.name == "nt" else "ninja")
+            if not ninja.is_file():
+                ninja = Path(shutil.which("ninja") or "ninja")
+            with buildlock.BuildLock(args.build_root.parent, "tools/build.py --target deko-uam-host"):
+                source = fetch_deko_uam(args.build_root)
+                out = args.build_root / "uam-runtime-host"
+                run_cmake_tool(cmake, "cmake", ["-S", str(ROOT / "graphics/d3d9-deko/uam-host"),
+                                               "-B", str(out), "-G", "Ninja",
+                                               f"-DRECOMP_DEKO_UAM_SOURCE={source}",
+                                               f"-DCMAKE_C_COMPILER={cc}",
+                                               f"-DCMAKE_CXX_COMPILER={cxx}",
+                                               f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                                               "-DCMAKE_BUILD_TYPE=Release"])
+                run_cmake_tool(cmake, "cmake", ["--build", str(out), "--target", "deko_uam_host",
+                                               "--parallel", str(args.jobs)])
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            sys.exit(f"deko UAM host build failed: {error}")
+        return
     if args.target == "d3d9-gl-tests":
         cmake = native_cmake_tool("cmake")
         configure_args = ["-S", str(ROOT / "graphics/d3d9-gl"), "-B", str(args.build_root),

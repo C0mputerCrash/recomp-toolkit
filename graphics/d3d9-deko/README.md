@@ -41,3 +41,14 @@ uam -s frag -o shader.dksh <output>/ps-1.frag
 The report prints each exported file's corpus filename and byte offset. The
 devkitPro host UAM checks source compilation. The Switch runtime uses a pinned
 UAM fork, so host success alone does not establish runtime or GPU correctness.
+
+To exercise the pinned fork's runtime API on the host, build it with native GCC
+and G++ using `tools/build.py --target deko-uam-host --build-root <build-root>`.
+Then run the corpus checker with the report and host compiler executables.
+
+```text
+python tools/check_deko_jit_corpus.py --report <report-exe> --compiler <deko-uam-host-exe> --corpus <corpus> --output <fresh-directory>
+```
+
+The checker records source mappings and compilation results. It validates DKSH
+headers, but does not execute shaders on the GPU.
