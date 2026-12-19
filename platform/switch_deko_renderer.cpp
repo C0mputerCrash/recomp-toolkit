@@ -488,6 +488,12 @@ struct Renderer::Impl {
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<std::size_t, 2> uploaded_float_sizes{};
     std::array<bool, 2> constants_valid{};
+    struct UniformBinding {
+        DkGpuAddr address = 0;
+        std::size_t size = 0;
+    };
+    std::array<UniformBinding, 4> bound_uniforms{};
+    std::array<const DkShader *, 2> bound_shaders{};
     std::array<std::uint32_t, 256> raster_states{};
     std::bitset<256> raster_valid_states{};
     d3d9_gl::NativeViewport raster_viewport{};
@@ -546,9 +552,23 @@ struct Renderer::Impl {
             dkDeviceDestroy(device);
     }
 
+    void invalidate_bindings() {
+        bound_uniforms = {};
+        bound_shaders = {};
+    }
+    void bind_uniform(unsigned key, DkStage stage, unsigned slot, std::uint32_t offset,
+                      std::size_t size) {
+        const auto addr = address(offset);
+        auto &bound = bound_uniforms[key];
+        if (bound.address != addr || bound.size != size) {
+            dkCmdBufBindUniformBuffer(commands, stage, slot, addr, size);
+            bound = {addr, size};
+        }
+    }
     void submit() {
         dkQueueSubmitCommands(queue, dkCmdBufFinishList(commands));
         pending = false;
+        invalidate_bindings();
     }
     void reset_batch() {
         if (pending)
@@ -564,6 +584,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        invalidate_bindings();
         raster_gpu_valid = false;
         uploaded_blend_count = 0;
     }
@@ -589,6 +610,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        invalidate_bindings();
         raster_gpu_valid = false;
         uploaded_blend_count = 0;
     }
@@ -1887,13 +1909,15 @@ struct Renderer::Impl {
             : fast_ps          ? &fast_fragment
             : pp->writes_depth ? &depth_fragment
                                : &fragment};
-        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, shader_stages, 2);
-        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), vs_float_size);
-        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), ps_float_size);
-        dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 1, address(vstate),
-                                  sizeof(Constants) - sizeof(vc.floats));
-        dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 1, address(pstate),
-                                  sizeof(Constants) - sizeof(pc.floats));
+        if (bound_shaders[0] != shader_stages[0] || bound_shaders[1] != shader_stages[1]) {
+            dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, shader_stages,
+                                2);
+            bound_shaders = {shader_stages[0], shader_stages[1]};
+        }
+        bind_uniform(0, DkStage_Vertex, 0, vu, vs_float_size);
+        bind_uniform(1, DkStage_Fragment, 0, pu, ps_float_size);
+        bind_uniform(2, DkStage_Vertex, 1, vstate, sizeof(Constants) - sizeof(vc.floats));
+        bind_uniform(3, DkStage_Fragment, 1, pstate, sizeof(Constants) - sizeof(pc.floats));
         if (!vp->words.empty() && !fast_vs && !jit_vs)
             dkCmdBufBindStorageBuffer(commands, DkStage_Vertex, 0, address(vcode),
                                       std::uint32_t(vp->words.size() * sizeof(Word)));
