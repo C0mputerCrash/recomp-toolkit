@@ -1628,18 +1628,22 @@ bool NativeDeviceState::shader_bytecode(bool pixel, std::vector<std::uint32_t> &
 
 bool NativeDeviceState::set_float_constants(bool pixel, std::uint32_t start, const float *values,
                                             std::size_t register_count) {
-    auto update = [this, start, values, register_count](const auto &current, auto &destination,
-                                                        auto *mask) {
+    auto update = [this, pixel, start, values, register_count](const auto &current,
+                                                               auto &destination, auto *mask) {
         if ((register_count && !values) || start > current.size() / 4 ||
             register_count > current.size() / 4 - start)
             return false;
         if (!register_count)
+            return true;
+        if (!mask &&
+            !std::memcmp(current.data() + start * 4, values, register_count * 4 * sizeof(float)))
             return true;
         std::copy(values, values + register_count * 4, destination.begin() + start * 4);
         if (mask) {
             for (std::size_t index = start; index < start + register_count; ++index)
                 mask->set(index);
         } else {
+            ++state_.constant_revision[pixel];
             changed();
         }
         return true;
@@ -1673,7 +1677,11 @@ bool NativeDeviceState::set_int_constants(bool pixel, std::uint32_t start,
                 mask.set(index);
             return true;
         }
+        if (!std::memcmp(constants.data() + start * 4, values,
+                         register_count * 4 * sizeof(std::int32_t)))
+            return true;
         std::copy(values, values + register_count * 4, constants.begin() + start * 4);
+        ++state_.constant_revision[pixel];
         changed();
     }
     return true;
@@ -1695,7 +1703,10 @@ bool NativeDeviceState::set_bool_constants(bool pixel, std::uint32_t start,
                 mask.set(index);
             return true;
         }
+        if (!std::memcmp(constants.data() + start, values, count * sizeof(std::uint32_t)))
+            return true;
         std::copy(values, values + count, constants.begin() + start);
+        ++state_.constant_revision[pixel];
         changed();
     }
     return true;
@@ -1741,6 +1752,9 @@ bool NativeDeviceState::get_bool_constants(bool pixel, std::uint32_t start, std:
 
 void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     const std::uint64_t next_revision = state_.revision + 1;
+    auto next_constants = state_.constant_revision;
+    for (auto &revision : next_constants)
+        ++revision;
     state_ = snapshot;
     if (!state_.viewport_explicit)
         state_.viewport = {0, 0, target_width_, target_height_, 0.0f, 1.0f};
@@ -1748,6 +1762,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
         state_.scissor = {0, 0, static_cast<std::int32_t>(target_width_),
                           static_cast<std::int32_t>(target_height_)};
     state_.revision = next_revision;
+    state_.constant_revision = next_constants;
     state_.transform_revision = next_transform_revision();
 }
 
@@ -2150,8 +2165,15 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
         for (std::uint32_t index = 0; index < block.pixel_bool_constants.size(); ++index)
             if (block.pixel_bool_constants.test(index))
                 assign(next.pixel_bool_constants[index], block.values.pixel_bool_constants[index]);
-        if (differs)
+        if (differs) {
+            if (block.vertex_float_constants.any() || block.vertex_int_constants.any() ||
+                block.vertex_bool_constants.any())
+                ++next.constant_revision[0];
+            if (block.pixel_float_constants.any() || block.pixel_int_constants.any() ||
+                block.pixel_bool_constants.any())
+                ++next.constant_revision[1];
             ++next.revision;
+        }
         return true;
     } catch (const std::bad_alloc &) {
         return false;
