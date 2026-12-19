@@ -660,6 +660,11 @@ bool CpuShadowResources::descriptor(std::uint32_t id, NativeResourceDescriptor &
     return true;
 }
 
+std::uint64_t CpuShadowResources::generation(std::uint32_t id) const {
+    const auto it = resources_.find(id);
+    return it == resources_.end() ? 0 : it->second.generation;
+}
+
 bool CpuShadowResources::get_texture_lod(std::uint32_t id, std::uint32_t &value) const {
     const auto it = resources_.find(id);
     if (it == resources_.end() || is_buffer(it->second.descriptor.kind) ||

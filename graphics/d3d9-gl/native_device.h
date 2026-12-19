@@ -84,6 +84,7 @@ class CpuShadowResources {
     bool erase(std::uint32_t id);
     bool contains(std::uint32_t id) const;
     bool descriptor(std::uint32_t id, NativeResourceDescriptor &out) const;
+    std::uint64_t generation(std::uint32_t id) const;
     bool get_texture_lod(std::uint32_t id, std::uint32_t &value) const;
     bool set_texture_lod(std::uint32_t id, std::uint32_t value, std::uint32_t &previous);
     bool update_buffer(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,

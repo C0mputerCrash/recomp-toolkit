@@ -311,6 +311,7 @@ struct Image {
     DkImage image{};
     DkImageView view{};
     std::uint64_t generation = 0;
+    std::vector<std::weak_ptr<const std::vector<std::uint8_t>>> uploaded;
     std::array<std::uint32_t, 2> descriptor{};
     bool rendered = false;
     ~Image() {
@@ -1216,13 +1217,10 @@ struct Renderer::Impl {
             error = "missing D3D9 image";
             return nullptr;
         }
-        auto first = resources.texture_snapshot(id, 0, 0);
+        const auto generation = resources.generation(id);
         auto found = images.find(id);
-        if (found != images.end() && (!first || found->second->generation == first.generation))
+        if (found != images.end() && found->second->generation == generation)
             return found->second.get();
-        if (found != images.end()) {
-            discard_image(found);
-        }
         DkImageFormat format;
         if (!image_format(desc.format, format)) {
             error = "unsupported D3D9 image format " + std::to_string(desc.format);
@@ -1231,7 +1229,15 @@ struct Renderer::Impl {
         DkImageType type = desc.kind == NativeResourceKind::cube     ? DkImageType_Cubemap
                            : desc.kind == NativeResourceKind::volume ? DkImageType_3D
                                                                      : DkImageType_2D;
-        auto result = std::make_unique<Image>();
+        std::unique_ptr<Image> owned;
+        Image *result;
+        if (found != images.end()) {
+            reset_batch();
+            result = found->second.get();
+        } else {
+            owned = std::make_unique<Image>();
+            result = owned.get();
+        }
         struct UploadGuard {
             Impl &owner;
             bool committed = false;
@@ -1240,7 +1246,8 @@ struct Renderer::Impl {
                     owner.reset_batch();
             }
         } guard{*this};
-        if (!make_image(*result, format, type, desc.width, desc.height, desc.depth, desc.levels,
+        if (owned &&
+            !make_image(*result, format, type, desc.width, desc.height, desc.depth, desc.levels,
                         (desc.usage & 3u) != 0 || desc.kind == NativeResourceKind::surface)) {
             error = "D3D9 image allocation failed";
             return nullptr;
@@ -1267,10 +1274,15 @@ struct Renderer::Impl {
         if (desc.format == 112 || desc.format == 115) {
             result->view.swizzle[2] = result->view.swizzle[3] = DkImageSwizzle_One;
         }
-        for (std::uint32_t face = 0; face < (type == DkImageType_Cubemap ? 6u : 1u); ++face) {
+        const auto faces = type == DkImageType_Cubemap ? 6u : 1u;
+        result->uploaded.resize(std::size_t(faces) * desc.levels);
+        for (std::uint32_t face = 0; face < faces; ++face) {
             for (std::uint32_t level = 0; level < desc.levels; ++level) {
                 auto snap = resources.texture_snapshot(id, face, level);
                 if (!snap)
+                    continue;
+                auto &uploaded = result->uploaded[std::size_t(face) * desc.levels + level];
+                if (uploaded.lock() == snap.bytes)
                     continue;
                 TextureUpload plan;
                 const auto &sub = snap.subresource;
@@ -1325,15 +1337,16 @@ struct Renderer::Impl {
                 DkCopyBuf src{address(offset), 0, 0};
                 dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
                 pending = true;
+                uploaded = snap.bytes;
             }
         }
-        result->generation = first ? first.generation : 0;
+        result->generation = generation;
         // The transfer must complete before this image is sampled.
         result->rendered = true;
-        auto *ptr = result.get();
-        images.emplace(id, std::move(result));
+        if (owned)
+            images.emplace(id, std::move(owned));
         guard.committed = true;
-        return ptr;
+        return result;
     }
 
     bool targets(const d3d9_gl::NativeD3d9Device &native, std::array<DkImageView, 4> &colors,
