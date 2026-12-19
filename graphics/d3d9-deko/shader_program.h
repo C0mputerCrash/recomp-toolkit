@@ -34,5 +34,6 @@ struct ShaderProgram {
 // a GPU program. The caller must not submit a draw when compilation fails.
 bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel,
                     ShaderProgram &out, std::string &error);
+bool jit_eligible(const ShaderProgram &program, bool pixel);
 
 } // namespace d3d9_deko

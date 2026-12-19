@@ -398,4 +398,22 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
     error.clear();
     return true;
 }
+bool jit_eligible(const ShaderProgram &program, bool pixel) {
+    using namespace d3d9_gl::shader_ir;
+    if (program.words.size() % 6 || program.instruction_count() < 3 ||
+        program.instruction_count() > 128)
+        return false;
+    for (std::size_t n = 0; n < program.words.size(); n += 6) {
+        if (program.words[n][2] & 0xc0000000u)
+            return false;
+        const auto op = program.words[n][0];
+        if (!(op <= kM3x2 || (op >= kPow && op <= kMova) || op == kTexkill || op == kTex ||
+              op == kExpp || op == kLogp || op == kCnd || op == kCmp || op == kDp2add ||
+              op == kDsx || op == kDsy || op == kTexldl) ||
+            op == kLoop || (op >= kEndloop && op <= kBreakc) ||
+            (!pixel && (op == kTexkill || op == kDsx || op == kDsy)))
+            return false;
+    }
+    return true;
+}
 } // namespace d3d9_deko
