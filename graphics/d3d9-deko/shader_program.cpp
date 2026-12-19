@@ -29,7 +29,15 @@ struct Block {
 bool supported(std::uint32_t op) {
     return op <= kM3x2 || op == kLoop || op == kEndloop || (op >= kPow && op <= kMova) ||
            op == kTexkill || op == kTex || op == kExpp || op == kLogp || op == kCnd || op == kCmp ||
-           op == kDp2add || op == kDsx || op == kDsy || op == kTexldl;
+           op == kDp2add || op == kDsx || op == kDsy || op == kTexldl || op == kTexcoord ||
+           op == kTexreg2ar || op == kTexreg2gb || op == kTexreg2rgb || op == kTexdp3 ||
+           op == kTexdp3tex || op == kTexm3x2pad || op == kTexm3x2tex || op == kTexm3x3pad ||
+           op == kTexm3x3 || op == kTexm3x3tex || op == kTexm3x3spec || op == kTexm3x3vspec;
+}
+
+bool pair_arithmetic(std::uint32_t op) {
+    return (op >= kMov && op <= kM3x2) || (op >= kPow && op <= kSincos) || op == kExpp ||
+           op == kLogp || op == kCnd || op == kCmp || op == kDp2add;
 }
 int varying_slot(const Program &p, const Source &s) {
     if (s.modifier || s.relative || s.swizzle != 0xe4)
@@ -48,7 +56,8 @@ int varying_slot(const Program &p, const Source &s) {
 
 ShaderProgram::FastPixel classify_pixel(const Program &p) {
     ShaderProgram::FastPixel fast{};
-    if (p.major < 2 || p.code.empty() || p.code.size() > 2)
+    if (p.major < 2 || p.code.empty() || p.code.size() > 2 ||
+        std::any_of(p.code.begin(), p.code.end(), [](const Instruction &i) { return i.coissue; }))
         return fast;
     auto full_write = [](const Instruction &i) {
         return !i.coissue && i.destination.mask == 15 && !i.destination.saturate &&
@@ -169,6 +178,10 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
     std::array<int, 16> inputs{}, outputs{};
     inputs.fill(-1);
     outputs.fill(-1);
+    if (pixel && p.major < 3) {
+        inputs[0] = 0;
+        inputs[1] = 1;
+    }
     for (const auto &d : p.inputs) {
         if (d.type != kInput)
             continue;
@@ -196,19 +209,66 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
         outputs[d.index] = slot == -2 ? 0 : slot + 1;
     }
     std::vector<Block> blocks;
+    std::vector<std::uint32_t> texture_rows;
     result.words.resize(p.code.size() * 6);
     auto jump = [&](std::size_t at, std::size_t target) {
         result.words[at * 6][3] = std::uint32_t(target);
     };
     for (std::size_t at = 0; at < p.code.size(); ++at) {
         const auto &i = p.code[at];
-        if (!supported(i.opcode) || i.coissue) {
+        if (!supported(i.opcode)) {
             error = "unsupported D3D9 opcode or coissue at instruction " + std::to_string(at) +
                     " (opcode " + std::to_string(i.opcode) + ")";
             return false;
         }
+        const bool legacy_texture = i.opcode == kTexcoord ||
+                                    (i.opcode >= kTexreg2ar && i.opcode <= kTexm3x3vspec) ||
+                                    i.opcode == kTexreg2rgb || i.opcode == kTexdp3tex ||
+                                    i.opcode == kTexdp3 || i.opcode == kTexm3x3;
+        if (legacy_texture && (!pixel || p.major != 1 || i.destination.index >= 8)) {
+            error = "legacy texture instruction outside pixel shader 1.x";
+            return false;
+        }
+        if (i.opcode == kTexm3x2pad || i.opcode == kTexm3x3pad) {
+            if (texture_rows.size() >= 2 ||
+                (!texture_rows.empty() &&
+                 (i.opcode != kTexm3x3pad || texture_rows.back() != kTexm3x3pad))) {
+                error = "invalid texture matrix padding";
+                return false;
+            }
+            texture_rows.push_back(i.opcode);
+        } else if (i.opcode == kTexm3x2tex || i.opcode == kTexm3x3 || i.opcode == kTexm3x3tex ||
+                   i.opcode == kTexm3x3spec || i.opcode == kTexm3x3vspec) {
+            const bool two = i.opcode == kTexm3x2tex;
+            if (texture_rows.size() != (two ? 1u : 2u) ||
+                texture_rows.front() != (two ? kTexm3x2pad : kTexm3x3pad)) {
+                error = "texture matrix instruction lacks matching padding";
+                return false;
+            }
+            texture_rows.clear();
+        } else if (!texture_rows.empty()) {
+            error = "interrupted texture matrix instruction";
+            return false;
+        }
+        if (i.coissue) {
+            if (!at || p.code[at - 1].coissue || !pair_arithmetic(i.opcode) ||
+                !pair_arithmetic(p.code[at - 1].opcode)) {
+                error = "invalid coissue pair";
+                return false;
+            }
+            const auto &previous = p.code[at - 1].destination;
+            if (previous.type == i.destination.type && previous.index == i.destination.index &&
+                (previous.mask & i.destination.mask)) {
+                error = "overlapping coissue destinations";
+                return false;
+            }
+        }
         auto *w = result.words.data() + at * 6;
         w[0] = {i.opcode, i.control, i.source_count, 0};
+        if (i.coissue)
+            w[0][2] |= 0x40000000u;
+        else if (at + 1 < p.code.size() && p.code[at + 1].coissue)
+            w[0][2] |= 0x80000000u;
         auto d = i.destination;
         std::uint32_t type = d.type, index = d.index;
         if (i.opcode == kTexkill) {
@@ -326,7 +386,7 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             break;
         }
     }
-    if (!blocks.empty()) {
+    if (!blocks.empty() || !texture_rows.empty()) {
         error = "unterminated shader control flow";
         return false;
     }

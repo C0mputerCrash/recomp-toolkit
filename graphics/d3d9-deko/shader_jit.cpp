@@ -28,6 +28,8 @@ std::string specialize(const ShaderProgram &program, bool pixel) {
         program.instruction_count() > 128)
         return {};
     for (std::size_t n = 0; n < program.words.size(); n += 6) {
+        if (program.words[n][2] & 0xc0000000u)
+            return {};
         const auto op = program.words[n][0];
         if (!(op <= kM3x2 || (op >= kPow && op <= kMova) || op == kTexkill || op == kTex ||
               op == kExpp || op == kLogp || op == kCnd || op == kCmp || op == kDp2add ||

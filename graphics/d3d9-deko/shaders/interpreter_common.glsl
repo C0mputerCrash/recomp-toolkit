@@ -67,8 +67,17 @@ vec4 arithmetic(uint op, vec4 a, vec4 b, vec4 c) {
     case 11u: return max(a,b);
     case 12u: return vec4(lessThan(a,b));
     case 13u: return vec4(greaterThanEqual(a,b));
-    case 14u: case 78u: return vec4(exp2(a.x));
-    case 15u: case 79u: return vec4(log2(abs(a.x)));
+    case 14u: return vec4(exp2(a.x));
+    case 15u: return vec4(log2(abs(a.x)));
+    case 78u:
+        if(params[4].y==1.0) return vec4(exp2(floor(a.x)),fract(a.x),exp2(a.x),1.0);
+        return vec4(exp2(a.x));
+    case 79u:
+        if(params[4].y==1.0) {
+            float l=log2(abs(a.x));
+            return vec4(floor(l),abs(a.x)/exp2(floor(l)),l,1.0);
+        }
+        return vec4(log2(abs(a.x)));
     case 16u: return vec4(1.0,max(a.x,0.0),a.x>0.0 && a.y>0.0?pow(a.y,clamp(a.w,-127.9961,127.9961)):0.0,1.0);
     case 17u: return vec4(1.0,a.y*b.y,a.z,b.w);
     case 18u: return mix(c,b,a);
@@ -79,7 +88,12 @@ vec4 arithmetic(uint op, vec4 a, vec4 b, vec4 c) {
     case 35u: return abs(a);
     case 36u: return length(a.xyz)>0.0?a/length(a.xyz):vec4(0.0);
     case 37u: return vec4(cos(a.x),sin(a.x),0.0,0.0);
-    case 80u: return a.w>0.5?b:c;
+    case 80u:
+#ifdef D9_PIXEL
+        if(params[4].y==1.0 && params[4].z==4.0)
+            return mix(c,b,greaterThan(a,vec4(0.5)));
+#endif
+        return a.w>0.5?b:c;
     case 88u: return mix(c,b,greaterThanEqual(a,vec4(0.0)));
     case 90u: return vec4(dot(a.xy,b.xy)+c.x);
     default: return vec4(0.0);
@@ -99,8 +113,19 @@ bool compareValues(uint control, float a, float b) {
 }
 
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias);
+#ifdef D9_PIXEL
+vec4 texcoordD9(uint slot);
+#endif
 
 #ifndef D9_JIT
+void storeD9(uvec4 d, vec4 value, bool pixel) {
+    for(uint k=0u;k<4u;++k) if((d.z&(1u<<k))!=0u) {
+        if(d.x==0u && d.y<32u) r[d.y][k]=value[k];
+        else if(d.x==3u && pixel && d.y<8u) t[d.y][k]=value[k];
+        else if(d.x==3u) address[k]=value[k];
+        else if(d.x==4u && d.y<16u) outputs[d.y][k]=value[k];
+    }
+}
 void executeD9(uint count, bool pixel) {
     for(int i=0;i<32;++i) r[i]=vec4(0.0);
     for(int i=0;i<16;++i) outputs[i]=vec4(0.0);
@@ -110,6 +135,13 @@ void executeD9(uint count, bool pixel) {
     uint loopPc[8], loopEnd[8], loopRemaining[8], loopKind[8];
     int loopSaved[8], loopStep[8];
     int depth=0;
+    uvec4 pairDest=uvec4(0u);
+    vec4 pairValue=vec4(0.0);
+#ifdef D9_PIXEL
+    vec2 textureRows=vec2(0.0);
+    uvec2 textureStages=uvec2(0u);
+    uint textureRow=0u;
+#endif
     uint pc=0u;
     // The CPU validates control flow and bounds the instruction budget.
     for(uint step=0u;step<65536u && pc<count;++step) {
@@ -171,6 +203,32 @@ void executeD9(uint count, bool pixel) {
         else if(op==65u) {
             if(any(lessThan(a.xyz,vec3(0.0)))) discard;
             ++pc;continue;
+        } else if(op==64u) {
+            value=h.z!=0u?a:vec4(clamp(texcoordD9(d.y).xyz,0.0,1.0),1.0);
+        } else if(op==69u || op==70u || op==82u) {
+            vec4 uv=op==69u?vec4(a.w,a.x,0.0,1.0):
+                    op==70u?vec4(a.y,a.z,0.0,1.0):vec4(a.xyz,1.0);
+            value=sampleD9(d.y,uv,false,false,false);
+        } else if(op==83u || op==85u || op==71u || op==73u ||
+                  op==72u || op==74u || op==76u || op==77u || op==86u) {
+            float row=dot(texcoordD9(d.y).xyz,a.xyz);
+            if(op==71u || op==73u) {
+                textureRows[textureRow]=row;
+                textureStages[textureRow++]=d.y;
+                ++pc;continue;
+            }
+            vec3 coord=vec3(textureRows,row);
+            if(op==85u) value=vec4(row);
+            else if(op==83u) value=sampleD9(d.y,vec4(row,0.0,0.0,1.0),false,false,false);
+            else if(op==72u) value=sampleD9(d.y,vec4(textureRows.x,row,0.0,1.0),false,false,false);
+            else if(op==86u) value=vec4(coord,1.0);
+            else if(op==76u || op==77u) {
+                vec3 eye=op==76u?b.xyz:vec3(texcoordD9(textureStages.x).w,
+                    texcoordD9(textureStages.y).w,texcoordD9(d.y).w);
+                vec3 reflected=2.0*dot(coord,eye)/max(dot(coord,coord),1e-12)*coord-eye;
+                value=sampleD9(d.y,vec4(reflected,1.0),false,false,false);
+            } else value=sampleD9(d.y,vec4(coord,1.0),false,false,false);
+            textureRow=0u;
         } else if(op==91u) value=dFdx(a);
         else if(op==92u) value=dFdy(a);
 #endif
@@ -179,12 +237,9 @@ void executeD9(uint count, bool pixel) {
         value*=exp2(float(shift));
         if((d.w&256u)!=0u) value=clamp(value,0.0,1.0);
         if(d.x==3u && !pixel) value=sign(value)*floor(abs(value)+0.5);
-        for(uint k=0u;k<4u;++k) if((d.z&(1u<<k))!=0u) {
-            if(d.x==0u && d.y<32u) r[d.y][k]=value[k];
-            else if(d.x==3u && pixel && d.y<8u) t[d.y][k]=value[k];
-            else if(d.x==3u) address[k]=value[k];
-            else if(d.x==4u && d.y<16u) outputs[d.y][k]=value[k];
-        }
+        if((h.z&0x80000000u)!=0u) {pairDest=d;pairValue=value;++pc;continue;}
+        if((h.z&0x40000000u)!=0u) storeD9(pairDest,pairValue,pixel);
+        storeD9(d,value,pixel);
         ++pc;
     }
 }

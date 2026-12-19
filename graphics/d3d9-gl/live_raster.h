@@ -46,13 +46,19 @@ inline float depth_bias_scale(uint32_t depth_format) {
 }
 } // namespace raster_detail
 
+struct RasterShaderFeatures {
+    bool fog = false;
+    bool srgb_write = false;
+};
+
 // Current programmable GLSL subset. Capture actual device state after any
 // Effect/StateBlock changes, rather than mirroring SetRenderState calls.
 // No GL calls and no publication on failure. The orientation convention is
 // the same explicit contract as RenderState::plan.
 template <class Device>
 RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
-                                bool guest_cw_is_gl_cw, DrawState &out) {
+                                bool guest_cw_is_gl_cw, DrawState &out,
+                                RasterShaderFeatures features = {}) {
     RenderState state(false);
     constexpr uint32_t supported[] = {
         7,   14,  15,  19,  20,  22,  23,  24,  25,  27,  52,  53,  54,  55,  56,  57,  58,  59,
@@ -88,6 +94,8 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
         {184, 0}, {194, 0},
     };
     for (const auto &r : required) {
+        if ((features.fog && (r.id == 28 || r.id == 48)) || (features.srgb_write && r.id == 194))
+            continue;
         const auto v = device.render_state(r.id);
         if (!raster_detail::ok(v))
             return {RasterStatus::getter_failed, r.id};
@@ -131,9 +139,10 @@ struct RasterPlan {
 // unsigned until after clipping.
 template <class Device>
 RasterResult capture_raster(const Device &device, uint32_t primitive_type, bool guest_cw_is_gl_cw,
-                            uint32_t target_width, uint32_t target_height, RasterPlan &out) {
+                            uint32_t target_width, uint32_t target_height, RasterPlan &out,
+                            RasterShaderFeatures features = {}) {
     RasterPlan p;
-    auto r = capture_draw_state(device, primitive_type, guest_cw_is_gl_cw, p.draw);
+    auto r = capture_draw_state(device, primitive_type, guest_cw_is_gl_cw, p.draw, features);
     if (r.status != RasterStatus::ok)
         return r;
     const auto viewport = device.viewport();

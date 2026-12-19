@@ -3,6 +3,8 @@
 layout(location=0) in vec4 varyings[12];
 layout(location=0) out vec4 colors[4];
 
+vec4 texcoordD9(uint slot) { return varyings[slot+2u]; }
+
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
     uint n=slot&15u, flags=sampleFlags[n>>2u][n&3u], kind=flags&3u;
     if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
@@ -115,7 +117,7 @@ void main() {
 #else
     for(int i=0;i<16;++i) v[i]=vec4(0.0);
     for(int i=0;i<8;++i) t[i]=varyings[i+2];
-    for(int i=0;i<14;++i) v[i]=varyings[i];
+    for(int i=0;i<12;++i) v[i]=varyings[i];
     v[14]=vec4(gl_FragCoord.xyz,gl_FragCoord.w);
     v[15]=vec4(gl_FrontFacing?1.0:-1.0,0.0,0.0,0.0);
     if(params[5].x>0.5) {

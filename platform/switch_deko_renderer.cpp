@@ -360,21 +360,6 @@ bool vertex_format(const d3d9_gl::AttributeFormat &f, DkVtxAttribSize &size, DkV
     return true;
 }
 
-template <class View> struct RasterView {
-    const View &view;
-    auto render_state(std::uint32_t id) const {
-        auto value = view.render_state(id);
-        if (id == 28 || id == 194)
-            value.value = 0;
-        return value;
-    }
-    auto viewport() const {
-        return view.viewport();
-    }
-    auto scissor() const {
-        return view.scissor();
-    }
-};
 } // namespace
 
 struct Renderer::Impl {
@@ -395,6 +380,10 @@ struct Renderer::Impl {
     DkQueue queue{};
     DkCmdBuf commands{};
     DkMemBlock command_memory{}, data{}, code{}, descriptors{}, samplers{};
+    DkMemBlock timing_memory{};
+    DkFence timing_fence{};
+    bool timing_recording = false, timing_waiting = false, timing_failed = false;
+    std::uint64_t timing_ns = 0;
     std::array<DkMemBlock, 2> command_blocks{}, data_blocks{};
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
@@ -455,6 +444,8 @@ struct Renderer::Impl {
             dkMemBlockDestroy(descriptors);
         if (samplers)
             dkMemBlockDestroy(samplers);
+        if (timing_memory)
+            dkMemBlockDestroy(timing_memory);
         if (queue)
             dkQueueDestroy(queue);
         if (device)
@@ -642,6 +633,10 @@ struct Renderer::Impl {
             error = "dkDeviceCreate failed";
             return false;
         }
+        if (metrics)
+            timing_memory = block(device, 32,
+                                  DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached |
+                                      DkMemBlockFlags_ZeroFillInit);
         DkQueueMaker qm;
         dkQueueMakerDefaults(&qm, device);
         qm.flags = DkQueueFlags_Graphics;
@@ -1032,6 +1027,7 @@ struct Renderer::Impl {
         out.params[5] = float(raster.draw.alpha_func - 0x0200u + 1u);
         out.params[6] = float(raster.draw.alpha_ref);
         out.params[17] = float(p.ir.major);
+        out.params[18] = float(p.ir.minor);
         if (pixel) {
             out.params[7] = s.render_states[28] ? 1.f : 0.f;
             constexpr unsigned shifts[] = {16, 8, 0, 24};
@@ -1353,8 +1349,8 @@ struct Renderer::Impl {
         if (!targets(native, colors, ptrs, depth, has_depth, w, h, error))
             return false;
         RasterPlan raster;
-        auto rs =
-            capture_raster(RasterView<decltype(view)>{view}, request.type, true, w, h, raster);
+        auto rs = capture_raster(view, request.type, true, w, h, raster,
+                                 RasterShaderFeatures{true, true});
         if (rs.status != RasterStatus::ok) {
             error = "unsupported deko3d raster state " + std::to_string(rs.state) + "=" +
                     std::to_string(rs.value);
@@ -1671,6 +1667,20 @@ bool Renderer::present(std::string &error) {
         error = "deko3d queue entered an error state";
         return false;
     }
+    if (i.timing_waiting) {
+        const auto result = dkFenceWait(&i.timing_fence, 0);
+        if (result == DkResult_Success) {
+            const auto *reports =
+                static_cast<const volatile std::uint64_t *>(dkMemBlockGetCpuAddr(i.timing_memory));
+            const auto begin = reports[1], end = reports[3];
+            if (end > begin)
+                i.timing_ns = dkTimestampToNs(end - begin);
+            i.timing_waiting = false;
+        } else if (result != DkResult_Timeout) {
+            i.timing_waiting = false;
+            i.timing_failed = true;
+        }
+    }
     int slot = dkQueueAcquireImage(i.queue, i.swapchain);
     if (slot < 0 || slot >= 3) {
         error = "deko3d swapchain acquire failed";
@@ -1679,11 +1689,21 @@ bool Renderer::present(std::string &error) {
     DkImageView dst;
     dkImageViewDefaults(&dst, &i.swap_images[slot]);
     DkImageRect rect{0, 0, 0, i.width, i.height, 1};
+    const bool finish_timing = i.timing_recording;
+    if (finish_timing) {
+        dkCmdBufReportCounter(i.commands, DkCounter_Timestamp,
+                              dkMemBlockGetGpuAddr(i.timing_memory) + 16);
+        i.timing_recording = false;
+    }
     dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
     dkCmdBufBlitImage(i.commands, &i.backbuffer->view, &rect, &dst, &rect, DkBlitFlag_FilterNearest,
                       0);
     i.pending = true;
     i.submit();
+    if (finish_timing) {
+        dkQueueSignalFence(i.queue, &i.timing_fence, true);
+        i.timing_waiting = true;
+    }
     dkQueuePresentImage(i.queue, i.swapchain, slot);
     if (i.metrics) {
         const auto now = os_monotonic_ns();
@@ -1693,23 +1713,30 @@ bool Renderer::present(std::string &error) {
             const auto elapsed = now - i.metric_start;
             std::fprintf(
                 stderr,
-                "[deko3d] frames=%llu wall_ms=%.3f draws=%llu upload_bytes=%llu "
+                "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu shaders=%zu images=%zu descriptors=%u samplers=%u "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
-                (unsigned long long)i.metric_draws, (unsigned long long)i.metric_bytes,
-                (unsigned long long)i.metric_waits, i.shaders.size(), i.images.size(),
-                i.image_count, i.sampler_count, (unsigned long long)i.metric_vertex[0],
-                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
-                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
-                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
-                (unsigned long long)i.metric_pixel[3]);
+                i.timing_ns ? double(i.timing_ns) / 1e6 : -1.0, (unsigned long long)i.metric_draws,
+                (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
+                i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
+                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
+                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
+                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
+                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
             i.metric_vertex = {};
             i.metric_pixel = {};
+            i.timing_ns = 0;
+            if (i.timing_memory && !i.timing_waiting && !i.timing_failed) {
+                dkCmdBufReportCounter(i.commands, DkCounter_Timestamp,
+                                      dkMemBlockGetGpuAddr(i.timing_memory));
+                i.pending = true;
+                i.timing_recording = true;
+            }
         }
     }
     return true;

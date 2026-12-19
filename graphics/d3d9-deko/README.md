@@ -19,3 +19,9 @@ lifetime. No disk cache is written. `deko-metrics.flag` reports fixed, fast,
 interpreted and JIT draw counts. Remove the JIT flag for an A/B comparison using
 the same NRO. Compilation consumes CPU and RAM, including an 8 MiB worker stack.
 Hardware correctness and performance require verification on a Switch.
+
+The metrics include `gpu_sample_ms`, a single sampled frame's GPU time between
+presentation blits. The sample is taken every 120 frames and read after a fence
+without waiting. A value of `-1` means no completed sample was available.
+Timestamp reports flush the tiled cache, so the sampled frame has measurement
+overhead. `wall_ms` remains the average elapsed time over the reporting interval.
