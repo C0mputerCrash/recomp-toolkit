@@ -514,21 +514,47 @@ struct Renderer::Impl {
     std::array<std::vector<DkMemBlock>, 2> command_overflow;
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
+    static constexpr unsigned query_page_slots = 128, query_slot_size = 32;
+    struct QueryPage {
+        DkMemBlock memory{};
+        std::array<std::uint16_t, query_page_slots> slots{};
+        unsigned available = query_page_slots;
+        QueryPage() {
+            for (unsigned n = 0; n < slots.size(); ++n)
+                slots[n] = std::uint16_t(n);
+        }
+        ~QueryPage() {
+            if (memory)
+                dkMemBlockDestroy(memory);
+        }
+    };
     struct QueryRun {
-        DkMemBlock reports{};
+        QueryPage *page = nullptr;
+        unsigned slot = 0;
         DkFence fence{};
         std::uint64_t serial = 0;
         std::uint32_t value = 0;
         bool recording = false, ended = false, ready = false;
         ~QueryRun() {
-            if (reports)
-                dkMemBlockDestroy(reports);
+            release_slot();
+        }
+        void release_slot() {
+            if (page) {
+                page->slots[page->available++] = std::uint16_t(slot);
+                page = nullptr;
+            }
+        }
+        DkGpuAddr report_address() const {
+            return dkMemBlockGetGpuAddr(page->memory) + slot * query_slot_size;
         }
     };
+    std::vector<std::unique_ptr<QueryPage>> query_pages;
     std::map<std::uint32_t, std::unique_ptr<QueryRun>> queries;
     std::vector<std::unique_ptr<QueryRun>> retired_queries;
     std::uint32_t active_query = 0;
     std::uint64_t submission_serial = 1;
+    std::uint64_t metric_query_issues = 0, metric_query_polls = 0, metric_query_pending = 0,
+                  metric_query_flushes = 0;
     unsigned batch_slot = 0;
     unsigned batch_submissions = 0;
     DkShader vertex{}, fragment{}, depth_fragment{}, fast_fragment{}, fast_vertex{},
@@ -765,6 +791,7 @@ struct Renderer::Impl {
             dkQueueWaitIdle(queue);
         queries.clear();
         retired_queries.clear();
+        query_pages.clear();
         resident_buffers.clear();
         for (auto &pins : buffer_pins)
             pins.clear();
@@ -1094,10 +1121,41 @@ struct Renderer::Impl {
         return run.ended && run.serial < submission_serial &&
                dkFenceWait(&run.fence, 0) == DkResult_Success;
     }
+    bool allocate_query_slot(QueryRun &run) {
+        QueryPage *page = nullptr;
+        for (auto &candidate : query_pages)
+            if (candidate->available) {
+                page = candidate.get();
+                break;
+            }
+        if (!page) {
+            auto candidate = std::make_unique<QueryPage>();
+            candidate->memory = block(device, query_page_slots * query_slot_size,
+                                      DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+            if (!candidate->memory)
+                return false;
+            page = candidate.get();
+            query_pages.push_back(std::move(candidate));
+        }
+        run.page = page;
+        run.slot = page->slots[--page->available];
+        return true;
+    }
     void collect_queries() {
         retired_queries.erase(std::remove_if(retired_queries.begin(), retired_queries.end(),
                                              [&](const auto &run) { return query_complete(*run); }),
                               retired_queries.end());
+        bool spare = false;
+        query_pages.erase(std::remove_if(query_pages.begin(), query_pages.end(),
+                                         [&](const auto &page) {
+                                             if (page->available != query_page_slots)
+                                                 return false;
+                                             if (spare)
+                                                 return true;
+                                             spare = true;
+                                             return false;
+                                         }),
+                          query_pages.end());
     }
     void retire_query(std::uint32_t handle) {
         auto it = queries.find(handle);
@@ -1114,6 +1172,8 @@ struct Renderer::Impl {
     }
     bool issue_query(std::uint32_t handle, std::uint32_t kind, std::uint32_t flags,
                      std::string &error) {
+        if (metrics)
+            ++metric_query_issues;
         collect_queries();
         if ((kind != 8 && kind != 9) || (kind == 8 && flags != 1) ||
             (kind == 9 && flags != 1 && flags != 2)) {
@@ -1127,8 +1187,7 @@ struct Renderer::Impl {
                 return false;
             }
             auto &run = *it->second;
-            dkCmdBufReportCounter(commands, DkCounter_SamplesPassed,
-                                  dkMemBlockGetGpuAddr(run.reports) + 16);
+            dkCmdBufReportCounter(commands, DkCounter_SamplesPassed, run.report_address() + 16);
             finish_query(run);
             active_query = 0;
             return true;
@@ -1138,19 +1197,14 @@ struct Renderer::Impl {
             return false;
         }
         auto run = std::make_unique<QueryRun>();
-        if (kind == 9) {
-            run->reports =
-                block(device, 32, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
-            if (!run->reports) {
-                error = "deko3d query allocation failed";
-                return false;
-            }
+        if (kind == 9 && !allocate_query_slot(*run)) {
+            error = "deko3d query allocation failed";
+            return false;
         }
         retire_query(handle);
         auto &record = *queries.emplace(handle, std::move(run)).first->second;
         if (kind == 9) {
-            dkCmdBufReportCounter(commands, DkCounter_SamplesPassed,
-                                  dkMemBlockGetGpuAddr(record.reports));
+            dkCmdBufReportCounter(commands, DkCounter_SamplesPassed, record.report_address());
             record.recording = true;
             active_query = handle;
             pending = true;
@@ -2987,6 +3041,7 @@ bool Renderer::present(std::string &error) {
                 "texture_barriers=%llu "
                 "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu geometry_hits=%llu geometry_misses=%llu "
+                "query_issues/polls/pending/flushes=%llu/%llu/%llu/%llu query_pages=%zu "
                 "jit_cache_hits_total=%llu "
                 "jit_cache_misses_total=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
@@ -3005,13 +3060,17 @@ bool Renderer::present(std::string &error) {
                 double(i.metric_acquire_ns) / 1e6, (unsigned long long)i.metric_index_hits,
                 (unsigned long long)i.metric_index_scans,
                 (unsigned long long)i.metric_geometry_hits,
-                (unsigned long long)i.metric_geometry_misses, (unsigned long long)jit_cache_hits,
-                (unsigned long long)jit_cache_misses, i.shaders.size(), i.images.size(),
-                i.image_count, i.sampler_count, i.resident_buffers.size(), i.resident_bytes,
-                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
-                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
-                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
-                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
+                (unsigned long long)i.metric_geometry_misses,
+                (unsigned long long)i.metric_query_issues, (unsigned long long)i.metric_query_polls,
+                (unsigned long long)i.metric_query_pending,
+                (unsigned long long)i.metric_query_flushes, i.query_pages.size(),
+                (unsigned long long)jit_cache_hits, (unsigned long long)jit_cache_misses,
+                i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
+                i.resident_buffers.size(), i.resident_bytes, (unsigned long long)i.metric_vertex[0],
+                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
+                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
+                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
+                (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -3019,6 +3078,8 @@ bool Renderer::present(std::string &error) {
             i.metric_texture_barriers = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
             i.metric_geometry_hits = i.metric_geometry_misses = 0;
+            i.metric_query_issues = i.metric_query_polls = i.metric_query_pending =
+                i.metric_query_flushes = 0;
             i.metric_draw_samples = i.metric_draw_ns = 0;
             i.metric_wait_ns = i.metric_acquire_ns = 0;
             i.metric_vertex = {};
@@ -3128,6 +3189,8 @@ bool Renderer::query_data(std::uint32_t handle, std::uint32_t kind, bool flush, 
                           std::uint32_t &value, std::string &error) {
     auto &i = *impl_;
     i.collect_queries();
+    if (i.metrics)
+        ++i.metric_query_polls;
     ready = false;
     value = 0;
     auto it = i.queries.find(handle);
@@ -3137,23 +3200,34 @@ bool Renderer::query_data(std::uint32_t handle, std::uint32_t kind, bool flush, 
         return true;
     }
     auto &run = *it->second;
-    if (run.recording)
+    if (run.recording) {
+        if (i.metrics)
+            ++i.metric_query_pending;
         return true;
+    }
     if (run.ready) {
         ready = true;
         value = run.value;
         return true;
     }
     if (flush) {
+        if (i.metrics)
+            ++i.metric_query_flushes;
         if (i.pending)
             i.submit();
         dkQueueFlush(i.queue);
     }
-    if (!run.ended || run.serial >= i.submission_serial)
+    if (!run.ended || run.serial >= i.submission_serial) {
+        if (i.metrics)
+            ++i.metric_query_pending;
         return true;
+    }
     const auto result = dkFenceWait(&run.fence, 0);
-    if (result == DkResult_Timeout)
+    if (result == DkResult_Timeout) {
+        if (i.metrics)
+            ++i.metric_query_pending;
         return true;
+    }
     if (result != DkResult_Success) {
         error = "deko3d query fence failed";
         return false;
@@ -3163,10 +3237,12 @@ bool Renderer::query_data(std::uint32_t handle, std::uint32_t kind, bool flush, 
         value = 1;
     } else {
         const auto *reports =
-            static_cast<const volatile std::uint64_t *>(dkMemBlockGetCpuAddr(run.reports));
+            static_cast<const volatile std::uint64_t *>(dkMemBlockGetCpuAddr(run.page->memory)) +
+            run.slot * (Impl::query_slot_size / sizeof(std::uint64_t));
         const auto begin = reports[0], end = reports[2];
         const auto samples = end - begin;
         value = samples > UINT32_MAX ? UINT32_MAX : std::uint32_t(samples);
+        run.release_slot();
     }
     run.ready = true;
     run.value = value;
