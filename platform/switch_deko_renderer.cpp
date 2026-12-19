@@ -567,7 +567,7 @@ struct Renderer::Impl {
         Constants value{};
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const ShaderProgram *program = nullptr;
-        std::uint64_t revision = 0, transform_revision = 0;
+        std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0;
         std::array<std::uint32_t, 7> raster{};
         std::array<std::uint32_t, 7> pixel_states{};
         unsigned float_count = 0;
@@ -1806,11 +1806,14 @@ struct Renderer::Impl {
             for (unsigned n = 0; n < std::size(states); ++n)
                 pixel_states[n] = s.render_states[states[n]];
         }
-        const auto revision = fixed ? s.revision : s.constant_revision[pixel ? 1 : 0];
+        const auto revision = fixed ? s.fixed_revision : s.constant_revision[pixel ? 1 : 0];
+        const auto transform_revision = fixed ? s.transform_revision : 0;
+        const auto raster_revision = fixed ? s.raster_revision : 0;
         const auto *program_key = fixed ? nullptr : &p;
         rebuilt = cache.device != &s || cache.program != program_key ||
                   cache.revision != revision || cache.pixel_states != pixel_states ||
-                  cache.transform_revision != s.transform_revision || cache.raster != key ||
+                  cache.transform_revision != transform_revision ||
+                  cache.raster_revision != raster_revision || cache.raster != key ||
                   cache.float_count != float_count;
         if (rebuilt) {
             cache.value = {};
@@ -1819,7 +1822,8 @@ struct Renderer::Impl {
             cache.program = program_key;
             cache.revision = revision;
             cache.pixel_states = pixel_states;
-            cache.transform_revision = s.transform_revision;
+            cache.transform_revision = transform_revision;
+            cache.raster_revision = raster_revision;
             cache.raster = key;
             cache.float_count = float_count;
         }

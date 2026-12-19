@@ -27,6 +27,10 @@ std::uint64_t next_raster_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
 }
+std::uint64_t next_fixed_revision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
 } // namespace
 
 NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
@@ -530,6 +534,7 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 
 NativeDeviceState::NativeDeviceState() {
     state_.raster_revision = next_raster_revision();
+    state_.fixed_revision = next_fixed_revision();
     state_.transform_revision = next_transform_revision();
     for (std::uint32_t state = 0; state < state_.render_states.size(); ++state) {
         std::uint32_t value = 0;
@@ -943,6 +948,7 @@ bool NativeDeviceState::set_texture_stage_state(std::uint32_t stage, std::uint32
         state_.texture_stage_states[stage][state] != value) {
         state_.texture_stage_states[stage][state] = value;
         state_.texture_stage_state_valid[stage].set(state);
+        state_.fixed_revision = next_fixed_revision();
         changed();
     }
     return true;
@@ -1116,6 +1122,7 @@ bool NativeDeviceState::set_material(const float *values, std::size_t count) {
     }
     if (state_.material != material) {
         state_.material = material;
+        state_.fixed_revision = next_fixed_revision();
         changed();
     }
     return true;
@@ -1147,8 +1154,10 @@ bool NativeDeviceState::set_light(std::uint32_t index, std::uint32_t type, const
     } catch (const std::bad_alloc &) {
         return false;
     }
-    if (differs)
+    if (differs) {
+        state_.fixed_revision = next_fixed_revision();
         changed();
+    }
     return true;
 }
 
@@ -1205,6 +1214,7 @@ bool NativeDeviceState::set_light_enable(std::uint32_t index, bool enabled) {
     } catch (const std::bad_alloc &) {
         return false;
     }
+    state_.fixed_revision = next_fixed_revision();
     changed();
     return true;
 }
@@ -1773,6 +1783,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
                           static_cast<std::int32_t>(target_height_)};
     state_.revision = next_revision;
     state_.raster_revision = next_raster_revision();
+    state_.fixed_revision = next_fixed_revision();
     state_.constant_revision = next_constants;
     state_.transform_revision = next_transform_revision();
 }
@@ -2052,6 +2063,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             for (std::uint32_t state = 0;
                  state < block.values.texture_stage_state_valid[stage].size(); ++state)
                 if (block.values.texture_stage_state_valid[stage].test(state)) {
+                    differs |= !next.texture_stage_state_valid[stage].test(state);
                     assign(next.texture_stage_states[stage][state],
                            block.values.texture_stage_states[stage][state]);
                     next.texture_stage_state_valid[stage].set(state);
@@ -2180,6 +2192,12 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
         if (differs) {
             if (block.values.render_state_valid.any() || block.viewport || block.scissor)
                 next.raster_revision = next_raster_revision();
+            if (block.material || block.all_lights || !block.values.lights.empty() ||
+                !block.values.light_enabled.empty() ||
+                std::any_of(block.values.texture_stage_state_valid.begin(),
+                            block.values.texture_stage_state_valid.end(),
+                            [](const auto &states) { return states.any(); }))
+                next.fixed_revision = next_fixed_revision();
             if (block.vertex_float_constants.any() || block.vertex_int_constants.any() ||
                 block.vertex_bool_constants.any())
                 ++next.constant_revision[0];

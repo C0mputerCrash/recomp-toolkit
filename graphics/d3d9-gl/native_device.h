@@ -249,7 +249,7 @@ struct NativeDeviceSnapshot {
     std::array<std::int32_t, 16 * 4> pixel_int_constants{};
     std::array<std::uint32_t, 16> vertex_bool_constants{};
     std::array<std::uint32_t, 16> pixel_bool_constants{};
-    std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0;
+    std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, fixed_revision = 0;
     std::array<std::uint64_t, 2> constant_revision{};
 };
 
