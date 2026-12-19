@@ -504,11 +504,13 @@ struct Renderer::Impl {
         Constants value{};
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const ShaderProgram *program = nullptr;
-        std::uint64_t revision = 0;
+        std::uint64_t revision = 0, transform_revision = 0;
         std::array<std::uint32_t, 7> raster{};
         unsigned float_count = 0;
     };
     std::array<DrawConstants, 2> draw_constants{};
+    std::array<unsigned, 12> fixed_vertex_key{};
+    bool fixed_vertex_constants_valid = false;
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<std::size_t, 2> uploaded_float_sizes{};
     std::array<bool, 2> constants_valid{};
@@ -1625,19 +1627,24 @@ struct Renderer::Impl {
 
     Constants &prepare_constants(const d3d9_gl::NativeDeviceSnapshot &s, const ShaderProgram &p,
                                  bool pixel, bool fixed, const d3d9_gl::RasterPlan &raster,
-                                 unsigned float_count) {
+                                 unsigned float_count, bool &rebuilt) {
         auto &cache = draw_constants[pixel ? 1 : 0];
         const std::array<std::uint32_t, 7> key{raster.width,           raster.height,
                                                raster.target_height,   raster.draw.alpha_test,
                                                raster.draw.alpha_func, raster.draw.alpha_ref,
                                                raster.target_width};
-        if (fixed || cache.device != &s || cache.program != &p || cache.revision != s.revision ||
-            cache.raster != key || cache.float_count != float_count) {
+        const auto *program_key = fixed ? nullptr : &p;
+        rebuilt = cache.device != &s || cache.program != program_key ||
+                  cache.revision != s.revision ||
+                  cache.transform_revision != s.transform_revision || cache.raster != key ||
+                  cache.float_count != float_count;
+        if (rebuilt) {
             cache.value = {};
             constants(s, p, pixel, raster, float_count, cache.value);
-            cache.device = fixed ? nullptr : &s;
-            cache.program = fixed ? nullptr : &p;
+            cache.device = &s;
+            cache.program = program_key;
             cache.revision = s.revision;
+            cache.transform_revision = s.transform_revision;
             cache.raster = key;
             cache.float_count = float_count;
         }
@@ -1905,7 +1912,8 @@ struct Renderer::Impl {
         bool has_weights = false, has_indices = false, has_position2 = false, has_normal2 = false;
         unsigned index_format = 0, blend_matrices = 0;
         const unsigned blend_mode = s.render_states[151];
-        std::array<unsigned, 8> tex_dimensions{{4, 4, 4, 4, 4, 4, 4, 4}};
+        std::array<unsigned, 8> tex_dimensions;
+        tex_dimensions.fill(4);
         if (fixed_vs) {
             std::vector<NativeVertexElement> elements;
             if (!native.state().vertex_declaration(s.declaration, elements)) {
@@ -2086,8 +2094,10 @@ struct Renderer::Impl {
             fixed_vs ? fixed_vertex_float_count : std::min(512u, vp->ir.const_limit());
         const unsigned ps_float_count =
             fixed_ps ? fixed_pixel_float_count : std::min(512u, pp->ir.const_limit());
-        auto &vc = prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count);
-        auto &pc = prepare_constants(s, *pp, true, fixed_ps, raster, ps_float_count);
+        bool vertex_rebuilt = false, pixel_rebuilt = false;
+        auto &vc =
+            prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count, vertex_rebuilt);
+        auto &pc = prepare_constants(s, *pp, true, fixed_ps, raster, ps_float_count, pixel_rebuilt);
         unsigned packed_mask = 0;
         for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n) {
             const auto format = geometry.shader.vertices.attributes[n].format.gl_type;
@@ -2096,9 +2106,17 @@ struct Renderer::Impl {
         }
         vc.params[31] = float(packed_mask);
         if (fixed_vs) {
-            if (!fixed_vertex_constants(native.state(), s, transformed, has_normal, has_color0,
-                                        has_color1, tex_dimensions, vc, error))
-                return false;
+            std::array<unsigned, 12> key{unsigned(transformed), unsigned(has_normal),
+                                         unsigned(has_color0), unsigned(has_color1)};
+            std::copy(tex_dimensions.begin(), tex_dimensions.end(), key.begin() + 4);
+            if (vertex_rebuilt || !fixed_vertex_constants_valid || fixed_vertex_key != key) {
+                fixed_vertex_constants_valid = false;
+                if (!fixed_vertex_constants(native.state(), s, transformed, has_normal, has_color0,
+                                            has_color1, tex_dimensions, vc, error))
+                    return false;
+                fixed_vertex_key = key;
+                fixed_vertex_constants_valid = true;
+            }
             vc.params[20] = transformed ? 1.f : 2.f;
             vc.params[21] = has_color0 ? 1.f : 0.f;
             vc.params[22] = has_color1 ? 1.f : 0.f;
