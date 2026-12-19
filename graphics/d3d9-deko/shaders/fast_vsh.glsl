@@ -1,9 +1,7 @@
 #version 460
-layout(location=0) in vec4 attributes[16];
-layout(location=0) out vec4 varyings[12];
 
 vec4 readAttribute(int index) {
-    vec4 value=attributes[index];
+    vec4 value=attributeD9(index);
     if((uint(params[7].w)&(1u<<uint(index)))!=0u) value.w=1.0;
     return value;
 }
@@ -23,7 +21,7 @@ void main() {
     gl_Position.xy+=params[0].xy*gl_Position.w;
     for(int i=0;i<11;++i) {
         int src=uniformComponent(ic[2+(i>>2)],i&3);
-        varyings[i]=src>=0?readSource(src):(i==10?vec4(1.0,0.0,0.0,0.0):vec4(0.0));
+        setVaryingD9(i,src>=0?readSource(src):(i==10?vec4(1.0,0.0,0.0,0.0):vec4(0.0)));
     }
     varyings[11]=vec4(pos.z);
 }

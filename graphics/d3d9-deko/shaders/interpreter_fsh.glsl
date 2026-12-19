@@ -3,7 +3,24 @@
 layout(location=0) in vec4 varyings[12];
 layout(location=0) out vec4 colors[4];
 
-vec4 texcoordD9(uint slot) { return varyings[slot+2u]; }
+vec4 varyingD9(int i) {
+    switch(i) {
+    case 0: return varyings[0];
+    case 1: return varyings[1];
+    case 2: return varyings[2];
+    case 3: return varyings[3];
+    case 4: return varyings[4];
+    case 5: return varyings[5];
+    case 6: return varyings[6];
+    case 7: return varyings[7];
+    case 8: return varyings[8];
+    case 9: return varyings[9];
+    case 10: return varyings[10];
+    case 11: return varyings[11];
+    default: return vec4(0.0);
+    }
+}
+vec4 texcoordD9(uint slot) { return varyingD9(int(slot)+2); }
 
 vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
     uint n=slot&15u, flags=uniformComponent(sampleFlags[n>>2u],n&3u), kind=flags&3u;
@@ -90,7 +107,7 @@ vec4 fixedStages() {
         uint flags=uniformComponent(bc[stage>>2],uint(stage&3));
         vec4 tex=vec4(1.0);
         if((flags&0x10000u)!=0u) {
-            vec4 uv=varyings[stage+2];
+            vec4 uv=varyingD9(stage+2);
             int count=int(flags&7u);
             if((flags&0x100u)!=0u && count>=2 && count<=4) {
                 float q=uv[count-1];
@@ -133,16 +150,16 @@ void main() {
     outputs[0]=fixedStages();
 #else
     uint mode=uint(params[7].x);
-    if(mode==1u) outputs[0]=varyings[int(params[7].z)];
+    if(mode==1u) outputs[0]=varyingD9(int(params[7].z));
     else {
-        outputs[0]=sampleD9(uint(params[7].w),varyings[int(params[7].y)],false,false,false);
-        if(mode==3u) outputs[0]*=varyings[int(params[7].z)];
+        outputs[0]=sampleD9(uint(params[7].w),varyingD9(int(params[7].y)),false,false,false);
+        if(mode==3u) outputs[0]*=varyingD9(int(params[7].z));
     }
 #endif
 #else
     for(int i=0;i<16;++i) v[i]=vec4(0.0);
-    for(int i=0;i<8;++i) t[i]=varyings[i+2];
-    for(int i=0;i<12;++i) v[i]=varyings[i];
+    for(int i=0;i<8;++i) t[i]=varyingD9(i+2);
+    for(int i=0;i<12;++i) v[i]=varyingD9(i);
     v[14]=vec4(gl_FragCoord.xyz,gl_FragCoord.w);
     v[15]=vec4(gl_FrontFacing?1.0:-1.0,0.0,0.0,0.0);
     if(params[5].x>0.5) {
@@ -177,8 +194,11 @@ void main() {
             vec3 c=clamp(outputs[i].rgb,0.0,1.0);
             outputs[i].rgb=mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));
         }
-        colors[i]=outputs[i];
     }
+    colors[0]=outputs[0];
+    colors[1]=outputs[1];
+    colors[2]=outputs[2];
+    colors[3]=outputs[3];
 #ifdef D9_DEPTH
     gl_FragDepth=outputs[4].x;
 #endif

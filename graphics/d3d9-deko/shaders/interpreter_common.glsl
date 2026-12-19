@@ -4,6 +4,50 @@ layout(std430, binding=0) readonly buffer Code { uvec4 code[]; };
 layout(std140, binding=0) uniform Constants {
     vec4 fc[512];
 };
+
+#ifndef D9_PIXEL
+layout(location=0) in vec4 attributes[16];
+layout(location=0) out vec4 varyings[12];
+
+vec4 attributeD9(int i) {
+    switch(i) {
+    case 0: return attributes[0];
+    case 1: return attributes[1];
+    case 2: return attributes[2];
+    case 3: return attributes[3];
+    case 4: return attributes[4];
+    case 5: return attributes[5];
+    case 6: return attributes[6];
+    case 7: return attributes[7];
+    case 8: return attributes[8];
+    case 9: return attributes[9];
+    case 10: return attributes[10];
+    case 11: return attributes[11];
+    case 12: return attributes[12];
+    case 13: return attributes[13];
+    case 14: return attributes[14];
+    case 15: return attributes[15];
+    default: return vec4(0.0);
+    }
+}
+
+void setVaryingD9(int i, vec4 v) {
+    switch(i) {
+    case 0: varyings[0]=v; break;
+    case 1: varyings[1]=v; break;
+    case 2: varyings[2]=v; break;
+    case 3: varyings[3]=v; break;
+    case 4: varyings[4]=v; break;
+    case 5: varyings[5]=v; break;
+    case 6: varyings[6]=v; break;
+    case 7: varyings[7]=v; break;
+    case 8: varyings[8]=v; break;
+    case 9: varyings[9]=v; break;
+    case 10: varyings[10]=v; break;
+    case 11: varyings[11]=v; break;
+    }
+}
+#endif
 layout(std140, binding=1) uniform DrawState {
     ivec4 ic[16];
     uvec4 bc[4];

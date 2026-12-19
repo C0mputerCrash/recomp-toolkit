@@ -1,9 +1,7 @@
 #version 460
-layout(location=0) in vec4 attributes[16];
-layout(location=0) out vec4 varyings[12];
 
 vec4 readAttribute(int index) {
-    vec4 value=attributes[index];
+    vec4 value=attributeD9(index);
     if((uint(params[7].w)&(1u<<uint(index)))!=0u) value.w=1.0;
     return value;
 }
@@ -137,7 +135,7 @@ void main() {
                 uv=matrix4(uv,80+4*stage);
             }
         }
-        varyings[stage+2]=uv;
+        setVaryingD9(stage+2,uv);
     }
     float fog=1.0;
     if(params[2].w>0.5 && params[3].x!=0.0) {
