@@ -519,6 +519,14 @@ struct Renderer::Impl {
     std::array<std::unique_ptr<Image>, 4> empty_targets;
     std::uint32_t empty_width = 0, empty_height = 0;
     std::map<std::uint32_t, std::unique_ptr<Image>> images;
+    struct TextureBindingCache {
+        std::uint32_t resource = 0, lod = 0, handle = 0, flags = 0;
+        std::uint64_t generation = 0;
+        std::array<std::uint32_t, 14> states{};
+        std::bitset<14> valid_states{};
+        Image *image = nullptr;
+    };
+    std::array<TextureBindingCache, d3d9_gl::native_sampler_slot_count> texture_bindings{};
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
     std::map<std::pair<bool, std::uint32_t>, const ShaderProgram *> bound_programs;
@@ -1777,6 +1785,7 @@ struct Renderer::Impl {
                        Constants &c, std::string &error) {
         using namespace d3d9_gl;
         const auto view = native.draw_view();
+        const auto &snapshot = native.state().snapshot();
         for (unsigned n = 0; n < (pixel ? 16u : 4u); ++n) {
             if (!p.ir.samples(n))
                 continue;
@@ -1788,6 +1797,26 @@ struct Renderer::Impl {
             }
             if (!texture.value) {
                 c.flags[n] = 4;
+                continue;
+            }
+            const auto slot = pixel ? n : 17u + n;
+            auto &cached = texture_bindings[slot];
+            std::uint32_t texture_lod = 0;
+            if (!native.resources().get_texture_lod(texture.value, texture_lod)) {
+                error = "invalid deko3d texture LOD";
+                return false;
+            }
+            const auto generation = native.resources().generation(texture.value);
+            if (cached.image && cached.resource == texture.value &&
+                cached.generation == generation && cached.lod == texture_lod &&
+                cached.states == snapshot.sampler_states[slot] &&
+                cached.valid_states == snapshot.sampler_state_valid[slot]) {
+                if (cached.image->rendered) {
+                    dkCmdBufBarrier(commands, DkBarrier_Primitives, DkInvalidateFlags_Image);
+                    cached.image->rendered = false;
+                }
+                c.handles[n] = cached.handle;
+                c.flags[n] = cached.flags;
                 continue;
             }
             NativeResourceDescriptor desc;
@@ -1811,8 +1840,7 @@ struct Renderer::Impl {
                 }
                 state[k] = v.value;
             }
-            std::uint32_t texture_lod = 0;
-            if (!desc.levels || !native.resources().get_texture_lod(texture.value, texture_lod)) {
+            if (!desc.levels) {
                 error = "invalid deko3d texture LOD";
                 return false;
             }
@@ -1921,6 +1949,14 @@ struct Renderer::Impl {
                         : (desc.format == 75 || desc.format == 77 || desc.format == 80) ? 3u
                                                                                         : 0u;
             c.flags[n] = kind;
+            cached = {texture.value,
+                      texture_lod,
+                      c.handles[n],
+                      kind,
+                      generation,
+                      snapshot.sampler_states[slot],
+                      snapshot.sampler_state_valid[slot],
+                      image};
         }
         return true;
     }
@@ -2832,6 +2868,9 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
 
 void Renderer::release(std::uint32_t resource) {
     auto &i = *impl_;
+    for (auto &binding : i.texture_bindings)
+        if (binding.resource == resource)
+            binding = {};
     i.resident_buffers.erase(resource);
     auto upload = i.uploads.lower_bound({resource, 0});
     while (upload != i.uploads.end() && upload->first.first == resource)
