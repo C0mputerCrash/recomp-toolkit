@@ -78,6 +78,9 @@ bool snapshot(const Resource &resource, uint32_t id, BufferSnapshotKind expected
 }
 } // namespace bound_detail
 
+using IndexRangeResolver = bool (*)(void *, const bound_detail::Snapshot &,
+                                    const BoundDrawRequest &, std::uint32_t, IndexRange &);
+
 // Device matches the existing D3d9HostDevice CXX accessors. Lookup must return
 // an owner-checked D3d9HostResource pointer for a live COM resource ID.
 // Run synchronously after guest buffer synchronization; no resource mutation,
@@ -89,7 +92,9 @@ template <class Device, class Lookup, class Input>
 BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
                                            const BoundDrawRequest &request, const Input *inputs,
                                            size_t input_count, BufferGenerationCache *cache,
-                                           BoundGeometry &out, bool packed_3 = false) {
+                                           BoundGeometry &out, bool packed_3 = false,
+                                           IndexRangeResolver resolve_index = nullptr,
+                                           void *resolve_context = nullptr) {
     out = {};
     using Status = BoundGeometryStatus;
     BoundGeometry plan;
@@ -112,10 +117,15 @@ BoundGeometryResult prepare_bound_geometry(const Device &device, Lookup lookup,
             return {Status::invalid_index};
         const auto *resource = lookup(binding.value, BufferSnapshotKind::index);
         if (!resource ||
-            !bound_detail::snapshot(*resource, binding.value, BufferSnapshotKind::index, index) ||
-            !indexed_range(index.bytes, index.size, index.format, request.start,
-                           plan.primitive.count, request.base_vertex, request.min_vertex,
-                           request.num_vertices, plan.index))
+            !bound_detail::snapshot(*resource, binding.value, BufferSnapshotKind::index, index))
+            return {Status::invalid_index};
+        const bool valid_index =
+            resolve_index
+                ? resolve_index(resolve_context, index, request, plan.primitive.count, plan.index)
+                : indexed_range(index.bytes, index.size, index.format, request.start,
+                                plan.primitive.count, request.base_vertex, request.min_vertex,
+                                request.num_vertices, plan.index);
+        if (!valid_index)
             return {Status::invalid_index};
         first = plan.index.first;
         last = plan.index.last;

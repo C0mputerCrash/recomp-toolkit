@@ -475,6 +475,8 @@ struct Renderer::Impl {
     DkMemBlock swap_memory{};
     std::array<DkImage, 3> swap_images{};
     std::unique_ptr<Image> backbuffer, depthbuffer;
+    std::array<std::unique_ptr<Image>, 4> empty_targets;
+    std::uint32_t empty_width = 0, empty_height = 0;
     std::map<std::uint32_t, std::unique_ptr<Image>> images;
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
@@ -483,6 +485,14 @@ struct Renderer::Impl {
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
+    struct IndexRangeEntry {
+        std::weak_ptr<const std::vector<std::uint8_t>> bytes;
+        std::uint32_t format = 0, start = 0, count = 0, min_vertex = 0, num_vertices = 0;
+        std::int32_t base_vertex = 0;
+        d3d9_gl::IndexRange range{};
+    };
+    std::array<IndexRangeEntry, 256> index_ranges{};
+    std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
     std::array<Constants, 2> last_constants{};
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
@@ -535,6 +545,8 @@ struct Renderer::Impl {
         jit_gpu.clear();
 #endif
         images.clear();
+        for (auto &target : empty_targets)
+            target.reset();
         backbuffer.reset();
         depthbuffer.reset();
         if (swapchain)
@@ -569,6 +581,46 @@ struct Renderer::Impl {
         targets_valid = vertices_valid = descriptors_valid = false;
         descriptors_dirty = shader_data_dirty = true;
     }
+    struct IndexContext {
+        Impl &renderer;
+        const d3d9_gl::CpuShadowResources &resources;
+    };
+    static bool resolve_indices(void *opaque, const d3d9_gl::bound_detail::Snapshot &index,
+                                const d3d9_gl::BoundDrawRequest &request, std::uint32_t count,
+                                d3d9_gl::IndexRange &range) {
+        auto &context = *static_cast<IndexContext *>(opaque);
+        auto &self = context.renderer;
+        if (count < 32)
+            return d3d9_gl::indexed_range(index.bytes, index.size, index.format, request.start,
+                                          count, request.base_vertex, request.min_vertex,
+                                          request.num_vertices, range);
+        const auto snapshot = context.resources.buffer_snapshot(index.id);
+        if (!snapshot || snapshot.generation != index.generation ||
+            snapshot.bytes->data() != index.bytes || snapshot.bytes->size() != index.size)
+            return false;
+        std::uint32_t hash = index.id;
+        for (auto v : {request.start, count, std::uint32_t(request.base_vertex), request.min_vertex,
+                       request.num_vertices, index.format})
+            hash = (hash ^ v) * 16777619u;
+        auto &entry = self.index_ranges[hash & (self.index_ranges.size() - 1)];
+        if (entry.format == index.format && entry.start == request.start && entry.count == count &&
+            entry.base_vertex == request.base_vertex && entry.min_vertex == request.min_vertex &&
+            entry.num_vertices == request.num_vertices && entry.bytes.lock() == snapshot.bytes) {
+            range = entry.range;
+            if (self.metrics)
+                ++self.metric_index_hits;
+            return true;
+        }
+        if (self.metrics)
+            ++self.metric_index_scans;
+        if (!d3d9_gl::indexed_range(index.bytes, index.size, index.format, request.start, count,
+                                    request.base_vertex, request.min_vertex, request.num_vertices,
+                                    range))
+            return false;
+        entry = {snapshot.bytes,     index.format,         request.start,       count,
+                 request.min_vertex, request.num_vertices, request.base_vertex, range};
+        return true;
+    }
     static bool same_view(const DkImageView &a, const DkImageView &b) {
         if (a.pImage != b.pImage)
             return false;
@@ -584,17 +636,24 @@ struct Renderer::Impl {
         return true;
     }
     void bind_targets(const std::array<const DkImageView *, 4> &colors, const DkImageView *depth) {
+        // deko3d requires a valid view for every slot below numColorTargets.
+        auto views = colors;
+        unsigned count = unsigned(views.size());
+        while (count && !views[count - 1])
+            --count;
+        for (unsigned n = 0; n < count; ++n)
+            if (!views[n])
+                views[n] = &empty_targets[n]->view;
         std::array<DkImageView, 5> current{};
-        for (unsigned n = 0; n < 4; ++n)
-            if (colors[n])
-                current[n] = *colors[n];
+        for (unsigned n = 0; n < count; ++n)
+            current[n] = *views[n];
         if (depth)
             current[4] = *depth;
         bool same = targets_valid;
         for (unsigned n = 0; same && n < current.size(); ++n)
             same = same_view(current[n], bound_targets[n]);
         if (!same) {
-            dkCmdBufBindRenderTargets(commands, colors.data(), 4, depth);
+            dkCmdBufBindRenderTargets(commands, views.data(), count, depth);
             if (metrics)
                 ++metric_target_binds;
             bound_targets = current;
@@ -1239,6 +1298,29 @@ struct Renderer::Impl {
             }
             ptrs[i] = &colors[i];
         }
+        unsigned color_count = unsigned(ptrs.size());
+        while (color_count && !ptrs[color_count - 1])
+            --color_count;
+        for (unsigned i = 0; i < color_count; ++i) {
+            if (ptrs[i])
+                continue;
+            if (empty_width != w || empty_height != h) {
+                reset_batch();
+                for (auto &target : empty_targets)
+                    target.reset();
+                empty_width = w;
+                empty_height = h;
+            }
+            if (!empty_targets[i]) {
+                auto target = std::make_unique<Image>();
+                if (!make_image(*target, DkImageFormat_RGBA8_Unorm, DkImageType_2D, w, h, 1, 1,
+                                true)) {
+                    error = "deko3d empty render target allocation failed";
+                    return false;
+                }
+                empty_targets[i] = std::move(target);
+            }
+        }
         const auto &binding = state.depth_stencil;
         Image *image = binding.view == d3d9_gl::native_implicit_depth_descriptor_id
                            ? depthbuffer.get()
@@ -1769,6 +1851,7 @@ struct Renderer::Impl {
             return false;
         auto view = native.draw_view();
         NativeD3d9ResourceView resource_view(native.resources(), 0);
+        IndexContext index_context{*this, native.resources()};
         auto lookup = [&](std::uint32_t id, BufferSnapshotKind) -> const NativeD3d9ResourceView * {
             if (!native.resources().contains(id))
                 return nullptr;
@@ -1781,7 +1864,7 @@ struct Renderer::Impl {
             up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices, index_bytes,
                                          vp->inputs.data(), vp->inputs.size(), geometry, true)
                : prepare_bound_geometry(view, lookup, request, vp->inputs.data(), vp->inputs.size(),
-                                        nullptr, geometry, true);
+                                        nullptr, geometry, true, resolve_indices, &index_context);
         if (plan.status != BoundGeometryStatus::ok) {
             error = "invalid deko3d geometry " + std::to_string(unsigned(plan.status));
             return false;
@@ -2222,6 +2305,7 @@ bool Renderer::present(std::string &error) {
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
+                "index_hits=%llu index_scans=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
@@ -2230,6 +2314,7 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
                 (unsigned long long)i.metric_target_binds,
                 (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
+                (unsigned long long)i.metric_index_hits, (unsigned long long)i.metric_index_scans,
                 i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
                 (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
                 (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
@@ -2239,6 +2324,7 @@ bool Renderer::present(std::string &error) {
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
             i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
+            i.metric_index_hits = i.metric_index_scans = 0;
             i.metric_vertex = {};
             i.metric_pixel = {};
             i.timing_ns = 0;
