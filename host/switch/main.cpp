@@ -768,6 +768,9 @@ static int switch_app_main(int argc, char **argv) {
     switch_system_init(g_app_dir.c_str(), log_line);
     if (file_exists(g_app_dir + "/render-metrics.flag")) {
         frame_metrics_enable(120);
+#if defined(RECOMP_D3D9_DEKO3D)
+        os_setenv("RECOMP_DEKO3D_METRICS", "1");
+#endif
         log_line("[switch] render metrics enabled");
     }
     if (switch_system_profile_enabled()) {

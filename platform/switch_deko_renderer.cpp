@@ -494,6 +494,16 @@ struct Renderer::Impl {
     };
     std::array<UniformBinding, 4> bound_uniforms{};
     std::array<const DkShader *, 2> bound_shaders{};
+    std::array<DkImageView, 5> bound_targets{};
+    std::array<DkVtxAttribState, 16> bound_attributes{};
+    std::array<DkVtxBufferState, 16> bound_streams{};
+    std::array<DkBufExtents, 16> bound_buffers{};
+    unsigned bound_stream_count = 0;
+    std::uint32_t default_attribute_offset = 0;
+    bool default_attribute_valid = false;
+    std::uint32_t bound_image_count = 0, bound_sampler_count = 0;
+    bool targets_valid = false, vertices_valid = false, descriptors_valid = false;
+    bool descriptors_dirty = true, shader_data_dirty = true;
     std::array<std::uint32_t, 256> raster_states{};
     std::bitset<256> raster_valid_states{};
     d3d9_gl::NativeViewport raster_viewport{};
@@ -510,6 +520,7 @@ struct Renderer::Impl {
     bool metrics = false;
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
+    std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0;
     std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
     int slot = -1;
@@ -555,6 +566,79 @@ struct Renderer::Impl {
     void invalidate_bindings() {
         bound_uniforms = {};
         bound_shaders = {};
+        targets_valid = vertices_valid = descriptors_valid = false;
+        descriptors_dirty = shader_data_dirty = true;
+    }
+    static bool same_view(const DkImageView &a, const DkImageView &b) {
+        if (a.pImage != b.pImage)
+            return false;
+        if (!a.pImage)
+            return true;
+        if (a.type != b.type || a.format != b.format || a.dsSource != b.dsSource ||
+            a.layerOffset != b.layerOffset || a.layerCount != b.layerCount ||
+            a.mipLevelOffset != b.mipLevelOffset || a.mipLevelCount != b.mipLevelCount)
+            return false;
+        for (unsigned n = 0; n < 4; ++n)
+            if (a.swizzle[n] != b.swizzle[n])
+                return false;
+        return true;
+    }
+    void bind_targets(const std::array<const DkImageView *, 4> &colors, const DkImageView *depth) {
+        std::array<DkImageView, 5> current{};
+        for (unsigned n = 0; n < 4; ++n)
+            if (colors[n])
+                current[n] = *colors[n];
+        if (depth)
+            current[4] = *depth;
+        bool same = targets_valid;
+        for (unsigned n = 0; same && n < current.size(); ++n)
+            same = same_view(current[n], bound_targets[n]);
+        if (!same) {
+            dkCmdBufBindRenderTargets(commands, colors.data(), 4, depth);
+            if (metrics)
+                ++metric_target_binds;
+            bound_targets = current;
+            targets_valid = true;
+        }
+    }
+    void bind_vertices(const DkVtxAttribState *attrs, const DkVtxBufferState *streams,
+                       const DkBufExtents *buffers, unsigned count) {
+        bool same_attrs = vertices_valid;
+        for (unsigned n = 0; same_attrs && n < 16; ++n) {
+            const auto &a = attrs[n];
+            const auto &b = bound_attributes[n];
+            same_attrs = a.bufferId == b.bufferId && a.isFixed == b.isFixed &&
+                         a.offset == b.offset && a.size == b.size && a.type == b.type &&
+                         a.isBgra == b.isBgra;
+        }
+        bool same_streams = vertices_valid && count == bound_stream_count;
+        bool same_buffers = same_streams;
+        for (unsigned n = 0; n < count; ++n) {
+            same_streams &= streams[n].stride == bound_streams[n].stride &&
+                            streams[n].divisor == bound_streams[n].divisor;
+            same_buffers &= buffers[n].addr == bound_buffers[n].addr &&
+                            buffers[n].size == bound_buffers[n].size;
+        }
+        if (!same_attrs) {
+            dkCmdBufBindVtxAttribState(commands, attrs, 16);
+            if (metrics)
+                ++metric_vertex_binds;
+            std::copy_n(attrs, 16, bound_attributes.begin());
+        }
+        if (!same_streams) {
+            dkCmdBufBindVtxBufferState(commands, streams, count);
+            if (metrics)
+                ++metric_vertex_binds;
+            std::copy_n(streams, count, bound_streams.begin());
+        }
+        if (!same_buffers) {
+            dkCmdBufBindVtxBuffers(commands, 0, buffers, count);
+            if (metrics)
+                ++metric_vertex_binds;
+            std::copy_n(buffers, count, bound_buffers.begin());
+        }
+        bound_stream_count = count;
+        vertices_valid = true;
     }
     void bind_uniform(unsigned key, DkStage stage, unsigned slot, std::uint32_t offset,
                       std::size_t size) {
@@ -584,6 +668,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
         uploaded_blend_count = 0;
@@ -610,6 +695,7 @@ struct Renderer::Impl {
         uploads.clear();
         shader_uploads.clear();
         constants_valid = {};
+        default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
         uploaded_blend_count = 0;
@@ -642,6 +728,7 @@ struct Renderer::Impl {
         if (!src || !size || !reserve(size, alignment, offset))
             return false;
         std::memcpy(static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset, src, size);
+        shader_data_dirty = true;
         return true;
     }
     bool upload_blend_palette(const d3d9_gl::NativeDeviceState &device, unsigned count,
@@ -1196,6 +1283,7 @@ struct Renderer::Impl {
                     DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
                 if (gpu.memory) {
                     std::memcpy(dkMemBlockGetCpuAddr(gpu.memory), bytes.data(), bytes.size());
+                    shader_data_dirty = true;
                     DkShaderMaker maker;
                     dkShaderMakerDefaults(&maker, gpu.memory, 0);
                     dkShaderInitialize(&gpu.shader, &maker);
@@ -1374,6 +1462,7 @@ struct Renderer::Impl {
                     free_descriptors.pop_back();
                 }
                 dkImageDescriptorInitialize(&set[index], &iv, false, false);
+                descriptors_dirty = true;
                 image_id = index + 1;
             }
             std::array<std::uint32_t, 12> key{};
@@ -1420,6 +1509,7 @@ struct Renderer::Impl {
                 s.compareOp = DkCompareOp_Lequal;
                 auto *set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
                 dkSamplerDescriptorInitialize(&set[sampler_count], &s);
+                descriptors_dirty = true;
                 sampler_id = sampler_count++;
                 sampler_ids.emplace(std::move(key), sampler_id);
             }
@@ -1836,12 +1926,13 @@ struct Renderer::Impl {
         // unused attributes whenever not all sixteen streams are in use.
         if (stream_count < 16) {
             const float default_attr[4] = {0, 0, 0, 1};
-            std::uint32_t defaults;
-            if (!upload(default_attr, sizeof(default_attr), 16, defaults)) {
+            if (!default_attribute_valid &&
+                !upload(default_attr, sizeof(default_attr), 16, default_attribute_offset)) {
                 error = "deko3d attribute arena exhausted";
                 return false;
             }
-            buffers[stream_count] = {address(defaults), 16};
+            default_attribute_valid = true;
+            buffers[stream_count] = {address(default_attribute_offset), 16};
             for (auto &a : attrs) {
                 a.bufferId = stream_count;
                 a.size = DkVtxAttribSize_4x32;
@@ -1910,12 +2001,26 @@ struct Renderer::Impl {
                 index_offset += std::uint32_t(geometry.index.byte_offset);
             }
         }
-        dkCmdBufBarrier(commands, DkBarrier_None,
-                        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors |
-                            DkInvalidateFlags_Shader);
-        dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors), image_count);
-        dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), sampler_count);
-        dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
+        const auto invalidation = (shader_data_dirty ? DkInvalidateFlags_Shader : 0u) |
+                                  (descriptors_dirty ? DkInvalidateFlags_Descriptors : 0u);
+        if (invalidation) {
+            dkCmdBufBarrier(commands, DkBarrier_None, invalidation);
+            if (metrics)
+                ++metric_flushes;
+        }
+        descriptors_dirty = shader_data_dirty = false;
+        if (!descriptors_valid || bound_image_count != image_count) {
+            dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors),
+                                           image_count);
+            bound_image_count = image_count;
+        }
+        if (!descriptors_valid || bound_sampler_count != sampler_count) {
+            dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers),
+                                             sampler_count);
+            bound_sampler_count = sampler_count;
+        }
+        descriptors_valid = true;
+        bind_targets(ptrs, has_depth ? &depth : nullptr);
         if (!raster_gpu_valid || raster_gpu_depth != has_depth) {
             raster_state(raster, has_depth);
             raster_gpu_valid = true;
@@ -1950,9 +2055,7 @@ struct Renderer::Impl {
         if (!pp->words.empty() && !fast_ps && !jit_ps)
             dkCmdBufBindStorageBuffer(commands, DkStage_Fragment, 0, address(pcode),
                                       std::uint32_t(pp->words.size() * sizeof(Word)));
-        dkCmdBufBindVtxAttribState(commands, attrs, 16);
-        dkCmdBufBindVtxBufferState(commands, streams, stream_count);
-        dkCmdBufBindVtxBuffers(commands, 0, buffers, stream_count);
+        bind_vertices(attrs, streams, buffers, stream_count);
         auto prim = static_cast<DkPrimitive>(geometry.primitive.mode);
         if (request.indexed) {
             dkCmdBufBindIdxBuffer(commands,
@@ -2025,7 +2128,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
         return true;
     impl_->raster_gpu_valid = false;
     const auto vp = device.state().get_viewport();
-    dkCmdBufBindRenderTargets(impl_->commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
+    impl_->bind_targets(ptrs, has_depth ? &depth : nullptr);
     const float rgba[] = {float((color >> 16) & 255) / 255.f, float((color >> 8) & 255) / 255.f,
                           float(color & 255) / 255.f, float(color >> 24) / 255.f};
     for (std::size_t n = 0; n < (count ? count : 1); ++n) {
@@ -2118,12 +2221,15 @@ bool Renderer::present(std::string &error) {
             std::fprintf(
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
-                "batch_waits=%llu shaders=%zu images=%zu descriptors=%u samplers=%u "
+                "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
+                "shaders=%zu images=%zu descriptors=%u samplers=%u "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
                 i.timing_ns ? double(i.timing_ns) / 1e6 : -1.0, (unsigned long long)i.metric_draws,
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
+                (unsigned long long)i.metric_target_binds,
+                (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
                 i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
                 (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
                 (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
@@ -2132,6 +2238,7 @@ bool Renderer::present(std::string &error) {
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
+            i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
             i.metric_vertex = {};
             i.metric_pixel = {};
             i.timing_ns = 0;
@@ -2188,6 +2295,7 @@ bool Renderer::color_fill(const d3d9_gl::CpuShadowResources &resources,
         return false;
     }
     i.raster_gpu_valid = false;
+    i.targets_valid = false;
     const DkImageView *ptr = &view;
     dkCmdBufBindRenderTargets(i.commands, &ptr, 1, nullptr);
     DkScissor sc{r.x, r.y, r.width, r.height};
@@ -2221,6 +2329,7 @@ bool Renderer::stretch_rect(const d3d9_gl::CpuShadowResources &resources,
         return false;
     }
     i.raster_gpu_valid = false;
+    i.invalidate_bindings();
     dkCmdBufBarrier(i.commands, DkBarrier_Primitives, 0);
     dkCmdBufBlitImage(i.commands, &src, &sr, &dst, &dr,
                       filter == 2 ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
