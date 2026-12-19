@@ -893,6 +893,9 @@ struct Renderer::Impl {
             error = "dkSwapchainCreate failed";
             return false;
         }
+        const char *uncapped = os_getenv("RECOMP_RENDER_UNCAPPED");
+        if (uncapped && uncapped[0] == '1')
+            dkSwapchainSetSwapInterval(swapchain, 0);
         error.clear();
         return true;
     }

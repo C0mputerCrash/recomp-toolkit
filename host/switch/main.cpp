@@ -223,6 +223,8 @@ void init_sd_logging() {
 }
 
 void apply_switch_defaults() {
+    if (file_exists(g_app_dir + "/render-uncapped.flag"))
+        os_setenv("RECOMP_RENDER_UNCAPPED", "1");
     if (!os_getenv("RECOMP_NATIVE_INFLATE"))
         os_setenv("RECOMP_NATIVE_INFLATE",
                   file_exists(g_app_dir + "/no-native-inflate.flag") ? "0" : "1");
@@ -712,6 +714,10 @@ static int switch_app_main(int argc, char **argv) {
     }
     log_line("[switch] paths configured ok");
     switch_system_init(g_app_dir.c_str(), log_line);
+    if (file_exists(g_app_dir + "/render-metrics.flag")) {
+        frame_metrics_enable(120);
+        log_line("[switch] render metrics enabled");
+    }
     if (switch_system_profile_enabled()) {
         unsigned interval = 120;
         if (const char *v = os_getenv("RECOMP_CPU_PROFILE_FRAMES")) {
@@ -782,7 +788,10 @@ static int switch_app_main(int argc, char **argv) {
     if (g_gl.make_current(error)) {
         int maj = 0, min = 0;
         g_gl.version(maj, min, error);
-        g_gl.set_swap_interval(1, error);
+        const char *uncapped_flag = os_getenv("RECOMP_RENDER_UNCAPPED");
+        const bool uncapped = uncapped_flag && uncapped_flag[0] == '1';
+        if (!g_gl.set_swap_interval(uncapped ? 0 : 1, error))
+            log_line("[switch] OpenGL swap interval request failed: %s", error.c_str());
         if (switch_draw_startup_splash(g_gl.window(), true))
             SDL_GL_SwapWindow(static_cast<SDL_Window *>(g_gl.window()));
         log_line("[switch] SdlGlContext initialized: OpenGL %d.%d (%dx%d)", maj, min, kDefaultWidth,
