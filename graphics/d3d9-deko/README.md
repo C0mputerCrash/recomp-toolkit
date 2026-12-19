@@ -11,11 +11,12 @@ into the ignored build directory. It requires Git and network access on the firs
 build. The compiler runs on the Switch without Rust. The source and modifications
 are described in that project's `PATCHES.md`; licenses are in `licenses/`.
 
-Place `deko-jit.flag` beside the NRO to enable JIT at runtime. A background
-thread compiles eligible straight-line shaders to DKSH. Draws use the interpreter
-until compilation finishes. Control flow and shaders above the size limit retain
-the interpreter. The cache holds up to 128 compiled programs for the process
-lifetime. No disk cache is written. `deko-metrics.flag` reports fixed, fast,
+Place `deko-jit.flag` beside the NRO to use precompiled shader entries. Missing
+entries use the interpreter. The experimental on-device UAM worker can be
+enabled separately with `deko-runtime-uam.flag`. It has crashed on Switch in
+Mesa's shader optimization and should remain disabled for normal testing.
+The worker holds up to 128 compiled programs for the process lifetime. No disk
+cache is written. `deko-metrics.flag` reports fixed, fast,
 interpreted and JIT draw counts. Remove the JIT flag for an A/B comparison using
 the same NRO. Compilation consumes CPU and RAM, including an 8 MiB worker stack.
 Hardware correctness and performance require verification on a Switch.
@@ -59,7 +60,7 @@ resident frontend setting as the Switch worker. Per-shader times are written to
 Add `--cache` to generate and verify precompiled entries under
 `<output>/resident/cache`. Copy that directory to `deko-cache` beside the NRO
 and enable `deko-jit.flag`. Missing, stale or damaged entries fall back to the
-runtime compiler. `jit_cache_hits_total` in the metrics reports successful
-loads. The cache stores the exact generated GLSL and checks the DKSH checksum.
+interpreter unless the experimental runtime compiler is explicitly enabled. `jit_cache_hits_total` and `jit_cache_misses_total` in the metrics report cache
+lookups. The cache stores the exact generated GLSL and checks the DKSH checksum.
 The cache filename includes the pinned UAM revision. Update `compiler_id` in
 `shader_cache.h` when changing the UAM revision in `fetch_deko_uam.py`.

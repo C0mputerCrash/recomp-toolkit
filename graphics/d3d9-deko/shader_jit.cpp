@@ -27,7 +27,7 @@ struct ShaderJit::Impl {
     std::deque<Entry *> jobs;
     pthread_t thread{};
     std::size_t accepted = 0;
-    std::uint64_t cache_hits = 0;
+    std::uint64_t cache_hits = 0, cache_misses = 0;
     bool started = false, stopping = false;
 
     static void *run(void *arg) {
@@ -98,6 +98,12 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
             ++i.cache_hits;
             return Status::ready;
         }
+        ++i.cache_misses;
+        const char *runtime_uam = os_getenv("RECOMP_DEKO3D_RUNTIME_UAM");
+        if (!runtime_uam || runtime_uam[0] != '1') {
+            i.entries[&program].status = Status::unsupported;
+            return Status::unsupported;
+        }
         if (i.accepted >= 128) {
             i.entries[&program].status = Status::unsupported;
             return Status::unsupported;
@@ -125,6 +131,11 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
 std::uint64_t ShaderJit::cache_hits() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->cache_hits;
+}
+
+std::uint64_t ShaderJit::cache_misses() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->cache_misses;
 }
 
 } // namespace d3d9_deko
