@@ -6,13 +6,42 @@
 #include "../../platform/os.h"
 
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <pthread.h>
 #include <utility>
 
 namespace d3d9_deko {
+namespace {
+
+void dump_source(const char *resources, const std::string &source, bool pixel) {
+    const char *enabled = os_getenv("RECOMP_DEKO3D_SHADER_DUMP");
+    if (!enabled || enabled[0] != '1' || !resources || !resources[0])
+        return;
+    const std::string directory = std::string(resources) + "/deko-shader-dump";
+    os_mkdir(directory.c_str());
+    auto name = shader_cache::filename(source);
+    name.replace(name.size() - 4, 4, pixel ? ".frag" : ".vert");
+    const auto path = directory + "/" + name;
+    std::ifstream existing(path, std::ios::binary);
+    if (existing) {
+        const std::string previous{std::istreambuf_iterator<char>(existing),
+                                   std::istreambuf_iterator<char>()};
+        if (previous != source)
+            std::fprintf(stderr, "[deko3d-jit] shader dump collision: %s\n", name.c_str());
+        return;
+    }
+    std::ofstream output(path, std::ios::binary);
+    output.write(source.data(), source.size());
+    if (!output)
+        std::fprintf(stderr, "[deko3d-jit] cannot write shader dump: %s\n", name.c_str());
+}
+
+} // namespace
 
 struct ShaderJit::Impl {
     struct Entry {
@@ -99,6 +128,7 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
             return Status::ready;
         }
         ++i.cache_misses;
+        dump_source(resources, source, pixel);
         const char *runtime_uam = os_getenv("RECOMP_DEKO3D_RUNTIME_UAM");
         if (!runtime_uam || runtime_uam[0] != '1') {
             i.entries[&program].status = Status::unsupported;

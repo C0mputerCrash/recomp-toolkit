@@ -64,3 +64,18 @@ interpreter unless the experimental runtime compiler is explicitly enabled. `jit
 lookups. The cache stores the exact generated GLSL and checks the DKSH checksum.
 The cache filename includes the pinned UAM revision. Update `compiler_id` in
 `shader_cache.h` when changing the UAM revision in `fetch_deko_uam.py`.
+
+## Collecting shaders on hardware
+
+With `deko-jit.flag` enabled, add `deko-shader-dump.flag` to save cache misses
+as GLSL files in `deko-shader-dump` beside the NRO. Leave
+`deko-runtime-uam.flag` absent. Remove the dump flag for normal measurements,
+since writing to the SD card affects timing. Copy the dump directory to the PC.
+Build the `deko-uam-host` target, then run:
+
+```text
+python tools/build_deko_shader_cache.py --compiler <deko_uam_host> --dump <dump-directory> --base-cache <existing-deko-cache> --output <new-directory>
+```
+
+The output contains a verified `deko-cache` directory and a manifest. The output
+directory must be new. Copy the resulting cache beside the NRO for the next run.
