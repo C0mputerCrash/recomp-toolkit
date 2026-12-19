@@ -44,6 +44,12 @@ requires discard-style backbuffer contents after presentation and supports the
 32-bit color formats. Without the flag the separate backbuffer and blit remain
 active. Direct-mode captures contain only the swapchain image.
 
+Shader data in the batch upload arena is allocated at fresh, 256-byte-aligned
+offsets. Shader caches are invalidated when starting a batch and when uploading
+separate JIT code. Place `deko-conservative-flush.flag` beside the NRO to also
+invalidate them after each shader-data upload for comparison. Check image
+correctness and `shader_flushes` on hardware before relying on the optimization.
+
 The metrics include `gpu_sample_ms`, a single sampled frame's GPU time between
 presentation blits. The sample is taken every 120 frames and read after a fence
 without waiting. A value of `-1` means no completed sample was available.

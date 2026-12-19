@@ -688,6 +688,7 @@ struct Renderer::Impl {
     std::uint32_t bound_image_count = 0, bound_sampler_count = 0;
     bool targets_valid = false, vertices_valid = false, descriptors_valid = false;
     bool descriptors_dirty = true, shader_data_dirty = true, cpu_l2_dirty = true;
+    bool conservative_shader_flush = false;
     std::array<std::uint32_t, 256> raster_states{};
     std::bitset<256> raster_valid_states{};
     d3d9_gl::NativeViewport raster_viewport{};
@@ -1560,7 +1561,7 @@ struct Renderer::Impl {
                 error = "deko3d vertex blend palette upload exhausted";
                 return false;
             }
-            shader_data_dirty = true;
+            shader_data_dirty |= conservative_shader_flush;
             uploaded_blend_revision = revision;
             uploaded_blend_count = count;
         }
@@ -1576,7 +1577,7 @@ struct Renderer::Impl {
         }
         if (!upload(shader.words.data(), shader.words.size() * sizeof(Word), 256, offset))
             return false;
-        shader_data_dirty = true;
+        shader_data_dirty |= conservative_shader_flush;
         shader_uploads.emplace(&shader, offset);
         return true;
     }
@@ -1584,7 +1585,7 @@ struct Renderer::Impl {
         if (size > constant_uploads[0].bytes.size()) {
             if (!upload(src, size, DK_UNIFORM_BUF_ALIGNMENT, offset))
                 return false;
-            shader_data_dirty = true;
+            shader_data_dirty |= conservative_shader_flush;
             return true;
         }
         const auto *bytes = static_cast<const std::uint8_t *>(src);
@@ -1608,7 +1609,7 @@ struct Renderer::Impl {
         }
         if (!upload(src, size, DK_UNIFORM_BUF_ALIGNMENT, offset))
             return false;
-        shader_data_dirty = true;
+        shader_data_dirty |= conservative_shader_flush;
         entry.hash = hash;
         entry.size = std::uint32_t(size);
         entry.offset = offset;
@@ -1728,6 +1729,8 @@ struct Renderer::Impl {
         metrics = metric_flag && metric_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
         capture = capture_flag && capture_flag[0] == '1';
+        const char *flush_flag = os_getenv("RECOMP_DEKO3D_CONSERVATIVE_FLUSH");
+        conservative_shader_flush = flush_flag && flush_flag[0] == '1';
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         const char *jit_flag = os_getenv("RECOMP_DEKO3D_JIT");
         if (jit_flag && jit_flag[0] == '1' && !jit)
