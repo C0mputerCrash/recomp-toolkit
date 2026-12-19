@@ -51,6 +51,12 @@ DkMemBlock block(DkDevice device, std::uint32_t size, std::uint32_t flags) {
     return dkMemBlockCreate(&maker);
 }
 
+void deko_debug(void *, const char *context, DkResult result, const char *message) {
+    std::fprintf(stderr, "[deko3d-validation] %s result=%u: %s\n", context ? context : "unknown",
+                 unsigned(result), message ? message : "no message");
+    std::fflush(stderr);
+}
+
 bool depth_format(std::uint32_t format) {
     return format == 71 || format == 75 || format == 77 || format == 80;
 }
@@ -691,6 +697,12 @@ struct Renderer::Impl {
     std::atomic<const char *> watchdog_phase{nullptr};
     std::atomic<const char *> gpu_call{nullptr};
     std::atomic<std::uint64_t> gpu_call_start{0};
+    struct SlowRecord {
+        std::atomic<std::uint64_t> reported{0}, duration{0};
+        std::atomic<const char *> name{nullptr};
+    };
+    SlowRecord slow_gpu, slow_phase;
+    std::array<std::string, 2> progress_paths;
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
     std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0;
@@ -704,23 +716,33 @@ struct Renderer::Impl {
     struct GpuCall {
         Impl &owner;
         bool active;
-        GpuCall(Impl &owner, const char *name) : owner(owner), active(owner.watchdog != nullptr) {
+        const char *name;
+        std::uint64_t start = 0;
+        GpuCall(Impl &owner, const char *name)
+            : owner(owner), active(owner.watchdog != nullptr), name(name) {
             if (active) {
-                owner.gpu_call_start.store(os_monotonic_ns());
+                start = os_monotonic_ns();
+                owner.gpu_call_start.store(start);
                 owner.gpu_call.store(name);
             }
         }
         ~GpuCall() {
-            if (active)
+            if (active) {
                 owner.gpu_call.store(nullptr);
+                owner.report_slow(start, owner.slow_gpu, "GPU call", name);
+            }
         }
     };
 
     struct RenderPhase {
         Impl &owner;
         bool active;
+        const char *name;
+        std::uint64_t start = 0;
         RenderPhase(Impl &owner, const char *phase)
-            : owner(owner), active(owner.watchdog != nullptr) {
+            : owner(owner), active(owner.watchdog != nullptr), name(phase) {
+            if (active)
+                start = os_monotonic_ns();
             set(phase);
         }
         void set(const char *phase) {
@@ -728,21 +750,67 @@ struct Renderer::Impl {
                 owner.watchdog_phase.store(phase);
         }
         ~RenderPhase() {
+            if (active)
+                owner.report_slow(start, owner.slow_phase, "render phase", name);
             set("between-render-calls");
         }
     };
+
+    void report_slow(std::uint64_t start, SlowRecord &record, const char *kind, const char *name) {
+        const auto now = os_monotonic_ns();
+        if (!start || now < start || now - start < 250000000ull)
+            return;
+        record.duration.store(now - start);
+        record.name.store(name);
+        auto previous = record.reported.load();
+        if (previous && now - previous < 2000000000ull && now - start < 2000000000ull)
+            return;
+        if (!record.reported.compare_exchange_strong(previous, now))
+            return;
+        const auto *phase = watchdog_phase.load();
+        std::fprintf(stderr, "[deko3d] slow %s %s: %.1fms frame=%llu phase=%s\n", kind, name,
+                     double(now - start) / 1e6, (unsigned long long)watchdog_frames.load(),
+                     phase ? phase : "unknown");
+        std::fflush(stderr);
+    }
+
+    void write_progress(unsigned slot, std::uint64_t now, std::uint64_t present) const {
+        if (progress_paths[slot].empty())
+            return;
+        auto *file = std::fopen(progress_paths[slot].c_str(), "w");
+        if (!file)
+            return;
+        const auto *phase = watchdog_phase.load();
+        const auto *call = gpu_call.load();
+        const auto *gpu = slow_gpu.name.load();
+        const auto *render = slow_phase.name.load();
+        std::fprintf(file,
+                     "tick_ms=%llu frames=%llu draws=%llu since_present_ms=%.1f\n"
+                     "phase=%s gpu_call=%s\n"
+                     "last_slow_gpu=%s ms=%.1f last_slow_phase=%s ms=%.1f\n",
+                     (unsigned long long)(now / 1000000),
+                     (unsigned long long)watchdog_frames.load(),
+                     (unsigned long long)watchdog_draws.load(),
+                     present && now >= present ? double(now - present) / 1e6 : -1.,
+                     phase ? phase : "unknown", call ? call : "none", gpu ? gpu : "none",
+                     double(slow_gpu.duration.load()) / 1e6, render ? render : "none",
+                     double(slow_phase.duration.load()) / 1e6);
+        std::fclose(file);
+    }
 
     static void *watch_gpu(void *arg) {
         auto &owner = *static_cast<Impl *>(arg);
         std::uint64_t last_report = 0;
         std::uint64_t last_progress_report = 0;
+        std::uint64_t last_snapshot = 0;
+        unsigned snapshot_slot = 0;
         while (!owner.watchdog_stop.load()) {
             os_sleep_us(1000000);
             const char *name = owner.gpu_call.load();
             const auto start = owner.gpu_call_start.load();
             const auto now = os_monotonic_ns();
-            if (name && start && now >= start && now - start >= 5000000000ull &&
-                now - last_report >= 10000000000ull && owner.gpu_call.load() == name &&
+            if (name && start && now >= start && now - start >= 2000000000ull &&
+                now - last_report >= 5000000000ull && owner.gpu_call.load() == name &&
                 owner.gpu_call_start.load() == start) {
                 std::fprintf(stderr, "[deko3d] GPU call stalled: %s for %.1fs\n", name,
                              double(now - start) / 1e9);
@@ -750,8 +818,13 @@ struct Renderer::Impl {
                 last_report = now;
             }
             const auto present = owner.watchdog_present_ns.load();
-            if (present && now >= present && now - present >= 15000000000ull &&
-                now - last_progress_report >= 10000000000ull) {
+            if (!last_snapshot || now - last_snapshot >= 5000000000ull) {
+                owner.write_progress(snapshot_slot, now, present);
+                snapshot_slot ^= 1u;
+                last_snapshot = now;
+            }
+            if (present && now >= present && now - present >= 3000000000ull &&
+                now - last_progress_report >= 5000000000ull) {
                 const char *phase = owner.watchdog_phase.load();
                 const char *call = owner.gpu_call.load();
                 std::fprintf(
@@ -1493,6 +1566,7 @@ struct Renderer::Impl {
         backbuffer_format = color;
         DkDeviceMaker dm;
         dkDeviceMakerDefaults(&dm);
+        dm.cbDebug = deko_debug;
         device = dkDeviceCreate(&dm);
         if (!device) {
             error = "dkDeviceCreate failed";
@@ -1662,6 +1736,11 @@ struct Renderer::Impl {
         if (uncapped && uncapped[0] == '1')
             dkSwapchainSetSwapInterval(swapchain, 0);
         if (metrics && !watchdog) {
+            const char *resources = os_getenv("RECOMP_RESOURCES_DIR");
+            if (resources && resources[0]) {
+                progress_paths[0] = std::string(resources) + "/deko-progress-0.txt";
+                progress_paths[1] = std::string(resources) + "/deko-progress-1.txt";
+            }
             watchdog_present_ns.store(os_monotonic_ns());
             watchdog_phase.store("between-render-calls");
             watchdog_stop.store(false);

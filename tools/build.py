@@ -932,6 +932,8 @@ def parse_args(argv, system=None):
     parser.add_argument("--deko3d", action="store_true", help="Build the experimental Switch deko3d renderer")
     parser.add_argument("--deko3d-jit", action="store_true",
                         help="Enable the experimental runtime UAM shader compiler (implies --deko3d)")
+    parser.add_argument("--deko3d-validation", action="store_true",
+                        help="Link deko3d's validation library (implies --deko3d)")
     parser.add_argument("--video", action="store_true",
                         help="Enable FFmpeg video support in the desktop build")
     parser.add_argument("--no-vkd3d", action="store_true",
@@ -968,6 +970,8 @@ def parse_args(argv, system=None):
     args = parser.parse_args(argv)
     if args.deko3d_jit and args.target != "switch":
         parser.error("--deko3d-jit requires --target switch")
+    if args.deko3d_validation and args.target != "switch":
+        parser.error("--deko3d-validation requires --target switch")
     if args.target == "deko-uam-host":
         if args.jobs < 1:
             parser.error("--jobs must be at least 1")
@@ -1203,8 +1207,9 @@ def main():
             "-DRECOMP_VIDEO=ON",
             "-DRECOMP_D3D9_GL_NATIVE_ONLY=ON",
             "-DRECOMP_D3D8_WGPU=OFF",
-            "-DRECOMP_D3D9_DEKO3D=" + ("ON" if args.deko3d or args.deko3d_jit else "OFF"),
+            "-DRECOMP_D3D9_DEKO3D=" + ("ON" if args.deko3d or args.deko3d_jit or args.deko3d_validation else "OFF"),
             "-DRECOMP_D3D9_DEKO3D_JIT=" + ("ON" if args.deko3d_jit else "OFF"),
+            "-DRECOMP_D3D9_DEKO3D_VALIDATION=" + ("ON" if args.deko3d_validation else "OFF"),
         ]
         if uam_source:
             cfg_cmd.append(f"-DRECOMP_DEKO_UAM_SOURCE={_cmake_path(cmake, uam_source)}")

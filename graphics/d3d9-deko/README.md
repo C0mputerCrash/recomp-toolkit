@@ -11,6 +11,18 @@ into the ignored build directory. It requires Git and network access on the firs
 build. The compiler runs on the Switch without Rust. The source and modifications
 are described in that project's `PATCHES.md`; licenses are in `licenses/`.
 
+For GPU API diagnostics, add `--deko3d-validation` to link `libdeko3dd`.
+Warnings and errors are written to stderr with the `[deko3d-validation]` prefix.
+Use the release library for performance measurements. Validation can stop the
+application on an invalid GPU call.
+
+With `render-metrics.flag`, the watchdog alternates between
+`deko-progress-0.txt` and `deko-progress-1.txt` beside the NRO. Each file is
+closed after writing so it can be downloaded while the application is running.
+The snapshots include the last present, current GPU call and most recent slow
+render phases. Copy both files after a stall. `switch-latest.log` may remain
+locked until the application exits.
+
 Place `deko-jit.flag` beside the NRO to use precompiled shader entries. Missing
 entries use the interpreter. The experimental on-device UAM worker can be
 enabled separately with `deko-runtime-uam.flag`. It has crashed on Switch in
