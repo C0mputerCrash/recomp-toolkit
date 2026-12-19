@@ -1,7 +1,9 @@
 #include "shader_jit.h"
+#include "shader_cache.h"
 #include "shader_specialize.h"
 #include "jit_sources.h"
 #include "uam_api.h"
+#include "../../platform/os.h"
 
 #include <condition_variable>
 #include <deque>
@@ -25,6 +27,7 @@ struct ShaderJit::Impl {
     std::deque<Entry *> jobs;
     pthread_t thread{};
     std::size_t accepted = 0;
+    std::uint64_t cache_hits = 0;
     bool started = false, stopping = false;
 
     static void *run(void *arg) {
@@ -83,11 +86,19 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
     std::lock_guard<std::mutex> lock(i.mutex);
     auto found = i.entries.find(&program);
     if (found == i.entries.end()) {
-        if (i.accepted >= 128)
-            return Status::unsupported;
         auto source =
             specialize(program, pixel, jit_sources::common, jit_sources::vsh, jit_sources::fsh);
         if (source.empty()) {
+            i.entries[&program].status = Status::unsupported;
+            return Status::unsupported;
+        }
+        const char *resources = os_getenv("RECOMP_RESOURCES_DIR");
+        if (resources && resources[0] &&
+            shader_cache::load(std::string(resources) + "/deko-cache", source, dksh)) {
+            ++i.cache_hits;
+            return Status::ready;
+        }
+        if (i.accepted >= 128) {
             i.entries[&program].status = Status::unsupported;
             return Status::unsupported;
         }
@@ -109,6 +120,11 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
     if (entry.status == Status::failed)
         error = entry.error;
     return entry.status;
+}
+
+std::uint64_t ShaderJit::cache_hits() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->cache_hits;
 }
 
 } // namespace d3d9_deko

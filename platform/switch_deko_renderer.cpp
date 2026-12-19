@@ -2337,11 +2337,16 @@ bool Renderer::present(std::string &error) {
             i.metric_start = now;
         if (++i.metric_frames >= 120) {
             const auto elapsed = now - i.metric_start;
+            std::uint64_t jit_cache_hits = 0;
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+            if (i.jit)
+                jit_cache_hits = i.jit->cache_hits();
+#endif
             std::fprintf(
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
-                "index_hits=%llu index_scans=%llu "
+                "index_hits=%llu index_scans=%llu jit_cache_hits_total=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
@@ -2351,11 +2356,12 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_target_binds,
                 (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
                 (unsigned long long)i.metric_index_hits, (unsigned long long)i.metric_index_scans,
-                i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
-                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
-                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
-                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
-                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
+                (unsigned long long)jit_cache_hits, i.shaders.size(), i.images.size(),
+                i.image_count, i.sampler_count, (unsigned long long)i.metric_vertex[0],
+                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
+                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
+                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
+                (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;

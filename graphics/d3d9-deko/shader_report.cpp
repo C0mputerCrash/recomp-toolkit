@@ -13,15 +13,29 @@
 namespace {
 
 bool read_source(const std::filesystem::path &path, std::string &source, bool remove_version) {
-    std::ifstream input(path);
+    std::ifstream input(path, std::ios::binary);
     if (!input)
         return false;
-    if (remove_version) {
-        std::string version;
-        std::getline(input, version);
+    std::string raw{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (input.bad())
+        return false;
+    source.clear();
+    for (std::size_t n = 0; n < raw.size(); ++n) {
+        if (raw[n] == '\r') {
+            source += '\n';
+            if (n + 1 < raw.size() && raw[n + 1] == '\n')
+                ++n;
+        } else {
+            source += raw[n];
+        }
     }
-    source.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    return !input.bad();
+    if (remove_version) {
+        const auto newline = source.find('\n');
+        if (newline == std::string::npos)
+            return false;
+        source.erase(0, newline + 1);
+    }
+    return true;
 }
 
 std::uint32_t word_at(const std::vector<std::uint8_t> &data, std::size_t offset) {

@@ -17,6 +17,7 @@ class ShaderJit {
 
     Status request(const ShaderProgram &program, bool pixel, std::vector<std::uint8_t> &dksh,
                    std::string &error);
+    std::uint64_t cache_hits();
 
   private:
     struct Impl;

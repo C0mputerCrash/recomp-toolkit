@@ -55,3 +55,11 @@ headers, but does not execute shaders on the GPU.
 Add `--resident` to compile the entire corpus in one process with the same
 resident frontend setting as the Switch worker. Per-shader times are written to
 `resident-timings.tsv`.
+
+Add `--cache` to generate and verify precompiled entries under
+`<output>/resident/cache`. Copy that directory to `deko-cache` beside the NRO
+and enable `deko-jit.flag`. Missing, stale or damaged entries fall back to the
+runtime compiler. `jit_cache_hits_total` in the metrics reports successful
+loads. The cache stores the exact generated GLSL and checks the DKSH checksum.
+The cache filename includes the pinned UAM revision. Update `compiler_id` in
+`shader_cache.h` when changing the UAM revision in `fetch_deko_uam.py`.
