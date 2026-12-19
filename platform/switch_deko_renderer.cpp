@@ -446,6 +446,40 @@ bool vertex_format(const d3d9_gl::AttributeFormat &f, DkVtxAttribSize &size, DkV
     return true;
 }
 
+struct DeclarationElements {
+    const std::vector<d3d9_gl::NativeVertexElement> *source = nullptr;
+    std::size_t size() const {
+        return source ? source->size() : 0;
+    }
+    d3d9_gl::NativeD3d9VertexElement operator[](std::size_t index) const {
+        const auto &e = (*source)[index];
+        return {std::uint16_t(e.stream), std::uint16_t(e.offset), std::uint8_t(e.type),
+                std::uint8_t(e.method),  std::uint8_t(e.usage),   std::uint8_t(e.usage_index)};
+    }
+};
+
+struct DeclarationView {
+    d3d9_gl::NativeStatus status{};
+    DeclarationElements elements{};
+};
+
+class DrawDeviceView : public d3d9_gl::NativeDrawDeviceView {
+  public:
+    explicit DrawDeviceView(const d3d9_gl::NativeDeviceState &state)
+        : NativeDrawDeviceView(state), state_(state) {}
+
+    DeclarationView declaration_elements(std::uint32_t handle) const {
+        const auto &declarations = state_.declarations();
+        const auto it = declarations.find(handle);
+        if (it == declarations.end())
+            return {};
+        return {{d3d9_gl::NativeStatusCode::Ok}, {&it->second}};
+    }
+
+  private:
+    const d3d9_gl::NativeDeviceState &state_;
+};
+
 } // namespace
 
 struct Renderer::Impl {
@@ -2001,14 +2035,15 @@ struct Renderer::Impl {
         std::array<unsigned, 8> tex_dimensions;
         tex_dimensions.fill(4);
         if (fixed_vs) {
-            std::vector<NativeVertexElement> elements;
-            if (!native.state().vertex_declaration(s.declaration, elements)) {
+            const auto &declarations = native.state().declarations();
+            const auto declaration = declarations.find(s.declaration);
+            if (declaration == declarations.end()) {
                 error = "deko3d fixed function requires a vertex declaration";
                 return false;
             }
             bool position = false;
             constexpr unsigned dimensions[] = {1, 2, 3, 4, 4, 4, 2, 4, 4, 2, 4, 2, 4, 3, 3, 2, 4};
-            for (const auto &e : elements) {
+            for (const auto &e : declaration->second) {
                 int slot = -1;
                 if ((e.usage == 0 || e.usage == 9) && e.usage_index == 0) {
                     slot = 0;
@@ -2137,7 +2172,7 @@ struct Renderer::Impl {
         const auto *pp = fixed_ps ? &fixed_pixel : program(native.state(), true, error);
         if (!pp)
             return false;
-        auto view = native.draw_view();
+        auto view = DrawDeviceView(native.state());
         NativeD3d9ResourceView resource_view(native.resources(), 0);
         IndexContext index_context{*this, native.resources()};
         auto lookup = [&](std::uint32_t id, BufferSnapshotKind) -> const NativeD3d9ResourceView * {
