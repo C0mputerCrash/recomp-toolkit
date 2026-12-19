@@ -634,7 +634,7 @@ struct Renderer::Impl {
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
     struct GeometryEntry {
         const d3d9_gl::NativeDeviceState *owner = nullptr;
-        std::uint64_t epoch = 0, index_generation = 0;
+        std::uint64_t epoch = 0, index_generation = 0, last_used = 0;
         std::uint32_t declaration = 0, indices = 0;
         d3d9_gl::BoundDrawRequest request{};
         std::array<d3d9_gl::NativeStreamBinding, 16> streams{};
@@ -643,8 +643,9 @@ struct Renderer::Impl {
         std::size_t input_count = 0;
         d3d9_gl::BoundGeometry plan{};
     };
-    std::array<GeometryEntry, 128> geometry_cache{};
-    std::uint64_t geometry_epoch = 1, metric_geometry_hits = 0, metric_geometry_misses = 0;
+    std::array<std::array<GeometryEntry, 4>, 128> geometry_cache{};
+    std::uint64_t geometry_epoch = 1, geometry_clock = 0, metric_geometry_hits = 0,
+                  metric_geometry_misses = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
     struct ConstantUpload {
         std::array<std::uint8_t, 1024> bytes{};
@@ -1052,9 +1053,13 @@ struct Renderer::Impl {
         const auto generation = request.indexed ? native.resources().generation(s.indices) : 0;
         auto hash = s.declaration * 16777619u ^ request.start;
         hash = (hash ^ request.type) * 16777619u ^ request.primitive_count;
-        hash = (hash ^ std::uint32_t(request.base_vertex)) * 16777619u ^ s.indices;
-        auto &entry = geometry_cache[hash & (geometry_cache.size() - 1)];
-        auto same_request = [&] {
+        const auto indices = request.indexed ? s.indices : 0u;
+        hash = (hash ^ std::uint32_t(request.base_vertex)) * 16777619u ^ indices;
+        hash = (hash ^ request.min_vertex) * 16777619u ^ request.num_vertices;
+        hash = (hash ^ unsigned(request.indexed)) * 16777619u;
+        hash ^= hash >> 16;
+        auto &ways = geometry_cache[hash & (geometry_cache.size() - 1)];
+        auto same_request = [&](const GeometryEntry &entry) {
             const auto &r = entry.request;
             return r.type == request.type && r.primitive_count == request.primitive_count &&
                    r.indexed == request.indexed && r.start == request.start &&
@@ -1069,27 +1074,37 @@ struct Renderer::Impl {
             return a.stream == b.stream && a.offset == b.offset && a.type == b.type &&
                    a.method == b.method && a.usage == b.usage && a.usage_index == b.usage_index;
         };
-        bool same = entry.owner == &state && entry.epoch == geometry_epoch &&
-                    entry.declaration == s.declaration && entry.indices == s.indices &&
-                    entry.index_generation == generation && same_request() &&
-                    entry.input_count == shader.inputs.size() &&
-                    declaration != state.declarations().end() &&
-                    entry.elements.size() == declaration->second.size() &&
-                    std::equal(entry.streams.begin(), entry.streams.end(), s.streams.begin(),
-                               same_stream) &&
-                    std::equal(entry.elements.begin(), entry.elements.end(),
-                               declaration->second.begin(), same_element);
-        for (std::size_t n = 0; same && n < entry.input_count; ++n) {
-            const auto &a = entry.inputs[n], &b = shader.inputs[n];
-            same = a.usage == b.usage && a.usage_index == b.usage_index &&
-                   a.register_index == b.register_index;
+        GeometryEntry *victim = &ways[0];
+        const auto clock = ++geometry_clock;
+        for (auto &entry : ways) {
+            if ((entry.epoch != geometry_epoch && victim->epoch == geometry_epoch) ||
+                (entry.epoch == geometry_epoch && victim->epoch == geometry_epoch &&
+                 entry.last_used < victim->last_used))
+                victim = &entry;
+            bool same = entry.owner == &state && entry.epoch == geometry_epoch &&
+                        entry.declaration == s.declaration && entry.indices == indices &&
+                        entry.index_generation == generation && same_request(entry) &&
+                        entry.input_count == shader.inputs.size() &&
+                        declaration != state.declarations().end() &&
+                        entry.elements.size() == declaration->second.size() &&
+                        std::equal(entry.streams.begin(), entry.streams.end(), s.streams.begin(),
+                                   same_stream) &&
+                        std::equal(entry.elements.begin(), entry.elements.end(),
+                                   declaration->second.begin(), same_element);
+            for (std::size_t n = 0; same && n < entry.input_count; ++n) {
+                const auto &a = entry.inputs[n], &b = shader.inputs[n];
+                same = a.usage == b.usage && a.usage_index == b.usage_index &&
+                       a.register_index == b.register_index;
+            }
+            if (same) {
+                entry.last_used = clock;
+                out = entry.plan;
+                if (metrics)
+                    ++metric_geometry_hits;
+                return {};
+            }
         }
-        if (same) {
-            out = entry.plan;
-            if (metrics)
-                ++metric_geometry_hits;
-            return {};
-        }
+        auto &entry = *victim;
         if (metrics)
             ++metric_geometry_misses;
         NativeD3d9ResourceView resource_view(native.resources(), 0);
@@ -1107,8 +1122,9 @@ struct Renderer::Impl {
             shader.inputs.size() <= entry.inputs.size()) {
             entry.owner = &state;
             entry.epoch = geometry_epoch;
+            entry.last_used = clock;
             entry.declaration = s.declaration;
-            entry.indices = s.indices;
+            entry.indices = indices;
             entry.index_generation = generation;
             entry.request = request;
             entry.streams = s.streams;
