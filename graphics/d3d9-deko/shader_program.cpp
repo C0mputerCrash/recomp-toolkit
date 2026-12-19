@@ -330,6 +330,14 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
         // PS 1.1–1.3 TEX reads the destination texture register implicitly.
         if (pixel && p.major == 1 && i.opcode == kTex && i.source_count == 0)
             w[2] = {kAddress, d.index, 0xe4u, 0};
+        // TEXKILL encodes its register as a destination token: the decoded source
+        // swizzle holds the write mask. PS 1.1–1.3 tests the texture coordinates.
+        if (i.opcode == kTexkill) {
+            w[2][2] = 0xe4u;
+            w[2][3] = 0;
+            if (pixel && p.major == 1 && p.minor <= 3 && w[2][0] == kAddress)
+                w[2] = {kInput, w[2][1] + 2, 0xe4u, 0};
+        }
         switch (i.opcode) {
         case kLoop:
         case kRep:
