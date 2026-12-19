@@ -315,6 +315,7 @@ struct Image {
     DkImage image{};
     DkImageView view{};
     DkImageFormat format = DkImageFormat_None;
+    std::size_t allocation_size = 0;
     std::uint64_t generation = 0;
     std::vector<std::weak_ptr<const std::vector<std::uint8_t>>> uploaded;
     std::array<std::uint32_t, 2> descriptor{};
@@ -520,6 +521,8 @@ struct Renderer::Impl {
     std::array<std::unique_ptr<Image>, 4> empty_targets;
     std::uint32_t empty_width = 0, empty_height = 0;
     std::map<std::uint32_t, std::unique_ptr<Image>> images;
+    std::array<std::vector<std::unique_ptr<Image>>, 2> retired_images;
+    std::array<std::size_t, 2> retired_image_bytes{};
     struct TextureBindingCache {
         std::uint32_t resource = 0, lod = 0, handle = 0, flags = 0;
         std::uint64_t generation = 0;
@@ -735,6 +738,8 @@ struct Renderer::Impl {
         jit_gpu.clear();
 #endif
         images.clear();
+        for (auto &retired : retired_images)
+            retired.clear();
         for (auto &target : empty_targets)
             target.reset();
         backbuffer.reset();
@@ -804,6 +809,15 @@ struct Renderer::Impl {
         for (auto &buffer : buffer_pins[slot])
             buffer->pins &= ~(1u << slot);
         buffer_pins[slot].clear();
+    }
+
+    void release_retired_images(unsigned slot) {
+        for (const auto &image : retired_images[slot])
+            for (auto descriptor : image->descriptor)
+                if (descriptor)
+                    free_descriptors.push_back(descriptor - 1);
+        retired_images[slot].clear();
+        retired_image_bytes[slot] = 0;
     }
 
     void pin_buffer(const std::shared_ptr<ResidentBuffer> &buffer) {
@@ -966,6 +980,8 @@ struct Renderer::Impl {
         });
         for (unsigned n = 0; n < buffer_pins.size(); ++n)
             release_buffer_pins(n);
+        for (unsigned n = 0; n < retired_images.size(); ++n)
+            release_retired_images(n);
         fenced = {};
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
@@ -999,6 +1015,7 @@ struct Renderer::Impl {
             fenced[batch_slot] = false;
         }
         release_buffer_pins(batch_slot);
+        release_retired_images(batch_slot);
         command_memory = command_blocks[batch_slot];
         data = data_blocks[batch_slot];
         dkCmdBufClear(commands);
@@ -1016,11 +1033,13 @@ struct Renderer::Impl {
         uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
-        reset_batch();
-        for (auto descriptor : it->second->descriptor)
-            if (descriptor)
-                free_descriptors.push_back(descriptor - 1);
+        retired_image_bytes[batch_slot] += it->second->allocation_size;
+        retired_images[batch_slot].push_back(std::move(it->second));
         images.erase(it);
+        targets_valid = false;
+        if (retired_image_bytes[batch_slot] >= 64u * 1024u * 1024u ||
+            retired_images[batch_slot].size() >= 256)
+            rotate_batch();
     }
     void mark_rendered(std::uint32_t resource) {
         const auto it = images.find(resource);
@@ -1176,6 +1195,7 @@ struct Renderer::Impl {
         dkImageInitialize(&out.image, &layout, out.memory, 0);
         dkImageViewDefaults(&out.view, &out.image);
         out.format = format;
+        out.allocation_size = size;
         return true;
     }
     bool init(std::uint32_t w, std::uint32_t h, std::uint32_t color, std::uint32_t depth,
