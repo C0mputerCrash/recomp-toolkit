@@ -23,6 +23,10 @@ std::uint64_t next_transform_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
 }
+std::uint64_t next_raster_revision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
 } // namespace
 
 NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
@@ -525,6 +529,7 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 } // namespace
 
 NativeDeviceState::NativeDeviceState() {
+    state_.raster_revision = next_raster_revision();
     state_.transform_revision = next_transform_revision();
     for (std::uint32_t state = 0; state < state_.render_states.size(); ++state) {
         std::uint32_t value = 0;
@@ -598,8 +603,10 @@ bool NativeDeviceState::set_target_size(std::uint32_t width, std::uint32_t heigh
         previous_scissor.left != state_.scissor.left ||
         previous_scissor.top != state_.scissor.top ||
         previous_scissor.right != state_.scissor.right ||
-        previous_scissor.bottom != state_.scissor.bottom)
+        previous_scissor.bottom != state_.scissor.bottom) {
+        state_.raster_revision = next_raster_revision();
         changed();
+    }
     return true;
 }
 
@@ -875,6 +882,7 @@ bool NativeDeviceState::set_render_state(std::uint32_t state, std::uint32_t valu
     if (!state_.render_state_valid.test(state) || state_.render_states[state] != value) {
         state_.render_states[state] = value;
         state_.render_state_valid.set(state);
+        state_.raster_revision = next_raster_revision();
         changed();
     }
     return true;
@@ -1028,6 +1036,7 @@ bool NativeDeviceState::set_viewport(const NativeViewport &viewport) {
     if (changed_value) {
         state_.viewport = viewport;
         state_.viewport_explicit = true;
+        state_.raster_revision = next_raster_revision();
         changed();
     }
     return true;
@@ -1053,6 +1062,7 @@ bool NativeDeviceState::set_scissor(const NativeScissor &scissor) {
     if (changed_value) {
         state_.scissor = scissor;
         state_.scissor_explicit = true;
+        state_.raster_revision = next_raster_revision();
         changed();
     }
     return true;
@@ -1762,6 +1772,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
         state_.scissor = {0, 0, static_cast<std::int32_t>(target_width_),
                           static_cast<std::int32_t>(target_height_)};
     state_.revision = next_revision;
+    state_.raster_revision = next_raster_revision();
     state_.constant_revision = next_constants;
     state_.transform_revision = next_transform_revision();
 }
@@ -2024,6 +2035,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
         };
         for (std::uint32_t state = 0; state < block.values.render_state_valid.size(); ++state)
             if (block.values.render_state_valid.test(state)) {
+                differs |= !next.render_state_valid.test(state);
                 assign(next.render_states[state], block.values.render_states[state]);
                 next.render_state_valid.set(state);
             }
@@ -2166,6 +2178,8 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             if (block.pixel_bool_constants.test(index))
                 assign(next.pixel_bool_constants[index], block.values.pixel_bool_constants[index]);
         if (differs) {
+            if (block.values.render_state_valid.any() || block.viewport || block.scissor)
+                next.raster_revision = next_raster_revision();
             if (block.vertex_float_constants.any() || block.vertex_int_constants.any() ||
                 block.vertex_bool_constants.any())
                 ++next.constant_revision[0];

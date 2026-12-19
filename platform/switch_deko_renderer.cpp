@@ -603,6 +603,7 @@ struct Renderer::Impl {
     d3d9_gl::NativeScissor raster_scissor{};
     d3d9_gl::RasterPlan cached_raster{};
     std::uint32_t raster_primitive = 0, raster_width = 0, raster_height = 0;
+    std::uint64_t raster_revision = 0;
     bool raster_blending = false, raster_cached = false, raster_gpu_valid = false,
          raster_gpu_depth = false;
     std::unique_ptr<std::array<BlendMatrix, 256>> blend_palette;
@@ -2014,6 +2015,13 @@ struct Renderer::Impl {
                                                 d3d9_gl::RasterPlan &out) {
         const auto &v = s.viewport;
         const auto &c = s.scissor;
+        const bool same_target = raster_cached && primitive == raster_primitive &&
+                                 w == raster_width && h == raster_height &&
+                                 blending == raster_blending;
+        if (same_target && raster_revision == s.raster_revision) {
+            out = cached_raster;
+            return {};
+        }
         const bool same_view = v.x == raster_viewport.x && v.y == raster_viewport.y &&
                                v.width == raster_viewport.width &&
                                v.height == raster_viewport.height &&
@@ -2021,9 +2029,9 @@ struct Renderer::Impl {
         const bool same_scissor = c.left == raster_scissor.left && c.top == raster_scissor.top &&
                                   c.right == raster_scissor.right &&
                                   c.bottom == raster_scissor.bottom;
-        if (raster_cached && primitive == raster_primitive && w == raster_width &&
-            h == raster_height && blending == raster_blending && same_view && same_scissor &&
-            s.render_states == raster_states && s.render_state_valid == raster_valid_states) {
+        if (same_target && same_view && same_scissor && s.render_states == raster_states &&
+            s.render_state_valid == raster_valid_states) {
+            raster_revision = s.raster_revision;
             out = cached_raster;
             return {};
         }
@@ -2043,6 +2051,7 @@ struct Renderer::Impl {
         raster_blending = blending;
         cached_raster = out;
         raster_cached = true;
+        raster_revision = s.raster_revision;
         return result;
     }
 
