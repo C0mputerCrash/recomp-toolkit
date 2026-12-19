@@ -38,6 +38,12 @@ interpreted and JIT draw counts. Remove the JIT flag for an A/B comparison using
 the same NRO. Compilation consumes CPU and RAM, including an 8 MiB worker stack.
 Hardware correctness and performance require verification on a Switch.
 
+Place `deko-direct-present.flag` beside the NRO to render the implicit
+backbuffer directly into an acquired swapchain image. This experimental mode
+requires discard-style backbuffer contents after presentation and supports the
+32-bit color formats. Without the flag the separate backbuffer and blit remain
+active. Direct-mode captures contain only the swapchain image.
+
 The metrics include `gpu_sample_ms`, a single sampled frame's GPU time between
 presentation blits. The sample is taken every 120 frames and read after a fence
 without waiting. A value of `-1` means no completed sample was available.
