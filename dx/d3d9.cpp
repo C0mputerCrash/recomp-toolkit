@@ -3219,6 +3219,7 @@ static void efx_refresh_pool_textures(ComObj *pool) {
 }
 
 static void efx_refresh_saved(ComObj *dev, ComObj *fx) {
+    EFFECT_METRIC_SCOPE(SavedBindings);
     D3dxEffectHost *host = efx_host(fx);
     if (!host || !dev || !dev->d3d9_device)
         return;
@@ -4119,6 +4120,7 @@ static bool efx_hr_failed(uint32_t hr) {
 static uint32_t efx_dispatch_commands(X86 *c, ComObj *fx, ComObj *dev,
                                       const rust::Vec<recomp::d3d::D3dxEffectCommand> &commands,
                                       const rust::Vec<float> &values) {
+    EFFECT_METRIC_SCOPE(Dispatch);
     D3dxEffectHost *host = efx_host(fx);
     if (!host || !dev || !dev->d3d9_device)
         return D3DERR_INVALIDCALL;
@@ -4360,6 +4362,7 @@ static bool d3d9_fvf_decl_view(ComObj *dev, uint32_t handle) {
 }
 
 static uint32_t efx_run(X86 *c, ComObj *fx, ComObj *dev, recomp::d3d::D3dxEffectRunResult &result) {
+    EFFECT_METRIC_SCOPE(Run);
     D3dxEffectHost *host = efx_host(fx);
     uint32_t hr;
     if (result.status.code != recomp::d3d::StatusCode::Ok) {
@@ -4387,6 +4390,7 @@ static uint32_t efx_run(X86 *c, ComObj *fx, ComObj *dev, recomp::d3d::D3dxEffect
 
 void Efx_Begin(X86 *c) {
     FRAME_METRIC_SCOPE(Effect);
+    EFFECT_METRIC_SCOPE(Begin);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     uint32_t passes = arg(c, 1);
@@ -4414,6 +4418,7 @@ void Efx_Begin(X86 *c) {
 
 void Efx_BeginPass(X86 *c) {
     FRAME_METRIC_SCOPE(Effect);
+    EFFECT_METRIC_SCOPE(BeginPass);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     if (!fx || !dev) {
@@ -4432,6 +4437,7 @@ void Efx_BeginPass(X86 *c) {
 
 void Efx_CommitChanges(X86 *c) {
     FRAME_METRIC_SCOPE(Effect);
+    EFFECT_METRIC_SCOPE(Commit);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     if (!fx || !dev) {
@@ -4450,6 +4456,7 @@ void Efx_CommitChanges(X86 *c) {
 
 void Efx_EndPass(X86 *c) {
     FRAME_METRIC_SCOPE(Effect);
+    EFFECT_METRIC_SCOPE(EndPass);
     ComObj *fx = efx_this(c);
     if (!fx) {
         com_ret(c, D3DERR_INVALIDCALL);
@@ -4460,6 +4467,7 @@ void Efx_EndPass(X86 *c) {
 
 void Efx_End(X86 *c) {
     FRAME_METRIC_SCOPE(Effect);
+    EFFECT_METRIC_SCOPE(End);
     ComObj *fx = efx_this(c);
     ComObj *dev = efx_device(c);
     if (!fx || !dev) {
