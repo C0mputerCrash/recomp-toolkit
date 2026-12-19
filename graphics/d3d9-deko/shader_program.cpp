@@ -403,17 +403,27 @@ bool jit_eligible(const ShaderProgram &program, bool pixel) {
     if (program.words.size() % 6 || program.instruction_count() < 3 ||
         program.instruction_count() > 128)
         return false;
+    std::uint32_t loop = 0;
     for (std::size_t n = 0; n < program.words.size(); n += 6) {
         if (program.words[n][2] & 0xc0000000u)
             return false;
         const auto op = program.words[n][0];
-        if (!(op <= kM3x2 || (op >= kPow && op <= kMova) || op == kTexkill || op == kTex ||
-              op == kExpp || op == kLogp || op == kCnd || op == kCmp || op == kDp2add ||
-              op == kDsx || op == kDsy || op == kTexldl) ||
-            op == kLoop || op == kEndloop || op == kRep || op == kEndrep || op == kBreak ||
-            op == kBreakc || (!pixel && (op == kTexkill || op == kDsx || op == kDsy)))
+        if (!(op <= kM3x2 || op == kLoop || op == kEndloop || (op >= kPow && op <= kMova) ||
+              op == kTexkill || op == kTex || op == kExpp || op == kLogp || op == kCnd ||
+              op == kCmp || op == kDp2add || op == kDsx || op == kDsy || op == kTexldl) ||
+            (!pixel && (op == kTexkill || op == kDsx || op == kDsy)))
+            return false;
+        if (op == kLoop || op == kRep) {
+            if (loop)
+                return false;
+            loop = op;
+        } else if (op == kEndloop || op == kEndrep) {
+            if (loop != (op == kEndloop ? kLoop : kRep))
+                return false;
+            loop = 0;
+        } else if ((op == kBreak || op == kBreakc) && !loop)
             return false;
     }
-    return true;
+    return !loop;
 }
 } // namespace d3d9_deko

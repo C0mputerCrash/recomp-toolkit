@@ -34,11 +34,39 @@ void executeD9(uint count, bool pixel) {
     if(pixel) outputs[0].a=1.0; else outputs[11].x=1.0;
     address=vec4(0.0); loopAddress=0;
 )";
+    std::string loop_id;
     for (std::size_t n = 0; n < program.words.size(); n += 6) {
         const auto *w = program.words.data() + n;
         const auto op = w[0][0];
         if (op == kNop)
             continue;
+        if (op == kLoop || op == kRep) {
+            loop_id = std::to_string(n / 6);
+            source += "{vec4 data" + loop_id + "=sourceValue(" + literal(w[op == kLoop ? 3 : 2]) +
+                      ");int saved" + loop_id + "=loopAddress;uint count" + loop_id +
+                      "=uint(clamp(data" + loop_id + ".x,0.0,255.0));";
+            if (op == kLoop)
+                source += "loopAddress=int(data" + loop_id + ".y);";
+            source += "for(uint iter" + loop_id + "=0u;iter" + loop_id + "<count" + loop_id +
+                      ";++iter" + loop_id + "){\n";
+            continue;
+        }
+        if (op == kEndloop || op == kEndrep) {
+            if (op == kEndloop)
+                source += "if(iter" + loop_id + "+1u<count" + loop_id + ")loopAddress+=int(data" +
+                          loop_id + ".z);";
+            source += "}loopAddress=saved" + loop_id + ";}\n";
+            loop_id.clear();
+            continue;
+        }
+        if (op == kBreak || op == kBreakc) {
+            if (op == kBreak)
+                source += "break;\n";
+            else
+                source += "if(compareValues(" + std::to_string(w[0][1]) + "u,sourceValue(" +
+                          literal(w[2]) + ").x,sourceValue(" + literal(w[3]) + ").x))break;\n";
+            continue;
+        }
         if (op == kIf || op == kIfc) {
             const auto a = "sourceValue(" + literal(w[2]) + ").x";
             if (op == kIf)
