@@ -609,6 +609,7 @@ struct Renderer::Impl {
     unsigned blend_count = 0, uploaded_blend_count = 0;
     std::uint32_t blend_offset = 0;
     bool pending = false;
+    bool texture_barrier_pending = false;
     bool metrics = false;
     OsThread *watchdog = nullptr;
     std::atomic<bool> watchdog_stop{false};
@@ -617,6 +618,7 @@ struct Renderer::Impl {
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
     std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0;
+    std::uint64_t metric_texture_barriers = 0;
     std::uint64_t metric_draw_calls = 0, metric_draw_samples = 0, metric_draw_ns = 0;
     std::uint64_t metric_wait_ns = 0, metric_acquire_ns = 0;
     std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
@@ -1812,7 +1814,7 @@ struct Renderer::Impl {
                 cached.states == snapshot.sampler_states[slot] &&
                 cached.valid_states == snapshot.sampler_state_valid[slot]) {
                 if (cached.image->rendered) {
-                    dkCmdBufBarrier(commands, DkBarrier_Primitives, DkInvalidateFlags_Image);
+                    texture_barrier_pending = true;
                     cached.image->rendered = false;
                 }
                 c.handles[n] = cached.handle;
@@ -1828,7 +1830,7 @@ struct Renderer::Impl {
             if (!image)
                 return false;
             if (image->rendered) {
-                dkCmdBufBarrier(commands, DkBarrier_Primitives, DkInvalidateFlags_Image);
+                texture_barrier_pending = true;
                 image->rendered = false;
             }
             std::array<std::uint32_t, 12> state{};
@@ -2335,6 +2337,12 @@ struct Renderer::Impl {
         if (!bind_textures(native, *vp, false, vc, error) ||
             !bind_textures(native, *pp, true, pc, error))
             return false;
+        if (texture_barrier_pending) {
+            dkCmdBufBarrier(commands, DkBarrier_Primitives, DkInvalidateFlags_Image);
+            if (metrics)
+                ++metric_texture_barriers;
+            texture_barrier_pending = false;
+        }
         const DkShader *jit_vs = nullptr, *jit_ps = nullptr;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         if (!fixed_vs && !fast_vs)
@@ -2529,10 +2537,11 @@ struct Renderer::Impl {
             ++metric_vertex[fixed_vs ? 0 : fast_vs ? 1 : jit_vs ? 3 : 2];
             ++metric_pixel[fixed_ps ? 0 : fast_ps ? 1 : jit_ps ? 3 : 2];
         }
-        for (const auto &t : s.render_targets)
-            if (t.view)
-                mark_rendered(t.resource);
-        if (s.depth_stencil.view)
+        for (unsigned n = 0; n < s.render_targets.size(); ++n)
+            if (s.render_targets[n].view && raster.draw.color_mask[n])
+                mark_rendered(s.render_targets[n].resource);
+        if (s.depth_stencil.view && ((raster.draw.depth && raster.draw.depth_write) ||
+                                     (raster.draw.stencil && raster.draw.stencil_write_mask)))
             mark_rendered(s.depth_stencil.resource);
         return true;
     }
@@ -2695,6 +2704,7 @@ bool Renderer::present(std::string &error) {
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
+                "texture_barriers=%llu "
                 "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu jit_cache_hits_total=%llu "
                 "jit_cache_misses_total=%llu "
@@ -2707,6 +2717,7 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
                 (unsigned long long)i.metric_target_binds,
                 (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
+                (unsigned long long)i.metric_texture_barriers,
                 i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
                                       : -1.,
                 (unsigned long long)i.metric_draw_samples, double(i.metric_wait_ns) / 1e6,
@@ -2722,6 +2733,7 @@ bool Renderer::present(std::string &error) {
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
             i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
+            i.metric_texture_barriers = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
             i.metric_draw_samples = i.metric_draw_ns = 0;
             i.metric_wait_ns = i.metric_acquire_ns = 0;
