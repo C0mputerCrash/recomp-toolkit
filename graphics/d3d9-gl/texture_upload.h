@@ -48,6 +48,27 @@ inline bool describe_texture(uint32_t format, uint32_t width, uint32_t height, s
         plan.alpha_only = true;
         unit = 1;
         break;
+    case 32:                                                   // D3DFMT_A8B8G8R8
+    case 33:                                                   // D3DFMT_X8B8G8R8
+        plan.internal_format = format == 32 ? 0x8058 : 0x8051; // RGBA8 / RGB8
+        plan.external_format = 0x1908;                         // GL_RGBA
+        plan.type = 0x1401;                                    // GL_UNSIGNED_BYTE
+        unit = 4;
+        break;
+    case 50:                                                   // D3DFMT_L8
+    case 51:                                                   // D3DFMT_A8L8
+        plan.internal_format = format == 50 ? 0x8229 : 0x822b; // R8 / RG8
+        plan.external_format = format == 50 ? 0x1903 : 0x8227; // RED / RG
+        plan.type = 0x1401;
+        unit = format == 50 ? 1 : 2;
+        break;
+    case 60:                                                   // D3DFMT_V8U8
+    case 63:                                                   // D3DFMT_Q8W8V8U8
+        plan.internal_format = format == 60 ? 0x8f95 : 0x8f97; // RG8_SNORM / RGBA8_SNORM
+        plan.external_format = format == 60 ? 0x8227 : 0x1908;
+        plan.type = 0x1400; // GL_BYTE
+        unit = format == 60 ? 2 : 4;
+        break;
     case 0x31545844:                   // DXT1
         plan.internal_format = 0x83f1; // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
         unit = 8;

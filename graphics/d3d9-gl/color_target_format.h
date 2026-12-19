@@ -64,7 +64,14 @@ constexpr TextureSwizzle texture_sampling_swizzle(uint32_t format) {
         return {0x1904, 1, 1};
     case 22:
     case 23:
+    case 33:
         return {0x1904, 0x1905, 1};
+    case 50: // L8
+        return {0x1903, 0x1903, 1};
+    case 51: // A8L8
+        return {0x1903, 0x1903, 0x1904};
+    case 60: // V8U8
+        return {0x1904, 1, 1};
     default:
         return {};
     }

@@ -72,6 +72,8 @@ vec4 stageOp(int op, vec4 a, vec4 b, vec4 c, vec4 tex, vec4 current) {
 }
 vec4 fixedStages() {
     vec4 current=varyings[0], temp=vec4(0.0);
+    vec2 bumpOffset=vec2(0.0);
+    float bumpLuminance=1.0;
     for(int stage=0;stage<8;++stage) {
         ivec4 x=ic[stage*2], y=ic[stage*2+1];
         if(x.x<=1) break;
@@ -84,7 +86,20 @@ vec4 fixedStages() {
                 float q=uv[count-1];
                 uv.xyz/=q;
             }
+            uv.xy+=bumpOffset;
             tex=sampleD9(uint(stage),uv,false,false,false);
+            tex.rgb*=bumpLuminance;
+        }
+        bumpOffset=vec2(0.0);
+        bumpLuminance=1.0;
+        if(x.x==22 || x.x==23) {
+            vec4 m=fc[8+stage*2];
+            bumpOffset=vec2(dot(tex.xy,m.xz),dot(tex.xy,m.yw));
+            if(x.x==23) {
+                vec2 scaleOffset=fc[9+stage*2].xy;
+                bumpLuminance=tex.z*scaleOffset.x+scaleOffset.y;
+            }
+            continue;
         }
         vec4 a=stageArg(x.y,stage,tex,current,temp), b=stageArg(x.z,stage,tex,current,temp);
         vec4 c=stageArg(y.z,stage,tex,current,temp);

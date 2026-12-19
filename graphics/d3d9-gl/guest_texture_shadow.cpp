@@ -52,6 +52,7 @@ bool format_info(std::uint32_t format, FormatInfo &out) {
     case 30:  // X4R4G4B4
     case 51:  // A8L8
     case 60:  // V8U8
+    case 61:  // L6V5U5
     case 111: // R16F
         out = {false, 2};
         return true;
@@ -64,6 +65,7 @@ bool format_info(std::uint32_t format, FormatInfo &out) {
     case 33:  // X8B8G8R8
     case 34:  // G16R16
     case 35:  // A2R10G10B10
+    case 62:  // X8L8V8U8
     case 63:  // Q8W8V8U8
     case 112: // G16R16F
     case 114: // R32F
@@ -459,8 +461,7 @@ NativeGuestTextureStatus NativeGuestTexture::commit(CpuShadowResources &resource
 
     const bool whole = state.offset == 0 && state.size == layout.total;
     if (whole) {
-        if (snapshot &&
-            std::memcmp(snapshot.bytes->data(), scratch_.data(), state.size) == 0) {
+        if (snapshot && std::memcmp(snapshot.bytes->data(), scratch_.data(), state.size) == 0) {
             state.shadow_stamp = snapshot.generation;
             return Status::ok;
         }

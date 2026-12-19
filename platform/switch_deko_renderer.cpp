@@ -50,6 +50,26 @@ bool image_format(std::uint32_t format, DkImageFormat &out) {
     case 28:
         out = DkImageFormat_R8_Unorm;
         return true;
+    case 32:
+    case 33:
+        out = DkImageFormat_RGBA8_Unorm;
+        return true;
+    case 50:
+        out = DkImageFormat_R8_Unorm;
+        return true;
+    case 51:
+        out = DkImageFormat_RG8_Unorm;
+        return true;
+    case 60:
+        out = DkImageFormat_RG8_Snorm;
+        return true;
+    case 61:
+    case 62:
+        out = DkImageFormat_RGBA16_Float;
+        return true;
+    case 63:
+        out = DkImageFormat_RGBA8_Snorm;
+        return true;
     case 0x31545844:
         out = DkImageFormat_RGBA_BC1;
         return true;
@@ -91,6 +111,48 @@ bool image_format(std::uint32_t format, DkImageFormat &out) {
         return true;
     default:
         return false;
+    }
+}
+
+// The inputs are finite normalized components in [-1, 1], either zero or
+// normal in binary16. Round ties to even when expanding legacy bump formats.
+std::uint16_t normalized_half(int value, int maximum) {
+    const float f = std::max(-1.f, float(value) / float(maximum));
+    if (f == 0.f)
+        return 0;
+    std::uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const auto sign = (bits >> 16) & 0x8000u;
+    const auto magnitude = bits & 0x7fffffffu;
+    const auto rounded = magnitude + 0xfffu + ((magnitude >> 13) & 1u);
+    return std::uint16_t(sign | ((rounded - 0x38000000u) >> 13));
+}
+
+void expand_bump_row(std::uint32_t format, const std::uint8_t *src, std::uint8_t *dst,
+                     std::uint32_t width) {
+    for (std::uint32_t x = 0; x < width; ++x) {
+        int u, v, luminance, maximum, lum_max;
+        if (format == 61) {
+            const unsigned packed = unsigned(src[x * 2]) | (unsigned(src[x * 2 + 1]) << 8);
+            u = int(packed & 31u);
+            v = int((packed >> 5) & 31u);
+            u = u >= 16 ? u - 32 : u;
+            v = v >= 16 ? v - 32 : v;
+            luminance = int(packed >> 10);
+            maximum = 15;
+            lum_max = 63;
+        } else {
+            u = int(src[x * 4]);
+            v = int(src[x * 4 + 1]);
+            u = u >= 128 ? u - 256 : u;
+            v = v >= 128 ? v - 256 : v;
+            luminance = src[x * 4 + 2];
+            maximum = 127;
+            lum_max = 255;
+        }
+        const std::uint16_t pixel[] = {normalized_half(u, maximum), normalized_half(v, maximum),
+                                       normalized_half(luminance, lum_max), 0x3c00};
+        std::memcpy(dst + std::size_t(x) * sizeof(pixel), pixel, sizeof(pixel));
     }
 }
 
@@ -718,8 +780,8 @@ struct Renderer::Impl {
         const auto blend_vsize = aligned(sizeof(shaders::blend_vsh), DK_SHADER_CODE_ALIGNMENT);
         code =
             block(device,
-                  vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize + blend_vsize +
-                      DK_SHADER_CODE_UNUSABLE_SIZE,
+                  vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize +
+                      blend_vsize + DK_SHADER_CODE_UNUSABLE_SIZE,
                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
         descriptors = block(device, descriptor_count * sizeof(DkImageDescriptor),
                             DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -740,7 +802,8 @@ struct Renderer::Impl {
                     sizeof(shaders::fast_vsh));
         std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize,
                     shaders::fixed_vsh, sizeof(shaders::fixed_vsh));
-        std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize,
+        std::memcpy(dst + vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize +
+                        fixed_vsize,
                     shaders::blend_vsh, sizeof(shaders::blend_vsh));
         DkShaderMaker sm;
         dkShaderMakerDefaults(&sm, code, 0);
@@ -758,8 +821,8 @@ struct Renderer::Impl {
         dkShaderMakerDefaults(&sm, code,
                               vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize);
         dkShaderInitialize(&fixed_vertex_shader, &sm);
-        dkShaderMakerDefaults(&sm, code,
-                              vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize);
+        dkShaderMakerDefaults(
+            &sm, code, vsize + fsize + dsize + fast_size + fixed_fsize + fast_vsize + fixed_vsize);
         dkShaderInitialize(&blend_vertex_shader, &sm);
         DkCmdBufMaker cm;
         dkCmdBufMakerDefaults(&cm, device);
@@ -874,12 +937,20 @@ struct Renderer::Impl {
             error = "D3D9 image allocation failed";
             return nullptr;
         }
-        if (desc.format == 22)
+        if (desc.format == 22 || desc.format == 33)
             result->view.swizzle[3] = DkImageSwizzle_One;
         if (desc.format == 28) {
             result->view.swizzle[0] = result->view.swizzle[1] = result->view.swizzle[2] =
                 DkImageSwizzle_Zero;
             result->view.swizzle[3] = DkImageSwizzle_Red;
+        }
+        if (desc.format == 50 || desc.format == 51) {
+            result->view.swizzle[1] = result->view.swizzle[2] = DkImageSwizzle_Red;
+            result->view.swizzle[3] = desc.format == 50 ? DkImageSwizzle_One : DkImageSwizzle_Green;
+        }
+        if (desc.format == 60) {
+            result->view.swizzle[2] = DkImageSwizzle_One;
+            result->view.swizzle[3] = DkImageSwizzle_One;
         }
         for (std::uint32_t face = 0; face < (type == DkImageType_Cubemap ? 6u : 1u); ++face) {
             for (std::uint32_t level = 0; level < desc.levels; ++level) {
@@ -888,11 +959,20 @@ struct Renderer::Impl {
                     continue;
                 TextureUpload plan;
                 const auto &sub = snap.subresource;
-                if (!describe_texture(desc.format, sub.width, sub.height, sub.row_pitch, plan)) {
+                const bool expand_bump = desc.format == 61 || desc.format == 62;
+                const auto source_format = desc.format == 61   ? 51u
+                                           : desc.format == 62 ? 32u
+                                                               : desc.format;
+                if (!describe_texture(source_format, sub.width, sub.height, sub.row_pitch, plan)) {
                     error = "unsupported D3D9 texture upload";
                     return nullptr;
                 }
-                std::size_t slice = plan.tight_bytes;
+                if (expand_bump && sub.width > data_size / 8 / sub.height) {
+                    error = "expanded D3D9 bump texture exceeds upload arena";
+                    return nullptr;
+                }
+                std::size_t slice =
+                    expand_bump ? std::size_t(sub.width) * sub.height * 8 : plan.tight_bytes;
                 if (sub.depth > data_size / slice) {
                     error = "D3D9 texture exceeds upload arena";
                     return nullptr;
@@ -907,10 +987,17 @@ struct Renderer::Impl {
                 }
                 auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
                 for (std::uint32_t z = 0; z < sub.depth; ++z)
-                    for (std::size_t y = 0; y < plan.rows; ++y)
-                        std::memcpy(dst + z * slice + y * plan.row_bytes,
-                                    snap.bytes->data() + z * sub.slice_pitch + y * sub.row_pitch,
-                                    plan.row_bytes);
+                    for (std::size_t y = 0; y < plan.rows; ++y) {
+                        auto *target =
+                            dst + z * slice +
+                            y * (expand_bump ? std::size_t(sub.width) * 8 : plan.row_bytes);
+                        const auto *source =
+                            snap.bytes->data() + z * sub.slice_pitch + y * sub.row_pitch;
+                        if (expand_bump)
+                            expand_bump_row(desc.format, source, target, sub.width);
+                        else
+                            std::memcpy(target, source, plan.row_bytes);
+                    }
                 DkImageView view = result->view;
                 view.mipLevelOffset = std::uint8_t(level);
                 view.mipLevelCount = 1;
@@ -1148,6 +1235,10 @@ struct Renderer::Impl {
                     case 21:
                     case 22:
                         iv.format = DkImageFormat_BGRA8_Unorm_sRGB;
+                        break;
+                    case 32:
+                    case 33:
+                        iv.format = DkImageFormat_RGBA8_Unorm_sRGB;
                         break;
                     case 0x31545844:
                         iv.format = DkImageFormat_RGBA_BC1_sRGB;
@@ -1395,8 +1486,8 @@ struct Renderer::Impl {
                     return (a & 15u) == 2;
                 if (op == 3)
                     return (b & 15u) == 2;
-                return op == 13 || op == 15 || (a & 15u) == 2 || (b & 15u) == 2 ||
-                       ((op == 25 || op == 26) && (c & 15u) == 2);
+                return op == 13 || op == 15 || op == 22 || op == 23 || (a & 15u) == 2 ||
+                       (b & 15u) == 2 || ((op == 25 || op == 26) && (c & 15u) == 2);
             };
             for (; stage_count < 8; ++stage_count) {
                 auto &stage = stages[stage_count];
@@ -1407,7 +1498,8 @@ struct Renderer::Impl {
                     }
                 if (stage[0] == 1)
                     break;
-                if (!valid_op(stage[0]) || !valid_op(stage[3]) ||
+                if ((!valid_op(stage[0]) && stage[0] != 22 && stage[0] != 23) ||
+                    !valid_op(stage[3]) ||
                     !std::all_of(stage.begin() + 1, stage.begin() + 3, valid_arg) ||
                     !std::all_of(stage.begin() + 4, stage.begin() + 8, valid_arg) ||
                     (stage[8] != 1 && stage[8] != 5)) {
@@ -1418,6 +1510,11 @@ struct Renderer::Impl {
                     uses_texture(stage[3], stage[4], stage[5], stage[7]))
                     fixed_pixel.ir.sampled_slots |= std::uint16_t(1u << stage_count);
             }
+            for (unsigned n = 0; n < stage_count; ++n)
+                if ((stages[n][0] == 22 || stages[n][0] == 23) && n + 1 >= stage_count) {
+                    error = "fixed-function bump mapping requires a following texture stage";
+                    return false;
+                }
         }
         const auto *vp = fixed_vs ? &fixed_vertex : program(native.state(), false, error);
         if (!vp)
@@ -1505,6 +1602,13 @@ struct Renderer::Impl {
                 const unsigned color = s.texture_stage_states[n][32];
                 for (unsigned k = 0; k < 4; ++k)
                     pc.floats[n * 4 + k] = float((color >> shifts[k]) & 255u) / 255.f;
+                if (stage[0] == 22 || stage[0] == 23) {
+                    const auto &values = s.texture_stage_states[n];
+                    for (unsigned k = 0; k < 4; ++k)
+                        std::memcpy(&pc.floats[(8 + n * 2) * 4 + k], &values[7 + k], sizeof(float));
+                    std::memcpy(&pc.floats[(9 + n * 2) * 4], &values[22], sizeof(float));
+                    std::memcpy(&pc.floats[(9 + n * 2) * 4 + 1], &values[23], sizeof(float));
+                }
             }
         }
         const bool fast_ps = !fixed_ps && pp->fast_pixel.mode != 0;
@@ -1638,15 +1742,16 @@ struct Renderer::Impl {
         dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), sampler_count);
         dkCmdBufBindRenderTargets(commands, ptrs.data(), 4, has_depth ? &depth : nullptr);
         raster_state(raster, has_depth);
-        const DkShader *shader_stages[] = {jit_vs     ? jit_vs
-                                           : fixed_vs ? (blend_mode ? &blend_vertex_shader : &fixed_vertex_shader)
-                                           : fast_vs  ? &fast_vertex
-                                                      : &vertex,
-                                           jit_ps             ? jit_ps
-                                           : fixed_ps         ? &fixed_fragment
-                                           : fast_ps          ? &fast_fragment
-                                           : pp->writes_depth ? &depth_fragment
-                                                              : &fragment};
+        const DkShader *shader_stages[] = {
+            jit_vs     ? jit_vs
+            : fixed_vs ? (blend_mode ? &blend_vertex_shader : &fixed_vertex_shader)
+            : fast_vs  ? &fast_vertex
+                       : &vertex,
+            jit_ps             ? jit_ps
+            : fixed_ps         ? &fixed_fragment
+            : fast_ps          ? &fast_fragment
+            : pp->writes_depth ? &depth_fragment
+                               : &fragment};
         dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, shader_stages, 2);
         dkCmdBufBindUniformBuffer(commands, DkStage_Vertex, 0, address(vu), sizeof(vc.floats));
         dkCmdBufBindUniformBuffer(commands, DkStage_Fragment, 0, address(pu), sizeof(pc.floats));

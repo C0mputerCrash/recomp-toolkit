@@ -94,8 +94,10 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
             return TextureUploadStatus::invalid_request;
         scratch_bytes = std::max(scratch_bytes, required);
     }
+    const bool narrow_rows =
+        format == 23 || format == 50 || format == 51 || format == 60 || format == 111;
     if (!api.bind_texture || !api.tex_image_2d || !api.tex_parameter_i ||
-        ((format == 23 || format == 111) && !api.pixel_store_i) ||
+        (narrow_rows && !api.pixel_store_i) ||
         (native_dxt && format >= 0x31545844 && !api.compressed_tex_image_2d))
         return TextureUploadStatus::missing_entrypoint;
     if (scratch.capacity() < scratch_bytes)
@@ -109,8 +111,8 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
     constexpr TextureGlEnum texture_max_level = 0x813d;
     constexpr TextureGlEnum unpack_alignment = 0x0cf5;
     api.bind_texture(texture_target, texture);
-    if (format == 23 || format == 111)
-        api.pixel_store_i(unpack_alignment, 2);
+    if (narrow_rows)
+        api.pixel_store_i(unpack_alignment, format == 50 ? 1 : 2);
     for (size_t i = 0; i < chain.count; ++i) {
         const MipLevel &mip = chain.levels[i];
         const uint8_t *bytes = source + mip.source_offset;
@@ -169,7 +171,7 @@ inline TextureUploadStatus upload_texture_target(const TextureUploadApi &api, Te
                          static_cast<TextureGlSize>(mip.height), 0, external_format, type, bytes);
     }
 
-    if (format == 23 || format == 111)
+    if (narrow_rows)
         api.pixel_store_i(unpack_alignment, 4);
 
     api.tex_parameter_i(texture_target, texture_base_level, 0);
