@@ -765,11 +765,12 @@ struct Renderer::Impl {
     std::array<ConstantUpload, 256> constant_uploads{};
     std::uint64_t metric_constant_hits = 0, metric_constant_misses = 0;
     std::array<Constants, 2> last_constants{};
+    std::array<std::uint64_t, 2> uploaded_float_versions{};
     struct DrawConstants {
         Constants value{};
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const ShaderProgram *program = nullptr;
-        std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0;
+        std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, float_version = 0;
         std::array<std::uint32_t, 7> raster{};
         std::array<std::uint32_t, 7> pixel_states{};
         unsigned float_count = 0;
@@ -1761,14 +1762,16 @@ struct Renderer::Impl {
         return true;
     }
     bool upload_constants(unsigned stage, const Constants &value, std::size_t float_size,
-                          std::uint32_t &offset, std::uint32_t &state_offset) {
+                          std::uint32_t &offset, std::uint32_t &state_offset,
+                          std::uint64_t float_version = 0) {
         constexpr auto full_float_size = sizeof(value.floats);
         constexpr auto state_size = sizeof(Constants) - full_float_size;
         auto &last = last_constants[stage];
         auto *last_state = reinterpret_cast<std::uint8_t *>(&last) + full_float_size;
         const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + full_float_size;
         if (!constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
-            std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0) {
+            ((!float_version || uploaded_float_versions[stage] != float_version) &&
+             std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0)) {
             if (!upload_cached_constants(value.floats.data(), float_size, constant_offsets[stage]))
                 return false;
             std::memcpy(last.floats.data(), value.floats.data(), float_size);
@@ -1782,6 +1785,7 @@ struct Renderer::Impl {
         offset = constant_offsets[stage];
         state_offset = state_offsets[stage];
         constants_valid[stage] = true;
+        uploaded_float_versions[stage] = float_version;
         return true;
     }
     DkGpuAddr address(std::uint32_t offset) const {
@@ -2607,6 +2611,7 @@ struct Renderer::Impl {
         if (rebuilt) {
             cache.value = {};
             constants(s, p, pixel, raster, float_count, cache.value);
+            ++cache.float_version;
             cache.device = &s;
             cache.program = program_key;
             cache.revision = revision;
@@ -3347,6 +3352,7 @@ struct Renderer::Impl {
                 if (!fixed_vertex_constants(native.state(), s, transformed, has_normal, has_color0,
                                             has_color1, tex_dimensions, vc, error))
                     return false;
+                ++draw_constants[0].float_version;
                 fixed_vertex_key = key;
                 fixed_vertex_constants_valid = true;
             }
@@ -3435,8 +3441,8 @@ struct Renderer::Impl {
         const auto ps_float_size = std::size_t(ps_float_count) * 4 * sizeof(float);
         if ((!fixed_vs && !fast_vs && !jit_vs && !upload_shader(*vp, vcode)) ||
             (!fixed_ps && !fast_ps && !jit_ps && !upload_shader(*pp, pcode)) ||
-            !upload_constants(0, vc, vs_float_size, vu, vstate) ||
-            !upload_constants(1, pc, ps_float_size, pu, pstate)) {
+            !upload_constants(0, vc, vs_float_size, vu, vstate, draw_constants[0].float_version) ||
+            !upload_constants(1, pc, ps_float_size, pu, pstate, draw_constants[1].float_version)) {
             error = "deko3d shader upload arena exhausted";
             return false;
         }
