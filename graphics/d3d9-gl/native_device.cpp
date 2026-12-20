@@ -35,6 +35,40 @@ template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &
     }
 }
 
+template <std::size_t Stride, bool Compare, std::size_t N, typename T, std::size_t Size>
+bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> &source,
+                          std::array<T, Size> &destination) {
+    static_assert(Size == N * Stride);
+    bool changed = false;
+    auto copy = [&](std::size_t first, std::size_t end) {
+        const auto offset = first * Stride;
+        const auto bytes = (end - first) * Stride * sizeof(T);
+        if constexpr (Compare) {
+            if (!std::memcmp(source.data() + offset, destination.data() + offset, bytes))
+                return;
+        }
+        std::memcpy(destination.data() + offset, source.data() + offset, bytes);
+        changed = true;
+    };
+    if (mask.all()) {
+        copy(0, N);
+        return changed;
+    }
+    std::size_t first = N, end = N;
+    visit_set_bits(mask, [&](std::size_t index) {
+        if (first == N) {
+            first = index;
+        } else if (index != end) {
+            copy(first, end);
+            first = index;
+        }
+        end = index + 1;
+    });
+    if (first != N)
+        copy(first, end);
+    return changed;
+}
+
 std::uint64_t next_shader_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
@@ -2106,28 +2140,18 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
             values.vertex_shader = state_.vertex_shader;
         if (block.pixel_shader)
             values.pixel_shader = state_.pixel_shader;
-        visit_set_bits(block.vertex_float_constants, [&](std::size_t index) {
-            std::copy_n(state_.vertex_float_constants.begin() + index * 4, 4,
-                        values.vertex_float_constants.begin() + index * 4);
-        });
-        visit_set_bits(block.pixel_float_constants, [&](std::size_t index) {
-            std::copy_n(state_.pixel_float_constants.begin() + index * 4, 4,
-                        values.pixel_float_constants.begin() + index * 4);
-        });
-        visit_set_bits(block.vertex_int_constants, [&](std::size_t index) {
-            std::copy_n(state_.vertex_int_constants.begin() + index * 4, 4,
-                        values.vertex_int_constants.begin() + index * 4);
-        });
-        visit_set_bits(block.pixel_int_constants, [&](std::size_t index) {
-            std::copy_n(state_.pixel_int_constants.begin() + index * 4, 4,
-                        values.pixel_int_constants.begin() + index * 4);
-        });
-        visit_set_bits(block.vertex_bool_constants, [&](std::size_t index) {
-            values.vertex_bool_constants[index] = state_.vertex_bool_constants[index];
-        });
-        visit_set_bits(block.pixel_bool_constants, [&](std::size_t index) {
-            values.pixel_bool_constants[index] = state_.pixel_bool_constants[index];
-        });
+        copy_register_ranges<4, false>(block.vertex_float_constants, state_.vertex_float_constants,
+                                       values.vertex_float_constants);
+        copy_register_ranges<4, false>(block.pixel_float_constants, state_.pixel_float_constants,
+                                       values.pixel_float_constants);
+        copy_register_ranges<4, false>(block.vertex_int_constants, state_.vertex_int_constants,
+                                       values.vertex_int_constants);
+        copy_register_ranges<4, false>(block.pixel_int_constants, state_.pixel_int_constants,
+                                       values.pixel_int_constants);
+        copy_register_ranges<1, false>(block.vertex_bool_constants, state_.vertex_bool_constants,
+                                       values.vertex_bool_constants);
+        copy_register_ranges<1, false>(block.pixel_bool_constants, state_.pixel_bool_constants,
+                                       values.pixel_bool_constants);
         return true;
     } catch (const std::bad_alloc &) {
         return false;
@@ -2295,32 +2319,23 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                     : 0u;
             assign(next.pixel_shader, ps);
         }
-        visit_set_bits(block.vertex_float_constants, [&](std::size_t index) {
-            for (std::size_t component = 0; component < 4; ++component)
-                assign(next.vertex_float_constants[index * 4 + component],
-                       block.values.vertex_float_constants[index * 4 + component]);
-        });
-        visit_set_bits(block.pixel_float_constants, [&](std::size_t index) {
-            for (std::size_t component = 0; component < 4; ++component)
-                assign(next.pixel_float_constants[index * 4 + component],
-                       block.values.pixel_float_constants[index * 4 + component]);
-        });
-        visit_set_bits(block.vertex_int_constants, [&](std::size_t index) {
-            for (std::size_t component = 0; component < 4; ++component)
-                assign(next.vertex_int_constants[index * 4 + component],
-                       block.values.vertex_int_constants[index * 4 + component]);
-        });
-        visit_set_bits(block.pixel_int_constants, [&](std::size_t index) {
-            for (std::size_t component = 0; component < 4; ++component)
-                assign(next.pixel_int_constants[index * 4 + component],
-                       block.values.pixel_int_constants[index * 4 + component]);
-        });
-        visit_set_bits(block.vertex_bool_constants, [&](std::size_t index) {
-            assign(next.vertex_bool_constants[index], block.values.vertex_bool_constants[index]);
-        });
-        visit_set_bits(block.pixel_bool_constants, [&](std::size_t index) {
-            assign(next.pixel_bool_constants[index], block.values.pixel_bool_constants[index]);
-        });
+        differs |= copy_register_ranges<4, true>(block.vertex_float_constants,
+                                                 block.values.vertex_float_constants,
+                                                 next.vertex_float_constants);
+        differs |= copy_register_ranges<4, true>(block.pixel_float_constants,
+                                                 block.values.pixel_float_constants,
+                                                 next.pixel_float_constants);
+        differs |= copy_register_ranges<4, true>(block.vertex_int_constants,
+                                                 block.values.vertex_int_constants,
+                                                 next.vertex_int_constants);
+        differs |= copy_register_ranges<4, true>(
+            block.pixel_int_constants, block.values.pixel_int_constants, next.pixel_int_constants);
+        differs |= copy_register_ranges<1, true>(block.vertex_bool_constants,
+                                                 block.values.vertex_bool_constants,
+                                                 next.vertex_bool_constants);
+        differs |= copy_register_ranges<1, true>(block.pixel_bool_constants,
+                                                 block.values.pixel_bool_constants,
+                                                 next.pixel_bool_constants);
         if (differs) {
             if (block.values.render_state_valid.any() || block.viewport || block.scissor)
                 next.raster_revision = next_raster_revision();
