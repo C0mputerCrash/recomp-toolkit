@@ -201,7 +201,7 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             result.inputs.push_back({d.usage, d.usage_index, d.index});
     }
     for (const auto &d : p.outputs) {
-        const int slot = (d.usage == 0 || d.usage == 9)       ? -2
+        const int slot = ((d.usage == 0 || d.usage == 9) && d.usage_index == 0) ? -2
                          : d.usage == 4 && d.usage_index == 0 ? 11
                                                               : semantic(d.usage, d.usage_index);
         if (d.index >= outputs.size() || slot == -1) {

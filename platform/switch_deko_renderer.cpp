@@ -6,6 +6,7 @@
 #include "os.h"
 #include "embedded.h"
 #ifdef RECOMP_D3D9_DEKO3D_JIT
+#include "../graphics/d3d9-deko/shader_cache.h"
 #include "../graphics/d3d9-deko/shader_jit.h"
 #endif
 
@@ -87,6 +88,20 @@ void deko_debug(void *, const char *context, DkResult result, const char *messag
 
 bool depth_format(std::uint32_t format) {
     return format == 71 || format == 75 || format == 77 || format == 80;
+}
+
+float depth_bias_scale(DkImageFormat format) {
+    switch (format) {
+    case DkImageFormat_Z24S8:
+    case DkImageFormat_Z24X8:
+        return 16777215.f;
+    case DkImageFormat_Z16:
+        return 65535.f;
+    case DkImageFormat_ZF32:
+        return 8388608.f;
+    default:
+        return 0.f;
+    }
 }
 
 bool image_format(std::uint32_t format, DkImageFormat &out) {
@@ -442,6 +457,7 @@ struct Image {
     DkImage image{};
     DkImageView view{};
     DkImageFormat format = DkImageFormat_None;
+    DkImageType type = DkImageType_2D;
     std::size_t allocation_size = 0;
     std::uint64_t generation = 0;
     std::vector<std::weak_ptr<const std::vector<std::uint8_t>>> uploaded;
@@ -719,6 +735,7 @@ struct Renderer::Impl {
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
     std::map<std::pair<bool, std::uint32_t>, const ShaderProgram *> bound_programs;
+    ShaderProgram fixed_vertex_program, fixed_pixel_program;
     struct LastProgram {
         std::uint32_t handle = 0;
         const ShaderProgram *program = nullptr;
@@ -881,7 +898,9 @@ struct Renderer::Impl {
     std::uint64_t raster_revision = 0;
     bool raster_blending = false, raster_cached = false, raster_gpu_valid = false,
          raster_gpu_depth = false, raster_gpu_stencil = false;
+    DkImageFormat raster_gpu_depth_format = DkImageFormat_None;
     std::unique_ptr<std::array<BlendMatrix, 256>> blend_palette;
+    const d3d9_gl::NativeDeviceState *blend_owner = nullptr;
     std::uint64_t blend_revision = 0, uploaded_blend_revision = 0;
     unsigned blend_count = 0, uploaded_blend_count = 0;
     std::uint32_t blend_offset = 0;
@@ -1230,7 +1249,8 @@ struct Renderer::Impl {
     d3d9_gl::BoundGeometryResult bound_geometry(const d3d9_gl::NativeD3d9Device &native,
                                                 const d3d9_gl::BoundDrawRequest &request,
                                                 const ShaderProgram &shader,
-                                                d3d9_gl::BoundGeometry &out) {
+                                                d3d9_gl::BoundGeometry &out,
+                                                const d3d9_gl::BoundGeometry *&selected) {
         using namespace d3d9_gl;
         const auto &state = native.state();
         const auto &s = state.snapshot();
@@ -1283,7 +1303,7 @@ struct Renderer::Impl {
             }
             if (same) {
                 entry.last_used = clock;
-                out = entry.plan;
+                selected = &entry.plan;
                 if (metrics)
                     ++metric_geometry_hits;
                 return {};
@@ -1318,6 +1338,7 @@ struct Renderer::Impl {
             std::copy(shader.inputs.begin(), shader.inputs.end(), entry.inputs.begin());
             entry.plan = out;
         }
+        selected = &out;
         return result;
     }
     static bool same_view(const DkImageView &a, const DkImageView &b) {
@@ -1536,6 +1557,7 @@ struct Renderer::Impl {
         ++submission_serial;
         ++batch_submissions;
         pending = false;
+        cpu_l2_dirty = true;
     }
     void finish_query(QueryRun &run) {
         dkCmdBufSignalFence(commands, &run.fence, true);
@@ -1747,7 +1769,7 @@ struct Renderer::Impl {
     bool upload_blend_palette(const d3d9_gl::NativeDeviceState &device, unsigned count,
                               std::string &error) {
         const auto revision = device.snapshot().transform_revision;
-        if (blend_revision != revision || blend_count < count) {
+        if (blend_owner != &device || blend_revision != revision || blend_count < count) {
             if (!blend_palette)
                 blend_palette = std::make_unique<std::array<BlendMatrix, 256>>();
             Matrix view{}, projection{};
@@ -1766,6 +1788,7 @@ struct Renderer::Impl {
                 entry.clip = multiply(entry.camera, projection);
                 normal_matrix(entry.camera, entry.normal.data(), false);
             }
+            blend_owner = &device;
             blend_revision = revision;
             blend_count = count;
             uploaded_blend_count = 0;
@@ -1901,6 +1924,8 @@ struct Renderer::Impl {
         if (!image)
             return false;
         view = image->view;
+        if (image->type == DkImageType_Cubemap)
+            view.type = DkImageType_2DArray;
         view.mipLevelOffset = std::uint8_t(target->level);
         view.mipLevelCount = 1;
         view.layerOffset = std::uint16_t(target->face);
@@ -1937,6 +1962,7 @@ struct Renderer::Impl {
         dkImageInitialize(&out.image, &layout, out.memory, 0);
         dkImageViewDefaults(&out.view, &out.image);
         out.format = format;
+        out.type = type;
         out.allocation_size = size;
         return true;
     }
@@ -2355,7 +2381,7 @@ struct Renderer::Impl {
             result->view.swizzle[1] = result->view.swizzle[2] = result->view.swizzle[3] =
                 DkImageSwizzle_One;
         }
-        if (desc.format == 112 || desc.format == 115) {
+        if (desc.format == 34 || desc.format == 112 || desc.format == 115) {
             result->view.swizzle[2] = result->view.swizzle[3] = DkImageSwizzle_One;
         }
         const auto faces = type == DkImageType_Cubemap ? 6u : 1u;
@@ -2410,24 +2436,38 @@ struct Renderer::Impl {
                             return false;
                     }
                     auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
-                    for (std::uint32_t z = 0; z < depth; ++z)
-                        for (std::size_t y = 0; y < rows; ++y) {
-                            auto *target = dst + z * slice + y * row_bytes;
-                            const auto *source = snap.bytes->data() +
-                                                 (first_z + z) * std::size_t(sub.slice_pitch) +
-                                                 (first_row + y) * sub.row_pitch;
-                            if (expand_bump)
-                                expand_bump_row(desc.format, source, target, sub.width);
-                            else if (unpack_color)
-                                unpack_color_row(desc.format, source, target, sub.width);
-                            else
-                                std::memcpy(target, source, plan.row_bytes);
+                    if (!expand_bump && !unpack_color && sub.row_pitch == plan.row_bytes) {
+                        const auto *source = snap.bytes->data() +
+                                             first_z * std::size_t(sub.slice_pitch) +
+                                             first_row * sub.row_pitch;
+                        if (depth == 1 || sub.slice_pitch == slice) {
+                            std::memcpy(dst, source, slice * depth);
+                        } else {
+                            for (std::uint32_t z = 0; z < depth; ++z)
+                                std::memcpy(dst + z * slice,
+                                            source + z * std::size_t(sub.slice_pitch), slice);
                         }
+                    } else {
+                        for (std::uint32_t z = 0; z < depth; ++z)
+                            for (std::size_t y = 0; y < rows; ++y) {
+                                auto *target = dst + z * slice + y * row_bytes;
+                                const auto *source = snap.bytes->data() +
+                                                     (first_z + z) * std::size_t(sub.slice_pitch) +
+                                                     (first_row + y) * sub.row_pitch;
+                                if (expand_bump)
+                                    expand_bump_row(desc.format, source, target, sub.width);
+                                else if (unpack_color)
+                                    unpack_color_row(desc.format, source, target, sub.width);
+                                else
+                                    std::memcpy(target, source, plan.row_bytes);
+                            }
+                    }
                     const auto row_scale = plan.compressed ? 4u : 1u;
                     const auto y = std::uint32_t(first_row * row_scale);
                     const auto height = std::min<std::size_t>(sub.height - y, rows * row_scale);
                     DkImageRect rect{0, y, first_z, sub.width, std::uint32_t(height), depth};
                     DkCopyBuf src{address(offset), 0, 0};
+                    cpu_l2_dirty = true;
                     invalidate_cpu_writes();
                     dkCmdBufCopyBufferToImage(commands, &src, &view, &rect, 0);
                     pending = true;
@@ -2464,12 +2504,14 @@ struct Renderer::Impl {
 
     bool targets(const d3d9_gl::NativeD3d9Device &native, std::array<DkImageView, 4> &colors,
                  std::array<const DkImageView *, 4> &ptrs, DkImageView &depth, bool &has_depth,
-                 bool &has_stencil, std::uint32_t &w, std::uint32_t &h, std::string &error) {
+                 bool &has_stencil, DkImageFormat &depth_image_format, std::uint32_t &w,
+                 std::uint32_t &h, std::string &error) {
         const auto &state = native.state().snapshot();
         w = width;
         h = height;
         has_depth = false;
         has_stencil = false;
+        depth_image_format = DkImageFormat_None;
         for (unsigned i = 0; i < 4; ++i) {
             const auto &binding = state.render_targets[i];
             if (i && !binding.view) {
@@ -2500,6 +2542,8 @@ struct Renderer::Impl {
                 if (!image)
                     return false;
                 colors[i] = image->view;
+                if (image->type == DkImageType_Cubemap)
+                    colors[i].type = DkImageType_2DArray;
                 colors[i].mipLevelOffset = std::uint8_t(binding.level);
                 colors[i].mipLevelCount = 1;
                 colors[i].layerOffset = std::uint16_t(binding.face);
@@ -2540,23 +2584,26 @@ struct Renderer::Impl {
             depth = image->view;
             has_depth = true;
             has_stencil = image->format == DkImageFormat_Z24S8;
-            if (binding.view && binding.view != 0xffffffffu) {
+            depth_image_format = image->format;
+            if (binding.view && binding.view != d3d9_gl::native_implicit_depth_descriptor_id) {
+                if (image->type == DkImageType_Cubemap)
+                    depth.type = DkImageType_2DArray;
                 depth.mipLevelOffset = std::uint8_t(binding.level);
                 depth.mipLevelCount = 1;
                 depth.layerOffset = std::uint16_t(binding.face);
                 depth.layerCount = 1;
             }
-        } else if (binding.view && binding.view != 0xffffffffu)
+        } else if (binding.view && binding.view != d3d9_gl::native_implicit_depth_descriptor_id)
             return false;
         return true;
     }
 
 #ifdef RECOMP_D3D9_DEKO3D_JIT
-    void make_jit_room(std::size_t size) {
+    void make_jit_room(std::size_t size, const ShaderProgram *protect = nullptr) {
         while (jit_count >= jit_shader_limit || jit_bytes + size > jit_code_limit) {
             auto victim = jit_gpu.end();
             for (auto it = jit_gpu.begin(); it != jit_gpu.end(); ++it) {
-                if (!it->second->allocation_size)
+                if (!it->second->allocation_size || it->first == protect)
                     continue;
                 if (victim == jit_gpu.end() || it->second->last_used < victim->second->last_used)
                     victim = it;
@@ -2580,7 +2627,8 @@ struct Renderer::Impl {
         }
     }
 
-    const DkShader *jit_shader(const ShaderProgram &program, bool pixel) {
+    const DkShader *jit_shader(const ShaderProgram &program, bool pixel,
+                               const ShaderProgram *protect = nullptr) {
         if (!jit)
             return nullptr;
         auto &last = last_jit[pixel];
@@ -2611,38 +2659,31 @@ struct Renderer::Impl {
             return nullptr;
         }
         gpu.failed = true;
-        std::array<std::uint32_t, 6> header{};
-        if (status == ShaderJit::Status::ready && bytes.size() >= sizeof(header) &&
-            bytes.size() <= 1024 * 1024) {
-            std::memcpy(header.data(), bytes.data(), sizeof(header));
-            if (header[0] == 0x48534b44u && header[1] == sizeof(header) && header[5] == 1 &&
-                header[2] <= bytes.size() && header[3] <= bytes.size() - header[2]) {
-                const auto allocation_size =
-                    aligned(std::uint32_t(bytes.size()) + DK_SHADER_CODE_UNUSABLE_SIZE,
-                            DK_MEMBLOCK_ALIGNMENT);
-                make_jit_room(allocation_size);
-                gpu.memory = block(device, allocation_size,
-                                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached |
-                                       DkMemBlockFlags_Code);
-                if (gpu.memory) {
-                    std::memcpy(dkMemBlockGetCpuAddr(gpu.memory), bytes.data(), bytes.size());
-                    shader_data_dirty = true;
-                    cpu_l2_dirty = true;
-                    DkShaderMaker maker;
-                    dkShaderMakerDefaults(&maker, gpu.memory, 0);
-                    dkShaderInitialize(&gpu.shader, &maker);
-                    gpu.failed = !dkShaderIsValid(&gpu.shader) ||
-                                 dkShaderGetStage(&gpu.shader) !=
-                                     (pixel ? DkStage_Fragment : DkStage_Vertex);
-                    if (!gpu.failed) {
-                        gpu.allocation_size = allocation_size;
-                        gpu.last_used = ++jit_clock;
-                        jit_bytes += allocation_size;
-                        ++jit_count;
-                    } else {
-                        dkMemBlockDestroy(gpu.memory);
-                        gpu.memory = nullptr;
-                    }
+        if (status == ShaderJit::Status::ready && shader_cache::valid_dksh(bytes)) {
+            const auto allocation_size = aligned(
+                std::uint32_t(bytes.size()) + DK_SHADER_CODE_UNUSABLE_SIZE, DK_MEMBLOCK_ALIGNMENT);
+            make_jit_room(allocation_size, protect);
+            gpu.memory = block(device, allocation_size,
+                               DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached |
+                                   DkMemBlockFlags_Code);
+            if (gpu.memory) {
+                std::memcpy(dkMemBlockGetCpuAddr(gpu.memory), bytes.data(), bytes.size());
+                shader_data_dirty = true;
+                cpu_l2_dirty = true;
+                DkShaderMaker maker;
+                dkShaderMakerDefaults(&maker, gpu.memory, 0);
+                dkShaderInitialize(&gpu.shader, &maker);
+                gpu.failed =
+                    !dkShaderIsValid(&gpu.shader) ||
+                    dkShaderGetStage(&gpu.shader) != (pixel ? DkStage_Fragment : DkStage_Vertex);
+                if (!gpu.failed) {
+                    gpu.allocation_size = allocation_size;
+                    gpu.last_used = ++jit_clock;
+                    jit_bytes += allocation_size;
+                    ++jit_count;
+                } else {
+                    dkMemBlockDestroy(gpu.memory);
+                    gpu.memory = nullptr;
                 }
             }
         }
@@ -2692,25 +2733,28 @@ struct Renderer::Impl {
     }
 
     void constants(const d3d9_gl::NativeDeviceSnapshot &s, const ShaderProgram &p, bool pixel,
-                   const d3d9_gl::RasterPlan &raster, unsigned float_count, Constants &out) {
-        if (pixel)
-            std::copy_n(s.pixel_float_constants.begin(),
-                        std::min<std::size_t>(float_count * 4, s.pixel_float_constants.size()),
-                        out.floats.begin());
-        else
-            std::copy_n(s.vertex_float_constants.begin(),
-                        std::min<std::size_t>(float_count * 4, s.vertex_float_constants.size()),
-                        out.floats.begin());
-        const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
-        const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
-        std::copy(ints.begin(), ints.end(), out.ints.begin());
-        std::copy(bools.begin(), bools.end(), out.bools.begin());
-        for (const auto &d : p.ir.float_definitions)
-            std::copy(d.second.begin(), d.second.end(), out.floats.begin() + d.first * 4);
-        for (const auto &d : p.ir.int_definitions)
-            std::copy(d.second.begin(), d.second.end(), out.ints.begin() + d.first * 4);
-        for (const auto &d : p.ir.bool_definitions)
-            out.bools[d.first] = d.second;
+                   bool fixed, const d3d9_gl::RasterPlan &raster, unsigned float_count,
+                   Constants &out) {
+        if (!fixed) {
+            if (pixel)
+                std::copy_n(s.pixel_float_constants.begin(),
+                            std::min<std::size_t>(float_count * 4, s.pixel_float_constants.size()),
+                            out.floats.begin());
+            else
+                std::copy_n(s.vertex_float_constants.begin(),
+                            std::min<std::size_t>(float_count * 4, s.vertex_float_constants.size()),
+                            out.floats.begin());
+            const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
+            const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
+            std::copy(ints.begin(), ints.end(), out.ints.begin());
+            std::copy(bools.begin(), bools.end(), out.bools.begin());
+            for (const auto &d : p.ir.float_definitions)
+                std::copy(d.second.begin(), d.second.end(), out.floats.begin() + d.first * 4);
+            for (const auto &d : p.ir.int_definitions)
+                std::copy(d.second.begin(), d.second.end(), out.ints.begin() + d.first * 4);
+            for (const auto &d : p.ir.bool_definitions)
+                out.bools[d.first] = d.second;
+        }
         out.params[0] = -1.f / raster.width;
         out.params[1] = 1.f / raster.height;
         out.params[2] = float(p.instruction_count());
@@ -2756,8 +2800,15 @@ struct Renderer::Impl {
                   cache.raster_revision != raster_revision || cache.raster != key ||
                   cache.float_count != float_count;
         if (rebuilt) {
-            cache.value = {};
-            constants(s, p, pixel, raster, float_count, cache.value);
+            if (fixed) {
+                std::fill_n(cache.value.floats.begin(),
+                            std::min<std::size_t>(float_count * 4, cache.value.floats.size()), 0.f);
+                cache.value.ints = {};
+                cache.value.bools = {};
+            }
+            cache.value.params = {};
+            cache.value.bias = {};
+            constants(s, p, pixel, fixed, raster, float_count, cache.value);
             ++cache.float_version;
             cache.device = &s;
             cache.program = program_key;
@@ -2934,7 +2985,7 @@ struct Renderer::Impl {
                 if (!state[7])
                     s.lodClampMax = s.lodClampMin;
                 if (state[5] == 3 || state[6] == 3)
-                    s.maxAnisotropy = float(std::max(1u, state[10]));
+                    s.maxAnisotropy = float(std::clamp(state[10], 1u, 16u));
                 s.compareEnable = depth_format(desc.format);
                 s.compareOp = DkCompareOp_Lequal;
                 auto *set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
@@ -3008,7 +3059,8 @@ struct Renderer::Impl {
         return result;
     }
 
-    void raster_state(const d3d9_gl::RasterPlan &r, bool depth, bool stencil) {
+    void raster_state(const d3d9_gl::RasterPlan &r, bool depth, bool stencil,
+                      DkImageFormat depth_image_format = DkImageFormat_None) {
         const auto &s = r.draw;
         DkViewport vp{float(r.x), float(r.y), float(r.width), float(r.height), r.min_z, r.max_z};
         DkScissor sc{r.left, r.top, r.right - r.left, r.bottom - r.top};
@@ -3018,10 +3070,12 @@ struct Renderer::Impl {
         dkRasterizerStateDefaults(&rs);
         rs.frontFace = s.front_face == 0x0900 ? DkFrontFace_CW : DkFrontFace_CCW;
         rs.cullMode = !s.cull ? DkFace_None : s.cull_face == 0x0404 ? DkFace_Front : DkFace_Back;
-        rs.depthBiasEnableMask =
-            (s.depth_bias || s.slope_scale_depth_bias) ? DkPolygonFlag_Fill : 0;
+        const float bias_scale = depth ? depth_bias_scale(depth_image_format) : 0.f;
+        rs.depthBiasEnableMask = (bias_scale != 0.f && (s.depth_bias || s.slope_scale_depth_bias))
+                                     ? DkPolygonFlag_Fill
+                                     : 0;
         dkCmdBufBindRasterizerState(commands, &rs);
-        dkCmdBufSetDepthBias(commands, s.depth_bias, 0.f, s.slope_scale_depth_bias);
+        dkCmdBufSetDepthBias(commands, s.depth_bias * bias_scale, 0.f, s.slope_scale_depth_bias);
         DkColorState cs;
         dkColorStateDefaults(&cs);
         cs.blendEnableMask = s.blend ? 15 : 0;
@@ -3036,8 +3090,8 @@ struct Renderer::Impl {
         dkBlendStateSetFactors(&bs, blend_factor(s.src_rgb), blend_factor(s.dst_rgb),
                                blend_factor(s.src_alpha), blend_factor(s.dst_alpha));
         dkBlendStateSetOps(&bs, blend_op(s.rgb_op), blend_op(s.alpha_op));
-        for (unsigned i = 0; i < 4; ++i)
-            dkCmdBufBindBlendState(commands, i, &bs);
+        const DkBlendState blend_states[4] = {bs, bs, bs, bs};
+        dkCmdBufBindBlendStates(commands, 0, blend_states, 4);
         dkCmdBufSetBlendConst(commands, s.blend_color[0], s.blend_color[1], s.blend_color[2],
                               s.blend_color[3]);
         DkDepthStencilState ds;
@@ -3299,8 +3353,13 @@ struct Renderer::Impl {
         if (data_offset > data_size * 3 / 4 || draws >= max_batch_draws)
             rotate_batch();
         const auto &s = native.state().snapshot();
-        ShaderProgram fixed_vertex, fixed_pixel;
+        auto &fixed_vertex = fixed_vertex_program;
+        auto &fixed_pixel = fixed_pixel_program;
         const bool fixed_vs = !s.vertex_shader, fixed_ps = !s.pixel_shader;
+        if (fixed_vs)
+            fixed_vertex.inputs.clear();
+        if (fixed_ps)
+            fixed_pixel.ir.sampled_slots = 0;
         bool has_color0 = false, has_color1 = false, has_normal = false, transformed = false;
         bool has_weights = false, has_indices = false, has_position2 = false, has_normal2 = false;
         bool has_point_size = false;
@@ -3468,21 +3527,25 @@ struct Renderer::Impl {
         if (!pp)
             return false;
         auto view = DrawDeviceView(native.state());
-        BoundGeometry geometry;
-        auto plan =
-            up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices, index_bytes,
-                                         vp->inputs.data(), vp->inputs.size(), geometry, true)
-               : bound_geometry(native, request, *vp, geometry);
+        BoundGeometry inline_geometry;
+        const BoundGeometry *selected_geometry = &inline_geometry;
+        auto plan = up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices,
+                                                 index_bytes, vp->inputs.data(), vp->inputs.size(),
+                                                 inline_geometry, true)
+                       : bound_geometry(native, request, *vp, inline_geometry, selected_geometry);
         if (plan.status != BoundGeometryStatus::ok) {
             error = "invalid deko3d geometry " + std::to_string(unsigned(plan.status));
             return false;
         }
+        const BoundGeometry &geometry = *selected_geometry;
         std::array<DkImageView, 4> colors;
         std::array<const DkImageView *, 4> ptrs{};
         DkImageView depth{};
         bool has_depth, has_stencil;
+        DkImageFormat depth_image_format = DkImageFormat_None;
         std::uint32_t w, h;
-        if (!targets(native, colors, ptrs, depth, has_depth, has_stencil, w, h, error))
+        if (!targets(native, colors, ptrs, depth, has_depth, has_stencil, depth_image_format, w, h,
+                     error))
             return false;
         if (!has_depth && std::none_of(ptrs.begin(), ptrs.end(), [](auto p) { return p; }))
             return true;
@@ -3635,9 +3698,18 @@ struct Renderer::Impl {
         if (!fixed_vs && !fast_vs)
             jit_vs = jit_shader(*vp, false);
         if (!fixed_ps && !fast_ps)
-            jit_ps = jit_shader(*pp, true);
+            jit_ps = jit_shader(*pp, true, jit_vs ? vp : nullptr);
 #endif
-        if (data_offset > data_size * 3 / 4)
+        std::size_t needed_upload = 1024u * 1024u;
+        if (!fixed_vs && !fast_vs && !jit_vs)
+            needed_upload += vp->words.size() * sizeof(Word) + 256u;
+        if (!fixed_ps && !fast_ps && !jit_ps)
+            needed_upload += pp->words.size() * sizeof(Word) + 256u;
+        if (up)
+            needed_upload += std::min<std::size_t>(vertex_bytes, data_size) +
+                             std::min<std::size_t>(index_bytes, data_size) + 512u;
+        if (data_offset > data_size * 3 / 4 ||
+            (data_offset && needed_upload > data_size - data_offset))
             rotate_batch();
         std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0, vstate = 0, pstate = 0;
         const auto vs_float_size = std::size_t(vs_float_count) * 4 * sizeof(float);
@@ -3778,11 +3850,14 @@ struct Renderer::Impl {
         descriptors_valid = true;
         bind_targets(ptrs, has_depth ? &depth : nullptr);
         if (!raster_gpu_valid || raster_gpu_depth != has_depth ||
-            raster_gpu_stencil != has_stencil || !same_gpu_raster(gpu_raster, raster)) {
-            raster_state(raster, has_depth, has_stencil);
+            raster_gpu_stencil != has_stencil ||
+            (has_depth && raster_gpu_depth_format != depth_image_format) ||
+            !same_gpu_raster(gpu_raster, raster)) {
+            raster_state(raster, has_depth, has_stencil, depth_image_format);
             raster_gpu_valid = true;
             raster_gpu_depth = has_depth;
             raster_gpu_stencil = has_stencil;
+            raster_gpu_depth_format = depth_image_format;
             gpu_raster = raster;
             if (metrics)
                 ++metric_raster_binds;
@@ -3883,8 +3958,10 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
     std::array<const DkImageView *, 4> ptrs{};
     DkImageView depth{};
     bool has_depth, has_stencil;
+    DkImageFormat depth_image_format = DkImageFormat_None;
     std::uint32_t width, height;
-    if (!impl_->targets(device, colors, ptrs, depth, has_depth, has_stencil, width, height, error))
+    if (!impl_->targets(device, colors, ptrs, depth, has_depth, has_stencil, depth_image_format,
+                        width, height, error))
         return false;
     if ((flags & 6u) && !has_depth) {
         error = "depth clear without depth target";
@@ -4306,7 +4383,8 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
         dkQueueWaitIdle(i.queue);
     }
     const auto *data = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
-    pixels.assign(data, data + bytes);
+    pixels.resize(bytes);
+    std::memcpy(pixels.data(), data, bytes);
     dkMemBlockDestroy(memory);
     if (!source && i.direct_present && (format == 21 || format == 22))
         for (std::size_t p = 0; p < pixels.size(); p += 4)

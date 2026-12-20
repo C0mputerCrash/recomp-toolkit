@@ -140,6 +140,9 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
         }
         if (!i.start()) {
             error = "cannot start UAM compiler thread";
+            auto &entry = i.entries[&program];
+            entry.status = Status::failed;
+            entry.error = error;
             return Status::failed;
         }
         auto &entry = i.entries[&program];
