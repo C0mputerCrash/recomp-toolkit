@@ -3799,12 +3799,16 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
         src.synced_destination_revision == dst.state().snapshot().revision;
     if (same_destination && src.synced_source_revision == source_revision)
         return;
+    const auto shader_revision = src.native.state().shader_revision();
+    const bool same_shaders = same_destination && src.synced_shader_revision == shader_revision;
+    const std::array<uint32_t, 2> old_shaders{dst.state().get_shader(false),
+                                              dst.state().get_shader(true)};
     dst.state().sync_snapshot(
         snapshot, same_destination && src.synced_categories ? &*src.synced_categories : nullptr);
     bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);
-        if (handle != 0) {
+        if (handle != 0 && (!same_shaders || old_shaders[pixel] != handle)) {
             const auto &map = pixel ? src.ps_code : src.vs_code;
             const auto it = map.find(handle);
             synced = it != map.end() &&
@@ -3815,15 +3819,18 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     }
     const uint32_t decl = src.native.state().get_declaration();
     if (decl != 0) {
-        std::vector<d3d9_gl::NativeVertexElement> elems;
-        synced = src.native.state().vertex_declaration(decl, elems) && !elems.empty() &&
-                 dst.state().register_vertex_declaration(decl, elems.data(), elems.size()) &&
-                 synced;
+        const auto &declarations = src.native.state().declarations();
+        const auto it = declarations.find(decl);
+        synced =
+            it != declarations.end() && !it->second.empty() &&
+            dst.state().register_vertex_declaration(decl, it->second.data(), it->second.size()) &&
+            synced;
     }
     synced = dst.state().set_fvf_declaration(decl, src.native.state().get_fvf()) && synced;
     src.synced_destination = synced ? &dst : nullptr;
     src.synced_source_revision = source_revision;
     src.synced_destination_revision = dst.state().snapshot().revision;
+    src.synced_shader_revision = shader_revision;
     src.synced_categories.emplace(snapshot);
 }
 
