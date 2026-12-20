@@ -31,7 +31,7 @@ namespace {
 constexpr std::uint32_t data_size = 64 * 1024 * 1024;
 constexpr std::uint32_t command_size = 8 * 1024 * 1024;
 constexpr std::uint32_t descriptor_count = 16384;
-constexpr std::uint32_t max_batch_draws = 2048;
+constexpr std::uint32_t max_batch_draws = 8192;
 constexpr std::size_t resident_buffer_limit = 96 * 1024 * 1024;
 constexpr std::size_t resident_buffer_min = 256 * 1024;
 constexpr std::size_t resident_pooled_min = 4 * 1024;
@@ -901,7 +901,8 @@ struct Renderer::Impl {
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
     struct GeometryEntry {
         const d3d9_gl::NativeDeviceState *owner = nullptr;
-        std::uint64_t epoch = 0, index_generation = 0, last_used = 0;
+        const ShaderProgram *shader = nullptr;
+        std::uint64_t epoch = 0, index_generation = 0, last_used = 0, revision = 0;
         std::uint32_t declaration = 0, indices = 0;
         d3d9_gl::BoundDrawRequest request{};
         std::array<d3d9_gl::NativeStreamBinding, 16> streams{};
@@ -1264,6 +1265,10 @@ struct Renderer::Impl {
         command_overflow[slot].clear();
     }
 
+    bool batch_draws_full() const {
+        return draws >= max_batch_draws || !command_overflow[batch_slot].empty();
+    }
+
     void release_buffer_pins(unsigned slot) {
         for (auto &buffer : buffer_pins[slot])
             buffer->pins &= ~(1u << slot);
@@ -1344,7 +1349,6 @@ struct Renderer::Impl {
         using namespace d3d9_gl;
         const auto &state = native.state();
         const auto &s = state.snapshot();
-        const auto declaration = state.declarations().find(s.declaration);
         const auto generation = request.indexed ? native.resources().generation(s.indices) : 0;
         auto hash = s.declaration * 16777619u ^ request.start;
         hash = (hash ^ request.type) * 16777619u ^ request.primitive_count;
@@ -1361,6 +1365,20 @@ struct Renderer::Impl {
                    r.base_vertex == request.base_vertex && r.min_vertex == request.min_vertex &&
                    r.num_vertices == request.num_vertices;
         };
+        if (&shader != &fixed_vertex_program) {
+            for (auto &entry : ways) {
+                if (entry.owner == &state && entry.epoch == geometry_epoch &&
+                    entry.revision == s.geometry_revision && entry.shader == &shader &&
+                    entry.index_generation == generation && same_request(entry)) {
+                    entry.last_used = ++geometry_clock;
+                    selected = &entry.plan;
+                    if (metrics)
+                        ++metric_geometry_hits;
+                    return {};
+                }
+            }
+        }
+        const auto declaration = state.declarations().find(s.declaration);
         auto same_stream = [](const NativeStreamBinding &a, const NativeStreamBinding &b) {
             return a.resource == b.resource && a.offset == b.offset && a.stride == b.stride &&
                    a.frequency == b.frequency;
@@ -1393,6 +1411,8 @@ struct Renderer::Impl {
             }
             if (same) {
                 entry.last_used = clock;
+                entry.revision = s.geometry_revision;
+                entry.shader = &shader;
                 selected = &entry.plan;
                 if (metrics)
                     ++metric_geometry_hits;
@@ -1416,6 +1436,8 @@ struct Renderer::Impl {
         if (result.status == BoundGeometryStatus::ok && declaration != state.declarations().end() &&
             shader.inputs.size() <= entry.inputs.size()) {
             entry.owner = &state;
+            entry.shader = &shader;
+            entry.revision = s.geometry_revision;
             entry.epoch = geometry_epoch;
             entry.last_used = clock;
             entry.declaration = s.declaration;
@@ -3698,7 +3720,7 @@ struct Renderer::Impl {
             record_bisect_op(pre);
             bisect_fence(pre);
         }
-        if (data_offset > data_size * 3 / 4 || draws >= max_batch_draws)
+        if (data_offset > data_size * 3 / 4 || batch_draws_full())
             rotate_batch();
         const auto &s = native.state().snapshot();
         auto &fixed_vertex = fixed_vertex_program;
@@ -4876,7 +4898,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
                      std::uint32_t color, float z, std::uint32_t stencil, const Rect *rects,
                      std::size_t count, std::string &error) {
     Impl::RenderPhase phase(*impl_, "clear");
-    if (impl_->draws >= max_batch_draws)
+    if (impl_->batch_draws_full())
         impl_->rotate_batch();
     std::array<DkImageView, 4> colors;
     std::array<const DkImageView *, 4> ptrs{};
