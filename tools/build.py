@@ -122,7 +122,16 @@ def native_cmake_tool(name):
     exe = name if name.endswith(".exe") else name + ".exe"
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidate = Path(directory) / exe
-        if candidate.is_file() and "msys2" not in str(candidate).lower():
+        candidate_path = str(candidate).lower()
+        # The WinLibs/MSYS distribution also exposes a Windows cmake.exe, but
+        # it configures Ninja using MSYS paths and cannot launch native CTest
+        # executables reliably. Prefer the regular Kitware/Visual Studio
+        # distribution when both happen to be on PATH.
+        msys_distribution = any(
+            marker in candidate_path
+            for marker in ("msys2", "winlibs", "brechtsanders")
+        )
+        if candidate.is_file() and not msys_distribution:
             return str(candidate)
     raise ValueError(f"native Windows {exe} is not available on PATH")
 
