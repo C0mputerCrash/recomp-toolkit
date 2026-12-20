@@ -256,6 +256,14 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_DEKO3D_SHADER_DUMP", "1");
     if (file_exists(g_app_dir + "/deko-draw-trace.flag"))
         os_setenv("RECOMP_DEKO3D_DRAW_TRACE", "1");
+    if (file_exists(g_app_dir + "/no-deko-bisect.flag"))
+        os_setenv("RECOMP_DEKO3D_BISECT", "0");
+    else if (file_exists(g_app_dir + "/deko-bisect-128.flag"))
+        os_setenv("RECOMP_DEKO3D_BISECT", "2");
+    else if (file_exists(g_app_dir + "/deko-bisect.flag"))
+        os_setenv("RECOMP_DEKO3D_BISECT", "1");
+    else
+        os_setenv("RECOMP_DEKO3D_BISECT", "1");
 #else
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
         os_setenv("RECOMP_D3D9_BACKEND", "gl");

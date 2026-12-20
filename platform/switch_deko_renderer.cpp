@@ -668,6 +668,47 @@ struct Renderer::Impl {
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
     std::array<std::uint32_t, 2> slot_draws{}, slot_bytes{}, slot_submissions{};
+    struct BisectOp {
+        const char *kind = "none";
+        std::uint64_t frame = 0;
+        std::uint32_t frame_draw = 0;
+        std::uint32_t batch_slot = 0;
+        std::uint32_t batch_draws = 0;
+        std::uint32_t batch_bytes = 0;
+        std::uint32_t batch_subs = 0;
+        std::uint64_t vs_hash = 0;
+        std::uint64_t ps_hash = 0;
+        std::uint32_t vs_mode = 0, ps_mode = 0;
+        std::uint32_t vs_insts = 0, ps_insts = 0;
+        std::uint32_t prim = 0, count = 0, instances = 0;
+        std::int32_t base_vertex = 0;
+        std::uint32_t first_vertex = 0;
+        std::uint32_t indexed = 0, idx_bits = 0, streams = 0, blend_mats = 0;
+        std::uint32_t rt0_res = 0, rt0_w = 0, rt0_h = 0, rt0_fmt = 0, mrt_mask = 0;
+        std::uint32_t depth_res = 0, depth_fmt = 0;
+        std::uint32_t flags = 0;
+        std::uint32_t upload_delta = 0;
+        std::uint32_t tex_count = 0;
+        std::array<std::uint32_t, 4> tex_res{};
+        std::array<std::uint32_t, 4> tex_fmt{};
+        std::uint32_t tex_copy_res = 0, tex_copy_w = 0, tex_copy_h = 0, tex_copy_d = 0,
+                      tex_copy_fmt = 0;
+        std::uint32_t cmd_overflow_count = 0;
+        std::uint32_t vp_w = 0, vp_h = 0, sc_w = 0, sc_h = 0;
+    };
+    unsigned bisect_mode = 0;
+    bool bisect_world_active = false;
+    DkFence bisect_fence_obj{};
+    std::uint32_t frame_draws = 0;
+    std::uint32_t bisect_chunk_draws = 0;
+    std::uint32_t bisect_bytes_mark = 0;
+    std::uint32_t bisect_slow_logged = 0;
+    std::uint32_t bisect_ok_logged = 0;
+    double bisect_max_op_ms = 0.0;
+    std::array<std::uint64_t, 64> bisect_interp_seen{};
+    unsigned bisect_interp_count = 0;
+    std::array<std::array<BisectOp, 16>, 2> bisect_ring{};
+    std::array<std::uint32_t, 2> bisect_ring_pos{};
     static constexpr unsigned query_page_slots = 128, query_slot_size = 32;
     struct QueryPage {
         DkMemBlock memory{};
@@ -1687,6 +1728,8 @@ struct Renderer::Impl {
             release_command_overflow(n);
         batch_submissions = 0;
         data_offset = 0;
+        bisect_bytes_mark = 0;
+        bisect_chunk_draws = 0;
         cpu_l2_dirty = true;
         draws = 0;
         uploads.clear();
@@ -1744,6 +1787,9 @@ struct Renderer::Impl {
                                      slot_submissions[batch_slot], slot_draws[batch_slot ^ 1u],
                                      slot_bytes[batch_slot ^ 1u],
                                      slot_submissions[batch_slot ^ 1u]);
+                        if (seconds == 1)
+                            dump_bisect_ring(batch_slot);
+                        std::fflush(stderr);
                     }
                     if (err)
                         break;
@@ -1761,6 +1807,8 @@ struct Renderer::Impl {
         release_command_overflow(batch_slot);
         batch_submissions = 0;
         data_offset = 0;
+        bisect_bytes_mark = 0;
+        bisect_chunk_draws = 0;
         cpu_l2_dirty = true;
         draws = 0;
         uploads.clear();
@@ -2046,6 +2094,15 @@ struct Renderer::Impl {
         conservative_shader_flush = flush_flag && flush_flag[0] == '1';
         const char *barrier_flag = os_getenv("RECOMP_DEKO3D_FULL_TEXTURE_BARRIER");
         full_texture_barrier = barrier_flag && barrier_flag[0] == '1';
+        const char *bisect_flag = os_getenv("RECOMP_DEKO3D_BISECT");
+        bisect_mode = bisect_flag && bisect_flag[0] == '2'   ? 2u
+                      : bisect_flag && bisect_flag[0] == '1' ? 1u
+                                                             : 0u;
+        if (bisect_mode) {
+            std::fprintf(stderr, "[deko3d-bisect] enabled mode=%u threshold_draws=64\n",
+                         bisect_mode);
+            std::fflush(stderr);
+        }
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         const char *jit_flag = os_getenv("RECOMP_DEKO3D_JIT");
         if (jit_flag && jit_flag[0] == '1' && !jit)
@@ -2440,6 +2497,9 @@ struct Renderer::Impl {
         }
         const auto faces = type == DkImageType_Cubemap ? 6u : 1u;
         bool updating_existing = false;
+        bool bisect_did_upload = false;
+        std::uint32_t bisect_last_w = desc.width, bisect_last_h = desc.height,
+                      bisect_last_d = desc.depth;
         result->uploaded.resize(std::size_t(faces) * desc.levels);
         for (std::uint32_t face = 0; face < faces; ++face) {
             for (std::uint32_t level = 0; level < desc.levels; ++level) {
@@ -2454,6 +2514,10 @@ struct Renderer::Impl {
                     pending = true;
                     updating_existing = true;
                 }
+                bisect_did_upload = true;
+                bisect_last_w = snap.subresource.width;
+                bisect_last_h = snap.subresource.height;
+                bisect_last_d = snap.subresource.depth;
                 TextureUpload plan;
                 const auto &sub = snap.subresource;
                 const bool expand_bump = desc.format == 61 || desc.format == 62;
@@ -2553,6 +2617,26 @@ struct Renderer::Impl {
         if (owned)
             images.emplace(id, std::move(owned));
         guard.committed = true;
+        if (bisect_did_upload && bisect_world_active) {
+            BisectOp op;
+            op.kind = "tex-upload";
+            op.frame = present_count + 1;
+            op.frame_draw = frame_draws;
+            op.batch_slot = batch_slot;
+            op.batch_draws = draws;
+            op.batch_bytes = data_offset;
+            op.batch_subs = batch_submissions;
+            op.upload_delta = data_offset >= bisect_bytes_mark ? data_offset - bisect_bytes_mark : 0;
+            op.tex_copy_res = id;
+            op.tex_copy_w = bisect_last_w;
+            op.tex_copy_h = bisect_last_h;
+            op.tex_copy_d = bisect_last_d;
+            op.tex_copy_fmt = desc.format;
+            op.cmd_overflow_count = std::uint32_t(command_overflow[batch_slot].size());
+            record_bisect_op(op);
+            if (bisect_mode == 1)
+                bisect_fence(op);
+        }
         return result;
     }
 
@@ -3404,6 +3488,44 @@ struct Renderer::Impl {
         DrawTiming timing(*this);
         if (!request.primitive_count)
             return true;
+        ++frame_draws;
+        if (bisect_mode && !bisect_world_active && frame_draws >= 64) {
+            bisect_world_active = true;
+            std::fprintf(stderr,
+                         "[deko3d-bisect] ARMED mode=%u frame=%llu frame_draws=%u slot=%u "
+                         "batch_draws=%u batch_bytes=%u batch_subs=%u\n",
+                         bisect_mode, (unsigned long long)(present_count + 1), frame_draws,
+                         batch_slot, draws, data_offset, batch_submissions);
+            std::fflush(stderr);
+            BisectOp arm;
+            arm.kind = "arm";
+            arm.frame = present_count + 1;
+            arm.frame_draw = frame_draws;
+            arm.batch_slot = batch_slot;
+            arm.batch_draws = draws;
+            arm.batch_bytes = data_offset;
+            arm.batch_subs = batch_submissions;
+            arm.upload_delta =
+                data_offset >= bisect_bytes_mark ? data_offset - bisect_bytes_mark : 0;
+            arm.cmd_overflow_count = std::uint32_t(command_overflow[batch_slot].size());
+            record_bisect_op(arm);
+            bisect_fence(arm);
+        }
+        if (bisect_world_active && bisect_mode == 1 && pending) {
+            BisectOp pre;
+            pre.kind = "pre-draw-pending";
+            pre.frame = present_count + 1;
+            pre.frame_draw = frame_draws;
+            pre.batch_slot = batch_slot;
+            pre.batch_draws = draws;
+            pre.batch_bytes = data_offset;
+            pre.batch_subs = batch_submissions;
+            pre.upload_delta =
+                data_offset >= bisect_bytes_mark ? data_offset - bisect_bytes_mark : 0;
+            pre.cmd_overflow_count = std::uint32_t(command_overflow[batch_slot].size());
+            record_bisect_op(pre);
+            bisect_fence(pre);
+        }
         if (data_offset > data_size * 3 / 4 || draws >= max_batch_draws)
             rotate_batch();
         const auto &s = native.state().snapshot();
@@ -3967,9 +4089,92 @@ struct Renderer::Impl {
         pending = true;
         ++draws;
         ++metric_draws;
+        const unsigned vs_mode = fixed_vs ? 0u : fast_vs ? 1u : jit_vs ? 3u : 2u;
+        const unsigned ps_mode = fixed_ps ? 0u : fast_ps ? 1u : jit_ps ? 3u : 2u;
         if (metrics) {
-            ++metric_vertex[fixed_vs ? 0 : fast_vs ? 1 : jit_vs ? 3 : 2];
-            ++metric_pixel[fixed_ps ? 0 : fast_ps ? 1 : jit_ps ? 3 : 2];
+            ++metric_vertex[vs_mode];
+            ++metric_pixel[ps_mode];
+        }
+        if (bisect_mode) {
+            const std::uint64_t vs_hash =
+                fixed_vs ? 0 : trace_hash_bytecode(native.state().shader_bytecode_view(false));
+            const std::uint64_t ps_hash =
+                fixed_ps ? 0 : trace_hash_bytecode(native.state().shader_bytecode_view(true));
+            if (vs_mode == 2)
+                note_bisect_interp(false, vs_hash, vp->instruction_count());
+            if (ps_mode == 2)
+                note_bisect_interp(true, ps_hash, pp->instruction_count());
+            BisectOp op;
+            op.kind = up ? "draw-up" : "draw";
+            op.frame = present_count + 1;
+            op.frame_draw = frame_draws;
+            op.batch_slot = batch_slot;
+            op.batch_draws = draws;
+            op.batch_bytes = data_offset;
+            op.batch_subs = batch_submissions;
+            op.vs_hash = vs_hash;
+            op.ps_hash = ps_hash;
+            op.vs_mode = vs_mode;
+            op.ps_mode = ps_mode;
+            op.vs_insts = std::uint32_t(vp->instruction_count());
+            op.ps_insts = std::uint32_t(pp->instruction_count());
+            op.prim = geometry.primitive.mode;
+            op.count = geometry.primitive.count;
+            op.instances = geometry.shader.vertices.instances;
+            op.base_vertex = geometry.base_vertex;
+            op.first_vertex = geometry.first_vertex;
+            op.indexed = request.indexed ? 1u : 0u;
+            op.idx_bits = request.indexed ? (geometry.index.gl_type == 0x1403 ? 16u : 32u) : 0u;
+            op.streams = stream_count;
+            op.blend_mats = blend_matrices;
+            op.rt0_res = s.render_targets[0].resource;
+            op.rt0_w = w;
+            op.rt0_h = h;
+            if (s.render_targets[0].view) {
+                if (auto it = images.find(s.render_targets[0].resource); it != images.end())
+                    op.rt0_fmt = std::uint32_t(it->second->format);
+            } else {
+                op.rt0_fmt = std::uint32_t(
+                    direct_present ? DkImageFormat_RGBA8_Unorm
+                                   : (backbuffer ? backbuffer->format : DkImageFormat_None));
+            }
+            for (unsigned n = 0; n < 4; ++n)
+                if (ptrs[n])
+                    op.mrt_mask |= 1u << n;
+            op.depth_res = s.depth_stencil.resource;
+            op.depth_fmt = std::uint32_t(depth_image_format);
+            op.flags = (raster.draw.blend ? 1u : 0u) |
+                       (has_depth && raster.draw.depth ? 2u : 0u) |
+                       (has_depth && raster.draw.depth && raster.draw.depth_write ? 4u : 0u) |
+                       (has_stencil && raster.draw.stencil ? 8u : 0u) |
+                       (raster.draw.cull ? 16u : 0u) | (raster.draw.alpha_test ? 32u : 0u) |
+                       (s.render_states[28] ? 64u : 0u) | (copy_pending ? 128u : 0u) |
+                       (texture_barrier_pending ? 256u : 0u);
+            op.upload_delta =
+                data_offset >= bisect_bytes_mark ? data_offset - bisect_bytes_mark : 0;
+            unsigned tslot = 0;
+            for (unsigned n = 0; n < 16 && tslot < 4; ++n) {
+                if (!pp->ir.samples(n))
+                    continue;
+                const auto &tb = texture_bindings[n];
+                op.tex_res[tslot] = tb.resource;
+                op.tex_fmt[tslot] = tb.image ? std::uint32_t(tb.image->format) : 0u;
+                ++tslot;
+            }
+            op.tex_count = tslot;
+            op.cmd_overflow_count = std::uint32_t(command_overflow[batch_slot].size());
+            op.vp_w = raster.width;
+            op.vp_h = raster.height;
+            op.sc_w = raster.right > raster.left ? raster.right - raster.left : 0;
+            op.sc_h = raster.bottom > raster.top ? raster.bottom - raster.top : 0;
+            record_bisect_op(op);
+            if (bisect_world_active) {
+                ++bisect_chunk_draws;
+                if (bisect_mode == 1 || bisect_chunk_draws >= 128) {
+                    bisect_chunk_draws = 0;
+                    bisect_fence(op);
+                }
+            }
         }
         for (unsigned n = 0; n < s.render_targets.size(); ++n)
             if (s.render_targets[n].view && raster.draw.color_mask[n])
@@ -3983,6 +4188,141 @@ struct Renderer::Impl {
                              raster, vc, vs_float_count, pc, ps_float_count, ptrs, has_depth,
                              depth_image_format, w, h);
         return true;
+    }
+
+    static const char *bisect_mode_name(std::uint32_t mode) {
+        return mode == 0 ? "fixed" : mode == 1 ? "fast" : mode == 2 ? "interp" : "jit";
+    }
+
+    void record_bisect_op(const BisectOp &op) {
+        auto &pos = bisect_ring_pos[batch_slot];
+        bisect_ring[batch_slot][pos & 15u] = op;
+        ++pos;
+    }
+
+    void note_bisect_interp(bool pixel, std::uint64_t hash, std::size_t insts) {
+        const std::uint64_t key = hash ^ (pixel ? 0x9e3779b97f4a7c15ull : 0ull);
+        for (unsigned n = 0; n < bisect_interp_count; ++n)
+            if (bisect_interp_seen[n] == key)
+                return;
+        if (bisect_interp_count < bisect_interp_seen.size())
+            bisect_interp_seen[bisect_interp_count++] = key;
+        std::uint64_t hits = 0, misses = 0;
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        if (jit) {
+            hits = jit->cache_hits();
+            misses = jit->cache_misses();
+        }
+#endif
+        std::fprintf(stderr,
+                     "[deko3d-bisect] INTERP %s hash=%016llx insts=%zu jit_hits=%llu "
+                     "jit_misses=%llu frame=%llu\n",
+                     pixel ? "ps" : "vs", (unsigned long long)hash, insts,
+                     (unsigned long long)hits, (unsigned long long)misses,
+                     (unsigned long long)(present_count + 1));
+        std::fflush(stderr);
+    }
+
+    static void print_bisect_op(const char *tag, const BisectOp &op, double ms) {
+        if (std::strcmp(op.kind, "tex-upload") == 0) {
+            std::fprintf(stderr,
+                         "[deko3d-bisect] %s ms=%.1f kind=%s frame=%llu fd=%u slot=%u "
+                         "bd=%u bb=%u bs=%u ovf=%u up=%u res=%u %ux%ux%u d3dfmt=%u\n",
+                         tag, ms, op.kind, (unsigned long long)op.frame, op.frame_draw,
+                         op.batch_slot, op.batch_draws, op.batch_bytes, op.batch_subs,
+                         op.cmd_overflow_count, op.upload_delta, op.tex_copy_res, op.tex_copy_w,
+                         op.tex_copy_h, op.tex_copy_d, op.tex_copy_fmt);
+            return;
+        }
+        std::fprintf(stderr,
+                     "[deko3d-bisect] %s ms=%.1f kind=%s frame=%llu fd=%u slot=%u "
+                     "bd=%u bb=%u bs=%u ovf=%u up=%u "
+                     "vs=%016llx(%s,%u) ps=%016llx(%s,%u) "
+                     "prim=%u cnt=%u inst=%u idx=%u/%u bv=%d fv=%u str=%u bm=%u "
+                     "rt0=%u(%ux%u,fmt=%u,mrt=%x) ds=%u(fmt=%u) fl=%x vp=%ux%u sc=%ux%u "
+                     "tex=%u[%u:%u,%u:%u,%u:%u,%u:%u]\n",
+                     tag, ms, op.kind, (unsigned long long)op.frame, op.frame_draw, op.batch_slot,
+                     op.batch_draws, op.batch_bytes, op.batch_subs, op.cmd_overflow_count,
+                     op.upload_delta, (unsigned long long)op.vs_hash, bisect_mode_name(op.vs_mode),
+                     op.vs_insts, (unsigned long long)op.ps_hash, bisect_mode_name(op.ps_mode),
+                     op.ps_insts, op.prim, op.count, op.instances, op.indexed, op.idx_bits,
+                     op.base_vertex, op.first_vertex, op.streams, op.blend_mats, op.rt0_res,
+                     op.rt0_w, op.rt0_h, op.rt0_fmt, op.mrt_mask, op.depth_res, op.depth_fmt,
+                     op.flags, op.vp_w, op.vp_h, op.sc_w, op.sc_h, op.tex_count, op.tex_res[0],
+                     op.tex_fmt[0], op.tex_res[1], op.tex_fmt[1], op.tex_res[2], op.tex_fmt[2],
+                     op.tex_res[3], op.tex_fmt[3]);
+    }
+
+    void dump_bisect_ring(unsigned slot) const {
+        const std::uint32_t total = bisect_ring_pos[slot];
+        const std::uint32_t count = std::min<std::uint32_t>(total, 16u);
+        for (std::uint32_t n = 0; n < count; ++n) {
+            const auto &op = bisect_ring[slot][(total - count + n) & 15u];
+            char tag[24];
+            std::snprintf(tag, sizeof(tag), "RING[%u/%u]", n + 1, count);
+            print_bisect_op(tag, op, -1.0);
+        }
+    }
+
+    void bisect_fence(const BisectOp &op) {
+        if (pending)
+            submit();
+        const auto start = os_monotonic_ns();
+        dkQueueSignalFence(queue, &bisect_fence_obj, true);
+        bisect_bytes_mark = data_offset;
+        constexpr std::int64_t slice_ns = 1000000000ll;
+        unsigned seconds = 0;
+        {
+            GpuCall call(*this, "bisect-fence");
+            for (;;) {
+                const auto result = dkFenceWait(&bisect_fence_obj, slice_ns);
+                if (result == DkResult_Success)
+                    break;
+                const bool err = dkQueueIsInErrorState(queue);
+                if (result != DkResult_Timeout) {
+                    std::fprintf(stderr,
+                                 "[deko3d-bisect] FENCE-ERROR result=%d err_state=%d\n",
+                                 int(result), int(err));
+                    print_bisect_op("ERR", op, double(os_monotonic_ns() - start) / 1e6);
+                    dump_bisect_ring(batch_slot);
+                    std::fflush(stderr);
+                    if (!err)
+                        dkQueueWaitIdle(queue);
+                    return;
+                }
+                ++seconds;
+                if (err || seconds == 1 || seconds == 3 || seconds % 5 == 0) {
+                    const double elapsed_ms = double(os_monotonic_ns() - start) / 1e6;
+                    std::fprintf(stderr, "[deko3d-bisect] TIMEOUT %us err_state=%d\n", seconds,
+                                 int(err));
+                    print_bisect_op("HANG", op, elapsed_ms);
+                    if (seconds == 1)
+                        dump_bisect_ring(batch_slot);
+                    std::fflush(stderr);
+                }
+                if (err)
+                    return;
+            }
+        }
+        const double ms = double(os_monotonic_ns() - start) / 1e6;
+        if (ms > bisect_max_op_ms)
+            bisect_max_op_ms = ms;
+        if (seconds > 0 || (ms >= 50.0 && bisect_slow_logged < 200)) {
+            ++bisect_slow_logged;
+            print_bisect_op(seconds > 0 ? "LATE-OK" : "SLOW", op, ms);
+            std::fflush(stderr);
+        }
+        if (std::strcmp(op.kind, "draw") == 0 || std::strcmp(op.kind, "draw-up") == 0) {
+            ++bisect_ok_logged;
+            if ((bisect_ok_logged & 255u) == 0) {
+                std::fprintf(stderr,
+                             "[deko3d-bisect] HEARTBEAT frame=%llu fd=%u ok=%u max_ms=%.2f "
+                             "slot=%u bd=%u bb=%u\n",
+                             (unsigned long long)op.frame, op.frame_draw, bisect_ok_logged,
+                             bisect_max_op_ms, batch_slot, draws, data_offset);
+                std::fflush(stderr);
+            }
+        }
     }
 
     static std::uint64_t trace_hash_bytecode(const std::vector<std::uint32_t> *bc) {
@@ -4368,6 +4708,24 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
     }
     impl_->pending = true;
     ++impl_->draws;
+    if (impl_->bisect_mode) {
+        Impl::BisectOp op;
+        op.kind = "clear";
+        op.frame = impl_->present_count + 1;
+        op.frame_draw = impl_->frame_draws;
+        op.batch_slot = impl_->batch_slot;
+        op.batch_draws = impl_->draws;
+        op.batch_bytes = impl_->data_offset;
+        op.batch_subs = impl_->batch_submissions;
+        op.rt0_w = width;
+        op.rt0_h = height;
+        op.depth_fmt = std::uint32_t(depth_image_format);
+        op.flags = flags;
+        op.cmd_overflow_count = std::uint32_t(impl_->command_overflow[impl_->batch_slot].size());
+        impl_->record_bisect_op(op);
+        if (impl_->bisect_world_active && impl_->bisect_mode == 1)
+            impl_->bisect_fence(op);
+    }
     const auto &state = device.state().snapshot();
     if (flags & 1u)
         for (const auto &t : state.render_targets)
@@ -4461,12 +4819,29 @@ bool Renderer::present(std::string &error) {
         i.pending = true;
     }
     i.submit();
+    if (i.bisect_world_active && i.bisect_mode == 1) {
+        Impl::BisectOp op;
+        op.kind = "present-blit";
+        op.frame = i.present_count + 1;
+        op.frame_draw = i.frame_draws;
+        op.batch_slot = i.batch_slot;
+        op.batch_draws = i.draws;
+        op.batch_bytes = i.data_offset;
+        op.batch_subs = i.batch_submissions;
+        op.rt0_w = i.width;
+        op.rt0_h = i.height;
+        op.cmd_overflow_count = std::uint32_t(i.command_overflow[i.batch_slot].size());
+        i.record_bisect_op(op);
+        i.bisect_fence(op);
+    }
     if (finish_timing) {
         dkQueueSignalFence(i.queue, &i.timing_fence, true);
         i.timing_waiting = true;
     }
     i.capture_images(dst);
     ++i.present_count;
+    i.frame_draws = 0;
+    i.bisect_chunk_draws = 0;
     {
         Impl::GpuCall call(i, "present-image");
         dkQueuePresentImage(i.queue, i.swapchain, slot);
