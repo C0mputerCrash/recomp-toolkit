@@ -318,6 +318,7 @@ void apply_switch_defaults() {
                  os_getenv("RECOMP_D3D9_GL_DRAW_TRACE_FRAME"));
     }
     os_setenv("RECOMP_EXE", g_exe_path.c_str());
+    recomp_env_apply_file((g_app_dir + "/switches.txt").c_str());
     log_line("[switch] env RECOMP_SKIP_BINK=%s RECOMP_SKIP_STARTUP_BINK=%s "
              "RECOMP_NATIVE_INFLATE=%s RECOMP_PRESENT_YIELD_MS=%s RECOMP_D3D9_BACKEND=%s",
              os_getenv("RECOMP_SKIP_BINK"), os_getenv("RECOMP_SKIP_STARTUP_BINK"),
