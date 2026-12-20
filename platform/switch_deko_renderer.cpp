@@ -882,7 +882,7 @@ struct Renderer::Impl {
         std::size_t input_count = 0;
         d3d9_gl::BoundGeometry plan{};
     };
-    std::array<std::array<GeometryEntry, 4>, 128> geometry_cache{};
+    std::array<std::array<GeometryEntry, 4>, 512> geometry_cache{};
     std::uint64_t geometry_epoch = 1, geometry_clock = 0, metric_geometry_hits = 0,
                   metric_geometry_misses = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
