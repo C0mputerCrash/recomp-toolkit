@@ -57,7 +57,8 @@ constexpr int kDefaultWidth = 1280;
 constexpr int kDefaultHeight = 720;
 
 FILE *g_log = nullptr;
-std::atomic<bool> g_hid_guard_logged{false};
+std::atomic<const char *> g_hid_guard_api{nullptr};
+bool g_hid_guard_reported = false;
 std::string g_app_dir;
 std::string g_gamefiles_dir;
 std::string g_exe_path;
@@ -472,6 +473,12 @@ void poll_deko_mouse() {
 #endif
 
 void pump_sdl_events() {
+    if (const char *api = g_hid_guard_api.load(std::memory_order_acquire);
+        api && !g_hid_guard_reported) {
+        g_hid_guard_reported = true;
+        log_line("[switch] input guard: HID shared memory unavailable at %s; returning empty input",
+                 api);
+    }
     if (!appletMainLoop()) {
         g_close_requested.store(true, std::memory_order_release);
         return;
@@ -688,9 +695,9 @@ void note_timeline() {
 extern "C" {
 
 void switch_hid_guard_log_unavailable(const char *api) {
-    if (!g_hid_guard_logged.exchange(true, std::memory_order_acq_rel))
-        log_line("[switch] input guard: HID shared memory unavailable at %s; returning empty input",
-                 api ? api : "unknown API");
+    const char *expected = nullptr;
+    g_hid_guard_api.compare_exchange_strong(expected, api ? api : "unknown API",
+                                            std::memory_order_release, std::memory_order_relaxed);
 }
 
 void host_display_note_d3d9_present(int, int) {
@@ -838,9 +845,8 @@ static int switch_app_main(int argc, char **argv) {
         profile_enable();
         log_line("[switch] CPU sampling enabled: period=%sms report_seconds=%s top=%s "
                  "frame_interval=%u",
-                 os_getenv("RECOMP_PROFILE_PERIOD_MS"),
-                 os_getenv("RECOMP_PROFILE_REPORT_SECONDS"), os_getenv("RECOMP_PROFILE_TOP"),
-                 interval);
+                 os_getenv("RECOMP_PROFILE_PERIOD_MS"), os_getenv("RECOMP_PROFILE_REPORT_SECONDS"),
+                 os_getenv("RECOMP_PROFILE_TOP"), interval);
     }
 
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -858,6 +864,19 @@ static int switch_app_main(int argc, char **argv) {
             std::fclose(g_log);
         return 1;
     }
+#if defined(RECOMP_D3D9_DEKO3D)
+    struct HidLifetime {
+        bool acquired = false;
+        ~HidLifetime() {
+            if (acquired)
+                hidExit();
+        }
+    } hid_lifetime;
+    const Result hid_result = hidInitialize();
+    hid_lifetime.acquired = R_SUCCEEDED(hid_result);
+    log_line("[switch] HID lifetime acquired=%d shared=%d rc=%08x", int(hid_lifetime.acquired),
+             int(hidGetSharedmemAddr() != nullptr), unsigned(hid_result));
+#endif
     open_first_controller();
 
     std::string error;
