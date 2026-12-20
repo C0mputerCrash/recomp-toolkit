@@ -662,6 +662,7 @@ extern "C" {
 
 void host_display_note_d3d9_present(int, int) {
     ++g_present_count;
+    frame_timing_present();
     note_timeline();
     switch_system_first_present();
     if (unsigned frames = frame_metrics_present()) {
@@ -726,6 +727,7 @@ void host_present(const void *pixels, int w, int h, int bpp, const uint32_t *pal
     }
     g_gl.release_current(error);
     ++g_present_count;
+    frame_timing_present();
     note_timeline();
     switch_system_first_present();
     if (unsigned frames = frame_metrics_present()) {
@@ -777,6 +779,8 @@ static int switch_app_main(int argc, char **argv) {
     }
     log_line("[switch] paths configured ok");
     switch_system_init(g_app_dir.c_str(), log_line);
+    if (file_exists(g_app_dir + "/frame-timing.flag"))
+        frame_timing_enable();
     if (file_exists(g_app_dir + "/render-metrics.flag")) {
         frame_metrics_enable(120);
 #if defined(RECOMP_D3D9_DEKO3D)

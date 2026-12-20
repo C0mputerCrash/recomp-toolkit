@@ -1,6 +1,8 @@
 #include "frame_metrics.h"
 #ifdef __SWITCH__
 #include "os.h"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 
@@ -16,7 +18,39 @@ thread_local int current = -1;
 thread_local uint64_t since = 0;
 uint64_t last = 0, frames = 0, sum = 0, maximum = 0;
 unsigned interval = 120;
+std::atomic<bool> timing_enabled{false};
+std::array<uint64_t, 120> timing_samples{};
+uint64_t timing_last = 0, timing_sum = 0;
+unsigned timing_count = 0;
 } // namespace
+
+void frame_timing_enable() {
+    timing_enabled.store(true, std::memory_order_release);
+}
+
+void frame_timing_present() {
+    if (!timing_enabled.load(std::memory_order_relaxed))
+        return;
+    const uint64_t now = os_monotonic_ns();
+    if (timing_last) {
+        const uint64_t dt = now - timing_last;
+        timing_samples[timing_count++] = dt;
+        timing_sum += dt;
+    }
+    timing_last = now;
+    if (!timing_count || (timing_count < timing_samples.size() && timing_sum < 10000000000ull))
+        return;
+    std::sort(timing_samples.begin(), timing_samples.begin() + timing_count);
+    const unsigned p50 = (50 * timing_count + 99) / 100 - 1;
+    const unsigned p95 = (95 * timing_count + 99) / 100 - 1;
+    std::fprintf(
+        stderr, "[frame-timing] frames=%u avg_ms=%.3f p50_ms=%.3f p95_ms=%.3f max_ms=%.3f\n",
+        timing_count, double(timing_sum) / (1e6 * timing_count), double(timing_samples[p50]) / 1e6,
+        double(timing_samples[p95]) / 1e6, double(timing_samples[timing_count - 1]) / 1e6);
+    std::fflush(stderr);
+    timing_count = 0;
+    timing_sum = 0;
+}
 
 void frame_metrics_enable(unsigned n) {
     interval = n ? n : 120;

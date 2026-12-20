@@ -111,3 +111,25 @@ python tools/build_deko_shader_cache.py --compiler <deko_uam_host> --dump <dump-
 
 The output contains a verified `deko-cache` directory and a manifest. The output
 directory must be new. Copy the resulting cache beside the NRO for the next run.
+
+## Comparing OpenGL and deko3d on Switch
+
+Place `frame-timing.flag` beside each NRO. Use the same toolkit commit, game
+files, scene, resolution, clock settings and input sequence for both runs.
+For deko3d, also enable `deko-jit.flag` and use the matching precompiled
+`deko-cache`. Disable `render-metrics.flag`, `cpu-profile.flag`, shader dumps
+and capture flags during timing. Save `switch-latest.log` separately after
+each run. Warm up each renderer before measuring and repeat the same scene.
+
+The log reports inter-presentation times in windows of up to 120 frames or ten
+seconds. Select comparable steady-state windows after the scene has loaded.
+For example
+
+```text
+python tools/compare_switch_renderers.py --gl gl.log --deko deko.log --skip-gl 3 --skip-deko 3 --windows 5
+```
+
+The speedup is OpenGL mean frame time divided by deko3d mean frame time.
+Values above one favor deko3d. Per-window p95 values expose stalls without
+claiming a combined percentile. The tool cannot verify scene equivalence or
+visual correctness. Check both on hardware before interpreting the ratio.

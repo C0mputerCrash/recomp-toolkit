@@ -36,6 +36,8 @@ struct EffectMetricScope {
 };
 void frame_metrics_enable(unsigned frames);
 unsigned frame_metrics_present();
+void frame_timing_enable();
+void frame_timing_present();
 #define FRAME_METRIC_SCOPE(kind) FrameMetricScope frame_metric_scope_##kind(FrameMetric::kind)
 #define EFFECT_METRIC_SCOPE(kind) EffectMetricScope effect_metric_scope_##kind(EffectMetric::kind)
 #else
