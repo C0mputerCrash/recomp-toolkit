@@ -3,8 +3,9 @@
 With `deko-pipeline-check.flag` beside the NRO, startup renders a red triangle
 over a blue offscreen target using the fast vertex and fragment shaders. The
 GPU readback is checked and reported as `[deko3d-check] PASS` or `FAIL` in
-`switch-latest.log`. A second draw samples an uploaded green texture. The check
-covers basic vertex, raster, texture upload, sampling and readback paths. It does
+`switch-latest.log`. Further draws sample an uploaded green texture, execute
+translated D3D9 instructions, and sample a freshly rendered target. The check
+covers basic vertex, raster, texture upload, sampling, synchronization and readback paths. It does
 not validate arbitrary game textures or D3D9 shaders. The flag
 adds a GPU wait at startup and should be absent for performance measurements.
 
@@ -57,6 +58,11 @@ offsets. Shader caches are invalidated when starting a batch and when uploading
 separate JIT code. Place `deko-conservative-flush.flag` beside the NRO to also
 invalidate them after each shader-data upload for comparison. Check image
 correctness and `shader_flushes` on hardware before relying on the optimization.
+
+Render-to-texture reads in the fragment stage use a fragment barrier. Vertex
+texture reads and pending copies retain the stronger ordering. Place
+`deko-full-texture-barrier.flag` beside the NRO to compare with the previous
+ordering. The pipeline check uses the same barrier selection.
 
 The metrics include `gpu_sample_ms`, a single sampled frame's GPU time between
 presentation blits. The sample is taken every 120 frames and read after a fence

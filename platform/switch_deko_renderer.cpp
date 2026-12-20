@@ -730,6 +730,8 @@ struct Renderer::Impl {
     std::uint32_t blend_offset = 0;
     bool pending = false;
     bool texture_barrier_pending = false;
+    bool texture_vertex_barrier_pending = false;
+    bool full_texture_barrier = false;
     bool copy_pending = false;
     bool metrics = false;
     bool capture = false;
@@ -1259,6 +1261,12 @@ struct Renderer::Impl {
     void image_barrier(std::uint32_t invalidate = 0) {
         dkCmdBufBarrier(commands, copy_pending ? DkBarrier_Full : DkBarrier_Primitives, invalidate);
         copy_pending = false;
+    }
+    void texture_read_barrier(bool vertex) {
+        if (copy_pending || vertex || full_texture_barrier)
+            image_barrier(DkInvalidateFlags_Image);
+        else
+            dkCmdBufBarrier(commands, DkBarrier_Fragments, DkInvalidateFlags_Image);
     }
     void invalidate_cpu_writes() {
         if (cpu_l2_dirty) {
@@ -1795,6 +1803,8 @@ struct Renderer::Impl {
         }
         const char *flush_flag = os_getenv("RECOMP_DEKO3D_CONSERVATIVE_FLUSH");
         conservative_shader_flush = flush_flag && flush_flag[0] == '1';
+        const char *barrier_flag = os_getenv("RECOMP_DEKO3D_FULL_TEXTURE_BARRIER");
+        full_texture_barrier = barrier_flag && barrier_flag[0] == '1';
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         const char *jit_flag = os_getenv("RECOMP_DEKO3D_JIT");
         if (jit_flag && jit_flag[0] == '1' && !jit)
@@ -2556,6 +2566,7 @@ struct Renderer::Impl {
                 cached.valid_states == snapshot.sampler_state_valid[slot]) {
                 if (cached.image->rendered) {
                     texture_barrier_pending = true;
+                    texture_vertex_barrier_pending |= !pixel;
                     cached.image->rendered = false;
                 }
                 c.handles[n] = cached.handle;
@@ -2572,6 +2583,7 @@ struct Renderer::Impl {
                 return false;
             if (image->rendered) {
                 texture_barrier_pending = true;
+                texture_vertex_barrier_pending |= !pixel;
                 image->rendered = false;
             }
             std::array<std::uint32_t, 12> state{};
@@ -2805,7 +2817,7 @@ struct Renderer::Impl {
 
     void check_pipeline() {
         constexpr unsigned side = 32, bytes = side * side * 4;
-        Image target, texture;
+        Image target, texture, sampled_target;
         if (!make_image(target, DkImageFormat_RGBA8_Unorm, DkImageType_2D, side, side, 1, 1,
                         true)) {
             std::fprintf(stderr, "[deko3d-check] target allocation failed\n");
@@ -2815,8 +2827,13 @@ struct Renderer::Impl {
             std::fprintf(stderr, "[deko3d-check] texture allocation failed\n");
             return;
         }
+        if (!make_image(sampled_target, DkImageFormat_RGBA8_Unorm, DkImageType_2D, side, side, 1, 1,
+                        true)) {
+            std::fprintf(stderr, "[deko3d-check] sampled target allocation failed\n");
+            return;
+        }
         auto readback =
-            block(device, bytes * 3, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+            block(device, bytes * 4, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
         if (!readback) {
             std::fprintf(stderr, "[deko3d-check] readback allocation failed\n");
             return;
@@ -2835,6 +2852,11 @@ struct Renderer::Impl {
         Constants textured = ps;
         textured.params[28] = 2;
         textured.params[29] = 2;
+        Constants sampled_vs = vs, sampled_ps = textured;
+        sampled_vs.floats[0] = sampled_vs.floats[1] = 0.5f;
+        sampled_vs.floats[3] = 1.f;
+        sampled_vs.ints[10] = 16;
+        sampled_ps.handles[0] = dkMakeTextureHandle(1, 0);
         // Compile real D3D9 bytecode so the check also exercises the instruction encoder.
         constexpr auto dst = [](unsigned type, unsigned index) {
             return 0x800f0000u | ((type & 7u) << 28) | ((type & 24u) << 8) | index;
@@ -2866,6 +2888,7 @@ struct Renderer::Impl {
         std::fill_n(texels, 16, 0xff00ff00u);
         std::uint32_t vertex_offset, texture_offset, vu, vs_state, pu, ps_state, tu, tex_state;
         std::uint32_t ivu, ivs_state, ipu, ips_state, ivcode, ipcode;
+        std::uint32_t svu, sv_state, spu, sp_state;
         if (!upload(vertices, sizeof(vertices), 16, vertex_offset) ||
             !upload(texels, sizeof(texels), 256, texture_offset) ||
             !upload_constants(0, vs, sizeof(vs.floats), vu, vs_state) ||
@@ -2873,6 +2896,8 @@ struct Renderer::Impl {
             !upload_constants(1, textured, sizeof(textured.floats), tu, tex_state) ||
             !upload_constants(0, interpreted_vs, sizeof(interpreted_vs.floats), ivu, ivs_state) ||
             !upload_constants(1, interpreted_ps, sizeof(interpreted_ps.floats), ipu, ips_state) ||
+            !upload_constants(0, sampled_vs, sizeof(sampled_vs.floats), svu, sv_state) ||
+            !upload_constants(1, sampled_ps, sizeof(sampled_ps.floats), spu, sp_state) ||
             !upload(vs_program.words.data(), vs_program.words.size() * sizeof(Word), 256, ivcode) ||
             !upload(ps_program.words.data(), ps_program.words.size() * sizeof(Word), 256, ipcode)) {
             std::fprintf(stderr, "[deko3d-check] upload failed\n");
@@ -2882,6 +2907,7 @@ struct Renderer::Impl {
         auto *images = static_cast<DkImageDescriptor *>(dkMemBlockGetCpuAddr(descriptors));
         auto *sampler_set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
         dkImageDescriptorInitialize(images, &texture.view, false, false);
+        dkImageDescriptorInitialize(images + 1, &target.view, false, false);
         DkSampler sampler;
         dkSamplerDefaults(&sampler);
         sampler.minFilter = sampler.magFilter = DkFilter_Nearest;
@@ -2906,7 +2932,7 @@ struct Renderer::Impl {
         raster_state(raster, false, false);
         const DkShader *stages[] = {&fast_vertex, &fast_fragment};
         dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
-        dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors), 1);
+        dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors), 2);
         dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), 1);
         bind_uniform(0, DkStage_Vertex, 0, vu, sizeof(vs.floats));
         bind_uniform(1, DkStage_Fragment, 0, pu, sizeof(ps.floats));
@@ -2955,6 +2981,28 @@ struct Renderer::Impl {
         DkCopyBuf interpreted_copy{dkMemBlockGetGpuAddr(readback) + bytes * 2, 0, 0};
         dkCmdBufCopyImageToBuffer(commands, &target.view, &rect, &interpreted_copy, 0);
         dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
+        dkCmdBufClearColorFloat(commands, 0, DkColorMask_RGBA, 0, 0, 1, 1);
+        bind_uniform(0, DkStage_Vertex, 0, vu, sizeof(vs.floats));
+        bind_uniform(1, DkStage_Fragment, 0, tu, sizeof(textured.floats));
+        bind_uniform(2, DkStage_Vertex, 1, vs_state, sizeof(Constants) - sizeof(vs.floats));
+        bind_uniform(3, DkStage_Fragment, 1, tex_state,
+                     sizeof(Constants) - sizeof(textured.floats));
+        dkCmdBufDraw(commands, DkPrimitive_Triangles, 3, 1, 0, 0);
+        texture_read_barrier(false);
+        const DkImageView *sampled_view = &sampled_target.view;
+        dkCmdBufBindRenderTargets(commands, &sampled_view, 1, nullptr);
+        dkCmdBufClearColorFloat(commands, 0, DkColorMask_RGBA, 0, 0, 1, 1);
+        bind_uniform(0, DkStage_Vertex, 0, svu, sizeof(sampled_vs.floats));
+        bind_uniform(1, DkStage_Fragment, 0, spu, sizeof(sampled_ps.floats));
+        bind_uniform(2, DkStage_Vertex, 1, sv_state, sizeof(Constants) - sizeof(sampled_vs.floats));
+        bind_uniform(3, DkStage_Fragment, 1, sp_state,
+                     sizeof(Constants) - sizeof(sampled_ps.floats));
+        dkCmdBufDraw(commands, DkPrimitive_Triangles, 3, 1, 0, 0);
+        image_barrier();
+        DkCopyBuf sampled_copy{dkMemBlockGetGpuAddr(readback) + bytes * 3, 0, 0};
+        dkCmdBufCopyImageToBuffer(commands, &sampled_target.view, &rect, &sampled_copy, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
         pending = true;
         submit();
         dkQueueWaitIdle(queue);
@@ -2977,12 +3025,16 @@ struct Renderer::Impl {
             matches(side / 2, side / 2, 0, 255, 0, bytes) && matches(0, 0, 0, 0, 255, bytes);
         const bool interpreter_pass = matches(side / 2, side / 2, 255, 0, 0, bytes * 2) &&
                                       matches(0, 0, 0, 0, 255, bytes * 2);
-        std::fprintf(
-            stderr,
-            "[deko3d-check] %s color=%s texture=%s interpreter=%s red=%u blue=%u other=%u\n",
-            color_pass && texture_pass && interpreter_pass ? "PASS" : "FAIL",
-            color_pass ? "PASS" : "FAIL", texture_pass ? "PASS" : "FAIL",
-            interpreter_pass ? "PASS" : "FAIL", red, blue, side * side - red - blue);
+        const bool render_texture_pass = matches(side / 2, side / 2, 0, 255, 0, bytes * 3) &&
+                                         matches(0, 0, 0, 0, 255, bytes * 3);
+        std::fprintf(stderr,
+                     "[deko3d-check] %s color=%s texture=%s interpreter=%s render_texture=%s "
+                     "red=%u blue=%u other=%u\n",
+                     color_pass && texture_pass && interpreter_pass && render_texture_pass ? "PASS"
+                                                                                           : "FAIL",
+                     color_pass ? "PASS" : "FAIL", texture_pass ? "PASS" : "FAIL",
+                     interpreter_pass ? "PASS" : "FAIL", render_texture_pass ? "PASS" : "FAIL", red,
+                     blue, side * side - red - blue);
         dkMemBlockDestroy(readback);
         invalidate_bindings();
         raster_gpu_valid = false;
@@ -3269,10 +3321,11 @@ struct Renderer::Impl {
             !bind_textures(native, *pp, true, pc, error))
             return false;
         if (texture_barrier_pending) {
-            image_barrier(DkInvalidateFlags_Image);
+            texture_read_barrier(texture_vertex_barrier_pending);
             if (metrics)
                 ++metric_texture_barriers;
             texture_barrier_pending = false;
+            texture_vertex_barrier_pending = false;
         } else if (copy_pending) {
             image_barrier();
         }

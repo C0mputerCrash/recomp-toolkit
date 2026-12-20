@@ -248,6 +248,8 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_DEKO3D_DIRECT_PRESENT", "1");
     if (file_exists(g_app_dir + "/deko-conservative-flush.flag"))
         os_setenv("RECOMP_DEKO3D_CONSERVATIVE_FLUSH", "1");
+    if (file_exists(g_app_dir + "/deko-full-texture-barrier.flag"))
+        os_setenv("RECOMP_DEKO3D_FULL_TEXTURE_BARRIER", "1");
     if (file_exists(g_app_dir + "/deko-runtime-uam.flag"))
         os_setenv("RECOMP_DEKO3D_RUNTIME_UAM", "1");
     if (file_exists(g_app_dir + "/deko-shader-dump.flag"))
