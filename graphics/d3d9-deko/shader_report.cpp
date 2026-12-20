@@ -49,6 +49,8 @@ bool shader_end(const std::vector<std::uint8_t> &data, std::size_t start, std::s
         const auto token = word_at(data, pos);
         const auto op = token & 0xffffu;
         if (op == 0xffffu) {
+            if (token != 0x0000ffffu)
+                return false;
             end = pos + 4;
             return true;
         }
