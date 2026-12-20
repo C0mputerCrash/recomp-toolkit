@@ -620,8 +620,8 @@ struct Renderer::Impl {
         DkMemBlock memory{};
         DkShader shader{};
         std::size_t allocation_size = 0;
-        std::uint64_t last_used = 0;
-        bool failed = false;
+        std::uint64_t last_used = 0, polled_frame = 0;
+        bool failed = false, pending = false;
         ~JitGpu() {
             if (memory)
                 dkMemBlockDestroy(memory);
@@ -629,10 +629,15 @@ struct Renderer::Impl {
     };
     std::unique_ptr<ShaderJit> jit;
     std::map<const ShaderProgram *, std::unique_ptr<JitGpu>> jit_gpu;
+    struct LastJit {
+        const ShaderProgram *program = nullptr;
+        JitGpu *gpu = nullptr;
+    };
+    std::array<LastJit, 2> last_jit{};
     std::array<std::vector<std::unique_ptr<JitGpu>>, 2> retired_jit;
     std::array<std::size_t, 2> retired_jit_bytes{};
     std::size_t jit_bytes = 0, jit_count = 0;
-    std::uint64_t jit_clock = 0;
+    std::uint64_t jit_clock = 0, jit_frame = 0;
 #endif
     DkDevice device{};
     DkQueue queue{};
@@ -714,6 +719,12 @@ struct Renderer::Impl {
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
     std::map<std::pair<bool, std::uint32_t>, const ShaderProgram *> bound_programs;
+    struct LastProgram {
+        std::uint32_t handle = 0;
+        const ShaderProgram *program = nullptr;
+    };
+    std::array<LastProgram, 2> last_program{};
+    const d3d9_gl::NativeDeviceState *shader_owner = nullptr;
     std::uint64_t shader_revision = 0;
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
@@ -2553,6 +2564,9 @@ struct Renderer::Impl {
             if (victim == jit_gpu.end())
                 break;
             auto &gpu = *victim->second;
+            for (auto &last : last_jit)
+                if (last.gpu == &gpu)
+                    last = {};
             for (auto &bound : bound_shaders)
                 if (bound == &gpu.shader)
                     bound = nullptr;
@@ -2569,17 +2583,33 @@ struct Renderer::Impl {
     const DkShader *jit_shader(const ShaderProgram &program, bool pixel) {
         if (!jit)
             return nullptr;
-        auto found = jit_gpu.find(&program);
-        if (found != jit_gpu.end()) {
-            found->second->last_used = ++jit_clock;
-            return found->second->failed ? nullptr : &found->second->shader;
+        auto &last = last_jit[pixel];
+        if (last.program != &program) {
+            auto found = jit_gpu.find(&program);
+            if (found == jit_gpu.end())
+                found = jit_gpu.emplace(&program, std::make_unique<JitGpu>()).first;
+            last = {&program, found->second.get()};
         }
+        auto &gpu = *last.gpu;
+        if (gpu.failed)
+            return nullptr;
+        if (gpu.allocation_size) {
+            gpu.last_used = ++jit_clock;
+            return &gpu.shader;
+        }
+        if (gpu.pending && gpu.polled_frame == jit_frame)
+            return nullptr;
         std::vector<std::uint8_t> bytes;
         std::string error;
         auto status = jit->request(program, pixel, bytes, error);
-        if (status == ShaderJit::Status::pending || status == ShaderJit::Status::unsupported)
+        gpu.polled_frame = jit_frame;
+        gpu.pending = status == ShaderJit::Status::pending;
+        if (gpu.pending)
             return nullptr;
-        auto &gpu = *jit_gpu.emplace(&program, std::make_unique<JitGpu>()).first->second;
+        if (status == ShaderJit::Status::unsupported) {
+            gpu.failed = true;
+            return nullptr;
+        }
         gpu.failed = true;
         std::array<std::uint32_t, 6> header{};
         if (status == ShaderJit::Status::ready && bytes.size() >= sizeof(header) &&
@@ -2627,14 +2657,21 @@ struct Renderer::Impl {
 
     const ShaderProgram *program(const d3d9_gl::NativeDeviceState &state, bool pixel,
                                  std::string &error) {
-        if (shader_revision != state.shader_revision()) {
+        if (shader_owner != &state || shader_revision != state.shader_revision()) {
             bound_programs.clear();
+            last_program = {};
+            shader_owner = &state;
             shader_revision = state.shader_revision();
         }
         const auto binding = std::make_pair(pixel, state.get_shader(pixel));
+        auto &last = last_program[pixel];
+        if (last.program && last.handle == binding.second)
+            return last.program;
         const auto bound = bound_programs.find(binding);
-        if (bound != bound_programs.end())
+        if (bound != bound_programs.end()) {
+            last = {binding.second, bound->second};
             return bound->second;
+        }
         const auto *bytecode = state.shader_bytecode_view(pixel);
         if (!bytecode) {
             error = "missing D3D9 shader bytecode";
@@ -2650,6 +2687,7 @@ struct Renderer::Impl {
             it = shaders.emplace(std::move(key), std::move(compiled)).first;
         }
         bound_programs.emplace(binding, &it->second);
+        last = {binding.second, &it->second};
         return &it->second;
     }
 
@@ -3903,6 +3941,9 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
 }
 bool Renderer::present(std::string &error) {
     auto &i = *impl_;
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+    ++i.jit_frame;
+#endif
     Impl::RenderPhase phase(i, "present");
     if (i.batch_submissions >= 128)
         i.rotate_batch();
