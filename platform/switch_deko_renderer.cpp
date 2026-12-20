@@ -4142,10 +4142,24 @@ struct Renderer::Impl {
             }
             d3d9_gl::NativeResourceDescriptor desc{};
             native.resources().descriptor(b.resource, desc);
+            const auto tsnap = native.resources().texture_snapshot(b.resource, 0, 0);
+            int snap_nz = -1;
+            if (tsnap && tsnap.bytes && !tsnap.bytes->empty()) {
+                snap_nz = 0;
+                const std::size_t limit = std::min<std::size_t>(tsnap.bytes->size(), 65536u);
+                for (std::size_t k = 0; k < limit; ++k) {
+                    if ((*tsnap.bytes)[k]) {
+                        snap_nz = 1;
+                        break;
+                    }
+                }
+            }
             std::fprintf(stderr,
-                         "  t%u=res%u %ux%ux%u d3dfmt=%u lvl=%u flags=%u srgb=%u addr=%u/%u\n", n,
-                         b.resource, desc.width, desc.height, desc.depth, desc.format, b.lod,
-                         pc.flags[n], b.states[11], b.states[1], b.states[2]);
+                         "  t%u=res%u %ux%ux%u d3dfmt=%u lvl=%u flags=%u srgb=%u addr=%u/%u "
+                         "snap=%zu(nz=%d)\n",
+                         n, b.resource, desc.width, desc.height, desc.depth, desc.format, b.lod,
+                         pc.flags[n], b.states[11], b.states[1], b.states[2],
+                         tsnap && tsnap.bytes ? tsnap.bytes->size() : std::size_t(0), snap_nz);
         }
         for (unsigned i = 0; i < geometry.shader.vertices.count; ++i) {
             if (geometry.shader.locations[i] != 0)

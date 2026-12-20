@@ -2664,11 +2664,52 @@ struct D3d9HostDevice {
                           "D3D9 GL Draw is unavailable on this platform");
 #endif
     }
+#if defined(RECOMP_D3D9_DEKO3D)
+    template <class Lookup>
+    void sync_deko_draw_resources(Lookup lookup, bool bound_geometry, bool indexed) {
+        const auto &state = native_device.state().snapshot();
+        auto sync_texture = [&](uint32_t id) {
+            if (!id)
+                return;
+            const auto *resource = lookup(id);
+            if (!resource || resource->sync_native_texture_if_dirty(id))
+                return;
+            static std::atomic<uint32_t> warned{0};
+            if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
+                LOGW("d3d9: deko3d texture shadow sync failed for resource %u", id);
+        };
+        for (const uint32_t id : state.textures)
+            sync_texture(id);
+        if (!bound_geometry)
+            return;
+        for (const auto &stream : state.streams) {
+            if (!stream.resource)
+                continue;
+            const auto *resource = lookup(stream.resource);
+            if (resource && !resource->native_buffer_view(stream.resource)) {
+                static std::atomic<uint32_t> warned{0};
+                if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
+                    LOGW("d3d9: deko3d vertex buffer shadow sync failed for resource %u",
+                         stream.resource);
+            }
+        }
+        if (indexed && state.indices) {
+            const auto *resource = lookup(state.indices);
+            if (resource && !resource->native_buffer_view(state.indices)) {
+                static std::atomic<uint32_t> warned{0};
+                if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
+                    LOGW("d3d9: deko3d index buffer shadow sync failed for resource %u",
+                         state.indices);
+            }
+        }
+    }
+#endif
     template <class Lookup>
     recomp::d3d::Status draw_gl_bound(Lookup lookup, const d3d9_gl::BoundDrawRequest &request) {
 #if defined(RECOMP_D3D9_DEKO3D)
         if (deko_renderer) {
             std::string error;
+            sync_deko_draw_resources(lookup, true, request.indexed);
             const bool ok = native_uniform_state_valid && native_geometry_state_valid &&
                             native_shader_state_valid && native_target_state_valid &&
                             deko_renderer->draw(native_device, request, error);
@@ -2693,6 +2734,7 @@ struct D3d9HostDevice {
 #if defined(RECOMP_D3D9_DEKO3D)
         if (deko_renderer) {
             std::string error;
+            sync_deko_draw_resources(lookup, false, false);
             const bool ok =
                 native_uniform_state_valid && native_geometry_state_valid &&
                 native_shader_state_valid && native_target_state_valid &&
@@ -3744,6 +3786,11 @@ struct D3d9HostResource {
         native_shadow_entries.erase(id);
         auto &entry = native_shadow_entries[id];
         entry.view.emplace(resources, id);
+        // Render-target/depth-stencil/surface contents live on the GPU unless
+        // a CPU write explicitly marks the shadow dirty.
+        entry.texture_dirty =
+            !native_descriptor ||
+            ((native.usage & 3u) == 0 && native.kind != d3d9_gl::NativeResourceKind::surface);
         if (native.kind == d3d9_gl::NativeResourceKind::texture_2d ||
             native.kind == d3d9_gl::NativeResourceKind::cube ||
             native.kind == d3d9_gl::NativeResourceKind::volume) {
@@ -3956,6 +4003,24 @@ struct D3d9HostResource {
             descriptor.kind == d3d9_gl::NativeResourceKind::surface)
             return nullptr;
         return &*entry->second.view;
+    }
+
+    bool sync_native_texture_if_dirty(uint32_t id) const {
+        auto entry = native_shadow_entries.find(id);
+        if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
+            return true;
+        if (!entry->second.texture_dirty)
+            return true;
+        d3d9_gl::NativeResourceDescriptor descriptor;
+        if (!native_shadow_resources->descriptor(id, descriptor) ||
+            descriptor.kind == d3d9_gl::NativeResourceKind::vertex_buffer ||
+            descriptor.kind == d3d9_gl::NativeResourceKind::index_buffer ||
+            descriptor.kind == d3d9_gl::NativeResourceKind::surface)
+            return true;
+        if (!sync_native_texture_shadow(id, entry->second))
+            return false;
+        entry->second.texture_dirty = false;
+        return true;
     }
 
     bool sync_native_texture_shadow(uint32_t id, NativeShadowEntry &entry) const {
