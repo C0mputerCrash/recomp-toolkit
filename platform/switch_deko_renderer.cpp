@@ -1749,6 +1749,7 @@ struct Renderer::Impl {
         slot_bytes[batch_slot] = data_offset;
         slot_submissions[batch_slot] = batch_submissions;
         dkQueueSignalFence(queue, &fences[batch_slot], true);
+        dkQueueFlush(queue);
         fenced[batch_slot] = true;
         batch_slot ^= 1u;
         if (fenced[batch_slot]) {
@@ -4269,6 +4270,7 @@ struct Renderer::Impl {
             submit();
         const auto start = os_monotonic_ns();
         dkQueueSignalFence(queue, &bisect_fence_obj, true);
+        dkQueueFlush(queue);
         bisect_bytes_mark = data_offset;
         constexpr std::int64_t slice_ns = 1000000000ll;
         unsigned seconds = 0;
