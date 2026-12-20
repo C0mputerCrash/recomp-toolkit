@@ -53,6 +53,7 @@ bool format_info(std::uint32_t format, FormatInfo &out) {
     case 51:  // A8L8
     case 60:  // V8U8
     case 61:  // L6V5U5
+    case 81:  // L16
     case 111: // R16F
         out = {false, 2};
         return true;

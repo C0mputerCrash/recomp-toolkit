@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <tuple>
 #include <utility>
@@ -94,6 +95,25 @@ bool image_format(std::uint32_t format, DkImageFormat &out) {
     case 23:
         out = DkImageFormat_RGB565_Unorm;
         return true;
+    case 20:
+    case 24:
+    case 25:
+    case 26:
+    case 30:
+        out = DkImageFormat_RGBA8_Unorm;
+        return true;
+    case 34:
+        out = DkImageFormat_RG16_Unorm;
+        return true;
+    case 35:
+        out = DkImageFormat_RGB10A2_Unorm;
+        return true;
+    case 36:
+        out = DkImageFormat_RGBA16_Unorm;
+        return true;
+    case 81:
+        out = DkImageFormat_R16_Unorm;
+        return true;
     case 28:
         out = DkImageFormat_R8_Unorm;
         return true;
@@ -158,6 +178,72 @@ bool image_format(std::uint32_t format, DkImageFormat &out) {
         return true;
     default:
         return false;
+    }
+}
+
+bool packed_color_upload(std::uint32_t format) {
+    return format == 20 || format == 24 || format == 25 || format == 26 || format == 30 ||
+           format == 35;
+}
+
+bool describe_deko_upload(std::uint32_t format, std::uint32_t width, std::uint32_t height,
+                          std::size_t pitch, d3d9_gl::TextureUpload &plan) {
+    if (packed_color_upload(format)) {
+        const std::size_t unit = format == 20 ? 3 : format == 35 ? 4 : 2;
+        constexpr auto max = std::numeric_limits<std::size_t>::max();
+        if (!width || !height || width > max / unit || width > max / 4)
+            return false;
+        const auto row = std::size_t(width) * unit;
+        if (pitch < row || height - 1 > (max - row) / pitch)
+            return false;
+        plan = {};
+        plan.rows = height;
+        plan.row_bytes = std::size_t(width) * 4;
+        plan.source_bytes = (height - 1) * pitch + row;
+        return true;
+    }
+    const auto source_format = format == 61   ? 51u
+                               : format == 62 ? 32u
+                               : format == 34 ? 21u
+                               : format == 36 ? 113u
+                               : format == 81 ? 23u
+                                              : format;
+    return d3d9_gl::describe_texture(source_format, width, height, pitch, plan);
+}
+
+void unpack_color_row(std::uint32_t format, const std::uint8_t *src, std::uint8_t *dst,
+                      std::uint32_t width) {
+    auto expand5 = [](unsigned v) { return std::uint8_t((v << 3) | (v >> 2)); };
+    auto expand4 = [](unsigned v) { return std::uint8_t((v << 4) | v); };
+    for (std::uint32_t x = 0; x < width; ++x) {
+        if (format == 35) {
+            std::uint32_t value;
+            std::memcpy(&value, src + std::size_t(x) * 4, sizeof(value));
+            value = (value & 0xc00ffc00u) | ((value & 0x3ffu) << 20) | ((value >> 20) & 0x3ffu);
+            std::memcpy(dst + std::size_t(x) * 4, &value, sizeof(value));
+        } else if (format == 20) {
+            const auto *p = src + std::size_t(x) * 3;
+            auto *out = dst + std::size_t(x) * 4;
+            out[0] = p[2];
+            out[1] = p[1];
+            out[2] = p[0];
+            out[3] = 255;
+        } else {
+            const auto *p = src + std::size_t(x) * 2;
+            const unsigned v = unsigned(p[0]) | (unsigned(p[1]) << 8);
+            auto *out = dst + std::size_t(x) * 4;
+            if (format == 24 || format == 25) {
+                out[0] = expand5((v >> 10) & 31);
+                out[1] = expand5((v >> 5) & 31);
+                out[2] = expand5(v & 31);
+                out[3] = format == 24 || (v & 0x8000) ? 255 : 0;
+            } else {
+                out[0] = expand4((v >> 8) & 15);
+                out[1] = expand4((v >> 4) & 15);
+                out[2] = expand4(v & 15);
+                out[3] = format == 30 ? 255 : expand4(v >> 12);
+            }
+        }
     }
 }
 
@@ -2133,9 +2219,9 @@ struct Renderer::Impl {
                 DkImageSwizzle_Zero;
             result->view.swizzle[3] = DkImageSwizzle_Red;
         }
-        if (desc.format == 50 || desc.format == 51) {
+        if (desc.format == 50 || desc.format == 51 || desc.format == 81) {
             result->view.swizzle[1] = result->view.swizzle[2] = DkImageSwizzle_Red;
-            result->view.swizzle[3] = desc.format == 50 ? DkImageSwizzle_One : DkImageSwizzle_Green;
+            result->view.swizzle[3] = desc.format == 51 ? DkImageSwizzle_Green : DkImageSwizzle_One;
         }
         if (desc.format == 60) {
             result->view.swizzle[2] = DkImageSwizzle_One;
@@ -2167,10 +2253,9 @@ struct Renderer::Impl {
                 TextureUpload plan;
                 const auto &sub = snap.subresource;
                 const bool expand_bump = desc.format == 61 || desc.format == 62;
-                const auto source_format = desc.format == 61   ? 51u
-                                           : desc.format == 62 ? 32u
-                                                               : desc.format;
-                if (!describe_texture(source_format, sub.width, sub.height, sub.row_pitch, plan)) {
+                const bool unpack_color = packed_color_upload(desc.format);
+                if (!describe_deko_upload(desc.format, sub.width, sub.height, sub.row_pitch,
+                                          plan)) {
                     error = "unsupported D3D9 texture upload";
                     return nullptr;
                 }
@@ -2209,6 +2294,8 @@ struct Renderer::Impl {
                                                  (first_row + y) * sub.row_pitch;
                             if (expand_bump)
                                 expand_bump_row(desc.format, source, target, sub.width);
+                            else if (unpack_color)
+                                unpack_color_row(desc.format, source, target, sub.width);
                             else
                                 std::memcpy(target, source, plan.row_bytes);
                         }
@@ -2622,6 +2709,11 @@ struct Renderer::Impl {
                         break;
                     case 32:
                     case 33:
+                    case 20:
+                    case 24:
+                    case 25:
+                    case 26:
+                    case 30:
                         iv.format = DkImageFormat_RGBA8_Unorm_sRGB;
                         break;
                     case 0x31545844:

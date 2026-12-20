@@ -46,6 +46,8 @@ constexpr uint32_t kFmtX4R4G4B4 = 30u;
 constexpr uint32_t kFmtA8B8G8R8 = 32u;
 constexpr uint32_t kFmtX8B8G8R8 = 33u;
 constexpr uint32_t kFmtG16R16 = 34u;
+constexpr uint32_t kFmtA2R10G10B10 = 35u;
+constexpr uint32_t kFmtA16B16G16R16 = 36u;
 constexpr uint32_t kFmtL8 = 50u;
 constexpr uint32_t kFmtA8L8 = 51u;
 constexpr uint32_t kFmtL16 = 81u;
@@ -117,6 +119,7 @@ bool format_layout(uint32_t fmt, uint32_t width, uint32_t height, uint32_t &pitc
     case kFmtA8B8G8R8:
     case kFmtX8B8G8R8:
     case kFmtG16R16:
+    case kFmtA2R10G10B10:
     case kFmtD24S8:
     case kFmtD24X8:
     case kFmtD32:
@@ -124,6 +127,7 @@ bool format_layout(uint32_t fmt, uint32_t width, uint32_t height, uint32_t &pitc
     case kFmtR32F:
         bpp = 4;
         break;
+    case kFmtA16B16G16R16:
     case kFmtA16B16G16R16F:
     case kFmtG32R32F:
         bpp = 8;
