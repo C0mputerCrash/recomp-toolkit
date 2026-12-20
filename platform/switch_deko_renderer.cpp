@@ -817,6 +817,7 @@ struct Renderer::Impl {
     std::uint32_t blend_offset = 0;
     bool pending = false;
     bool texture_barrier_pending = false;
+    float gpu_point_size = -1.f;
     bool texture_vertex_barrier_pending = false;
     bool full_texture_barrier = false;
     bool copy_pending = false;
@@ -1601,6 +1602,7 @@ struct Renderer::Impl {
         default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
+        gpu_point_size = -1.f;
         uploaded_blend_count = 0;
     }
     void rotate_batch() {
@@ -1639,6 +1641,7 @@ struct Renderer::Impl {
         default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
+        gpu_point_size = -1.f;
         uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
@@ -2844,7 +2847,8 @@ struct Renderer::Impl {
         }
         raster_cached = false;
         auto result =
-            d3d9_gl::capture_raster(view, primitive, true, w, h, out, {true, true, blending});
+            d3d9_gl::capture_raster(view, primitive, true, w, h, out,
+                                    {true, true, blending, true, true});
         if (result.status != d3d9_gl::RasterStatus::ok)
             return result;
         raster_states = s.render_states;
@@ -3336,6 +3340,7 @@ struct Renderer::Impl {
         auto &vc =
             prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count, vertex_rebuilt);
         auto &pc = prepare_constants(s, *pp, true, fixed_ps, raster, ps_float_count, pixel_rebuilt);
+        pc.params[19] = request.type == 1 && s.render_states[156] ? 1.f : 0.f;
         unsigned packed_mask = 0;
         for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n) {
             const auto format = geometry.shader.vertices.attributes[n].format.gl_type;
@@ -3585,6 +3590,24 @@ struct Renderer::Impl {
                 ++metric_raster_binds;
         } else if (metrics) {
             ++metric_raster_reuses;
+        }
+        if (request.type == 1) {
+            float size, minimum, maximum;
+            std::memcpy(&size, &s.render_states[154], sizeof(size));
+            std::memcpy(&minimum, &s.render_states[155], sizeof(minimum));
+            std::memcpy(&maximum, &s.render_states[166], sizeof(maximum));
+            if (!std::isfinite(size) || !std::isfinite(minimum) || !std::isfinite(maximum) ||
+                size < 0.f || minimum < 0.f || maximum < minimum || minimum > 64.f) {
+                error = "invalid deko3d point size";
+                return false;
+            }
+            size = std::clamp(size, minimum, std::min(maximum, 64.f));
+            if (size == 0.f)
+                return true;
+            if (gpu_point_size != size) {
+                dkCmdBufSetPointSize(commands, size);
+                gpu_point_size = size;
+            }
         }
         const DkShader *shader_stages[] = {
             jit_vs     ? jit_vs

@@ -50,6 +50,8 @@ struct RasterShaderFeatures {
     bool fog = false;
     bool srgb_write = false;
     bool vertex_blending = false;
+    bool point_size = false;
+    bool point_sprites = false;
 };
 
 // Current programmable GLSL subset. Capture actual device state after any
@@ -115,6 +117,8 @@ RasterResult capture_draw_state(const Device &device, uint32_t primitive_type,
     }
     if (primitive_type == 1) {
         for (const auto &r : {Required{154, one_float}, Required{156, 0}, Required{157, 0}}) {
+            if ((r.id == 154 && features.point_size) || (r.id == 156 && features.point_sprites))
+                continue;
             const auto v = device.render_state(r.id);
             if (!raster_detail::ok(v))
                 return {RasterStatus::getter_failed, r.id};

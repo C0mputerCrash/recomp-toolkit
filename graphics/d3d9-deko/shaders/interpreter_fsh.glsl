@@ -4,6 +4,7 @@ layout(location=0) in vec4 varyings[12];
 layout(location=0) out vec4 colors[4];
 
 vec4 varyingD9(int i) {
+    if(params[4].w>0.5 && i>=2 && i<10) return vec4(gl_PointCoord,0.0,1.0);
     switch(i) {
     case 0: return varyings[0];
     case 1: return varyings[1];
@@ -109,7 +110,7 @@ vec4 fixedStages() {
         if((flags&0x10000u)!=0u) {
             vec4 uv=varyingD9(stage+2);
             int count=int(flags&7u);
-            if((flags&0x100u)!=0u && count>=2 && count<=4) {
+            if(params[4].w<0.5 && (flags&0x100u)!=0u && count>=2 && count<=4) {
                 float q=uv[count-1];
                 uv.xyz/=q;
             }
@@ -165,7 +166,7 @@ void main() {
     if(params[5].x>0.5) {
         for(int i=1;i<16;++i) outputs[i]=vec4(0.0);
         vec4 diffuse=varyings[0];
-        vec4 tex=(sampleFlags[0].x&4u)!=0u?vec4(1.0):sampleD9(0u,varyings[2],false,false,false);
+        vec4 tex=(sampleFlags[0].x&4u)!=0u?vec4(1.0):sampleD9(0u,varyingD9(2),false,false,false);
         uint op=uint(params[5].y), alphaOp=uint(params[6].x);
         vec4 rgb=fixedOp(op,fixedArg(uint(params[5].z),tex,diffuse),fixedArg(uint(params[5].w),tex,diffuse));
         vec4 alpha=fixedOp(alphaOp,fixedArg(uint(params[6].y),tex,diffuse),fixedArg(uint(params[6].z),tex,diffuse));

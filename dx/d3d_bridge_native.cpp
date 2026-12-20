@@ -3602,6 +3602,9 @@ D3d9CapsResult d3d9_adapter_caps(uint32_t adapter) {
     words[70] = 512u;                     // PS20Caps.NumInstructionSlots
     words[74] = 512u;                     // MaxVertexShader30InstructionSlots
     words[75] = 512u;                     // MaxPixelShader30InstructionSlots
+    const char *backend = os_getenv("RECOMP_D3D9_BACKEND");
+    if (backend && std::strcmp(backend, "deko3d") == 0)
+        words[44] = 0x42800000u;
     out.caps.resize(sizeof(words));
     std::memcpy(out.caps.data(), words.data(), sizeof(words));
     return out;
