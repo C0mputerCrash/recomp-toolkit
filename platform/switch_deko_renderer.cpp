@@ -2816,7 +2816,7 @@ struct Renderer::Impl {
             return;
         }
         auto readback =
-            block(device, bytes * 2, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+            block(device, bytes * 3, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
         if (!readback) {
             std::fprintf(stderr, "[deko3d-check] readback allocation failed\n");
             return;
@@ -2835,14 +2835,46 @@ struct Renderer::Impl {
         Constants textured = ps;
         textured.params[28] = 2;
         textured.params[29] = 2;
+        // Compile real D3D9 bytecode so the check also exercises the instruction encoder.
+        constexpr auto dst = [](unsigned type, unsigned index) {
+            return 0x800f0000u | ((type & 7u) << 28) | ((type & 24u) << 8) | index;
+        };
+        constexpr auto src = [](unsigned type, unsigned index) {
+            return 0x80e40000u | ((type & 7u) << 28) | ((type & 24u) << 8) | index;
+        };
+        constexpr std::uint32_t vs_code[] = {
+            0xfffe0300, 0x0200001f, 0,          dst(1, 0),  0x0200001f, 10,         dst(1, 1),
+            0x0200001f, 0,          dst(6, 0),  0x0200001f, 10,         dst(6, 1),  0x02000001,
+            dst(6, 0),  src(1, 0),  0x02000001, dst(6, 1),  src(1, 1),  0x0000ffff,
+        };
+        constexpr std::uint32_t ps_code[] = {0xffff0300, 0x0200001f, 10,        dst(1, 0),
+                                             0x02000001, dst(8, 0),  src(1, 0), 0x0000ffff};
+        ShaderProgram vs_program, ps_program;
+        std::string shader_error;
+        if (!compile_shader(vs_code, std::size(vs_code), false, vs_program, shader_error) ||
+            !compile_shader(ps_code, std::size(ps_code), true, ps_program, shader_error)) {
+            std::fprintf(stderr, "[deko3d-check] shader encoding failed: %s\n",
+                         shader_error.c_str());
+            dkMemBlockDestroy(readback);
+            return;
+        }
+        Constants interpreted_vs{}, interpreted_ps{};
+        interpreted_vs.params[2] = float(vs_program.instruction_count());
+        interpreted_ps.params[2] = float(ps_program.instruction_count());
+        interpreted_ps.params[17] = 3;
         std::uint32_t texels[16];
         std::fill_n(texels, 16, 0xff00ff00u);
         std::uint32_t vertex_offset, texture_offset, vu, vs_state, pu, ps_state, tu, tex_state;
+        std::uint32_t ivu, ivs_state, ipu, ips_state, ivcode, ipcode;
         if (!upload(vertices, sizeof(vertices), 16, vertex_offset) ||
             !upload(texels, sizeof(texels), 256, texture_offset) ||
             !upload_constants(0, vs, sizeof(vs.floats), vu, vs_state) ||
             !upload_constants(1, ps, sizeof(ps.floats), pu, ps_state) ||
-            !upload_constants(1, textured, sizeof(textured.floats), tu, tex_state)) {
+            !upload_constants(1, textured, sizeof(textured.floats), tu, tex_state) ||
+            !upload_constants(0, interpreted_vs, sizeof(interpreted_vs.floats), ivu, ivs_state) ||
+            !upload_constants(1, interpreted_ps, sizeof(interpreted_ps.floats), ipu, ips_state) ||
+            !upload(vs_program.words.data(), vs_program.words.size() * sizeof(Word), 256, ivcode) ||
+            !upload(ps_program.words.data(), ps_program.words.size() * sizeof(Word), 256, ipcode)) {
             std::fprintf(stderr, "[deko3d-check] upload failed\n");
             dkMemBlockDestroy(readback);
             return;
@@ -2906,6 +2938,23 @@ struct Renderer::Impl {
         DkCopyBuf textured_copy{dkMemBlockGetGpuAddr(readback) + bytes, 0, 0};
         dkCmdBufCopyImageToBuffer(commands, &target.view, &rect, &textured_copy, 0);
         dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkCmdBufClearColorFloat(commands, 0, DkColorMask_RGBA, 0, 0, 1, 1);
+        const DkShader *interpreter_stages[] = {&vertex, &fragment};
+        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, interpreter_stages,
+                            2);
+        bind_uniform(0, DkStage_Vertex, 0, ivu, sizeof(interpreted_vs.floats));
+        bind_uniform(1, DkStage_Fragment, 0, ipu, sizeof(interpreted_ps.floats));
+        bind_uniform(2, DkStage_Vertex, 1, ivs_state,
+                     sizeof(Constants) - sizeof(interpreted_vs.floats));
+        bind_uniform(3, DkStage_Fragment, 1, ips_state,
+                     sizeof(Constants) - sizeof(interpreted_ps.floats));
+        bind_storage(0, DkStage_Vertex, 0, ivcode, vs_program.words.size() * sizeof(Word));
+        bind_storage(2, DkStage_Fragment, 0, ipcode, ps_program.words.size() * sizeof(Word));
+        dkCmdBufDraw(commands, DkPrimitive_Triangles, 3, 1, 0, 0);
+        image_barrier();
+        DkCopyBuf interpreted_copy{dkMemBlockGetGpuAddr(readback) + bytes * 2, 0, 0};
+        dkCmdBufCopyImageToBuffer(commands, &target.view, &rect, &interpreted_copy, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
         pending = true;
         submit();
         dkQueueWaitIdle(queue);
@@ -2926,9 +2975,14 @@ struct Renderer::Impl {
                                 red + blue == side * side;
         const bool texture_pass =
             matches(side / 2, side / 2, 0, 255, 0, bytes) && matches(0, 0, 0, 0, 255, bytes);
-        std::fprintf(stderr, "[deko3d-check] %s color=%s texture=%s red=%u blue=%u other=%u\n",
-                     color_pass && texture_pass ? "PASS" : "FAIL", color_pass ? "PASS" : "FAIL",
-                     texture_pass ? "PASS" : "FAIL", red, blue, side * side - red - blue);
+        const bool interpreter_pass = matches(side / 2, side / 2, 255, 0, 0, bytes * 2) &&
+                                      matches(0, 0, 0, 0, 255, bytes * 2);
+        std::fprintf(
+            stderr,
+            "[deko3d-check] %s color=%s texture=%s interpreter=%s red=%u blue=%u other=%u\n",
+            color_pass && texture_pass && interpreter_pass ? "PASS" : "FAIL",
+            color_pass ? "PASS" : "FAIL", texture_pass ? "PASS" : "FAIL",
+            interpreter_pass ? "PASS" : "FAIL", red, blue, side * side - red - blue);
         dkMemBlockDestroy(readback);
         invalidate_bindings();
         raster_gpu_valid = false;

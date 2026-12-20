@@ -157,6 +157,18 @@ std::string specialize(const ShaderProgram &program, bool pixel, const char *com
     if (pixel && program.writes_depth)
         source += "#define D9_DEPTH 1\n";
     source += common;
+    // Preserve the existing cache key unless the pixel shader uses relative constants.
+    if (!pixel || !program.ir.relative_constants) {
+        constexpr char updated[] = "#ifdef D9_PIXEL\n"
+                                   "        a=fc[clamp(i,0,params[4].y>=3.0?223:31)];\n"
+                                   "#else\n"
+                                   "        a=fc[clamp(i,0,511)];\n"
+                                   "#endif";
+        constexpr char original[] = "        a=fc[clamp(i,0,511)];";
+        const auto position = source.find(updated);
+        if (position != std::string::npos)
+            source.replace(position, sizeof(updated) - 1, original);
+    }
     source += R"(
 void executeD9(uint count, bool pixel) {
     for(int i=0;i<32;++i) r[i]=vec4(0.0);

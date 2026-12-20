@@ -81,7 +81,11 @@ vec4 sourceValue(uvec4 s) {
         int i=int(index);
         if((s.w & 256u)!=0u)
             i+=(s.w&2048u)!=0u?loopAddress:int(address[(s.w>>9u)&3u]);
+#ifdef D9_PIXEL
+        a=fc[clamp(i,0,params[4].y>=3.0?223:31)];
+#else
         a=fc[clamp(i,0,511)];
+#endif
     }
     else if(type==3u) a=index<8u?t[index]:address;
     else if(type==18u) a=address;
