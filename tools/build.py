@@ -117,7 +117,7 @@ def cmake_tool(name):
 
 
 def native_cmake_tool(name):
-    """Select a native Windows CMake executable for desktop test builds."""
+    """Select a native Windows CMake executable for toolkit build and test commands."""
     if os.name != "nt":
         return cmake_tool(name)
     exe = name if name.endswith(".exe") else name + ".exe"
@@ -155,7 +155,8 @@ def game_defines(game_dir, build_root):
 
 def configure(preset, extra=(), build_dir=None):
     """Configure a preset; `build_dir` overrides the preset's binary directory."""
-    command = [cmake_tool("cmake"), "--preset", preset, "-DPython3_EXECUTABLE=" + sys.executable]
+    cmake = native_cmake_tool("cmake") if os.name == "nt" else cmake_tool("cmake")
+    command = [cmake, "--preset", preset, "-DPython3_EXECUTABLE=" + sys.executable]
     venv_ninja = Path(sys.executable).parent / ("ninja.exe" if os.name == "nt" else "ninja")
     if venv_ninja.is_file() and not preset.startswith("ios"):
         command += ["-DCMAKE_MAKE_PROGRAM=" + str(venv_ninja)]
@@ -179,7 +180,8 @@ def build(preset, targets, jobs, extra=(), build_dir=None, config="Release"):
     configuration spelled out too: the Xcode generator is multi-config and
     would otherwise build Debug, whose -O0 translation overflows the guest's
     stack on the device."""
-    command = [cmake_tool("cmake"), "--build"]
+    cmake = native_cmake_tool("cmake") if os.name == "nt" else cmake_tool("cmake")
+    command = [cmake, "--build"]
     command += [str(build_dir), "--config", config] if build_dir is not None else ["--preset", preset]
     command += ["--parallel", str(jobs), "--target"] + list(targets) + list(extra)
     subprocess.run(command, cwd=ROOT, check=True)
