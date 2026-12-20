@@ -869,7 +869,7 @@ struct Renderer::Impl {
         std::int32_t base_vertex = 0;
         d3d9_gl::IndexRange range{};
     };
-    std::array<IndexRangeEntry, 256> index_ranges{};
+    std::array<IndexRangeEntry, 4096> index_ranges{};
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
     struct GeometryEntry {
         const d3d9_gl::NativeDeviceState *owner = nullptr;
