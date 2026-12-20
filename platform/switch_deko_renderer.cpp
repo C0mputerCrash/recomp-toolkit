@@ -920,6 +920,12 @@ struct Renderer::Impl {
         std::uint32_t size = 0, offset = 0;
     };
     std::array<ConstantUpload, 256> constant_uploads{};
+    struct LargeConstantUpload {
+        std::vector<std::uint8_t> bytes;
+        std::uint64_t hash = 0;
+        std::uint32_t size = 0, offset = 0;
+    };
+    std::array<LargeConstantUpload, 128> large_constant_uploads{};
     std::uint64_t metric_constant_hits = 0, metric_constant_misses = 0;
     std::array<Constants, 2> last_constants{};
     std::array<std::uint64_t, 2> uploaded_float_versions{};
@@ -1777,6 +1783,8 @@ struct Renderer::Impl {
         shader_uploads.clear();
         for (auto &entry : constant_uploads)
             entry.size = 0;
+        for (auto &entry : large_constant_uploads)
+            entry.size = 0;
         constants_valid = {};
         default_attribute_valid = false;
         invalidate_bindings();
@@ -1857,6 +1865,8 @@ struct Renderer::Impl {
         window_uploads.clear();
         shader_uploads.clear();
         for (auto &entry : constant_uploads)
+            entry.size = 0;
+        for (auto &entry : large_constant_uploads)
             entry.size = 0;
         constants_valid = {};
         default_attribute_valid = false;
@@ -1951,9 +1961,32 @@ struct Renderer::Impl {
     }
     bool upload_cached_constants(const void *src, std::size_t size, std::uint32_t &offset) {
         if (size > constant_uploads[0].bytes.size()) {
+            const auto *bytes = static_cast<const std::uint8_t *>(src);
+            std::uint64_t hash = 14695981039346656037ull ^ size;
+            const auto stride = std::max<std::size_t>(sizeof(std::uint64_t), size / 16);
+            for (std::size_t pos = 0; pos + sizeof(std::uint64_t) <= size; pos += stride) {
+                std::uint64_t word;
+                std::memcpy(&word, bytes + pos, sizeof(word));
+                hash = (hash ^ word) * 1099511628211ull;
+            }
+            hash ^= hash >> 32;
+            auto &entry = large_constant_uploads[hash & (large_constant_uploads.size() - 1)];
+            if (entry.size == size && entry.hash == hash &&
+                !std::memcmp(entry.bytes.data(), src, size)) {
+                offset = entry.offset;
+                if (metrics)
+                    ++metric_constant_hits;
+                return true;
+            }
             if (!upload(src, size, DK_UNIFORM_BUF_ALIGNMENT, offset))
                 return false;
             shader_data_dirty |= conservative_shader_flush;
+            entry.bytes.assign(bytes, bytes + size);
+            entry.hash = hash;
+            entry.size = std::uint32_t(size);
+            entry.offset = offset;
+            if (metrics)
+                ++metric_constant_misses;
             return true;
         }
         const auto *bytes = static_cast<const std::uint8_t *>(src);
