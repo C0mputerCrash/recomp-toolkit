@@ -899,6 +899,14 @@ struct Renderer::Impl {
     };
     std::array<IndexRangeEntry, 4096> index_ranges{};
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
+    struct VertexLayout {
+        std::array<DkVtxAttribState, 16> attributes{};
+        std::array<DkVtxBufferState, 16> streams{};
+        std::array<d3d9_gl::NativeResourceDescriptor, 16> descriptors{};
+        std::array<unsigned, 16> sources{};
+        unsigned source_count = 0, stream_count = 0, packed_mask = 0;
+        bool valid = false, has_dynamic = false;
+    };
     struct GeometryEntry {
         const d3d9_gl::NativeDeviceState *owner = nullptr;
         const ShaderProgram *shader = nullptr;
@@ -910,8 +918,10 @@ struct Renderer::Impl {
         std::array<d3d9_gl::shader_ir::GlslShaderInput, 16> inputs{};
         std::size_t input_count = 0;
         d3d9_gl::BoundGeometry plan{};
+        VertexLayout layout{};
     };
     std::array<std::array<GeometryEntry, 4>, 512> geometry_cache{};
+    VertexLayout transient_layout{};
     std::uint64_t geometry_epoch = 1, geometry_clock = 0, metric_geometry_hits = 0,
                   metric_geometry_misses = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
@@ -1345,7 +1355,8 @@ struct Renderer::Impl {
                                                 const d3d9_gl::BoundDrawRequest &request,
                                                 const ShaderProgram &shader,
                                                 d3d9_gl::BoundGeometry &out,
-                                                const d3d9_gl::BoundGeometry *&selected) {
+                                                const d3d9_gl::BoundGeometry *&selected,
+                                                GeometryEntry *&cached) {
         using namespace d3d9_gl;
         const auto &state = native.state();
         const auto &s = state.snapshot();
@@ -1372,6 +1383,7 @@ struct Renderer::Impl {
                     entry.index_generation == generation && same_request(entry)) {
                     entry.last_used = ++geometry_clock;
                     selected = &entry.plan;
+                    cached = &entry;
                     if (metrics)
                         ++metric_geometry_hits;
                     return {};
@@ -1414,6 +1426,7 @@ struct Renderer::Impl {
                 entry.revision = s.geometry_revision;
                 entry.shader = &shader;
                 selected = &entry.plan;
+                cached = &entry;
                 if (metrics)
                     ++metric_geometry_hits;
                 return {};
@@ -1449,9 +1462,77 @@ struct Renderer::Impl {
             entry.input_count = shader.inputs.size();
             std::copy(shader.inputs.begin(), shader.inputs.end(), entry.inputs.begin());
             entry.plan = out;
+            entry.layout.valid = false;
+            cached = &entry;
         }
         selected = &out;
         return result;
+    }
+    bool prepare_vertex_layout(VertexLayout &layout, const d3d9_gl::BoundGeometry &geometry,
+                               const d3d9_gl::NativeD3d9Device &native,
+                               const d3d9_gl::InlineDrawRequest *up, std::string &error) {
+        if (layout.valid)
+            return true;
+        VertexLayout next{};
+        std::array<int, 16> slots;
+        slots.fill(-1);
+        const auto &s = native.state().snapshot();
+        for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n) {
+            const auto &a = geometry.shader.vertices.attributes[n];
+            const auto loc = geometry.shader.locations[n];
+            if (a.stream >= 16 || loc >= 16) {
+                error = "deko3d vertex stream or location out of range";
+                return false;
+            }
+            const auto &binding = s.streams[a.stream];
+            const auto base = up ? 0u : binding.offset;
+            if (slots[a.stream] < 0) {
+                const auto slot = next.source_count++;
+                slots[a.stream] = int(slot);
+                next.sources[slot] = a.stream;
+                next.streams[slot] = {up ? up->stride : binding.stride, up ? 0u : a.divisor};
+                if (!up &&
+                    !native.resources().descriptor(binding.resource, next.descriptors[slot])) {
+                    error = "missing D3D9 vertex buffer descriptor";
+                    return false;
+                }
+                next.has_dynamic |= (next.descriptors[slot].usage & dynamic_buffer_usage) != 0;
+            }
+            DkVtxAttribSize size;
+            DkVtxAttribType type;
+            bool bgra;
+            if (!vertex_format(a.format, size, type, bgra) || a.offset < base ||
+                a.offset - base >= (1u << 14)) {
+                error = "invalid deko3d vertex format or offset";
+                return false;
+            }
+            auto &attr = next.attributes[loc];
+            attr.bufferId = unsigned(slots[a.stream]);
+            attr.offset = a.offset - base;
+            attr.size = size;
+            attr.type = type;
+            attr.isBgra = bgra;
+            if (a.format.gl_type == 0x8368 || a.format.gl_type == 0x8d9f)
+                next.packed_mask |= 1u << loc;
+        }
+        next.stream_count = next.source_count;
+        if (next.source_count < 16) {
+            for (unsigned loc = 0; loc < 16; ++loc) {
+                bool used = false;
+                for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n)
+                    used |= geometry.shader.locations[n] == loc;
+                if (!used) {
+                    auto &attr = next.attributes[loc];
+                    attr.bufferId = next.source_count;
+                    attr.size = DkVtxAttribSize_4x32;
+                    attr.type = DkVtxAttribType_Float;
+                }
+            }
+            ++next.stream_count;
+        }
+        next.valid = true;
+        layout = next;
+        return true;
     }
     static bool same_view(const DkImageView &a, const DkImageView &b) {
         if (a.pImage != b.pImage)
@@ -1494,19 +1575,23 @@ struct Renderer::Impl {
     }
     void bind_vertices(const DkVtxAttribState *attrs, const DkVtxBufferState *streams,
                        const DkBufExtents *buffers, unsigned count) {
-        bool same_attrs = vertices_valid;
-        for (unsigned n = 0; same_attrs && n < 16; ++n) {
-            const auto &a = attrs[n];
-            const auto &b = bound_attributes[n];
-            same_attrs = a.bufferId == b.bufferId && a.isFixed == b.isFixed &&
-                         a.offset == b.offset && a.size == b.size && a.type == b.type &&
-                         a.isBgra == b.isBgra;
+        bool same_attrs = vertices_valid &&
+                          !std::memcmp(attrs, bound_attributes.data(), sizeof(bound_attributes));
+        if (vertices_valid && !same_attrs) {
+            same_attrs = true;
+            for (unsigned n = 0; same_attrs && n < 16; ++n) {
+                const auto &a = attrs[n];
+                const auto &b = bound_attributes[n];
+                same_attrs = a.bufferId == b.bufferId && a.isFixed == b.isFixed &&
+                             a.offset == b.offset && a.size == b.size && a.type == b.type &&
+                             a.isBgra == b.isBgra;
+            }
         }
         bool same_streams = vertices_valid && count == bound_stream_count;
         bool same_buffers = same_streams;
+        if (same_streams)
+            same_streams = !std::memcmp(streams, bound_streams.data(), count * sizeof(*streams));
         for (unsigned n = 0; n < count; ++n) {
-            same_streams &= streams[n].stride == bound_streams[n].stride &&
-                            streams[n].divisor == bound_streams[n].divisor;
             same_buffers &= buffers[n].addr == bound_buffers[n].addr &&
                             buffers[n].size == bound_buffers[n].size;
         }
@@ -3899,10 +3984,12 @@ struct Renderer::Impl {
         auto view = DrawDeviceView(native.state());
         BoundGeometry inline_geometry;
         const BoundGeometry *selected_geometry = &inline_geometry;
+        GeometryEntry *cached_geometry = nullptr;
         auto plan = up ? prepare_inline_geometry(view, *up, vertices, vertex_bytes, indices,
                                                  index_bytes, vp->inputs.data(), vp->inputs.size(),
                                                  inline_geometry, true)
-                       : bound_geometry(native, request, *vp, inline_geometry, selected_geometry);
+                       : bound_geometry(native, request, *vp, inline_geometry, selected_geometry,
+                                        cached_geometry);
         if (plan.status != BoundGeometryStatus::ok) {
             error = "invalid deko3d geometry " + std::to_string(unsigned(plan.status));
             return false;
@@ -3938,13 +4025,12 @@ struct Renderer::Impl {
             prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count, vertex_rebuilt);
         auto &pc = prepare_constants(s, *pp, true, fixed_ps, raster, ps_float_count, pixel_rebuilt);
         pc.params[19] = request.type == 1 && s.render_states[156] ? 1.f : 0.f;
-        unsigned packed_mask = 0;
-        for (std::size_t n = 0; n < geometry.shader.vertices.count; ++n) {
-            const auto format = geometry.shader.vertices.attributes[n].format.gl_type;
-            if (format == 0x8368 || format == 0x8d9f)
-                packed_mask |= 1u << geometry.shader.locations[n];
-        }
-        vc.params[31] = float(packed_mask);
+        auto &layout = cached_geometry ? cached_geometry->layout : transient_layout;
+        if (!cached_geometry)
+            layout.valid = false;
+        if (!prepare_vertex_layout(layout, geometry, native, up, error))
+            return false;
+        vc.params[31] = float(layout.packed_mask);
         if (fixed_vs) {
             std::array<unsigned, 12> key{unsigned(transformed), unsigned(has_normal),
                                          unsigned(has_color0), unsigned(has_color1)};
@@ -4100,57 +4186,36 @@ struct Renderer::Impl {
                                   error))
             return false;
         phase.set("draw-geometry");
-        DkVtxAttribState attrs[16]{};
-        DkVtxBufferState streams[16]{};
         DkBufExtents buffers[16]{};
-        std::array<int, 16> stream_slots;
-        stream_slots.fill(-1);
-        std::array<BufferWindow, 16> windows{};
         const auto first_vertex = request.indexed ? geometry.index.first : geometry.first_vertex;
         const auto last_vertex = request.indexed
                                      ? std::uint64_t(geometry.index.last)
                                      : std::uint64_t(first_vertex) + geometry.primitive.count - 1;
         const auto rebased_vertex = std::int64_t(geometry.base_vertex) - first_vertex;
-        bool compact_vertices = !up && last_vertex <= UINT32_MAX && rebased_vertex >= INT32_MIN &&
-                                rebased_vertex <= INT32_MAX;
+        bool compact_vertices = !up && layout.has_dynamic && last_vertex <= UINT32_MAX &&
+                                rebased_vertex >= INT32_MIN && rebased_vertex <= INT32_MAX;
+        std::array<BufferWindow, 16> windows{};
         bool useful_window = false;
-        unsigned stream_count = 0;
-        for (std::size_t i = 0; i < geometry.shader.vertices.count; ++i) {
-            const auto &attribute = geometry.shader.vertices.attributes[i];
-            auto stream = attribute.stream;
-            if (stream >= 16) {
-                error = "deko3d vertex stream out of range";
-                return false;
-            }
-            if (stream_slots[stream] < 0) {
-                stream_slots[stream] = int(stream_count++);
-                if (!up && compact_vertices) {
-                    const auto &binding = s.streams[stream];
-                    NativeResourceDescriptor descriptor;
-                    if (!native.resources().descriptor(binding.resource, descriptor)) {
-                        compact_vertices = false;
-                    } else {
-                        const auto first = attribute.divisor ? 0u : first_vertex;
-                        const auto last =
-                            attribute.divisor
-                                ? (geometry.shader.vertices.instances - 1) / attribute.divisor
-                                : std::uint32_t(last_vertex);
-                        if (!vertex_buffer_window(descriptor.byte_size, binding.offset,
-                                                  binding.stride, first, last, windows[stream]))
-                            compact_vertices = false;
-                        else if ((descriptor.usage & dynamic_buffer_usage) &&
-                                 windows[stream].size <= descriptor.byte_size / 4)
-                            useful_window = true;
-                    }
-                }
+        for (unsigned slot = 0; compact_vertices && slot < layout.source_count; ++slot) {
+            const auto source = layout.sources[slot];
+            const auto &binding = s.streams[source];
+            const auto &descriptor = layout.descriptors[slot];
+            const auto divisor = layout.streams[slot].divisor;
+            const auto first = divisor ? 0u : first_vertex;
+            const auto last = divisor ? (geometry.shader.vertices.instances - 1) / divisor
+                                      : std::uint32_t(last_vertex);
+            if (!vertex_buffer_window(descriptor.byte_size, binding.offset, binding.stride, first,
+                                      last, windows[source])) {
+                compact_vertices = false;
+            } else if ((descriptor.usage & dynamic_buffer_usage) &&
+                       windows[source].size <= descriptor.byte_size / 4) {
+                useful_window = true;
             }
         }
         compact_vertices &= useful_window;
         if (compact_vertices && metrics)
             ++metric_window_draws;
-        // The interpreter reads every input register. Supply a constant stream for
-        // unused attributes whenever not all sixteen streams are in use.
-        if (stream_count < 16) {
+        if (layout.source_count < 16) {
             const float default_attr[4] = {0, 0, 0, 1};
             if (!default_attribute_valid &&
                 !upload(default_attr, sizeof(default_attr), 16, default_attribute_offset)) {
@@ -4158,73 +4223,39 @@ struct Renderer::Impl {
                 return false;
             }
             default_attribute_valid = true;
-            buffers[stream_count] = {address(default_attribute_offset), 16};
-            for (auto &a : attrs) {
-                a.bufferId = stream_count;
-                a.size = DkVtxAttribSize_4x32;
-                a.type = DkVtxAttribType_Float;
-            }
-            ++stream_count;
+            buffers[layout.source_count] = {address(default_attribute_offset), 16};
         }
-        for (std::size_t i = 0; i < geometry.shader.vertices.count; ++i) {
-            const auto &a = geometry.shader.vertices.attributes[i];
-            auto loc = geometry.shader.locations[i];
-            DkVtxAttribSize size;
-            DkVtxAttribType type;
-            bool bgra;
-            if (!vertex_format(a.format, size, type, bgra)) {
-                error = "unsupported deko3d vertex format";
+        if (up && layout.source_count) {
+            std::uint32_t offset = 0;
+            if (!upload(vertices, vertex_bytes, 16, offset)) {
+                error = "deko3d UP upload exhausted";
                 return false;
             }
-            if (loc >= 16) {
-                error = "deko3d vertex location out of range";
-                return false;
-            }
-            const auto stream_slot = unsigned(stream_slots[a.stream]);
-            std::uint32_t offset = 0, stream_offset = 0;
-            std::size_t bytes = 0;
-            if (up) {
-                if (!buffers[0].size) {
-                    if (!upload(vertices, vertex_bytes, 16, offset)) {
-                        error = "deko3d UP upload exhausted";
-                        return false;
-                    }
-                    buffers[0] = {address(offset), std::uint32_t(vertex_bytes)};
-                }
-                streams[0] = {up->stride, 0};
-            } else if (!buffers[stream_slot].size) {
-                const auto &binding = s.streams[a.stream];
-                auto snap = native.resources().buffer_snapshot(binding.resource);
+            buffers[0] = {address(offset), std::uint32_t(vertex_bytes)};
+        } else if (!up) {
+            for (unsigned slot = 0; slot < layout.source_count; ++slot) {
+                const auto source = layout.sources[slot];
+                const auto &binding = s.streams[source];
+                const auto snap = native.resources().buffer_snapshot(binding.resource);
                 if (!snap || binding.offset > snap.bytes->size()) {
                     error = "missing D3D9 vertex buffer snapshot";
                     return false;
                 }
                 DkGpuAddr gpu_address = 0;
+                std::size_t bytes;
                 if (compact_vertices) {
-                    const auto window = windows[a.stream];
-                    if (!upload_resource_window(binding.resource, snap, window, gpu_address, error))
+                    if (!upload_resource_window(binding.resource, snap, windows[source],
+                                                gpu_address, error))
                         return false;
-                    bytes = window.size;
+                    bytes = windows[source].size;
                 } else {
                     if (!upload_resource(binding.resource, snap, gpu_address, error))
                         return false;
-                    stream_offset = binding.offset;
-                    bytes = snap.bytes->size() - stream_offset;
-                    gpu_address += stream_offset;
+                    bytes = snap.bytes->size() - binding.offset;
+                    gpu_address += binding.offset;
                 }
-                buffers[stream_slot] = {gpu_address, std::uint32_t(bytes)};
-                streams[stream_slot] = {binding.stride, a.divisor};
+                buffers[slot] = {gpu_address, std::uint32_t(bytes)};
             }
-            const auto base = up ? 0u : s.streams[a.stream].offset;
-            if (a.offset < base || a.offset - base >= (1u << 14)) {
-                error = "deko3d vertex offset out of range";
-                return false;
-            }
-            attrs[loc].bufferId = stream_slot;
-            attrs[loc].offset = std::uint32_t(a.offset - base);
-            attrs[loc].size = size;
-            attrs[loc].type = type;
-            attrs[loc].isBgra = bgra;
         }
         DkGpuAddr index_address = 0;
         if (request.indexed) {
@@ -4311,7 +4342,8 @@ struct Renderer::Impl {
                          (s.render_states[167] ? 256 : blend_matrices) * sizeof(BlendMatrix));
         if (!pp->words.empty() && !fast_ps && !jit_ps)
             bind_storage(2, DkStage_Fragment, 0, pcode, pp->words.size() * sizeof(Word));
-        bind_vertices(attrs, streams, buffers, stream_count);
+        bind_vertices(layout.attributes.data(), layout.streams.data(), buffers,
+                      layout.stream_count);
         auto prim = static_cast<DkPrimitive>(geometry.primitive.mode);
         if (request.indexed) {
             const auto format =
@@ -4368,7 +4400,7 @@ struct Renderer::Impl {
             op.first_vertex = geometry.first_vertex;
             op.indexed = request.indexed ? 1u : 0u;
             op.idx_bits = request.indexed ? (geometry.index.gl_type == 0x1403 ? 16u : 32u) : 0u;
-            op.streams = stream_count;
+            op.streams = layout.stream_count;
             op.blend_mats = blend_matrices;
             op.rt0_res = s.render_targets[0].resource;
             op.rt0_w = w;
