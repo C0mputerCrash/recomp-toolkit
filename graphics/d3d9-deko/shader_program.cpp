@@ -171,6 +171,37 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
     if (!decode(bytecode, count, pixel, &result.ir, &error))
         return false;
     const auto &p = result.ir;
+    if (!p.relative_constants) {
+        std::array<bool, 512> used{};
+        for (const auto &inst : p.code) {
+            for (std::uint32_t n = 0; n < inst.source_count; ++n) {
+                const auto &source = inst.sources[n];
+                if (source.type != kConst)
+                    continue;
+                std::uint32_t rows = 1;
+                if (n == 1) {
+                    switch (inst.opcode) {
+                    case kM4x4:
+                    case kM3x4:
+                        rows = 4;
+                        break;
+                    case kM4x3:
+                    case kM3x3:
+                        rows = 3;
+                        break;
+                    case kM3x2:
+                        rows = 2;
+                        break;
+                    }
+                }
+                for (std::uint32_t row = 0; row < rows && source.index + row < used.size(); ++row)
+                    used[source.index + row] = true;
+            }
+        }
+        for (std::uint32_t n = 0; n < used.size(); ++n)
+            if (used[n])
+                result.float_registers.push_back(n);
+    }
     if (p.code.size() > 65535) {
         error = "D3D9 shader exceeds instruction limit";
         return false;

@@ -945,6 +945,7 @@ struct Renderer::Impl {
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const ShaderProgram *program = nullptr;
         std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, float_version = 0;
+        std::uint64_t float_hash = 0;
         std::array<std::uint32_t, 7> raster{};
         std::array<std::uint32_t, 7> pixel_states{};
         unsigned float_count = 0;
@@ -952,6 +953,11 @@ struct Renderer::Impl {
     std::array<DrawConstants, 2> draw_constants{};
     std::array<unsigned, 12> fixed_vertex_key{};
     bool fixed_vertex_constants_valid = false;
+    std::array<std::array<std::uint32_t, 9>, 8> fixed_pixel_stages{};
+    const d3d9_gl::NativeDeviceSnapshot *fixed_pixel_stage_owner = nullptr;
+    std::uint64_t fixed_pixel_stage_revision = 0;
+    unsigned fixed_pixel_stage_count = 0;
+    bool fixed_pixel_constants_valid = false;
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<std::size_t, 2> uploaded_float_sizes{};
     std::array<bool, 2> constants_valid{};
@@ -2066,17 +2072,21 @@ struct Renderer::Impl {
         shader_uploads.emplace(&shader, offset);
         return true;
     }
-    bool upload_cached_constants(const void *src, std::size_t size, std::uint32_t &offset) {
+    bool upload_cached_constants(const void *src, std::size_t size, std::uint32_t &offset,
+                                 std::uint64_t hash_hint = 0) {
         if (size > constant_uploads[0].bytes.size()) {
             const auto *bytes = static_cast<const std::uint8_t *>(src);
-            std::uint64_t hash = 14695981039346656037ull ^ size;
-            const auto stride = std::max<std::size_t>(sizeof(std::uint64_t), size / 16);
-            for (std::size_t pos = 0; pos + sizeof(std::uint64_t) <= size; pos += stride) {
-                std::uint64_t word;
-                std::memcpy(&word, bytes + pos, sizeof(word));
-                hash = (hash ^ word) * 1099511628211ull;
+            std::uint64_t hash = hash_hint;
+            if (!hash) {
+                hash = 14695981039346656037ull ^ size;
+                const auto stride = std::max<std::size_t>(sizeof(std::uint64_t), size / 16);
+                for (std::size_t pos = 0; pos + sizeof(std::uint64_t) <= size; pos += stride) {
+                    std::uint64_t word;
+                    std::memcpy(&word, bytes + pos, sizeof(word));
+                    hash = (hash ^ word) * 1099511628211ull;
+                }
+                hash ^= hash >> 32;
             }
-            hash ^= hash >> 32;
             auto &entry = large_constant_uploads[hash & (large_constant_uploads.size() - 1)];
             if (entry.size == size && entry.hash == hash &&
                 !std::memcmp(entry.bytes.data(), src, size)) {
@@ -2128,7 +2138,7 @@ struct Renderer::Impl {
     }
     bool upload_constants(unsigned stage, const Constants &value, std::size_t float_size,
                           std::uint32_t &offset, std::uint32_t &state_offset,
-                          std::uint64_t float_version = 0) {
+                          std::uint64_t float_version = 0, std::uint64_t float_hash = 0) {
         constexpr auto full_float_size = sizeof(value.floats);
         constexpr auto state_size = sizeof(Constants) - full_float_size;
         auto &last = last_constants[stage];
@@ -2137,7 +2147,8 @@ struct Renderer::Impl {
         if (!constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
             ((!float_version || uploaded_float_versions[stage] != float_version) &&
              std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0)) {
-            if (!upload_cached_constants(value.floats.data(), float_size, constant_offsets[stage]))
+            if (!upload_cached_constants(value.floats.data(), float_size, constant_offsets[stage],
+                                         float_hash))
                 return false;
             std::memcpy(last.floats.data(), value.floats.data(), float_size);
             uploaded_float_sizes[stage] = float_size;
@@ -3140,14 +3151,21 @@ struct Renderer::Impl {
                    bool fixed, const d3d9_gl::RasterPlan &raster, unsigned float_count,
                    Constants &out) {
         if (!fixed) {
+            auto copy_floats = [&](const auto &source) {
+                const auto count = std::min<std::size_t>(float_count * 4, source.size());
+                if (p.ir.relative_constants) {
+                    std::copy_n(source.begin(), count, out.floats.begin());
+                } else {
+                    std::fill_n(out.floats.begin(), count, 0.f);
+                    for (const auto reg : p.float_registers)
+                        if (std::size_t(reg) * 4 + 4 <= count)
+                            std::copy_n(source.begin() + reg * 4, 4, out.floats.begin() + reg * 4);
+                }
+            };
             if (pixel)
-                std::copy_n(s.pixel_float_constants.begin(),
-                            std::min<std::size_t>(float_count * 4, s.pixel_float_constants.size()),
-                            out.floats.begin());
+                copy_floats(s.pixel_float_constants);
             else
-                std::copy_n(s.vertex_float_constants.begin(),
-                            std::min<std::size_t>(float_count * 4, s.vertex_float_constants.size()),
-                            out.floats.begin());
+                copy_floats(s.vertex_float_constants);
             const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
             const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
             std::copy(ints.begin(), ints.end(), out.ints.begin());
@@ -3213,6 +3231,27 @@ struct Renderer::Impl {
             cache.value.params = {};
             cache.value.bias = {};
             constants(s, p, pixel, fixed, raster, float_count, cache.value);
+            cache.float_hash = 0;
+            if (!fixed && !p.ir.relative_constants && float_count > 64) {
+                std::uint64_t hash = 14695981039346656037ull ^ float_count;
+                auto add_register = [&](std::uint32_t reg) {
+                    if (reg >= float_count || reg >= cache.value.floats.size() / 4)
+                        return;
+                    hash = (hash ^ reg) * 1099511628211ull;
+                    for (unsigned n = 0; n < 2; ++n) {
+                        std::uint64_t word;
+                        std::memcpy(&word, cache.value.floats.data() + reg * 4 + n * 2,
+                                    sizeof(word));
+                        hash = (hash ^ word) * 1099511628211ull;
+                    }
+                };
+                for (const auto reg : p.float_registers)
+                    add_register(reg);
+                for (const auto &definition : p.ir.float_definitions)
+                    add_register(definition.first);
+                hash ^= hash >> 32;
+                cache.float_hash = hash ? hash : 1;
+            }
             ++cache.float_version;
             cache.device = &s;
             cache.program = program_key;
@@ -3813,8 +3852,6 @@ struct Renderer::Impl {
         const bool fixed_vs = !s.vertex_shader, fixed_ps = !s.pixel_shader;
         if (fixed_vs)
             fixed_vertex.inputs.clear();
-        if (fixed_ps)
-            fixed_pixel.ir.sampled_slots = 0;
         bool has_color0 = false, has_color1 = false, has_normal = false, transformed = false;
         bool has_weights = false, has_indices = false, has_position2 = false, has_normal2 = false;
         bool has_point_size = false;
@@ -3929,9 +3966,12 @@ struct Renderer::Impl {
                 return false;
             }
         }
-        std::array<std::array<std::uint32_t, 9>, 8> stages{};
-        unsigned stage_count = 0;
-        if (fixed_ps) {
+        auto &stages = fixed_pixel_stages;
+        if (fixed_ps &&
+            (fixed_pixel_stage_owner != &s || fixed_pixel_stage_revision != s.fixed_revision)) {
+            fixed_pixel_stage_owner = nullptr;
+            fixed_pixel.ir.sampled_slots = 0;
+            unsigned stage_count = 0;
             constexpr unsigned states[] = {1, 2, 3, 4, 5, 6, 26, 27, 28};
             auto valid_op = [](unsigned op) {
                 return (op >= 1 && op <= 16) || (op >= 18 && op <= 21) || (op >= 24 && op <= 26);
@@ -3973,7 +4013,11 @@ struct Renderer::Impl {
                     error = "fixed-function bump mapping requires a following texture stage";
                     return false;
                 }
+            fixed_pixel_stage_count = stage_count;
+            fixed_pixel_stage_revision = s.fixed_revision;
+            fixed_pixel_stage_owner = &s;
         }
+        const unsigned stage_count = fixed_ps ? fixed_pixel_stage_count : 0;
         phase.set("draw-shaders");
         const auto *vp = fixed_vs ? &fixed_vertex : program(native.state(), false, error);
         if (!vp)
@@ -4024,6 +4068,8 @@ struct Renderer::Impl {
         auto &vc =
             prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count, vertex_rebuilt);
         auto &pc = prepare_constants(s, *pp, true, fixed_ps, raster, ps_float_count, pixel_rebuilt);
+        if (pixel_rebuilt)
+            fixed_pixel_constants_valid = false;
         pc.params[19] = request.type == 1 && s.render_states[156] ? 1.f : 0.f;
         auto &layout = cached_geometry ? cached_geometry->layout : transient_layout;
         if (!cached_geometry)
@@ -4117,20 +4163,24 @@ struct Renderer::Impl {
                     fixed_vs && !transformed ? s.texture_stage_states[n][24] : 0;
                 pc.bools[n] =
                     transform | ((fixed_pixel.ir.sampled_slots & (1u << n)) ? 0x10000u : 0u);
-                const unsigned color = s.texture_stage_states[n][32];
-                for (unsigned k = 0; k < 4; ++k)
-                    pc.floats[n * 4 + k] = float((color >> shifts[k]) & 255u) / 255.f;
-                wrote_ps_floats = true;
-                if (stage[0] == 22 || stage[0] == 23) {
-                    const auto &values = s.texture_stage_states[n];
+                if (!fixed_pixel_constants_valid) {
+                    const unsigned color = s.texture_stage_states[n][32];
                     for (unsigned k = 0; k < 4; ++k)
-                        std::memcpy(&pc.floats[(8 + n * 2) * 4 + k], &values[7 + k], sizeof(float));
-                    std::memcpy(&pc.floats[(9 + n * 2) * 4], &values[22], sizeof(float));
-                    std::memcpy(&pc.floats[(9 + n * 2) * 4 + 1], &values[23], sizeof(float));
+                        pc.floats[n * 4 + k] = float((color >> shifts[k]) & 255u) / 255.f;
+                    wrote_ps_floats = true;
+                    if (stage[0] == 22 || stage[0] == 23) {
+                        const auto &values = s.texture_stage_states[n];
+                        for (unsigned k = 0; k < 4; ++k)
+                            std::memcpy(&pc.floats[(8 + n * 2) * 4 + k], &values[7 + k],
+                                        sizeof(float));
+                        std::memcpy(&pc.floats[(9 + n * 2) * 4], &values[22], sizeof(float));
+                        std::memcpy(&pc.floats[(9 + n * 2) * 4 + 1], &values[23], sizeof(float));
+                    }
                 }
             }
             if (wrote_ps_floats)
                 ++draw_constants[1].float_version;
+            fixed_pixel_constants_valid = true;
         }
         const bool fast_ps = !fixed_ps && pp->fast_pixel.mode != 0;
         if (fast_ps) {
@@ -4176,8 +4226,10 @@ struct Renderer::Impl {
         const auto ps_float_size = std::size_t(ps_float_count) * 4 * sizeof(float);
         if ((!fixed_vs && !fast_vs && !jit_vs && !upload_shader(*vp, vcode)) ||
             (!fixed_ps && !fast_ps && !jit_ps && !upload_shader(*pp, pcode)) ||
-            !upload_constants(0, vc, vs_float_size, vu, vstate, draw_constants[0].float_version) ||
-            !upload_constants(1, pc, ps_float_size, pu, pstate, draw_constants[1].float_version)) {
+            !upload_constants(0, vc, vs_float_size, vu, vstate, draw_constants[0].float_version,
+                              draw_constants[0].float_hash) ||
+            !upload_constants(1, pc, ps_float_size, pu, pstate, draw_constants[1].float_version,
+                              draw_constants[1].float_hash)) {
             error = "deko3d shader upload arena exhausted";
             return false;
         }

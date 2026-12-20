@@ -23,6 +23,7 @@ struct ShaderProgram {
     } fast_pixel;
     std::vector<Word> words;
     std::vector<d3d9_gl::shader_ir::GlslShaderInput> inputs;
+    std::vector<std::uint32_t> float_registers;
     d3d9_gl::shader_ir::Program ir;
     bool writes_depth = false;
     std::uint32_t instruction_count() const {
