@@ -133,3 +133,12 @@ The speedup is OpenGL mean frame time divided by deko3d mean frame time.
 Values above one favor deko3d. Per-window p95 values expose stalls without
 claiming a combined percentile. The tool cannot verify scene equivalence or
 visual correctness. Check both on hardware before interpreting the ratio.
+
+## Capturing a particular frame
+
+With `deko-capture.flag` beside the NRO, optionally put a decimal frame number
+in `deko-capture-frame.txt` in the same directory. Only that frame is saved.
+Without the file, frames 120, 1200 and 3600 are captured as before. Each
+capture writes the backbuffer and swap image, logs their RGB difference and
+counts nonblack and chromatic pixels. The filename includes a session ID.
+Capture stalls the GPU and writes to the SD card, so disable it for timing.

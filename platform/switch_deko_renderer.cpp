@@ -708,7 +708,7 @@ struct Renderer::Impl {
     bool copy_pending = false;
     bool metrics = false;
     bool capture = false;
-    std::uint64_t capture_frame = 0, capture_session = 0;
+    std::uint64_t capture_frame = 0, capture_session = 0, capture_target = 0;
     OsThread *watchdog = nullptr;
     std::atomic<bool> watchdog_stop{false};
     std::atomic<std::uint64_t> watchdog_present_ns{0}, watchdog_frames{0}, watchdog_draws{0};
@@ -1245,7 +1245,8 @@ struct Renderer::Impl {
         if (!capture)
             return;
         const auto frame = ++capture_frame;
-        if (frame != 120 && frame != 1200 && frame != 3600)
+        if (capture_target ? frame != capture_target
+                           : frame != 120 && frame != 1200 && frame != 3600)
             return;
         if (backbuffer_format != 21 && backbuffer_format != 22 && backbuffer_format != 32 &&
             backbuffer_format != 33)
@@ -1279,8 +1280,12 @@ struct Renderer::Impl {
         const auto *pixels = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(memory));
         const auto *scanout = direct_present ? pixels : pixels + stride;
         const bool bgra = !direct_present && (backbuffer_format == 21 || backbuffer_format == 22);
-        std::uint64_t differences = 0;
+        std::uint64_t differences = 0, nonblack = 0, chromatic = 0;
         for (std::uint32_t p = 0; p < bytes; p += 4) {
+            const auto r = pixels[p + (bgra ? 2 : 0)], g = pixels[p + 1],
+                       b = pixels[p + (bgra ? 0 : 2)];
+            nonblack += r != 0 || g != 0 || b != 0;
+            chromatic += r != g || g != b;
             if (pixels[p + (bgra ? 2 : 0)] != scanout[p] || pixels[p + 1] != scanout[p + 1] ||
                 pixels[p + (bgra ? 0 : 2)] != scanout[p + 2])
                 ++differences;
@@ -1322,10 +1327,12 @@ struct Renderer::Impl {
         };
         const bool saved_back = !direct_present && save("backbuffer", pixels, bgra);
         const bool saved_swap = save("swap", scanout, false);
-        std::fprintf(
-            stderr, "[deko3d-capture] frame=%llu direct=%d rgb_differences=%llu/%u saved=%d/%d\n",
-            (unsigned long long)frame, int(direct_present), (unsigned long long)differences,
-            width * height, int(saved_back), int(saved_swap));
+        std::fprintf(stderr,
+                     "[deko3d-capture] frame=%llu direct=%d rgb_differences=%llu/%u nonblack=%llu "
+                     "chromatic=%llu saved=%d/%d\n",
+                     (unsigned long long)frame, int(direct_present),
+                     (unsigned long long)differences, width * height, (unsigned long long)nonblack,
+                     (unsigned long long)chromatic, int(saved_back), int(saved_swap));
         dkMemBlockDestroy(memory);
     }
     void submit() {
@@ -1745,6 +1752,22 @@ struct Renderer::Impl {
         metrics = metric_flag && metric_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
         capture = capture_flag && capture_flag[0] == '1';
+        if (capture) {
+            capture_frame = 0;
+            capture_session = os_monotonic_ns();
+            capture_target = 0;
+            if (const char *root = os_getenv("RECOMP_RESOURCES_DIR")) {
+                const auto path = std::string(root) + "/deko-capture-frame.txt";
+                if (auto *file = std::fopen(path.c_str(), "r")) {
+                    unsigned long long target = 0;
+                    if (std::fscanf(file, "%llu", &target) == 1 && target > 0 && target <= 10000000)
+                        capture_target = target;
+                    std::fclose(file);
+                }
+            }
+            std::fprintf(stderr, "[deko3d-capture] target=%llu\n",
+                         (unsigned long long)capture_target);
+        }
         const char *flush_flag = os_getenv("RECOMP_DEKO3D_CONSERVATIVE_FLUSH");
         conservative_shader_flush = flush_flag && flush_flag[0] == '1';
 #ifdef RECOMP_D3D9_DEKO3D_JIT
