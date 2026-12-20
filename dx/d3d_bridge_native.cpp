@@ -3792,11 +3792,15 @@ AdapterInfoResult adapter_info() {
 }
 
 void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &dst) {
-    const auto source_revision = src.native.state().snapshot().revision;
-    if (src.synced_destination == &dst && src.synced_source_revision == source_revision &&
-        src.synced_destination_revision == dst.state().snapshot().revision)
+    const auto &snapshot = src.native.state().snapshot();
+    const auto source_revision = snapshot.revision;
+    const bool same_destination =
+        src.synced_destination == &dst &&
+        src.synced_destination_revision == dst.state().snapshot().revision;
+    if (same_destination && src.synced_source_revision == source_revision)
         return;
-    dst.state().sync_snapshot(src.native.state().snapshot());
+    dst.state().sync_snapshot(
+        snapshot, same_destination && src.synced_categories ? &*src.synced_categories : nullptr);
     bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);
@@ -3820,6 +3824,7 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     src.synced_destination = synced ? &dst : nullptr;
     src.synced_source_revision = source_revision;
     src.synced_destination_revision = dst.state().snapshot().revision;
+    src.synced_categories.emplace(snapshot);
 }
 
 } // namespace recomp::d3d

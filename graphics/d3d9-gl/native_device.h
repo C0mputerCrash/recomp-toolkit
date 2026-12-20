@@ -253,6 +253,16 @@ struct NativeDeviceSnapshot {
     std::array<std::uint64_t, 2> constant_revision{};
 };
 
+// Revisions from the last successful synchronization of the same source.
+struct NativeSyncRevisions {
+    std::uint64_t fixed = 0, transform = 0;
+    std::array<std::uint64_t, 2> constants{};
+
+    explicit NativeSyncRevisions(const NativeDeviceSnapshot &snapshot)
+        : fixed(snapshot.fixed_revision), transform(snapshot.transform_revision),
+          constants(snapshot.constant_revision) {}
+};
+
 struct NativeStateBlock {
     std::uint32_t type = 1;
     NativeDeviceSnapshot values{};
@@ -345,7 +355,8 @@ class NativeDeviceState {
         return state_;
     }
     void restore_snapshot(const NativeDeviceSnapshot &snapshot);
-    void sync_snapshot(const NativeDeviceSnapshot &snapshot);
+    void sync_snapshot(const NativeDeviceSnapshot &snapshot,
+                       const NativeSyncRevisions *previous = nullptr);
     bool create_state_block(std::uint32_t type, NativeStateBlock &block) const;
     bool begin_state_block();
     bool end_state_block(NativeStateBlock &block);

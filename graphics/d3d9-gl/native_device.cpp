@@ -1269,6 +1269,7 @@ bool NativeDeviceState::set_clip_plane(std::uint32_t index, const float *values,
         } catch (const std::bad_alloc &) {
             return false;
         }
+        state_.fixed_revision = next_fixed_revision();
         changed();
     }
     return true;
@@ -1816,7 +1817,8 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.transform_revision = next_transform_revision();
 }
 
-void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src) {
+void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
+                                      const NativeSyncRevisions *previous) {
     auto update = [](auto &dst, const auto &value) {
         if (dst == value)
             return false;
@@ -1856,40 +1858,49 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src) {
     if (raster)
         state_.raster_revision = next_raster_revision();
 
-    bool fixed = update(state_.texture_stage_states, src.texture_stage_states);
-    fixed |= update(state_.texture_stage_state_valid, src.texture_stage_state_valid);
-    fixed |= update_bytes(state_.material, src.material);
-    fixed |= update(state_.light_enabled, src.light_enabled);
-    fixed |= update(state_.clip_planes, src.clip_planes);
-    bool lights_equal = state_.lights.size() == src.lights.size();
-    if (lights_equal) {
-        auto a = state_.lights.begin();
-        auto b = src.lights.begin();
-        for (; a != state_.lights.end(); ++a, ++b) {
-            if (a->first != b->first || a->second.type != b->second.type ||
-                std::memcmp(a->second.values.data(), b->second.values.data(),
-                            sizeof(a->second.values))) {
-                lights_equal = false;
-                break;
+    bool fixed = false;
+    if (!previous || previous->fixed != src.fixed_revision) {
+        fixed = update(state_.texture_stage_states, src.texture_stage_states);
+        fixed |= update(state_.texture_stage_state_valid, src.texture_stage_state_valid);
+        fixed |= update_bytes(state_.material, src.material);
+        fixed |= update(state_.light_enabled, src.light_enabled);
+        fixed |= update(state_.clip_planes, src.clip_planes);
+        bool lights_equal = state_.lights.size() == src.lights.size();
+        if (lights_equal) {
+            auto a = state_.lights.begin();
+            auto b = src.lights.begin();
+            for (; a != state_.lights.end(); ++a, ++b) {
+                if (a->first != b->first || a->second.type != b->second.type ||
+                    std::memcmp(a->second.values.data(), b->second.values.data(),
+                                sizeof(a->second.values))) {
+                    lights_equal = false;
+                    break;
+                }
             }
         }
-    }
-    if (!lights_equal) {
-        state_.lights = src.lights;
-        fixed = true;
+        if (!lights_equal) {
+            state_.lights = src.lights;
+            fixed = true;
+        }
     }
     if (fixed)
         state_.fixed_revision = next_fixed_revision();
-    const bool transforms = update(state_.transforms, src.transforms);
+    const bool transforms = (!previous || previous->transform != src.transform_revision) &&
+                            update(state_.transforms, src.transforms);
     if (transforms)
         state_.transform_revision = next_transform_revision();
 
-    bool vs_constants = update_bytes(state_.vertex_float_constants, src.vertex_float_constants);
-    vs_constants |= update(state_.vertex_int_constants, src.vertex_int_constants);
-    vs_constants |= update(state_.vertex_bool_constants, src.vertex_bool_constants);
-    bool ps_constants = update_bytes(state_.pixel_float_constants, src.pixel_float_constants);
-    ps_constants |= update(state_.pixel_int_constants, src.pixel_int_constants);
-    ps_constants |= update(state_.pixel_bool_constants, src.pixel_bool_constants);
+    bool vs_constants = false, ps_constants = false;
+    if (!previous || previous->constants[0] != src.constant_revision[0]) {
+        vs_constants = update_bytes(state_.vertex_float_constants, src.vertex_float_constants);
+        vs_constants |= update(state_.vertex_int_constants, src.vertex_int_constants);
+        vs_constants |= update(state_.vertex_bool_constants, src.vertex_bool_constants);
+    }
+    if (!previous || previous->constants[1] != src.constant_revision[1]) {
+        ps_constants = update_bytes(state_.pixel_float_constants, src.pixel_float_constants);
+        ps_constants |= update(state_.pixel_int_constants, src.pixel_int_constants);
+        ps_constants |= update(state_.pixel_bool_constants, src.pixel_bool_constants);
+    }
     state_.constant_revision[0] += vs_constants;
     state_.constant_revision[1] += ps_constants;
 
@@ -2314,7 +2325,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             if (block.values.render_state_valid.any() || block.viewport || block.scissor)
                 next.raster_revision = next_raster_revision();
             if (block.material || block.all_lights || !block.values.lights.empty() ||
-                !block.values.light_enabled.empty() ||
+                !block.values.clip_planes.empty() || !block.values.light_enabled.empty() ||
                 std::any_of(block.values.texture_stage_state_valid.begin(),
                             block.values.texture_stage_state_valid.end(),
                             [](const auto &states) { return states.any(); }))
