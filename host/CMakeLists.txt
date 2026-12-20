@@ -63,13 +63,18 @@ if(RECOMP_SWITCH AND TARGET recomp_gen)
     list(APPEND RECOMP_SWITCH_AUDIO_SOURCES ${HOST}/audio/midi_synth.cpp)
   endif()
   recomp_host(recomp_app GEN OPT 2
-    SOURCES ${HOST}/switch/main.cpp ${HOST}/switch/system.cpp ${HOST}/switch/cursor_overlay.cpp ${HOST}/switch/startup_splash.cpp
+    SOURCES ${HOST}/switch/main.cpp ${HOST}/switch/system.cpp ${HOST}/switch/hid_guard.cpp
+            ${HOST}/switch/cursor_overlay.cpp ${HOST}/switch/startup_splash.cpp
             ${HOST}/input.cpp ${HOST}/input_gate.cpp
             ${HOST}/script.cpp ${HOST}/input_script.cpp ${HOST}/input_script_host.cpp
             ${HOST}/page_overlay.cpp ${HOST}/present_pixels.cpp ${HOST}/indexed_frame.cpp
             ${RECOMP_SWITCH_AUDIO_SOURCES}
     LIBS recomp_platform recomp_runtime recomp_dx recomp_mods lua host_common)
   recomp_link_sdl(recomp_app)
+  target_link_options(recomp_app PRIVATE
+    "-Wl,--wrap=padUpdate"
+    "-Wl,--wrap=hidGetTouchScreenStates"
+    "-Wl,--wrap=hidGetMouseStates")
   set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
   recomp_add_builtin_mods(recomp_app)
 

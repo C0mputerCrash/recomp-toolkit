@@ -57,6 +57,7 @@ constexpr int kDefaultWidth = 1280;
 constexpr int kDefaultHeight = 720;
 
 FILE *g_log = nullptr;
+std::atomic<bool> g_hid_guard_logged{false};
 std::string g_app_dir;
 std::string g_gamefiles_dir;
 std::string g_exe_path;
@@ -680,6 +681,12 @@ void note_timeline() {
 } // namespace
 
 extern "C" {
+
+void switch_hid_guard_log_unavailable(const char *api) {
+    if (!g_hid_guard_logged.exchange(true, std::memory_order_acq_rel))
+        log_line("[switch] input guard: HID shared memory unavailable at %s; returning empty input",
+                 api ? api : "unknown API");
+}
 
 void host_display_note_d3d9_present(int, int) {
     ++g_present_count;
