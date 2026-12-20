@@ -911,7 +911,9 @@ struct Renderer::Impl {
     bool copy_pending = false;
     bool metrics = false;
     bool capture = false;
+    bool draw_trace = false;
     std::uint64_t capture_frame = 0, capture_session = 0, capture_target = 0;
+    std::uint64_t present_count = 0, draw_trace_target = 150, draw_trace_logged = 0;
     OsThread *watchdog = nullptr;
     std::atomic<bool> watchdog_stop{false};
     std::atomic<std::uint64_t> watchdog_present_ns{0}, watchdog_frames{0}, watchdog_draws{0};
@@ -1956,7 +1958,8 @@ struct Renderer::Impl {
         if (!size || size > UINT32_MAX)
             return false;
         out.memory =
-            block(device, std::uint32_t(size), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+            block(device, std::uint32_t(size),
+                  DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image | DkMemBlockFlags_ZeroFillInit);
         if (!out.memory)
             return false;
         dkImageInitialize(&out.image, &layout, out.memory, 0);
@@ -1972,21 +1975,35 @@ struct Renderer::Impl {
         metrics = metric_flag && metric_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
         capture = capture_flag && capture_flag[0] == '1';
-        if (capture) {
-            capture_frame = 0;
-            capture_session = os_monotonic_ns();
-            capture_target = 0;
+        auto load_target_frame = [&](std::uint64_t fallback) {
+            std::uint64_t result = fallback;
             if (const char *root = os_getenv("RECOMP_RESOURCES_DIR")) {
                 const auto path = std::string(root) + "/deko-capture-frame.txt";
                 if (auto *file = std::fopen(path.c_str(), "r")) {
                     unsigned long long target = 0;
                     if (std::fscanf(file, "%llu", &target) == 1 && target > 0 && target <= 10000000)
-                        capture_target = target;
+                        result = target;
                     std::fclose(file);
                 }
             }
+            return result;
+        };
+        if (capture) {
+            capture_frame = 0;
+            capture_session = os_monotonic_ns();
+            capture_target = load_target_frame(0);
             std::fprintf(stderr, "[deko3d-capture] target=%llu\n",
                          (unsigned long long)capture_target);
+        }
+        const char *trace_flag = os_getenv("RECOMP_DEKO3D_DRAW_TRACE");
+        draw_trace = trace_flag && trace_flag[0] == '1';
+        if (draw_trace) {
+            present_count = 0;
+            draw_trace_logged = 0;
+            draw_trace_target = load_target_frame(150);
+            std::fprintf(stderr, "[deko3d-trace] target_frame=%llu\n",
+                         (unsigned long long)draw_trace_target);
+            std::fflush(stderr);
         }
         const char *flush_flag = os_getenv("RECOMP_DEKO3D_CONSERVATIVE_FLUSH");
         conservative_shader_flush = flush_flag && flush_flag[0] == '1';
@@ -3650,6 +3667,7 @@ struct Renderer::Impl {
             for (unsigned n = 0; n < 4; ++n)
                 pc.params[28 + n] = float((s.render_states[60] >> shifts[n]) & 255u) / 255.f;
             pc.params[18] = s.render_states[29] ? 1.f : 0.f;
+            bool wrote_ps_floats = false;
             for (unsigned n = 0; n < stage_count; ++n) {
                 const auto &stage = stages[n];
                 auto *dst = pc.ints.data() + n * 8;
@@ -3663,6 +3681,7 @@ struct Renderer::Impl {
                 const unsigned color = s.texture_stage_states[n][32];
                 for (unsigned k = 0; k < 4; ++k)
                     pc.floats[n * 4 + k] = float((color >> shifts[k]) & 255u) / 255.f;
+                wrote_ps_floats = true;
                 if (stage[0] == 22 || stage[0] == 23) {
                     const auto &values = s.texture_stage_states[n];
                     for (unsigned k = 0; k < 4; ++k)
@@ -3671,6 +3690,8 @@ struct Renderer::Impl {
                     std::memcpy(&pc.floats[(9 + n * 2) * 4 + 1], &values[23], sizeof(float));
                 }
             }
+            if (wrote_ps_floats)
+                ++draw_constants[1].float_version;
         }
         const bool fast_ps = !fixed_ps && pp->fast_pixel.mode != 0;
         if (fast_ps) {
@@ -3919,7 +3940,296 @@ struct Renderer::Impl {
         if (s.depth_stencil.view && ((raster.draw.depth && raster.draw.depth_write) ||
                                      (raster.draw.stencil && raster.draw.stencil_write_mask)))
             mark_rendered(s.depth_stencil.resource);
+        if (trace_active())
+            trace_draw_state(native, request, up, vertices, vertex_bytes, indices, index_bytes,
+                             geometry, vp, pp, fixed_vs, fast_vs, jit_vs, fixed_ps, fast_ps, jit_ps,
+                             raster, vc, vs_float_count, pc, ps_float_count, ptrs, has_depth,
+                             depth_image_format, w, h);
         return true;
+    }
+
+    static std::uint64_t trace_hash_bytecode(const std::vector<std::uint32_t> *bc) {
+        if (!bc || bc->empty())
+            return 0;
+        std::uint64_t hash = 14695981039346656037ull;
+        for (std::uint32_t word : *bc) {
+            hash ^= word;
+            hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+
+    static unsigned trace_format_bpp(DkImageFormat format) {
+        switch (format) {
+        case DkImageFormat_R8_Unorm:
+            return 1;
+        case DkImageFormat_RGB565_Unorm:
+        case DkImageFormat_RG8_Unorm:
+        case DkImageFormat_RG8_Snorm:
+        case DkImageFormat_R16_Unorm:
+        case DkImageFormat_R16_Float:
+            return 2;
+        case DkImageFormat_BGRA8_Unorm:
+        case DkImageFormat_RGBA8_Unorm:
+        case DkImageFormat_RGBA8_Snorm:
+        case DkImageFormat_RG16_Unorm:
+        case DkImageFormat_RGB10A2_Unorm:
+        case DkImageFormat_RG16_Float:
+        case DkImageFormat_R32_Float:
+            return 4;
+        case DkImageFormat_RGBA16_Unorm:
+        case DkImageFormat_RGBA16_Float:
+        case DkImageFormat_RG32_Float:
+            return 8;
+        case DkImageFormat_RGBA32_Float:
+            return 16;
+        default:
+            return 0;
+        }
+    }
+
+    bool trace_active() const {
+        return draw_trace && (present_count + 1) == draw_trace_target && draw_trace_logged < 80;
+    }
+
+    void trace_read_target(const DkImageView &view, DkImageFormat fmt, std::uint32_t w,
+                           std::uint32_t h) {
+        const unsigned bpp = trace_format_bpp(fmt);
+        if (!bpp || !w || !h) {
+            std::fprintf(stderr, "  readback=skip(fmt=%u,%ux%u)\n", unsigned(fmt), w, h);
+            return;
+        }
+        const std::uint64_t bytes64 = std::uint64_t(w) * h * bpp;
+        if (!bytes64 || bytes64 > 16u * 1024u * 1024u) {
+            std::fprintf(stderr, "  readback=skip(bytes=%llu)\n", (unsigned long long)bytes64);
+            return;
+        }
+        const auto bytes = std::uint32_t(bytes64);
+        auto readback = block(device, aligned(bytes, 256),
+                              DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+        if (!readback) {
+            std::fprintf(stderr, "  readback=alloc_failed\n");
+            return;
+        }
+        DkImageRect rect{0, 0, 0, w, h, 1};
+        DkCopyBuf dst{dkMemBlockGetGpuAddr(readback), 0, 0};
+        image_barrier();
+        dkCmdBufCopyImageToBuffer(commands, &view, &rect, &dst, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        pending = true;
+        submit();
+        dkQueueWaitIdle(queue);
+        const auto *px = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(readback));
+        const bool is_bgra = fmt == DkImageFormat_BGRA8_Unorm;
+        const bool is_rgba = fmt == DkImageFormat_RGBA8_Unorm;
+        std::uint64_t nz_any = 0, nz_rgb = 0, nz_a = 0;
+        std::uint32_t min_x = w, min_y = h, max_x = 0, max_y = 0;
+        for (std::uint32_t y = 0; y < h; ++y) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const auto *p = px + (std::size_t(y) * w + x) * bpp;
+                bool any = false;
+                for (unsigned k = 0; k < bpp; ++k)
+                    any |= p[k] != 0;
+                if (any) {
+                    ++nz_any;
+                    if (x < min_x)
+                        min_x = x;
+                    if (y < min_y)
+                        min_y = y;
+                    if (x > max_x)
+                        max_x = x;
+                    if (y > max_y)
+                        max_y = y;
+                }
+                if (is_bgra || is_rgba) {
+                    if (p[0] || p[1] || p[2])
+                        ++nz_rgb;
+                    if (p[3])
+                        ++nz_a;
+                }
+            }
+        }
+        auto fmt_px = [&](std::uint32_t x, std::uint32_t y) {
+            const auto *p = px + (std::size_t(y) * w + x) * bpp;
+            if (is_bgra || is_rgba) {
+                const unsigned r = is_bgra ? p[2] : p[0], g = p[1], b = is_bgra ? p[0] : p[2],
+                               a = p[3];
+                return (r << 24) | (g << 16) | (b << 8) | a;
+            }
+            unsigned v = 0;
+            for (unsigned k = 0; k < std::min(bpp, 4u); ++k)
+                v = (v << 8) | p[k];
+            return v;
+        };
+        if (nz_any)
+            std::fprintf(stderr,
+                         "  readback=%ux%u fmt=%u nz_any=%llu nz_rgb=%llu nz_a=%llu "
+                         "bbox=(%u,%u)-(%u,%u) tl=%08x c=%08x re=%08x be=%08x br=%08x\n",
+                         w, h, unsigned(fmt), (unsigned long long)nz_any,
+                         (unsigned long long)nz_rgb, (unsigned long long)nz_a, min_x, min_y, max_x,
+                         max_y, fmt_px(0, 0), fmt_px(w / 2, h / 2), fmt_px(w - 1, h / 2),
+                         fmt_px(w / 2, h - 1), fmt_px(w - 1, h - 1));
+        else
+            std::fprintf(stderr, "  readback=%ux%u fmt=%u nz_any=0 (empty)\n", w, h, unsigned(fmt));
+        dkMemBlockDestroy(readback);
+        invalidate_bindings();
+        raster_gpu_valid = false;
+        cpu_l2_dirty = true;
+    }
+
+    void trace_draw_state(const d3d9_gl::NativeD3d9Device &native,
+                          const d3d9_gl::BoundDrawRequest &request,
+                          const d3d9_gl::InlineDrawRequest *up, const std::uint8_t *vertices,
+                          std::size_t vertex_bytes, const std::uint8_t *indices,
+                          std::size_t index_bytes, const d3d9_gl::BoundGeometry &geometry,
+                          const ShaderProgram *vp, const ShaderProgram *pp, bool fixed_vs,
+                          bool fast_vs, const DkShader *jit_vs, bool fixed_ps, bool fast_ps,
+                          const DkShader *jit_ps, const d3d9_gl::RasterPlan &raster,
+                          const Constants &vc, unsigned vs_float_count, const Constants &pc,
+                          unsigned ps_float_count, const std::array<const DkImageView *, 4> &ptrs,
+                          bool has_depth, DkImageFormat depth_image_format, std::uint32_t w,
+                          std::uint32_t h) {
+        const auto &s = native.state().snapshot();
+        const auto &rd = raster.draw;
+        const auto rt0 = s.render_targets[0];
+        DkImageFormat rt0_fmt = DkImageFormat_None;
+        if (rt0.view) {
+            if (auto it = images.find(rt0.resource); it != images.end())
+                rt0_fmt = it->second->format;
+        } else {
+            rt0_fmt = direct_present ? DkImageFormat_RGBA8_Unorm
+                                     : (backbuffer ? backbuffer->format : DkImageFormat_None);
+        }
+        const auto vs_hash =
+            fixed_vs ? 0ull : trace_hash_bytecode(native.state().shader_bytecode_view(false));
+        const auto ps_hash =
+            fixed_ps ? 0ull : trace_hash_bytecode(native.state().shader_bytecode_view(true));
+        const char *vs_kind = fixed_vs ? "fixed" : fast_vs ? "fast" : jit_vs ? "jit" : "interp";
+        const char *ps_kind = fixed_ps ? "fixed" : fast_ps ? "fast" : jit_ps ? "jit" : "interp";
+        std::fprintf(
+            stderr,
+            "[deko3d-trace] f=%llu #%llu draw prim=%u count=%u idx=%d up=%d base=%d inst=%u "
+            "rt0=%ux%u fmt=%u res=%u back=%d depth=%d:%u\n",
+            (unsigned long long)(present_count + 1), (unsigned long long)draw_trace_logged++,
+            request.type, geometry.primitive.count, int(request.indexed), int(up != nullptr),
+            request.indexed ? geometry.base_vertex : int(geometry.first_vertex),
+            geometry.shader.vertices.instances, w, h, unsigned(rt0_fmt), rt0.resource,
+            int(!rt0.view), int(has_depth), unsigned(depth_image_format));
+        std::fprintf(stderr,
+                     "  vp=(%u,%u,%u,%u,%.3f,%.3f) sc=(%u,%u,%u,%u) cull=%d:%x:%x "
+                     "z=%d:%d:%x blend=%d:%x/%x:%x/%x:%x/%x mask=%x%x%x%x atest=%d:%x:%u\n",
+                     raster.x, raster.y, raster.width, raster.height, double(raster.min_z),
+                     double(raster.max_z), raster.left, raster.top, raster.right - raster.left,
+                     raster.bottom - raster.top, int(rd.cull), rd.front_face, rd.cull_face,
+                     int(rd.depth), int(rd.depth_write), rd.depth_func, int(rd.blend), rd.src_rgb,
+                     rd.dst_rgb, rd.src_alpha, rd.dst_alpha, rd.rgb_op, rd.alpha_op,
+                     rd.color_mask[0], rd.color_mask[1], rd.color_mask[2], rd.color_mask[3],
+                     int(rd.alpha_test), rd.alpha_func, rd.alpha_ref);
+        std::fprintf(stderr,
+                     "  vs=%s hash=%016llx insns=%u fcnt=%u p01=(%.6f,%.6f) "
+                     "ps=%s hash=%016llx insns=%u fcnt=%u fast_mode=%u sampled=%x p4x=%.1f\n",
+                     vs_kind, (unsigned long long)vs_hash, vp->instruction_count(), vs_float_count,
+                     double(vc.params[0]), double(vc.params[1]), ps_kind,
+                     (unsigned long long)ps_hash, pp->instruction_count(), ps_float_count,
+                     pp->fast_pixel.mode, unsigned(pp->ir.sampled_slots), double(pc.params[16]));
+        for (unsigned n = 0; n < 16; ++n) {
+            if (!pp->ir.samples(n))
+                continue;
+            const auto &b = texture_bindings[n];
+            if ((pc.flags[n] & 4u) || !b.resource) {
+                std::fprintf(stderr, "  t%u=null(flags=%u)\n", n, pc.flags[n]);
+                continue;
+            }
+            d3d9_gl::NativeResourceDescriptor desc{};
+            native.resources().descriptor(b.resource, desc);
+            std::fprintf(stderr,
+                         "  t%u=res%u %ux%ux%u d3dfmt=%u lvl=%u flags=%u srgb=%u addr=%u/%u\n", n,
+                         b.resource, desc.width, desc.height, desc.depth, desc.format, b.lod,
+                         pc.flags[n], b.states[11], b.states[1], b.states[2]);
+        }
+        for (unsigned i = 0; i < geometry.shader.vertices.count; ++i) {
+            if (geometry.shader.locations[i] != 0)
+                continue;
+            const auto &a = geometry.shader.vertices.attributes[i];
+            if (a.format.gl_type != 0x1406)
+                break;
+            const std::uint8_t *vsrc = nullptr;
+            std::size_t vsize = 0;
+            std::uint32_t stride = 0;
+            if (up) {
+                vsrc = vertices;
+                vsize = vertex_bytes;
+                stride = up->stride;
+            } else {
+                const auto &sb = s.streams[a.stream];
+                auto snap = native.resources().buffer_snapshot(sb.resource);
+                if (snap.bytes && snap.bytes->size() > sb.offset) {
+                    vsrc = snap.bytes->data() + sb.offset;
+                    vsize = snap.bytes->size() - sb.offset;
+                    stride = sb.stride;
+                }
+            }
+            const auto base = up ? 0u : s.streams[a.stream].offset;
+            const std::size_t attr_off = a.offset >= base ? a.offset - base : 0;
+            const unsigned comps = std::min(unsigned(a.format.components), 4u);
+            if (vsrc && stride && comps >= 1 && comps <= 4) {
+                std::uint32_t idx_vals[3] = {geometry.first_vertex, geometry.first_vertex + 1,
+                                             geometry.first_vertex + 2};
+                if (request.indexed) {
+                    const std::uint8_t *isrc = nullptr;
+                    std::size_t isize = 0;
+                    if (up) {
+                        isrc = indices;
+                        isize = index_bytes;
+                    } else {
+                        auto isnap = native.resources().buffer_snapshot(s.indices);
+                        if (isnap.bytes && isnap.bytes->size() > geometry.index.byte_offset) {
+                            isrc = isnap.bytes->data() + geometry.index.byte_offset;
+                            isize = isnap.bytes->size() - geometry.index.byte_offset;
+                        }
+                    }
+                    const bool u16 = geometry.index.gl_type == 0x1403;
+                    const std::size_t isz = u16 ? 2 : 4;
+                    for (unsigned k = 0; k < 3; ++k) {
+                        if (isrc && (k + 1) * isz <= isize) {
+                            if (u16) {
+                                std::uint16_t v16;
+                                std::memcpy(&v16, isrc + k * 2, 2);
+                                idx_vals[k] = std::uint32_t(int(v16) + geometry.base_vertex);
+                            } else {
+                                std::uint32_t v32;
+                                std::memcpy(&v32, isrc + k * 4, 4);
+                                idx_vals[k] = std::uint32_t(int(v32) + geometry.base_vertex);
+                            }
+                        }
+                    }
+                }
+                std::fprintf(stderr, "  pos0(stride=%u,off=%zu,c=%u):", stride, attr_off, comps);
+                for (unsigned k = 0; k < 3; ++k) {
+                    const std::size_t off = std::size_t(idx_vals[k]) * stride + attr_off;
+                    if (off + comps * 4 <= vsize) {
+                        float f[4]{};
+                        std::memcpy(f, vsrc + off, comps * 4);
+                        std::fprintf(stderr, " v%u=(%.3f,%.3f,%.3f,%.3f)", idx_vals[k],
+                                     double(f[0]), double(f[1]), double(f[2]), double(f[3]));
+                    }
+                }
+                std::fprintf(stderr, "\n");
+            }
+            break;
+        }
+        if (vs_float_count) {
+            const unsigned nshow = std::min(vs_float_count, 4u);
+            std::fprintf(stderr, "  vc0..%u:", nshow - 1);
+            for (unsigned k = 0; k < nshow; ++k)
+                std::fprintf(stderr, " (%.3f,%.3f,%.3f,%.3f)", double(vc.floats[k * 4]),
+                             double(vc.floats[k * 4 + 1]), double(vc.floats[k * 4 + 2]),
+                             double(vc.floats[k * 4 + 3]));
+            std::fprintf(stderr, "\n");
+        }
+        if (ptrs[0])
+            trace_read_target(*ptrs[0], rt0_fmt, w, h);
+        std::fflush(stderr);
     }
 };
 
@@ -4014,6 +4324,28 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
                 impl_->mark_rendered(t.resource);
     if ((flags & 6u) && state.depth_stencil.view)
         impl_->mark_rendered(state.depth_stencil.resource);
+    if (impl_->trace_active()) {
+        const auto rt0 = state.render_targets[0];
+        DkImageFormat rt0_fmt = DkImageFormat_None;
+        if (rt0.view) {
+            if (auto it = impl_->images.find(rt0.resource); it != impl_->images.end())
+                rt0_fmt = it->second->format;
+        } else {
+            rt0_fmt = impl_->direct_present
+                          ? DkImageFormat_RGBA8_Unorm
+                          : (impl_->backbuffer ? impl_->backbuffer->format : DkImageFormat_None);
+        }
+        std::fprintf(stderr,
+                     "[deko3d-trace] f=%llu #%llu clear flags=%x color=%08x z=%.3f st=%u rects=%zu "
+                     "rt0=%ux%u fmt=%u res=%u back=%d vp=(%d,%d,%u,%u)\n",
+                     (unsigned long long)(impl_->present_count + 1),
+                     (unsigned long long)impl_->draw_trace_logged++, flags, color, double(z),
+                     stencil, count, width, height, unsigned(rt0_fmt), rt0.resource, int(!rt0.view),
+                     int(vp.x), int(vp.y), unsigned(vp.width), unsigned(vp.height));
+        if (ptrs[0])
+            impl_->trace_read_target(*ptrs[0], rt0_fmt, width, height);
+        std::fflush(stderr);
+    }
     return true;
 }
 bool Renderer::present(std::string &error) {
@@ -4083,6 +4415,7 @@ bool Renderer::present(std::string &error) {
         i.timing_waiting = true;
     }
     i.capture_images(dst);
+    ++i.present_count;
     {
         Impl::GpuCall call(i, "present-image");
         dkQueuePresentImage(i.queue, i.swapchain, slot);

@@ -254,6 +254,8 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_DEKO3D_RUNTIME_UAM", "1");
     if (file_exists(g_app_dir + "/deko-shader-dump.flag"))
         os_setenv("RECOMP_DEKO3D_SHADER_DUMP", "1");
+    if (file_exists(g_app_dir + "/deko-draw-trace.flag"))
+        os_setenv("RECOMP_DEKO3D_DRAW_TRACE", "1");
 #else
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
         os_setenv("RECOMP_D3D9_BACKEND", "gl");
