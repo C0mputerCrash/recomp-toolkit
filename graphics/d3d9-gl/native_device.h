@@ -255,12 +255,12 @@ struct NativeDeviceSnapshot {
 
 // Revisions from the last successful synchronization of the same source.
 struct NativeSyncRevisions {
-    std::uint64_t fixed = 0, transform = 0;
+    std::uint64_t raster = 0, fixed = 0, transform = 0;
     std::array<std::uint64_t, 2> constants{};
 
     explicit NativeSyncRevisions(const NativeDeviceSnapshot &snapshot)
-        : fixed(snapshot.fixed_revision), transform(snapshot.transform_revision),
-          constants(snapshot.constant_revision) {}
+        : raster(snapshot.raster_revision), fixed(snapshot.fixed_revision),
+          transform(snapshot.transform_revision), constants(snapshot.constant_revision) {}
 };
 
 struct NativeStateBlock {

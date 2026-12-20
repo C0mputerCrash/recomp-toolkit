@@ -1866,8 +1866,11 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
         return true;
     };
     bool differs = false;
-    bool raster = update(state_.render_states, src.render_states);
-    raster |= update(state_.render_state_valid, src.render_state_valid);
+    bool raster = false;
+    if (!previous || previous->raster != src.raster_revision) {
+        raster = update(state_.render_states, src.render_states);
+        raster |= update(state_.render_state_valid, src.render_state_valid);
+    }
     const NativeViewport v = src.viewport_explicit
                                  ? src.viewport
                                  : NativeViewport{0, 0, target_width_, target_height_, 0.0f, 1.0f};
