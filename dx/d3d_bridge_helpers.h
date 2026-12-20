@@ -4058,6 +4058,17 @@ struct D3d9HostResource {
                     cpu.pitch,
                     cpu.size / shape.descriptor.depth,
                 };
+                const auto existing = native_shadow_resources->texture_snapshot(id, face, level);
+                if (existing && existing.bytes && existing.bytes->size() == bytes.size() &&
+                    existing.subresource.width == subresource.width &&
+                    existing.subresource.height == subresource.height &&
+                    existing.subresource.depth == subresource.depth &&
+                    existing.subresource.row_pitch == subresource.row_pitch &&
+                    existing.subresource.slice_pitch == subresource.slice_pitch &&
+                    std::memcmp(existing.bytes->data(), bytes.data(), bytes.size()) == 0) {
+                    entry.texture_generations[key] = cpu.generation;
+                    continue;
+                }
                 if (!native_shadow_resources->write_subresource(id, subresource, bytes.data(),
                                                                 bytes.size()))
                     return false;

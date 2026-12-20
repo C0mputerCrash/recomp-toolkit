@@ -1,72 +1,209 @@
 #include "shader_specialize.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace d3d9_deko {
 namespace {
 
-std::string literal(const Word &word) {
-    std::string result = "uvec4(";
-    for (unsigned i = 0; i < 4; ++i) {
-        if (i)
-            result += ',';
-        result += std::to_string(word[i]) + 'u';
-    }
-    return result + ')';
-}
+struct Usage {
+    std::uint32_t temps = 0;
+    std::uint32_t inputs = 0;
+    std::uint32_t tex_temps = 0;
+    std::uint32_t outputs = 0;
+    bool address = false;
+    bool loop_address = false;
+    bool tex = false;
+    bool compare = false;
+    bool uniform_component = false;
+    bool proj_z = false;
+    bool proj_w = false;
+};
 
-std::string operand(const Word &word) {
-    std::string reg;
-    if (word[3] & 256u)
-        return "sourceValue(" + literal(word) + ')';
-    switch (word[0]) {
+constexpr char kComp[] = "xyzw";
+
+std::string reg_name(std::uint32_t type, std::uint32_t index, bool pixel) {
+    switch (type) {
     case 0:
-        if (word[1] < 32)
-            reg = "r[" + std::to_string(word[1]) + ']';
+        if (index < 32)
+            return "r" + std::to_string(index);
         break;
     case 1:
-        if (word[1] < 16)
-            reg = "v[" + std::to_string(word[1]) + ']';
+        if (index < 16)
+            return "v" + std::to_string(index);
         break;
     case 2:
-        reg = "fc[" + std::to_string(std::min(word[1], 511u)) + ']';
-        break;
+        return "fc[" + std::to_string(std::min(index, 511u)) + ']';
     case 3:
-        reg = word[1] < 8 ? "t[" + std::to_string(word[1]) + ']' : "address";
-        break;
+        return pixel && index < 8 ? "t" + std::to_string(index) : "address";
     case 7:
-        if (word[1] < 16)
-            reg = "vec4(ic[" + std::to_string(word[1]) + "])";
+        if (index < 16)
+            return "vec4(ic[" + std::to_string(index) + "])";
         break;
     case 14:
-        if (word[1] < 16)
-            reg = "vec4(bc[" + std::to_string(word[1] >> 2) + "][" + std::to_string(word[1] & 3u) +
-                  "]!=0u?1.0:0.0)";
+        if (index < 16)
+            return "vec4(bc[" + std::to_string(index >> 2) + "][" + std::to_string(index & 3u) +
+                   "]!=0u?1.0:0.0)";
         break;
     case 18:
-        reg = "address";
-        break;
+        return "address";
     }
-    const auto modifier = word[3] & 255u;
-    if (reg.empty() || (modifier != 0 && modifier != 1 && modifier != 11 && modifier != 12))
-        return "sourceValue(" + literal(word) + ')';
-    if (word[2] != 0xe4u) {
-        constexpr char components[] = "xyzw";
-        std::string swizzle;
-        for (unsigned n = 0; n < 4; ++n)
-            swizzle += components[(word[2] >> (2 * n)) & 3u];
-        reg = '(' + reg + ")." + swizzle;
-    }
-    if (modifier == 1)
-        return "(-" + reg + ')';
-    if (modifier == 11)
-        return "abs(" + reg + ')';
-    if (modifier == 12)
-        return "(-abs(" + reg + "))";
-    return reg;
+    return {};
 }
 
-std::string arithmetic_expression(std::uint32_t op) {
+void mark_source(const Word &word, bool pixel, Usage &usage) {
+    if (word[0] == 2 && (word[3] & 256u)) {
+        if (word[3] & 2048u)
+            usage.loop_address = true;
+        else
+            usage.address = true;
+    } else if (word[0] == 0 && word[1] < 32) {
+        usage.temps |= 1u << word[1];
+    } else if (word[0] == 1 && word[1] < 16) {
+        usage.inputs |= 1u << word[1];
+    } else if (word[0] == 3) {
+        if (pixel && word[1] < 8)
+            usage.tex_temps |= 1u << word[1];
+        else
+            usage.address = true;
+    } else if (word[0] == 18) {
+        usage.address = true;
+    }
+    const auto modifier = word[3] & 255u;
+    if (modifier == 9)
+        usage.proj_z = true;
+    else if (modifier == 10)
+        usage.proj_w = true;
+}
+
+void mark_dest(const Word &dest, bool pixel, Usage &usage) {
+    if (!(dest[2] & 15u))
+        return;
+    if (dest[0] == 0 && dest[1] < 32)
+        usage.temps |= 1u << dest[1];
+    else if (dest[0] == 3) {
+        if (pixel && dest[1] < 8)
+            usage.tex_temps |= 1u << dest[1];
+        else
+            usage.address = true;
+    } else if (dest[0] == 4 && dest[1] < 16) {
+        usage.outputs |= 1u << dest[1];
+    }
+}
+
+std::string apply_modifier(std::string value, std::uint32_t modifier) {
+    switch (modifier) {
+    case 0:
+        return value;
+    case 1:
+        return "(-" + value + ')';
+    case 2:
+        return '(' + value + "-0.5)";
+    case 3:
+        return "(-(" + value + "-0.5))";
+    case 4:
+        return "(2.0*" + value + "-1.0)";
+    case 5:
+        return "(-(2.0*" + value + "-1.0))";
+    case 6:
+        return "(1.0-" + value + ')';
+    case 7:
+        return "(2.0*" + value + ')';
+    case 8:
+        return "(-2.0*" + value + ')';
+    case 9:
+        return "projDivZ(" + value + ')';
+    case 10:
+        return "projDivW(" + value + ')';
+    case 11:
+        return "abs(" + value + ')';
+    case 12:
+        return "(-abs(" + value + "))";
+    case 13:
+        return "vec4(equal(" + value + ",vec4(0.0)))";
+    default:
+        return "vec4(0.0)";
+    }
+}
+
+std::string operand(const Word &word, bool pixel) {
+    std::string reg;
+    if (word[0] == 2 && (word[3] & 256u)) {
+        const std::string offset =
+            (word[3] & 2048u)
+                ? "loopAddress"
+                : std::string("int(address.") + kComp[(word[3] >> 9u) & 3u] + ')';
+        const std::string limit = pixel ? "params[4].y>=3.0?223:31" : "511";
+        reg = "fc[clamp(" + std::to_string(int(word[1])) + '+' + offset + ",0," + limit + ")]";
+    } else {
+        reg = reg_name(word[0], word[1], pixel);
+    }
+    if (reg.empty())
+        return "vec4(0.0)";
+    if (word[2] != 0xe4u) {
+        std::string swizzle;
+        for (unsigned n = 0; n < 4; ++n)
+            swizzle += kComp[(word[2] >> (2 * n)) & 3u];
+        reg = '(' + reg + ")." + swizzle;
+    }
+    return apply_modifier(std::move(reg), word[3] & 255u);
+}
+
+unsigned op_arity(std::uint32_t op) {
+    using namespace d3d9_gl::shader_ir;
+    switch (op) {
+    case kMov:
+    case kMova:
+    case kRcp:
+    case kRsq:
+    case kExp:
+    case kLog:
+    case kLit:
+    case kFrc:
+    case kSgn:
+    case kAbs:
+    case kNrm:
+    case kSincos:
+    case kTex:
+    case kTexldl:
+    case kTexkill:
+    case kDsx:
+    case kDsy:
+    case kExpp:
+    case kLogp:
+        return 1;
+    case kAdd:
+    case kSub:
+    case kMul:
+    case kDp3:
+    case kDp4:
+    case kMin:
+    case kMax:
+    case kSlt:
+    case kSge:
+    case kDst:
+    case kPow:
+    case kCrs:
+    case kM4x4:
+    case kM4x3:
+    case kM3x4:
+    case kM3x3:
+    case kM3x2:
+        return 2;
+    case kMad:
+    case kLrp:
+    case kCnd:
+    case kCmp:
+    case kDp2add:
+        return 3;
+    default:
+        return 0;
+    }
+}
+
+std::string arithmetic_expression(std::uint32_t op, bool pixel) {
     using namespace d3d9_gl::shader_ir;
     switch (op) {
     case kMov:
@@ -100,6 +237,14 @@ std::string arithmetic_expression(std::uint32_t op) {
         return "vec4(exp2(a.x))";
     case kLog:
         return "vec4(log2(abs(a.x)))";
+    case kLit:
+        return "vec4(1.0,max(a.x,0.0),a.x>0.0&&a.y>0.0?pow(a.y,clamp(a.w,-127.9961,127.9961)):0.0,1.0)";
+    case kDst:
+        return "vec4(1.0,a.y*b.y,a.z,b.w)";
+    case kExpp:
+        return "params[4].y==1.0?vec4(exp2(floor(a.x)),fract(a.x),exp2(a.x),1.0):vec4(exp2(a.x))";
+    case kLogp:
+        return "params[4].y==1.0?vec4(floor(log2(abs(a.x))),abs(a.x)/exp2(floor(log2(abs(a.x)))),log2(abs(a.x)),1.0):vec4(log2(abs(a.x)))";
     case kLrp:
         return "mix(c,b,a)";
     case kFrc:
@@ -116,67 +261,235 @@ std::string arithmetic_expression(std::uint32_t op) {
         return "length(a.xyz)>0.0?a/length(a.xyz):vec4(0.0)";
     case kSincos:
         return "vec4(cos(a.x),sin(a.x),0.0,0.0)";
+    case kCnd:
+        return pixel ? "((params[4].y==1.0&&params[4].z==4.0)?mix(c,b,greaterThan(a,vec4(0.5))):(a.w>0.5?b:c))"
+                     : "(a.w>0.5?b:c)";
     case kCmp:
         return "mix(c,b,greaterThanEqual(a,vec4(0.0)))";
     case kDp2add:
         return "vec4(dot(a.xy,b.xy)+c.x)";
     default:
-        return "arithmetic(" + std::to_string(op) + "u,a,b,c)";
+        return "vec4(0.0)";
     }
 }
 
-std::string store(const Word &destination, bool pixel) {
-    std::string reg;
-    if (destination[0] == 0 && destination[1] < 32)
-        reg = "r[" + std::to_string(destination[1]) + ']';
-    else if (destination[0] == 3)
-        reg = pixel && destination[1] < 8 ? "t[" + std::to_string(destination[1]) + ']' : "address";
-    else if (destination[0] == 4 && destination[1] < 16)
-        reg = "outputs[" + std::to_string(destination[1]) + ']';
-    if (reg.empty() || !(destination[2] & 15u))
+std::string store(const Word &dest, bool pixel) {
+    if (!(dest[2] & 15u))
         return {};
-    constexpr char components[] = "xyzw";
+    std::string reg;
+    if (dest[0] == 0 && dest[1] < 32)
+        reg = "r" + std::to_string(dest[1]);
+    else if (dest[0] == 3)
+        reg = pixel && dest[1] < 8 ? "t" + std::to_string(dest[1]) : "address";
+    else if (dest[0] == 4 && dest[1] < 16)
+        reg = "o" + std::to_string(dest[1]);
+    if (reg.empty())
+        return {};
     std::string mask;
     for (unsigned n = 0; n < 4; ++n)
-        if (destination[2] & (1u << n))
-            mask += components[n];
+        if (dest[2] & (1u << n))
+            mask += kComp[n];
     return reg + '.' + mask + "=value." + mask + ';';
+}
+
+Usage analyze_usage(const ShaderProgram &program, bool pixel) {
+    using namespace d3d9_gl::shader_ir;
+    Usage usage;
+    usage.outputs |= 1u;
+    for (std::size_t n = 0; n < program.words.size(); n += 6) {
+        const auto *w = program.words.data() + n;
+        const auto op = w[0][0];
+        if (op == kNop || op == kEndloop || op == kEndrep || op == kElse || op == kEndif ||
+            op == kBreak)
+            continue;
+        if (op == kLoop) {
+            usage.loop_address = true;
+            mark_source(w[3], pixel, usage);
+            continue;
+        }
+        if (op == kRep || op == kIf) {
+            mark_source(w[2], pixel, usage);
+            continue;
+        }
+        if (op == kIfc || op == kBreakc) {
+            usage.compare = true;
+            mark_source(w[2], pixel, usage);
+            mark_source(w[3], pixel, usage);
+            continue;
+        }
+        if (op == kTexkill) {
+            mark_source(w[2], pixel, usage);
+            continue;
+        }
+        if (op == kTex || op == kTexldl) {
+            usage.tex = true;
+            usage.uniform_component = true;
+        }
+        const unsigned arity = op_arity(op);
+        if (arity >= 1)
+            mark_source(w[2], pixel, usage);
+        if (op >= kM4x4 && op <= kM3x2) {
+            const unsigned rows = op == kM4x4 || op == kM3x4 ? 4 : op == kM3x2 ? 2 : 3;
+            for (unsigned row = 0; row < rows; ++row) {
+                Word row_operand = w[3];
+                row_operand[1] += row;
+                mark_source(row_operand, pixel, usage);
+            }
+        } else {
+            if (arity >= 2)
+                mark_source(w[3], pixel, usage);
+            if (arity >= 3)
+                mark_source(w[4], pixel, usage);
+        }
+        mark_dest(w[1], pixel, usage);
+    }
+    return usage;
 }
 
 } // namespace
 
-std::string specialize(const ShaderProgram &program, bool pixel, const char *common,
-                       const char *vertex, const char *fragment) {
+std::string specialize(const ShaderProgram &program, bool pixel, const char *, const char *,
+                       const char *) {
     using namespace d3d9_gl::shader_ir;
     if (!jit_eligible(program, pixel))
         return {};
+    const Usage usage = analyze_usage(program, pixel);
     std::string source =
         "#version 460\n#extension GL_ARB_bindless_texture : require\n#define D9_JIT 1\n";
     if (pixel)
         source += "#define D9_PIXEL 1\n";
     if (pixel && program.writes_depth)
         source += "#define D9_DEPTH 1\n";
-    source += common;
-    // Preserve the existing cache key unless the pixel shader uses relative constants.
-    if (!pixel || !program.ir.relative_constants) {
-        constexpr char updated[] = "#ifdef D9_PIXEL\n"
-                                   "        a=fc[clamp(i,0,params[4].y>=3.0?223:31)];\n"
-                                   "#else\n"
-                                   "        a=fc[clamp(i,0,511)];\n"
-                                   "#endif";
-        constexpr char original[] = "        a=fc[clamp(i,0,511)];";
-        const auto position = source.find(updated);
-        if (position != std::string::npos)
-            source.replace(position, sizeof(updated) - 1, original);
-    }
-    source += R"(
-void executeD9(uint count, bool pixel) {
-    for(int i=0;i<32;++i) r[i]=vec4(0.0);
-    for(int i=0;i<16;++i) outputs[i]=vec4(0.0);
-    if(pixel) outputs[0].a=1.0;
-    else { outputs[11].x=1.0; outputs[12].x=params[0].w; }
-    address=vec4(0.0); loopAddress=0;
+    source += R"(layout(std140, binding=0) uniform Constants { vec4 fc[512]; };
+layout(std140, binding=1) uniform DrawState {
+    ivec4 ic[16];
+    uvec4 bc[4];
+    vec4 params[8];
+    uvec4 handles[4];
+    uvec4 sampleFlags[4];
+    vec4 lodBias[4];
+};
 )";
+    if (pixel) {
+        source += "layout(location=0) in vec4 varyings[12];\n"
+                  "layout(location=0) out vec4 colors[4];\n";
+    } else {
+        source += "layout(location=0) in vec4 attributes[16];\n"
+                  "layout(location=0) out vec4 varyings[12];\n";
+    }
+    if (usage.uniform_component) {
+        source += "uint uniformComponent(uvec4 v, uint i){return i==0u?v.x:i==1u?v.y:i==2u?v.z:v.w;}\n"
+                  "float uniformComponent(vec4 v, uint i){return i==0u?v.x:i==1u?v.y:i==2u?v.z:v.w;}\n";
+    }
+    if (usage.proj_z)
+        source += "vec4 projDivZ(vec4 x){return vec4(x.xy/x.z,x.zw);}\n";
+    if (usage.proj_w)
+        source += "vec4 projDivW(vec4 x){return vec4(x.xy/x.w,x.zw);}\n";
+    if (usage.compare) {
+        source += R"(bool compareValues(uint control, float a, float b) {
+    switch(control) {
+    case 1u: return a>b;
+    case 2u: return a==b;
+    case 3u: return a>=b;
+    case 4u: return a<b;
+    case 5u: return a!=b;
+    case 6u: return a<=b;
+    default: return false;
+    }
+}
+)";
+    }
+    if (usage.tex) {
+        if (pixel) {
+            source += R"(vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
+    uint n=slot&15u, flags=uniformComponent(sampleFlags[n>>2u],n&3u), kind=flags&3u;
+    if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
+    uvec2 handle=uvec2(uniformComponent(handles[n>>2u],n&3u),0u);
+    if(projected) coord.xyz/=coord.w;
+    float lod=uniformComponent(lodBias[n>>2u],n&3u)+(bias?coord.w:0.0);
+    vec4 color;
+    if(kind==1u) color=explicitLod?textureLod(samplerCube(handle),coord.xyz,coord.w):texture(samplerCube(handle),coord.xyz,lod);
+    else if(kind==2u) color=explicitLod?textureLod(sampler3D(handle),coord.xyz,coord.w):texture(sampler3D(handle),coord.xyz,lod);
+    else if(kind==3u) {
+        vec3 depthCoord=vec3(coord.xy,clamp(coord.z,0.0,1.0));
+        float depth=explicitLod?textureLod(sampler2DShadow(handle),depthCoord,coord.w):texture(sampler2DShadow(handle),depthCoord,lod);
+        color=vec4(vec3(depth),1.0);
+    } else {
+        if((flags&16u)!=0u) coord.y=1.0-coord.y;
+        color=explicitLod?textureLod(sampler2D(handle),coord.xy,coord.w):texture(sampler2D(handle),coord.xy,lod);
+    }
+    return (flags&8u)!=0u?vec4(0.0,0.0,0.0,color.a):color;
+}
+)";
+        } else {
+            source += R"(vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias) {
+    uint n=slot&15u, flags=uniformComponent(sampleFlags[n>>2u],n&3u), kind=flags&3u;
+    if((flags&4u)!=0u) return vec4(0.0,0.0,0.0,1.0);
+    uvec2 handle=uvec2(uniformComponent(handles[n>>2u],n&3u),0u);
+    if(projected) coord.xyz/=coord.w;
+    vec4 color;
+    if(kind==1u) color=textureLod(samplerCube(handle),coord.xyz,coord.w);
+    else if(kind==2u) color=textureLod(sampler3D(handle),coord.xyz,coord.w);
+    else if(kind==3u) color=vec4(vec3(textureLod(sampler2DShadow(handle),vec3(coord.xy,clamp(coord.z,0.0,1.0)),coord.w)),1.0);
+    else color=textureLod(sampler2D(handle),coord.xy,coord.w);
+    return (flags&8u)!=0u?vec4(0.0,0.0,0.0,color.a):color;
+}
+)";
+        }
+    }
+    source += "void main(){\n";
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!(usage.inputs & (1u << i)))
+            continue;
+        if (!pixel) {
+            source += "vec4 v" + std::to_string(i) + "=attributes[" + std::to_string(i) +
+                      "];if((uint(params[7].w)&" + std::to_string(1u << i) + "u)!=0u)v" +
+                      std::to_string(i) + ".w=1.0;\n";
+        } else if (i >= 2 && i < 10) {
+            source += "vec4 v" + std::to_string(i) +
+                      "=params[4].w>0.5?vec4(gl_PointCoord,0.0,1.0):varyings[" +
+                      std::to_string(i) + "];\n";
+        } else if (i < 12) {
+            source += "vec4 v" + std::to_string(i) + "=varyings[" + std::to_string(i) + "];\n";
+        } else if (i == 14) {
+            source += program.ir.misc_input_masks[0]
+                          ? "vec4 v14=vec4(gl_FragCoord.xy-vec2(0.5),0.0,0.0);\n"
+                          : "vec4 v14=vec4(gl_FragCoord.xyz,gl_FragCoord.w);\n";
+        } else if (i == 15) {
+            source += "vec4 v15=vec4(gl_FrontFacing?1.0:-1.0,0.0,0.0,0.0);\n";
+        } else {
+            source += "vec4 v" + std::to_string(i) + "=vec4(0.0);\n";
+        }
+    }
+    if (pixel) {
+        for (unsigned i = 0; i < 8; ++i) {
+            if (usage.tex_temps & (1u << i)) {
+                source += "vec4 t" + std::to_string(i) +
+                          "=params[4].w>0.5?vec4(gl_PointCoord,0.0,1.0):varyings[" +
+                          std::to_string(i + 2) + "];\n";
+            }
+        }
+    }
+    for (unsigned i = 0; i < 32; ++i)
+        if (usage.temps & (1u << i))
+            source += "vec4 r" + std::to_string(i) + "=vec4(0.0);\n";
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!(usage.outputs & (1u << i)))
+            continue;
+        if (pixel && i == 0)
+            source += "vec4 o0=vec4(0.0,0.0,0.0,1.0);\n";
+        else if (!pixel && i == 11)
+            source += "vec4 o11=vec4(1.0,0.0,0.0,0.0);\n";
+        else if (!pixel && i == 12)
+            source += "vec4 o12=vec4(params[0].w,0.0,0.0,0.0);\n";
+        else
+            source += "vec4 o" + std::to_string(i) + "=vec4(0.0);\n";
+    }
+    if (usage.address)
+        source += "vec4 address=vec4(0.0);\n";
+    if (usage.loop_address)
+        source += "int loopAddress=0;\n";
+
     std::vector<std::string> loops;
     for (std::size_t n = 0; n < program.words.size(); n += 6) {
         const auto *w = program.words.data() + n;
@@ -186,9 +499,10 @@ void executeD9(uint count, bool pixel) {
         if (op == kLoop || op == kRep) {
             const auto loop_id = std::to_string(n / 6);
             loops.push_back(loop_id);
-            source += "{vec4 data" + loop_id + '=' + operand(w[op == kLoop ? 3 : 2]) +
-                      ";int saved" + loop_id + "=loopAddress;uint count" + loop_id +
-                      "=uint(clamp(data" + loop_id + ".x,0.0,255.0));";
+            source += "{vec4 data" + loop_id + '=' + operand(w[op == kLoop ? 3 : 2], pixel) +
+                      ";uint count" + loop_id + "=uint(clamp(data" + loop_id + ".x,0.0,255.0));";
+            if (usage.loop_address)
+                source += "int saved" + loop_id + "=loopAddress;";
             if (op == kLoop)
                 source += "loopAddress=int(data" + loop_id + ".y);";
             source += "for(uint iter" + loop_id + "=0u;iter" + loop_id + "<count" + loop_id +
@@ -200,7 +514,10 @@ void executeD9(uint count, bool pixel) {
             if (op == kEndloop)
                 source += "if(iter" + loop_id + "+1u<count" + loop_id + ")loopAddress+=int(data" +
                           loop_id + ".z);";
-            source += "}loopAddress=saved" + loop_id + ";}\n";
+            source += '}';
+            if (usage.loop_address)
+                source += "loopAddress=saved" + loop_id + ';';
+            source += "}\n";
             loops.pop_back();
             continue;
         }
@@ -208,17 +525,18 @@ void executeD9(uint count, bool pixel) {
             if (op == kBreak)
                 source += "break;\n";
             else
-                source += "if(compareValues(" + std::to_string(w[0][1]) + "u,(" + operand(w[2]) +
-                          ").x,(" + operand(w[3]) + ").x))break;\n";
+                source += "if(compareValues(" + std::to_string(w[0][1]) + "u,(" +
+                          operand(w[2], pixel) + ").x,(" + operand(w[3], pixel) +
+                          ").x))break;\n";
             continue;
         }
         if (op == kIf || op == kIfc) {
-            const auto a = '(' + operand(w[2]) + ").x";
+            const auto a = '(' + operand(w[2], pixel) + ").x";
             if (op == kIf)
                 source += "if(" + a + "!=0.0){\n";
             else
                 source += "if(compareValues(" + std::to_string(w[0][1]) + "u," + a + ",(" +
-                          operand(w[3]) + ").x)){\n";
+                          operand(w[3], pixel) + ").x)){\n";
             continue;
         }
         if (op == kElse) {
@@ -229,33 +547,45 @@ void executeD9(uint count, bool pixel) {
             source += "}\n";
             continue;
         }
-        source += "{vec4 a=" + operand(w[2]) + ';';
         if (op == kTexkill) {
-            source += "if(any(lessThan(a.xyz,vec3(0.0)))) discard; }\n";
+            source += "if(any(lessThan((" + operand(w[2], pixel) + ").xyz,vec3(0.0))))discard;\n";
             continue;
         }
-        source += "vec4 b=" + operand(w[3]) + ",c=" + operand(w[4]) + ",value;";
+        const std::string target = store(w[1], pixel);
+        const bool side_effect = op == kTex || op == kTexldl;
+        if (target.empty() && !side_effect)
+            continue;
+        const unsigned arity = op_arity(op);
+        source += '{';
+        if (arity >= 1)
+            source += "vec4 a=" + operand(w[2], pixel) + ';';
+        if (arity >= 2 && !(op >= kM4x4 && op <= kM3x2))
+            source += "vec4 b=" + operand(w[3], pixel) + ';';
+        if (arity >= 3)
+            source += "vec4 c=" + operand(w[4], pixel) + ';';
+        source += "vec4 value";
         if (op >= kM4x4 && op <= kM3x2) {
             const unsigned rows = op == kM4x4 || op == kM3x4 ? 4 : op == kM3x2 ? 2 : 3;
             const bool four = op == kM4x4 || op == kM4x3;
-            source += "value=vec4(0.0);";
+            source += "=vec4(0.0);";
             for (unsigned row = 0; row < rows; ++row) {
                 Word row_operand = w[3];
                 row_operand[1] += row;
                 source +=
                     "value[" + std::to_string(row) + "]=dot(" + (four ? "a," : "a.xyz,(") +
-                    (four ? '(' + operand(row_operand) + ')' : operand(row_operand) + ").xyz") +
+                    (four ? '(' + operand(row_operand, pixel) + ')'
+                          : operand(row_operand, pixel) + ").xyz") +
                     ");";
             }
         } else if (op == kTex || op == kTexldl) {
             const auto slot = w[1][3] >> 16;
-            source += "value=sampleD9(" + std::to_string(slot) + "u,a," +
+            source += "=sampleD9(" + std::to_string(slot) + "u,a," +
                       (op == kTexldl ? "true" : "false") + ',' + (w[0][1] == 1 ? "true" : "false") +
                       ',' + (w[0][1] == 2 ? "true" : "false") + ");";
         } else if (op == kDsx || op == kDsy) {
-            source += op == kDsx ? "value=dFdx(a);" : "value=dFdy(a);";
+            source += op == kDsx ? "=dFdx(a);" : "=dFdy(a);";
         } else {
-            source += "value=" + arithmetic_expression(op) + ';';
+            source += '=' + arithmetic_expression(op, pixel) + ';';
         }
         const auto shift = static_cast<std::int8_t>(w[1][3] & 255u);
         if (shift)
@@ -264,17 +594,59 @@ void executeD9(uint count, bool pixel) {
             source += "value=clamp(value,0.0,1.0);";
         if (w[1][0] == 3 && !pixel)
             source += "value=sign(value)*floor(abs(value)+0.5);";
-        source += store(w[1], pixel) + "}\n";
+        source += target + "}\n";
     }
-    source += "}\n";
-    source += pixel ? fragment : vertex;
-    // Keep cached shader sources unchanged when VPOS is unused.
-    if (pixel && !program.ir.misc_input_masks[0]) {
-        constexpr char corrected[] = "v[14]=vec4(gl_FragCoord.xy-vec2(0.5),0.0,0.0);";
-        constexpr char unused[] = "v[14]=vec4(gl_FragCoord.xyz,gl_FragCoord.w);";
-        const auto position = source.rfind(corrected);
-        if (position != std::string::npos)
-            source.replace(position, sizeof(corrected) - 1, unused);
+
+    if (!pixel) {
+        source += "gl_Position=o0;\n";
+        source += (usage.outputs & (1u << 12))
+                      ? "gl_PointSize=clamp(o12.x,params[4].z,params[4].w);\n"
+                      : "gl_PointSize=clamp(params[0].w,params[4].z,params[4].w);\n";
+        source += "gl_Position.xy+=params[0].xy*gl_Position.w;\n";
+        for (unsigned i = 0; i < 11; ++i) {
+            source += "varyings[" + std::to_string(i) + "]=" +
+                      ((usage.outputs & (1u << (i + 1))) ? "o" + std::to_string(i + 1)
+                                                         : "vec4(0.0)") +
+                      ";\n";
+        }
+        source += "varyings[11]=vec4(gl_Position.z);\n}\n";
+    } else {
+        if (program.ir.major == 1) {
+            source += (usage.temps & 1u) ? "if(params[4].y==1.0)o0=clamp(r0,0.0,1.0);\n"
+                                         : "if(params[4].y==1.0)o0=vec4(0.0);\n";
+        }
+        source += R"(if(params[1].x>0.5){
+    float a=floor(clamp(o0.a,0.0,1.0)*255.0+0.5);
+    uint f=uint(params[1].y);
+    float ref=params[1].z;
+    bool pass=f==8u||(f==2u&&a<ref)||(f==3u&&a==ref)||(f==4u&&a<=ref)||(f==5u&&a>ref)||(f==6u&&a!=ref)||(f==7u&&a>=ref);
+    if(!pass)discard;
+}
+if(params[1].w>0.5){
+    float f=varyings[10].x,z=abs(varyings[11].x);
+    if(params[3].x==1.0)f=exp(-params[3].w*z);
+    else if(params[3].x==2.0){float d=params[3].w*z;f=exp(-d*d);}
+    else if(params[3].x==3.0)f=params[3].z!=params[3].y?(params[3].z-z)/(params[3].z-params[3].y):0.0;
+    o0.rgb=mix(params[2].rgb,o0.rgb,clamp(f,0.0,1.0));
+}
+)";
+        source += "if(params[4].x>0.5){\n";
+        for (unsigned i = 0; i < 4; ++i) {
+            if (!(usage.outputs & (1u << i)))
+                continue;
+            const std::string o = "o" + std::to_string(i);
+            source += "{vec3 c=clamp(" + o + ".rgb,0.0,1.0);" + o +
+                      ".rgb=mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));}\n";
+        }
+        source += "}\n";
+        for (unsigned i = 0; i < 4; ++i) {
+            source += "colors[" + std::to_string(i) + "]=" +
+                      ((usage.outputs & (1u << i)) ? "o" + std::to_string(i) : "vec4(0.0)") + ";\n";
+        }
+        if (program.writes_depth) {
+            source += (usage.outputs & (1u << 4)) ? "gl_FragDepth=o4.x;\n" : "gl_FragDepth=0.0;\n";
+        }
+        source += "}\n";
     }
     return source;
 }

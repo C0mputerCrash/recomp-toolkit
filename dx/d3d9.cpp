@@ -4891,9 +4891,11 @@ static void level_unlock_wgpu(X86 *c, ComObj *o, uint32_t face, uint32_t level) 
         }
         if (!d3d9_flush_resource_owner(c, owner))
             return;
+        const uint64_t before_gen = h->cpu_texture_snapshot_face_level(0u, level).generation;
         status = recomp::d3d::guest_rect_unlock(**h->guest_texture, *h->value,
                                                 reinterpret_cast<uintptr_t>(&callbacks), level);
-        if (status.code == recomp::d3d::StatusCode::Ok)
+        if (status.code == recomp::d3d::StatusCode::Ok &&
+            h->cpu_texture_snapshot_face_level(0u, level).generation != before_gen)
             h->mark_native_texture_shadow_dirty();
         com_ret(c, bridge_result(c, status));
         return;

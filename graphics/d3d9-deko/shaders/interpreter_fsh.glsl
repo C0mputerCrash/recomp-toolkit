@@ -194,8 +194,8 @@ void main() {
         else if(params[3].x==3.0) f=params[3].z!=params[3].y?(params[3].z-z)/(params[3].z-params[3].y):0.0;
         outputs[0].rgb=mix(params[2].rgb,outputs[0].rgb,clamp(f,0.0,1.0));
     }
-    for(int i=0;i<4;++i) {
-        if(params[4].x>0.5) {
+    if(params[4].x>0.5) {
+        for(int i=0;i<4;++i) {
             vec3 c=clamp(outputs[i].rgb,0.0,1.0);
             outputs[i].rgb=mix(1.055*pow(c,vec3(1.0/2.4))-0.055,12.92*c,lessThanEqual(c,vec3(0.0031308)));
         }

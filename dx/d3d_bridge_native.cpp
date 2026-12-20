@@ -1217,16 +1217,20 @@ Status guest_rect_unlock(GuestTexture &state, D3d9Resource &resource, std::size_
     const auto *cb = as_callbacks(callbacks);
     if (!cb)
         return err_status(StatusCode::InvalidArgument, "missing guest memory callbacks");
+    const uint64_t before_gen = state.shadow.generation(state.shadow_id);
     const auto s = state.native.unlock(state.shadow, state.shadow_id, shared_texture_budget(),
                                        to_native_memory(cb), 0u, level);
     if (s != d3d9_gl::NativeGuestTextureStatus::ok)
         return texture_status_to_bridge(s);
+    const uint64_t after_gen = state.shadow.generation(state.shadow_id);
     if (auto *lvl = resource.find_level(0u, level)) {
-        const auto snap = state.shadow.texture_snapshot(state.shadow_id, 0u, level);
-        if (snap && snap.bytes && !snap.bytes->empty()) {
-            lvl->bytes = *snap.bytes;
-            ++lvl->generation;
-            state.shadow_generations[D3d9Resource::level_key(0u, level)] = lvl->generation;
+        if (after_gen != before_gen || lvl->bytes.empty()) {
+            const auto snap = state.shadow.texture_snapshot(state.shadow_id, 0u, level);
+            if (snap && snap.bytes && !snap.bytes->empty()) {
+                lvl->bytes = *snap.bytes;
+                ++lvl->generation;
+                state.shadow_generations[D3d9Resource::level_key(0u, level)] = lvl->generation;
+            }
         }
     }
     return ok_status();

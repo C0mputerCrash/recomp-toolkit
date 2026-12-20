@@ -667,6 +667,7 @@ struct Renderer::Impl {
     std::array<std::vector<DkMemBlock>, 2> command_overflow;
     std::array<DkFence, 2> fences{};
     std::array<bool, 2> fenced{};
+    std::array<std::uint32_t, 2> slot_draws{}, slot_bytes{}, slot_submissions{};
     static constexpr unsigned query_page_slots = 128, query_slot_size = 32;
     struct QueryPage {
         DkMemBlock memory{};
@@ -1701,6 +1702,9 @@ struct Renderer::Impl {
     void rotate_batch() {
         if (pending)
             submit();
+        slot_draws[batch_slot] = draws;
+        slot_bytes[batch_slot] = data_offset;
+        slot_submissions[batch_slot] = batch_submissions;
         dkQueueSignalFence(queue, &fences[batch_slot], true);
         fenced[batch_slot] = true;
         batch_slot ^= 1u;
@@ -1709,8 +1713,41 @@ struct Renderer::Impl {
                 ++metric_waits;
             measure_wait([&] {
                 GpuCall call(*this, "fence-wait");
-                if (dkFenceWait(&fences[batch_slot], -1) != DkResult_Success)
-                    dkQueueWaitIdle(queue);
+                constexpr std::int64_t slice_ns = 1000000000ll;
+                unsigned seconds = 0;
+                for (;;) {
+                    const auto result = dkFenceWait(&fences[batch_slot], slice_ns);
+                    if (result == DkResult_Success)
+                        break;
+                    const bool err = dkQueueIsInErrorState(queue);
+                    if (result != DkResult_Timeout) {
+                        std::fprintf(stderr,
+                                     "[deko3d] fence-wait error=%d err_state=%d slot=%u frame=%llu "
+                                     "wait_draws=%u wait_bytes=%u wait_subs=%u\n",
+                                     int(result), int(err), batch_slot,
+                                     (unsigned long long)(present_count + 1),
+                                     slot_draws[batch_slot], slot_bytes[batch_slot],
+                                     slot_submissions[batch_slot]);
+                        if (!err)
+                            dkQueueWaitIdle(queue);
+                        break;
+                    }
+                    ++seconds;
+                    if (err || seconds == 1 || seconds == 3 || seconds % 5 == 0) {
+                        std::fprintf(stderr,
+                                     "[deko3d] fence-wait timeout %us err_state=%d slot=%u "
+                                     "frame=%llu wait_draws=%u wait_bytes=%u wait_subs=%u "
+                                     "prev_draws=%u prev_bytes=%u prev_subs=%u\n",
+                                     seconds, int(err), batch_slot,
+                                     (unsigned long long)(present_count + 1),
+                                     slot_draws[batch_slot], slot_bytes[batch_slot],
+                                     slot_submissions[batch_slot], slot_draws[batch_slot ^ 1u],
+                                     slot_bytes[batch_slot ^ 1u],
+                                     slot_submissions[batch_slot ^ 1u]);
+                    }
+                    if (err)
+                        break;
+                }
             });
             fenced[batch_slot] = false;
         }
