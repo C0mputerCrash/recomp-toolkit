@@ -37,6 +37,25 @@ constexpr std::size_t resident_buffer_min = 256 * 1024;
 constexpr std::size_t resident_pooled_min = 4 * 1024;
 constexpr std::size_t resident_page_size = 1024 * 1024;
 constexpr std::uint32_t resident_slice_alignment = 256;
+constexpr std::uint32_t dynamic_buffer_usage = 0x200;
+
+struct BufferWindow {
+    std::size_t offset = 0, size = 0;
+};
+
+bool vertex_buffer_window(std::size_t bytes, std::uint32_t offset, std::uint32_t stride,
+                          std::uint32_t first, std::uint32_t last, BufferWindow &out) {
+    if (!stride || first > last || offset > bytes || first > (bytes - offset) / stride)
+        return false;
+    const auto start = std::size_t(offset) + std::size_t(first) * stride;
+    const auto remaining = bytes - start;
+    const auto count = std::uint64_t(last) - first + 1;
+    const auto size = count > remaining / stride ? remaining : std::size_t(count) * stride;
+    if (!size)
+        return false;
+    out = {start, size};
+    return true;
+}
 
 bool same_stencil_face(const d3d9_gl::StencilFace &a, const d3d9_gl::StencilFace &b) {
     return std::tie(a.func, a.fail, a.zfail, a.pass) == std::tie(b.func, b.fail, b.zfail, b.pass);
@@ -788,6 +807,14 @@ struct Renderer::Impl {
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
+    struct WindowUpload {
+        std::weak_ptr<const std::vector<std::uint8_t>> bytes;
+        std::uint32_t offset = 0;
+    };
+    std::map<std::tuple<std::uint32_t, std::uint64_t, std::size_t, std::size_t>, WindowUpload>
+        window_uploads;
+    std::uint64_t metric_window_hits = 0, metric_window_uploads = 0, metric_window_bytes = 0,
+                  metric_window_draws = 0;
     struct ResidentPage {
         DkMemBlock memory{};
         std::size_t *total = nullptr;
@@ -1733,6 +1760,7 @@ struct Renderer::Impl {
         cpu_l2_dirty = true;
         draws = 0;
         uploads.clear();
+        window_uploads.clear();
         shader_uploads.clear();
         for (auto &entry : constant_uploads)
             entry.size = 0;
@@ -1813,6 +1841,7 @@ struct Renderer::Impl {
         cpu_l2_dirty = true;
         draws = 0;
         uploads.clear();
+        window_uploads.clear();
         shader_uploads.clear();
         for (auto &entry : constant_uploads)
             entry.size = 0;
@@ -2429,6 +2458,47 @@ struct Renderer::Impl {
         }
         uploads.emplace(key, offset);
         gpu_address = address(offset);
+        return true;
+    }
+
+    bool upload_resource_window(std::uint32_t id, const d3d9_gl::NativeResourceSnapshot &snapshot,
+                                BufferWindow window, DkGpuAddr &gpu_address, std::string &error) {
+        if (!snapshot || window.offset > snapshot.bytes->size() || !window.size ||
+            window.size > snapshot.bytes->size() - window.offset) {
+            error = "invalid D3D9 buffer window";
+            return false;
+        }
+        const auto full = uploads.find({id, snapshot.generation});
+        if (full != uploads.end()) {
+            gpu_address = address(full->second) + window.offset;
+            return true;
+        }
+        if (!(snapshot.resource.usage & dynamic_buffer_usage) ||
+            window.size > snapshot.bytes->size() / 4 || window.size > data_size) {
+            if (!upload_resource(id, snapshot, gpu_address, error))
+                return false;
+            gpu_address += window.offset;
+            return true;
+        }
+        const auto key = std::make_tuple(id, snapshot.generation, window.offset, window.size);
+        auto found = window_uploads.find(key);
+        if (found != window_uploads.end() && found->second.bytes.lock() == snapshot.bytes) {
+            gpu_address = address(found->second.offset);
+            if (metrics)
+                ++metric_window_hits;
+            return true;
+        }
+        std::uint32_t offset = 0;
+        if (!upload(snapshot.bytes->data() + window.offset, window.size, 16, offset)) {
+            error = "deko3d buffer window arena exhausted";
+            return false;
+        }
+        window_uploads[key] = {snapshot.bytes, offset};
+        gpu_address = address(offset);
+        if (metrics) {
+            ++metric_window_uploads;
+            metric_window_bytes += window.size;
+        }
         return true;
     }
 
@@ -3912,16 +3982,49 @@ struct Renderer::Impl {
         DkBufExtents buffers[16]{};
         std::array<int, 16> stream_slots;
         stream_slots.fill(-1);
+        std::array<BufferWindow, 16> windows{};
+        const auto first_vertex = request.indexed ? geometry.index.first : geometry.first_vertex;
+        const auto last_vertex = request.indexed
+                                     ? std::uint64_t(geometry.index.last)
+                                     : std::uint64_t(first_vertex) + geometry.primitive.count - 1;
+        const auto rebased_vertex = std::int64_t(geometry.base_vertex) - first_vertex;
+        bool compact_vertices = !up && last_vertex <= UINT32_MAX && rebased_vertex >= INT32_MIN &&
+                                rebased_vertex <= INT32_MAX;
+        bool useful_window = false;
         unsigned stream_count = 0;
         for (std::size_t i = 0; i < geometry.shader.vertices.count; ++i) {
-            auto stream = geometry.shader.vertices.attributes[i].stream;
+            const auto &attribute = geometry.shader.vertices.attributes[i];
+            auto stream = attribute.stream;
             if (stream >= 16) {
                 error = "deko3d vertex stream out of range";
                 return false;
             }
-            if (stream_slots[stream] < 0)
+            if (stream_slots[stream] < 0) {
                 stream_slots[stream] = int(stream_count++);
+                if (!up && compact_vertices) {
+                    const auto &binding = s.streams[stream];
+                    NativeResourceDescriptor descriptor;
+                    if (!native.resources().descriptor(binding.resource, descriptor)) {
+                        compact_vertices = false;
+                    } else {
+                        const auto first = attribute.divisor ? 0u : first_vertex;
+                        const auto last =
+                            attribute.divisor
+                                ? (geometry.shader.vertices.instances - 1) / attribute.divisor
+                                : std::uint32_t(last_vertex);
+                        if (!vertex_buffer_window(descriptor.byte_size, binding.offset,
+                                                  binding.stride, first, last, windows[stream]))
+                            compact_vertices = false;
+                        else if ((descriptor.usage & dynamic_buffer_usage) &&
+                                 windows[stream].size <= descriptor.byte_size / 4)
+                            useful_window = true;
+                    }
+                }
+            }
         }
+        compact_vertices &= useful_window;
+        if (compact_vertices && metrics)
+            ++metric_window_draws;
         // The interpreter reads every input register. Supply a constant stream for
         // unused attributes whenever not all sixteen streams are in use.
         if (stream_count < 16) {
@@ -3969,12 +4072,24 @@ struct Renderer::Impl {
             } else if (!buffers[stream_slot].size) {
                 const auto &binding = s.streams[a.stream];
                 auto snap = native.resources().buffer_snapshot(binding.resource);
-                DkGpuAddr gpu_address = 0;
-                if (!upload_resource(binding.resource, snap, gpu_address, error))
+                if (!snap || binding.offset > snap.bytes->size()) {
+                    error = "missing D3D9 vertex buffer snapshot";
                     return false;
-                stream_offset = binding.offset;
-                bytes = snap.bytes->size() - stream_offset;
-                buffers[stream_slot] = {gpu_address + stream_offset, std::uint32_t(bytes)};
+                }
+                DkGpuAddr gpu_address = 0;
+                if (compact_vertices) {
+                    const auto window = windows[a.stream];
+                    if (!upload_resource_window(binding.resource, snap, window, gpu_address, error))
+                        return false;
+                    bytes = window.size;
+                } else {
+                    if (!upload_resource(binding.resource, snap, gpu_address, error))
+                        return false;
+                    stream_offset = binding.offset;
+                    bytes = snap.bytes->size() - stream_offset;
+                    gpu_address += stream_offset;
+                }
+                buffers[stream_slot] = {gpu_address, std::uint32_t(bytes)};
                 streams[stream_slot] = {binding.stride, a.divisor};
             }
             const auto base = up ? 0u : s.streams[a.stream].offset;
@@ -3999,9 +4114,11 @@ struct Renderer::Impl {
                 index_address = address(index_offset);
             } else {
                 auto snap = native.resources().buffer_snapshot(s.indices);
-                if (!upload_resource(s.indices, snap, index_address, error))
+                const auto unit = geometry.index.gl_type == 0x1403 ? 2u : 4u;
+                const BufferWindow window{geometry.index.byte_offset,
+                                          std::size_t(geometry.primitive.count) * unit};
+                if (!upload_resource_window(s.indices, snap, window, index_address, error))
                     return false;
-                index_address += geometry.index.byte_offset;
             }
         }
         phase.set("draw-commands");
@@ -4082,11 +4199,13 @@ struct Renderer::Impl {
                 bound_index_address = addr;
                 bound_index_format = format;
             }
-            dkCmdBufDrawIndexed(commands, prim, geometry.primitive.count,
-                                geometry.shader.vertices.instances, 0, geometry.base_vertex, 0);
+            dkCmdBufDrawIndexed(
+                commands, prim, geometry.primitive.count, geometry.shader.vertices.instances, 0,
+                compact_vertices ? std::int32_t(rebased_vertex) : geometry.base_vertex, 0);
         } else
             dkCmdBufDraw(commands, prim, geometry.primitive.count,
-                         geometry.shader.vertices.instances, geometry.first_vertex, 0);
+                         geometry.shader.vertices.instances,
+                         compact_vertices ? 0 : geometry.first_vertex, 0);
         pending = true;
         ++draws;
         ++metric_draws;
@@ -4885,6 +5004,7 @@ bool Renderer::present(std::string &error) {
                 "jit_cache_misses_total=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
                 "resident_bytes=%zu resident_hits/uploads/fallbacks=%llu/%llu/%llu "
+                "window_hits/uploads/bytes/draws=%llu/%llu/%llu/%llu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
@@ -4914,10 +5034,14 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_resident_hits,
                 (unsigned long long)i.metric_resident_uploads,
                 (unsigned long long)i.metric_resident_fallbacks,
-                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
-                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
-                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
-                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
+                (unsigned long long)i.metric_window_hits,
+                (unsigned long long)i.metric_window_uploads,
+                (unsigned long long)i.metric_window_bytes,
+                (unsigned long long)i.metric_window_draws, (unsigned long long)i.metric_vertex[0],
+                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
+                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
+                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
+                (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -4927,6 +5051,8 @@ bool Renderer::present(std::string &error) {
             i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_texture_barriers = 0;
             i.metric_resident_hits = i.metric_resident_uploads = i.metric_resident_fallbacks = 0;
+            i.metric_window_hits = i.metric_window_uploads = i.metric_window_bytes =
+                i.metric_window_draws = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
             i.metric_geometry_hits = i.metric_geometry_misses = 0;
             i.metric_query_issues = i.metric_query_polls = i.metric_query_pending =
