@@ -33,6 +33,9 @@ constexpr std::uint32_t descriptor_count = 16384;
 constexpr std::uint32_t max_batch_draws = 2048;
 constexpr std::size_t resident_buffer_limit = 96 * 1024 * 1024;
 constexpr std::size_t resident_buffer_min = 256 * 1024;
+constexpr std::size_t resident_pooled_min = 4 * 1024;
+constexpr std::size_t resident_page_size = 1024 * 1024;
+constexpr std::uint32_t resident_slice_alignment = 256;
 
 bool same_stencil_face(const d3d9_gl::StencilFace &a, const d3d9_gl::StencilFace &b) {
     return std::tie(a.func, a.fail, a.zfail, a.pass) == std::tie(b.func, b.fail, b.zfail, b.pass);
@@ -715,13 +718,66 @@ struct Renderer::Impl {
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
+    struct ResidentPage {
+        DkMemBlock memory{};
+        std::size_t *total = nullptr;
+        std::uint32_t used = 0;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> free;
+        bool allocate(std::uint32_t size, std::uint32_t &offset) {
+            for (auto it = free.begin(); it != free.end(); ++it) {
+                if (it->second < size)
+                    continue;
+                offset = it->first;
+                it->first += size;
+                it->second -= size;
+                if (!it->second)
+                    free.erase(it);
+                return true;
+            }
+            if (size > resident_page_size - used)
+                return false;
+            offset = used;
+            used += size;
+            return true;
+        }
+        void release(std::uint32_t offset, std::uint32_t size) {
+            auto it =
+                std::lower_bound(free.begin(), free.end(), offset,
+                                 [](const auto &range, auto value) { return range.first < value; });
+            if (it != free.begin() && (it - 1)->first + (it - 1)->second == offset) {
+                --it;
+                it->second += size;
+            } else {
+                it = free.insert(it, {offset, size});
+            }
+            if (it + 1 != free.end() && it->first + it->second == (it + 1)->first) {
+                it->second += (it + 1)->second;
+                free.erase(it + 1);
+            }
+            if (it->first + it->second == used) {
+                used = it->first;
+                free.erase(it);
+            }
+        }
+        ~ResidentPage() {
+            if (memory) {
+                dkMemBlockDestroy(memory);
+                *total -= resident_page_size;
+            }
+        }
+    };
     struct ResidentBuffer {
         DkMemBlock memory{};
         std::size_t size = 0;
         std::size_t *total = nullptr;
+        std::shared_ptr<ResidentPage> page;
+        std::uint32_t offset = 0, slice_size = 0;
         unsigned pins = 0;
         ~ResidentBuffer() {
-            if (memory) {
+            if (page) {
+                if (page.use_count() > 1)
+                    page->release(offset, slice_size);
+            } else if (memory) {
                 dkMemBlockDestroy(memory);
                 *total -= size;
             }
@@ -732,7 +788,10 @@ struct Renderer::Impl {
         std::shared_ptr<ResidentBuffer> buffer;
     };
     std::size_t resident_bytes = 0;
+    std::uint64_t metric_resident_hits = 0, metric_resident_uploads = 0,
+                  metric_resident_fallbacks = 0;
     std::map<std::uint32_t, ResidentEntry> resident_buffers;
+    std::vector<std::weak_ptr<ResidentPage>> resident_pages;
     std::array<std::vector<std::shared_ptr<ResidentBuffer>>, 2> buffer_pins;
     struct IndexRangeEntry {
         std::weak_ptr<const std::vector<std::uint8_t>> bytes;
@@ -1009,6 +1068,7 @@ struct Renderer::Impl {
         retired_queries.clear();
         query_pages.clear();
         resident_buffers.clear();
+        resident_pages.clear();
         for (auto &pins : buffer_pins)
             pins.clear();
 #ifdef RECOMP_D3D9_DEKO3D_JIT
@@ -2115,15 +2175,65 @@ struct Renderer::Impl {
         return true;
     }
 
+    std::shared_ptr<ResidentBuffer> allocate_resident_buffer(std::size_t size) {
+        auto buffer = std::make_shared<ResidentBuffer>();
+        if (size < resident_buffer_min) {
+            const auto slice = aligned(std::uint32_t(size), resident_slice_alignment);
+            std::shared_ptr<ResidentPage> selected;
+            for (auto it = resident_pages.begin(); it != resident_pages.end();) {
+                auto page = it->lock();
+                if (!page) {
+                    it = resident_pages.erase(it);
+                    continue;
+                }
+                if (page->allocate(slice, buffer->offset)) {
+                    selected = std::move(page);
+                    break;
+                }
+                ++it;
+            }
+            if (!selected && resident_page_size <= resident_buffer_limit - resident_bytes) {
+                auto page = std::make_shared<ResidentPage>();
+                page->memory = block(device, resident_page_size,
+                                     DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+                if (page->memory) {
+                    page->total = &resident_bytes;
+                    resident_bytes += resident_page_size;
+                    page->allocate(slice, buffer->offset);
+                    resident_pages.push_back(page);
+                    selected = std::move(page);
+                }
+            }
+            if (!selected)
+                return {};
+            buffer->memory = selected->memory;
+            buffer->slice_size = slice;
+            buffer->page = std::move(selected);
+        } else {
+            const auto allocation = aligned(std::uint32_t(size), DK_MEMBLOCK_ALIGNMENT);
+            if (allocation > resident_buffer_limit - resident_bytes)
+                return {};
+            buffer->memory =
+                block(device, allocation, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+            if (!buffer->memory)
+                return {};
+            buffer->total = &resident_bytes;
+            buffer->size = allocation;
+            resident_bytes += allocation;
+        }
+        return buffer;
+    }
+
     bool upload_resource(std::uint32_t id, const d3d9_gl::NativeResourceSnapshot &snapshot,
                          DkGpuAddr &gpu_address, std::string &error) {
         if (!snapshot) {
             error = "missing D3D9 buffer snapshot";
             return false;
         }
-        // D3DUSAGE_DYNAMIC buffers remain in the per-batch upload arena.
+        // Dynamic buffers remain in the per-batch upload arena. Smaller
+        // static buffers share GPU pages with independently pinned slices.
         const auto size = snapshot.bytes->size();
-        if (!(snapshot.resource.usage & 0x200u) && size >= resident_buffer_min &&
+        if (!(snapshot.resource.usage & 0x200u) && size >= resident_pooled_min &&
             size <= resident_buffer_limit) {
             auto resident = resident_buffers.find(id);
             if (resident != resident_buffers.end() &&
@@ -2131,32 +2241,31 @@ struct Renderer::Impl {
                 resident_buffers.erase(resident);
                 resident = resident_buffers.end();
             }
+            if (metrics && resident != resident_buffers.end())
+                ++metric_resident_hits;
             if (resident == resident_buffers.end()) {
-                const auto allocation = aligned(std::uint32_t(size), DK_MEMBLOCK_ALIGNMENT);
-                if (allocation <= resident_buffer_limit - resident_bytes) {
-                    auto buffer = std::make_shared<ResidentBuffer>();
-                    auto memory = block(device, allocation,
-                                        DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-                    if (memory) {
-                        buffer->total = &resident_bytes;
-                        buffer->size = allocation;
-                        buffer->memory = memory;
-                        resident_bytes += allocation;
-                        std::memcpy(dkMemBlockGetCpuAddr(memory), snapshot.bytes->data(), size);
-                        cpu_l2_dirty = true;
-                        if (metrics)
-                            metric_bytes += size;
-                        resident =
-                            resident_buffers.emplace(id, ResidentEntry{snapshot.generation, buffer})
-                                .first;
+                if (auto buffer = allocate_resident_buffer(size)) {
+                    auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(buffer->memory));
+                    std::memcpy(dst + buffer->offset, snapshot.bytes->data(), size);
+                    cpu_l2_dirty = true;
+                    if (metrics) {
+                        metric_bytes += size;
+                        ++metric_resident_uploads;
                     }
+                    resident =
+                        resident_buffers
+                            .emplace(id, ResidentEntry{snapshot.generation, std::move(buffer)})
+                            .first;
                 }
             }
             if (resident != resident_buffers.end()) {
                 pin_buffer(resident->second.buffer);
-                gpu_address = dkMemBlockGetGpuAddr(resident->second.buffer->memory);
+                gpu_address = dkMemBlockGetGpuAddr(resident->second.buffer->memory) +
+                              resident->second.buffer->offset;
                 return true;
             }
+            if (metrics)
+                ++metric_resident_fallbacks;
         }
         auto key = std::make_pair(id, snapshot.generation);
         auto it = uploads.find(key);
@@ -3895,7 +4004,7 @@ bool Renderer::present(std::string &error) {
                 "jit_cache_hits_total=%llu "
                 "jit_cache_misses_total=%llu "
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
-                "resident_bytes=%zu "
+                "resident_bytes=%zu resident_hits/uploads/fallbacks=%llu/%llu/%llu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
@@ -3921,11 +4030,14 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_query_flushes, i.query_pages.size(),
                 (unsigned long long)jit_cache_hits, (unsigned long long)jit_cache_misses,
                 i.shaders.size(), i.images.size(), i.image_count, i.sampler_count,
-                i.resident_buffers.size(), i.resident_bytes, (unsigned long long)i.metric_vertex[0],
-                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
-                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
-                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
-                (unsigned long long)i.metric_pixel[3]);
+                i.resident_buffers.size(), i.resident_bytes,
+                (unsigned long long)i.metric_resident_hits,
+                (unsigned long long)i.metric_resident_uploads,
+                (unsigned long long)i.metric_resident_fallbacks,
+                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
+                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
+                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
+                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -3934,6 +4046,7 @@ bool Renderer::present(std::string &error) {
             i.metric_shader_flushes = 0;
             i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_texture_barriers = 0;
+            i.metric_resident_hits = i.metric_resident_uploads = i.metric_resident_fallbacks = 0;
             i.metric_index_hits = i.metric_index_scans = 0;
             i.metric_geometry_hits = i.metric_geometry_misses = 0;
             i.metric_query_issues = i.metric_query_polls = i.metric_query_pending =
