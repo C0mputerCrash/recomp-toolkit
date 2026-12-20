@@ -18,6 +18,7 @@ void main() {
                  dot(p,fc[ic[1].z]),dot(p,fc[ic[1].w]));
     }
     gl_Position=pos;
+    gl_PointSize=clamp(params[0].w,params[4].z,params[4].w);
     gl_Position.xy+=params[0].xy*gl_Position.w;
     for(int i=0;i<11;++i) {
         int src=uniformComponent(ic[2+(i>>2)],i&3);

@@ -173,7 +173,8 @@ std::string specialize(const ShaderProgram &program, bool pixel, const char *com
 void executeD9(uint count, bool pixel) {
     for(int i=0;i<32;++i) r[i]=vec4(0.0);
     for(int i=0;i<16;++i) outputs[i]=vec4(0.0);
-    if(pixel) outputs[0].a=1.0; else outputs[11].x=1.0;
+    if(pixel) outputs[0].a=1.0;
+    else { outputs[11].x=1.0; outputs[12].x=params[0].w; }
     address=vec4(0.0); loopAddress=0;
 )";
     std::vector<std::string> loops;

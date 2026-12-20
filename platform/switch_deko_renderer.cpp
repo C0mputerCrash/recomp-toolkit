@@ -817,7 +817,6 @@ struct Renderer::Impl {
     std::uint32_t blend_offset = 0;
     bool pending = false;
     bool texture_barrier_pending = false;
-    float gpu_point_size = -1.f;
     bool texture_vertex_barrier_pending = false;
     bool full_texture_barrier = false;
     bool copy_pending = false;
@@ -1602,7 +1601,6 @@ struct Renderer::Impl {
         default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
-        gpu_point_size = -1.f;
         uploaded_blend_count = 0;
     }
     void rotate_batch() {
@@ -1641,7 +1639,6 @@ struct Renderer::Impl {
         default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
-        gpu_point_size = -1.f;
         uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
@@ -2846,9 +2843,8 @@ struct Renderer::Impl {
             return {};
         }
         raster_cached = false;
-        auto result =
-            d3d9_gl::capture_raster(view, primitive, true, w, h, out,
-                                    {true, true, blending, true, true});
+        auto result = d3d9_gl::capture_raster(view, primitive, true, w, h, out,
+                                              {true, true, blending, true, true, true});
         if (result.status != d3d9_gl::RasterStatus::ok)
             return result;
         raster_states = s.render_states;
@@ -3160,6 +3156,8 @@ struct Renderer::Impl {
         const bool fixed_vs = !s.vertex_shader, fixed_ps = !s.pixel_shader;
         bool has_color0 = false, has_color1 = false, has_normal = false, transformed = false;
         bool has_weights = false, has_indices = false, has_position2 = false, has_normal2 = false;
+        bool has_point_size = false;
+        unsigned point_attribute = 0;
         unsigned index_format = 0, blend_matrices = 0;
         const unsigned blend_mode = s.render_states[151];
         std::array<unsigned, 8> tex_dimensions;
@@ -3183,6 +3181,12 @@ struct Renderer::Impl {
                     }
                     position = true;
                     transformed = e.usage == 9;
+                } else if (request.type == 1 && e.usage == 4 && e.usage_index == 0) {
+                    if (has_point_size) {
+                        error = "multiple fixed-function point sizes";
+                        return false;
+                    }
+                    has_point_size = true;
                 } else if (e.usage == 3 && e.usage_index == 0) {
                     slot = 11;
                     has_normal = true;
@@ -3227,6 +3231,19 @@ struct Renderer::Impl {
             if (!position) {
                 error = "fixed-function vertex position missing";
                 return false;
+            }
+            if (has_point_size) {
+                while (
+                    point_attribute < 16 &&
+                    std::any_of(
+                        fixed_vertex.inputs.begin(), fixed_vertex.inputs.end(),
+                        [&](const auto &input) { return input.register_index == point_attribute; }))
+                    ++point_attribute;
+                if (point_attribute == 16) {
+                    error = "no free fixed-function point size attribute";
+                    return false;
+                }
+                fixed_vertex.inputs.push_back({4, 0, point_attribute});
             }
             if (blend_mode && transformed) {
                 error = "vertex blending with transformed positions";
@@ -3373,6 +3390,40 @@ struct Renderer::Impl {
             vc.ints[46] = has_position2;
             vc.ints[47] = has_normal2;
             std::memcpy(&vc.params[28], &s.render_states[170], sizeof(float));
+        }
+        // D3D9 point sizes are resolved in the vertex stage. The fixed-function
+        // path can use a declaration value and eye-space distance.
+        float point_size = 1.f, point_min = 1.f, point_max = 64.f;
+        if (request.type == 1) {
+            std::memcpy(&point_size, &s.render_states[154], sizeof(float));
+            std::memcpy(&point_min, &s.render_states[155], sizeof(float));
+            std::memcpy(&point_max, &s.render_states[166], sizeof(float));
+            if (!std::isfinite(point_size) || !std::isfinite(point_min) ||
+                !std::isfinite(point_max) || point_size < 0.f || point_min < 0.f ||
+                point_max < point_min || point_min > 64.f) {
+                error = "invalid deko3d point size";
+                return false;
+            }
+            point_max = std::min(point_max, 64.f);
+        }
+        vc.params[3] = point_size;
+        vc.params[18] = point_min;
+        vc.params[19] = point_max;
+        if (fixed_vs) {
+            const bool scale = request.type == 1 && !transformed && s.render_states[157];
+            vc.params[17] =
+                request.type == 1 ? float(1 + unsigned(scale) + 2 * unsigned(has_point_size)) : 0.f;
+            vc.ints[48] = std::int32_t(point_attribute);
+            if (scale) {
+                for (unsigned n = 0; n < 3; ++n) {
+                    std::memcpy(&vc.params[4 + n], &s.render_states[158 + n], sizeof(float));
+                    if (!std::isfinite(vc.params[4 + n])) {
+                        error = "invalid deko3d point scale";
+                        return false;
+                    }
+                }
+                vc.params[7] = float(raster.height);
+            }
         }
         const bool fast_vs = !fixed_vs && vp->fast_vertex.mode != 0;
         if (fast_vs) {
@@ -3590,24 +3641,6 @@ struct Renderer::Impl {
                 ++metric_raster_binds;
         } else if (metrics) {
             ++metric_raster_reuses;
-        }
-        if (request.type == 1) {
-            float size, minimum, maximum;
-            std::memcpy(&size, &s.render_states[154], sizeof(size));
-            std::memcpy(&minimum, &s.render_states[155], sizeof(minimum));
-            std::memcpy(&maximum, &s.render_states[166], sizeof(maximum));
-            if (!std::isfinite(size) || !std::isfinite(minimum) || !std::isfinite(maximum) ||
-                size < 0.f || minimum < 0.f || maximum < minimum || minimum > 64.f) {
-                error = "invalid deko3d point size";
-                return false;
-            }
-            size = std::clamp(size, minimum, std::min(maximum, 64.f));
-            if (size == 0.f)
-                return true;
-            if (gpu_point_size != size) {
-                dkCmdBufSetPointSize(commands, size);
-                gpu_point_size = size;
-            }
         }
         const DkShader *shader_stages[] = {
             jit_vs     ? jit_vs

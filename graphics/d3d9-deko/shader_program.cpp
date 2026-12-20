@@ -201,7 +201,9 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
             result.inputs.push_back({d.usage, d.usage_index, d.index});
     }
     for (const auto &d : p.outputs) {
-        const int slot = (d.usage == 0 || d.usage == 9) ? -2 : semantic(d.usage, d.usage_index);
+        const int slot = (d.usage == 0 || d.usage == 9)       ? -2
+                         : d.usage == 4 && d.usage_index == 0 ? 11
+                                                              : semantic(d.usage, d.usage_index);
         if (d.index >= outputs.size() || slot == -1) {
             error = "unsupported vertex output semantic";
             return false;
@@ -281,11 +283,11 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
         } else if (!pixel &&
                    (type == kRasterOut || type == kAttributeOut || type == kTexcoordOut)) {
             if (type == kRasterOut) {
-                if (index > 1) {
-                    error = "point-size output unsupported";
+                if (index > 2) {
+                    error = "invalid raster output";
                     return false;
                 }
-                index = index == 0 ? 0 : 11;
+                index = index == 0 ? 0 : index == 1 ? 11 : 12;
             } else if (type == kAttributeOut)
                 index += 1;
             else if (p.major >= 3) {

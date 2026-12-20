@@ -149,5 +149,14 @@ void main() {
     varyings[10]=vec4(clamp(fog,0.0,1.0));
     varyings[11]=vec4(params[5].x==1.0?p.z:pos.z);
     gl_Position=pos;
+    // Modes 1/2 use POINTSIZE, modes 3/4 use the vertex declaration.
+    int pointMode=int(params[4].y);
+    float pointSize=pointMode>=3?readAttribute(ic[12].x).x:params[0].w;
+    if(pointMode==2 || pointMode==4) {
+        float distanceFromEye=length(camera.xyz);
+        float attenuation=dot(params[1].xyz,vec3(1.0,distanceFromEye,distanceFromEye*distanceFromEye));
+        pointSize=attenuation>0.0?params[1].w*pointSize*inversesqrt(attenuation):params[4].w;
+    }
+    gl_PointSize=clamp(pointSize,params[4].z,params[4].w);
     if(params[5].x!=1.0) gl_Position.xy+=params[0].xy*gl_Position.w;
 }

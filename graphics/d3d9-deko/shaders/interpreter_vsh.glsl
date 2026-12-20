@@ -25,6 +25,7 @@ void main() {
     for(int i=0;i<16;++i) v[i]=readAttribute(i);
     executeD9(uint(params[0].z),false);
     gl_Position=outputs[0];
+    gl_PointSize=clamp(outputs[12].x,params[4].z,params[4].w);
     gl_Position.xy+=params[0].xy*gl_Position.w;
     for(int i=0;i<11;++i) setVaryingD9(i,outputs[i+1]);
     varyings[11]=vec4(gl_Position.z);
