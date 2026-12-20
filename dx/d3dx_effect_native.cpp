@@ -3788,6 +3788,8 @@ D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device,
         out.bindings_changed = false;
         return out;
     }
+    const auto revision = device.native.state().revision();
+    const bool recording = device.native.state().recording_state_block();
     const auto before = d3d9_current_bindings(device);
     StateSink sink{false, &device, nullptr, &values};
     for (const auto &st : states) {
@@ -3799,14 +3801,18 @@ D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device,
     effect.spare_values = std::move(values);
     effect.pass_version = ctx.now;
     effect.pass = int32_t(index);
-    const auto after = d3d9_current_bindings(device);
     D3dxEffectRunResult out{};
     out.status = ok_status();
     out.commands = std::move(commands);
     out.reserved = false;
-    out.bindings_changed = !bindings_equal(before.live, after.live) ||
-                           before.recording_active != after.recording_active ||
-                           !bindings_equal(before.recording, after.recording);
+    out.bindings_changed = false;
+    if (recording || device.native.state().recording_state_block() ||
+        revision != device.native.state().revision()) {
+        const auto after = d3d9_current_bindings(device);
+        out.bindings_changed = !bindings_equal(before.live, after.live) ||
+                               before.recording_active != after.recording_active ||
+                               !bindings_equal(before.recording, after.recording);
+    }
     return out;
 }
 

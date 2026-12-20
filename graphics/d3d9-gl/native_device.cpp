@@ -73,6 +73,11 @@ std::uint64_t next_shader_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
 }
+
+std::uint64_t next_sampling_revision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
 std::uint64_t next_transform_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
@@ -587,6 +592,7 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 } // namespace
 
 NativeDeviceState::NativeDeviceState() {
+    state_.sampling_revision = next_sampling_revision();
     state_.raster_revision = next_raster_revision();
     state_.fixed_revision = next_fixed_revision();
     state_.transform_revision = next_transform_revision();
@@ -982,6 +988,7 @@ bool NativeDeviceState::set_sampler_state(std::uint32_t sampler, std::uint32_t s
         state_.sampler_states[stage][state] != value) {
         state_.sampler_states[stage][state] = value;
         state_.sampler_state_valid[stage].set(state);
+        state_.sampling_revision = next_sampling_revision();
         changed();
     }
     return true;
@@ -1041,6 +1048,7 @@ bool NativeDeviceState::set_texture(std::uint32_t sampler, std::uint32_t resourc
     }
     if (state_.textures[stage] != resource) {
         state_.textures[stage] = resource;
+        state_.sampling_revision = next_sampling_revision();
         changed();
     }
     return true;
@@ -1860,6 +1868,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.fixed_revision = next_fixed_revision();
     state_.constant_revision = next_constants;
     state_.transform_revision = next_transform_revision();
+    state_.sampling_revision = next_sampling_revision();
 }
 
 void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
@@ -1952,9 +1961,14 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     state_.constant_revision[0] += vs_constants;
     state_.constant_revision[1] += ps_constants;
 
-    differs |= update(state_.sampler_states, src.sampler_states);
-    differs |= update(state_.sampler_state_valid, src.sampler_state_valid);
-    differs |= update(state_.textures, src.textures);
+    if (!previous || previous->sampling != src.sampling_revision) {
+        bool sampling = update(state_.sampler_states, src.sampler_states);
+        sampling |= update(state_.sampler_state_valid, src.sampler_state_valid);
+        sampling |= update(state_.textures, src.textures);
+        if (sampling)
+            state_.sampling_revision = next_sampling_revision();
+        differs |= sampling;
+    }
     for (std::size_t i = 0; i < state_.streams.size(); ++i) {
         const auto &a = state_.streams[i];
         const auto &b = src.streams[i];
@@ -2228,6 +2242,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
         });
         for (std::size_t stage = 0; stage < block.values.sampler_state_valid.size(); ++stage)
             visit_set_bits(block.values.sampler_state_valid[stage], [&](std::size_t state) {
+                differs |= !next.sampler_state_valid[stage].test(state);
                 assign(next.sampler_states[stage][state],
                        block.values.sampler_states[stage][state]);
                 next.sampler_state_valid[stage].set(state);
@@ -2351,6 +2366,11 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                                                  block.values.pixel_bool_constants,
                                                  next.pixel_bool_constants);
         if (differs) {
+            if (block.textures.any() ||
+                std::any_of(block.values.sampler_state_valid.begin(),
+                            block.values.sampler_state_valid.end(),
+                            [](const auto &states) { return states.any(); }))
+                next.sampling_revision = next_sampling_revision();
             if (block.values.render_state_valid.any() || block.viewport || block.scissor)
                 next.raster_revision = next_raster_revision();
             if (block.material || block.all_lights || !block.values.lights.empty() ||

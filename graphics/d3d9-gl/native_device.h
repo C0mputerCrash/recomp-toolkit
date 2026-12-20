@@ -253,18 +253,20 @@ struct NativeDeviceSnapshot {
     std::array<std::int32_t, 16 * 4> pixel_int_constants{};
     std::array<std::uint32_t, 16> vertex_bool_constants{};
     std::array<std::uint32_t, 16> pixel_bool_constants{};
-    std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, fixed_revision = 0;
+    std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, fixed_revision = 0,
+                  sampling_revision = 0;
     std::array<std::uint64_t, 2> constant_revision{};
 };
 
 // Revisions from the last successful synchronization of the same source.
 struct NativeSyncRevisions {
-    std::uint64_t raster = 0, fixed = 0, transform = 0;
+    std::uint64_t raster = 0, fixed = 0, transform = 0, sampling = 0;
     std::array<std::uint64_t, 2> constants{};
 
     explicit NativeSyncRevisions(const NativeDeviceSnapshot &snapshot)
         : raster(snapshot.raster_revision), fixed(snapshot.fixed_revision),
-          transform(snapshot.transform_revision), constants(snapshot.constant_revision) {}
+          transform(snapshot.transform_revision), sampling(snapshot.sampling_revision),
+          constants(snapshot.constant_revision) {}
 };
 
 struct NativeStateBlock {

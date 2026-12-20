@@ -1048,25 +1048,16 @@ D3d9BlockBindingsResult d3d9_state_block_bindings(const D3d9Device &device, uint
 
 D3d9BindingSnapshot d3d9_current_bindings(const D3d9Device &device) {
     D3d9BindingSnapshot snap{};
-    snap.live.indices = device.native.state().get_indices();
-    snap.live.declaration = device.native.state().get_declaration();
-    snap.live.vertex_shader = device.native.state().get_shader(false);
-    snap.live.pixel_shader = device.native.state().get_shader(true);
-    for (uint32_t i = 0; i < 16; ++i) {
-        d3d9_gl::NativeStreamBinding binding{};
-        if (device.native.state().get_stream_source(i, binding))
-            snap.live.streams[i] = binding.resource;
-    }
-    for (uint32_t s = 0; s < 16; ++s) {
-        uint32_t tid = 0;
-        if (device.native.state().get_texture(s, tid))
-            snap.live.textures[s] = tid;
-    }
-    for (uint32_t v = 0; v < snap.live.vertex_textures.size(); ++v) {
-        uint32_t tid = 0;
-        if (device.native.state().get_texture(d3d9_gl::native_vertex_sampler_stage + v, tid))
-            snap.live.vertex_textures[v] = tid;
-    }
+    const auto &state = device.native.state().snapshot();
+    snap.live.indices = state.indices;
+    snap.live.declaration = state.declaration;
+    snap.live.vertex_shader = state.vertex_shader;
+    snap.live.pixel_shader = state.pixel_shader;
+    for (size_t i = 0; i < snap.live.streams.size(); ++i)
+        snap.live.streams[i] = state.streams[i].resource;
+    std::copy_n(state.textures.begin(), snap.live.textures.size(), snap.live.textures.begin());
+    std::copy_n(state.textures.begin() + 17, snap.live.vertex_textures.size(),
+                snap.live.vertex_textures.begin());
     if (const auto *rec = device.native.state().recording_block()) {
         snap.recording_active = true;
         snap.recording = bindings_from_state_block(*rec);
