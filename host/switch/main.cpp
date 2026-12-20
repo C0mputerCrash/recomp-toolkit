@@ -242,6 +242,8 @@ void apply_switch_defaults() {
         os_setenv("RECOMP_DEKO3D_JIT", "1");
     if (file_exists(g_app_dir + "/deko-capture.flag"))
         os_setenv("RECOMP_DEKO3D_CAPTURE", "1");
+    if (file_exists(g_app_dir + "/deko-pipeline-check.flag"))
+        os_setenv("RECOMP_DEKO3D_PIPELINE_CHECK", "1");
     if (file_exists(g_app_dir + "/deko-direct-present.flag"))
         os_setenv("RECOMP_DEKO3D_DIRECT_PRESENT", "1");
     if (file_exists(g_app_dir + "/deko-conservative-flush.flag"))

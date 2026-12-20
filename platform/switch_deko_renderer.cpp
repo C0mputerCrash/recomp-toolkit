@@ -1990,6 +1990,9 @@ struct Renderer::Impl {
         }
         std::fprintf(stderr, "[deko3d] swapchain created\n");
         std::fflush(stderr);
+        const char *check = os_getenv("RECOMP_DEKO3D_PIPELINE_CHECK");
+        if (check && check[0] == '1')
+            check_pipeline();
         const char *uncapped = os_getenv("RECOMP_RENDER_UNCAPPED");
         if (uncapped && uncapped[0] == '1')
             dkSwapchainSetSwapInterval(swapchain, 0);
@@ -2798,6 +2801,138 @@ struct Renderer::Impl {
         dkCmdBufBindDepthStencilState(commands, &ds);
         dkCmdBufSetStencil(commands, DkFace_FrontAndBack, std::uint8_t(s.stencil_write_mask),
                            std::uint8_t(s.stencil_ref), std::uint8_t(s.stencil_read_mask));
+    }
+
+    void check_pipeline() {
+        constexpr unsigned side = 32, bytes = side * side * 4;
+        Image target, texture;
+        if (!make_image(target, DkImageFormat_RGBA8_Unorm, DkImageType_2D, side, side, 1, 1,
+                        true)) {
+            std::fprintf(stderr, "[deko3d-check] target allocation failed\n");
+            return;
+        }
+        if (!make_image(texture, DkImageFormat_RGBA8_Unorm, DkImageType_2D, 4, 4, 1, 1, false)) {
+            std::fprintf(stderr, "[deko3d-check] texture allocation failed\n");
+            return;
+        }
+        auto readback =
+            block(device, bytes * 2, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached);
+        if (!readback) {
+            std::fprintf(stderr, "[deko3d-check] readback allocation failed\n");
+            return;
+        }
+        const float vertices[][8] = {
+            {-.75f, -.75f, .5f, 1, 1, 0, 0, 1},
+            {.75f, -.75f, .5f, 1, 1, 0, 0, 1},
+            {0, .75f, .5f, 1, 1, 0, 0, 1},
+        };
+        Constants vs{}, ps{};
+        vs.ints[0] = 1;
+        std::fill(vs.ints.begin() + 8, vs.ints.end(), -1);
+        vs.ints[8] = 1;
+        vs.ints[10] = 1;
+        ps.params[28] = 1;
+        Constants textured = ps;
+        textured.params[28] = 2;
+        textured.params[29] = 2;
+        std::uint32_t texels[16];
+        std::fill_n(texels, 16, 0xff00ff00u);
+        std::uint32_t vertex_offset, texture_offset, vu, vs_state, pu, ps_state, tu, tex_state;
+        if (!upload(vertices, sizeof(vertices), 16, vertex_offset) ||
+            !upload(texels, sizeof(texels), 256, texture_offset) ||
+            !upload_constants(0, vs, sizeof(vs.floats), vu, vs_state) ||
+            !upload_constants(1, ps, sizeof(ps.floats), pu, ps_state) ||
+            !upload_constants(1, textured, sizeof(textured.floats), tu, tex_state)) {
+            std::fprintf(stderr, "[deko3d-check] upload failed\n");
+            dkMemBlockDestroy(readback);
+            return;
+        }
+        auto *images = static_cast<DkImageDescriptor *>(dkMemBlockGetCpuAddr(descriptors));
+        auto *sampler_set = static_cast<DkSamplerDescriptor *>(dkMemBlockGetCpuAddr(samplers));
+        dkImageDescriptorInitialize(images, &texture.view, false, false);
+        DkSampler sampler;
+        dkSamplerDefaults(&sampler);
+        sampler.minFilter = sampler.magFilter = DkFilter_Nearest;
+        sampler.mipFilter = DkMipFilter_None;
+        sampler.wrapMode[0] = sampler.wrapMode[1] = DkWrapMode_ClampToEdge;
+        dkSamplerDescriptorInitialize(sampler_set, &sampler);
+        dkCmdBufBarrier(commands, DkBarrier_None,
+                        DkInvalidateFlags_Shader | DkInvalidateFlags_L2Cache |
+                            DkInvalidateFlags_Descriptors);
+        DkImageRect tex_rect{0, 0, 0, 4, 4, 1};
+        DkCopyBuf tex_copy{address(texture_offset), 0, 0};
+        dkCmdBufCopyBufferToImage(commands, &tex_copy, &texture.view, &tex_rect, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_Image);
+        const DkImageView *target_view = &target.view;
+        dkCmdBufBindRenderTargets(commands, &target_view, 1, nullptr);
+        DkScissor sc{0, 0, side, side};
+        dkCmdBufSetScissors(commands, 0, &sc, 1);
+        dkCmdBufClearColorFloat(commands, 0, DkColorMask_RGBA, 0, 0, 1, 1);
+        d3d9_gl::RasterPlan raster;
+        raster.width = raster.height = raster.right = raster.bottom = side;
+        raster.draw.cull = false;
+        raster_state(raster, false, false);
+        const DkShader *stages[] = {&fast_vertex, &fast_fragment};
+        dkCmdBufBindShaders(commands, DkStageFlag_Vertex | DkStageFlag_Fragment, stages, 2);
+        dkCmdBufBindImageDescriptorSet(commands, dkMemBlockGetGpuAddr(descriptors), 1);
+        dkCmdBufBindSamplerDescriptorSet(commands, dkMemBlockGetGpuAddr(samplers), 1);
+        bind_uniform(0, DkStage_Vertex, 0, vu, sizeof(vs.floats));
+        bind_uniform(1, DkStage_Fragment, 0, pu, sizeof(ps.floats));
+        bind_uniform(2, DkStage_Vertex, 1, vs_state, sizeof(Constants) - sizeof(vs.floats));
+        bind_uniform(3, DkStage_Fragment, 1, ps_state, sizeof(Constants) - sizeof(ps.floats));
+        DkVtxAttribState attrs[16]{};
+        for (auto &a : attrs) {
+            a.size = DkVtxAttribSize_4x32;
+            a.type = DkVtxAttribType_Float;
+        }
+        attrs[1].offset = 4 * sizeof(float);
+        DkVtxBufferState stream{sizeof(vertices[0]), 0};
+        DkBufExtents buffer{address(vertex_offset), sizeof(vertices)};
+        dkCmdBufBindVtxAttribState(commands, attrs, 16);
+        dkCmdBufBindVtxBufferState(commands, &stream, 1);
+        dkCmdBufBindVtxBuffers(commands, 0, &buffer, 1);
+        dkCmdBufDraw(commands, DkPrimitive_Triangles, 3, 1, 0, 0);
+        DkImageRect rect{0, 0, 0, side, side, 1};
+        DkCopyBuf copy{dkMemBlockGetGpuAddr(readback), 0, 0};
+        image_barrier();
+        dkCmdBufCopyImageToBuffer(commands, &target.view, &rect, &copy, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkCmdBufClearColorFloat(commands, 0, DkColorMask_RGBA, 0, 0, 1, 1);
+        bind_uniform(1, DkStage_Fragment, 0, tu, sizeof(textured.floats));
+        bind_uniform(3, DkStage_Fragment, 1, tex_state,
+                     sizeof(Constants) - sizeof(textured.floats));
+        dkCmdBufDraw(commands, DkPrimitive_Triangles, 3, 1, 0, 0);
+        image_barrier();
+        DkCopyBuf textured_copy{dkMemBlockGetGpuAddr(readback) + bytes, 0, 0};
+        dkCmdBufCopyImageToBuffer(commands, &target.view, &rect, &textured_copy, 0);
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        pending = true;
+        submit();
+        dkQueueWaitIdle(queue);
+        const auto *pixels = static_cast<const std::uint8_t *>(dkMemBlockGetCpuAddr(readback));
+        auto matches = [&](unsigned x, unsigned y, unsigned r, unsigned g, unsigned b,
+                           unsigned offset = 0) {
+            const auto *p = pixels + offset + (y * side + x) * 4;
+            return p[0] == r && p[1] == g && p[2] == b && p[3] == 255;
+        };
+        unsigned red = 0, blue = 0;
+        for (unsigned y = 0; y < side; ++y)
+            for (unsigned x = 0; x < side; ++x) {
+                red += matches(x, y, 255, 0, 0);
+                blue += matches(x, y, 0, 0, 255);
+            }
+        const bool color_pass = matches(side / 2, side / 2, 255, 0, 0) &&
+                                matches(0, 0, 0, 0, 255) && red > 100 && blue > 100 &&
+                                red + blue == side * side;
+        const bool texture_pass =
+            matches(side / 2, side / 2, 0, 255, 0, bytes) && matches(0, 0, 0, 0, 255, bytes);
+        std::fprintf(stderr, "[deko3d-check] %s color=%s texture=%s red=%u blue=%u other=%u\n",
+                     color_pass && texture_pass ? "PASS" : "FAIL", color_pass ? "PASS" : "FAIL",
+                     texture_pass ? "PASS" : "FAIL", red, blue, side * side - red - blue);
+        dkMemBlockDestroy(readback);
+        invalidate_bindings();
+        raster_gpu_valid = false;
+        cpu_l2_dirty = true;
     }
 
     bool draw(const d3d9_gl::NativeD3d9Device &native, const d3d9_gl::BoundDrawRequest &request,

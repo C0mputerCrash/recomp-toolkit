@@ -1,5 +1,13 @@
 # deko3d renderer
 
+With `deko-pipeline-check.flag` beside the NRO, startup renders a red triangle
+over a blue offscreen target using the fast vertex and fragment shaders. The
+GPU readback is checked and reported as `[deko3d-check] PASS` or `FAIL` in
+`switch-latest.log`. A second draw samples an uploaded green texture. The check
+covers basic vertex, raster, texture upload, sampling and readback paths. It does
+not validate arbitrary game textures or D3D9 shaders. The flag
+adds a GPU wait at startup and should be absent for performance measurements.
+
 For visual diagnosis, place `deko-capture.flag` beside the NRO. At frames 120,
 1200 and 3600 the renderer saves paired backbuffer and swapchain BMPs beside the
 NRO and logs their RGB difference count. Capturing waits for the GPU and writes
