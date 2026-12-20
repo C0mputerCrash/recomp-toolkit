@@ -35,7 +35,7 @@ vec4 sampleD9(uint slot, vec4 coord, bool explicitLod, bool projected, bool bias
     else if(kind==3u) {
         vec3 depthCoord=vec3(coord.xy,clamp(coord.z,0.0,1.0));
         float depth=explicitLod?textureLod(sampler2DShadow(handle),depthCoord,coord.w):
-                                textureGrad(sampler2DShadow(handle),depthCoord,vec2(0.0),vec2(0.0));
+                                texture(sampler2DShadow(handle),depthCoord,lod);
         color=vec4(vec3(depth),1.0);
     }
     else {
@@ -88,7 +88,7 @@ vec4 stageOp(int op, vec4 a, vec4 b, vec4 c, vec4 tex, vec4 current) {
     if(op==19) return a*b+vec4(a.a);
     if(op==20) return a+b*(1.0-a.a);
     if(op==21) return (vec4(1.0)-a)*b+vec4(a.a);
-    if(op==24) return vec4(dot(2.0*a.rgb-1.0,2.0*b.rgb-1.0));
+    if(op==24) return vec4(clamp(dot(2.0*a.rgb-1.0,2.0*b.rgb-1.0),0.0,1.0));
     if(op==25) return a*b+c;
     if(op==26) return mix(b,a,c);
     return current;
@@ -135,6 +135,10 @@ vec4 fixedStages() {
         vec4 aa=stageArg(y.x,stage,tex,current,temp), ab=stageArg(y.y,stage,tex,current,temp);
         vec4 ac=stageArg(y.w&255,stage,tex,current,temp);
         vec4 alpha=stageOp(x.w,aa,ab,ac,tex,current);
+        // DOTPRODUCT3 color operations also supply alpha. An alpha-only
+        // DOTPRODUCT3 uses the RGB components of its selected arguments.
+        if(x.x==24) alpha=rgb;
+        else if(x.w==24) alpha=stageOp(24,aa,ab,ac,tex,current);
         vec4 result=clamp(vec4(rgb.rgb,alpha.a),0.0,1.0);
         if((y.w>>8)==5) temp=result; else current=result;
     }
