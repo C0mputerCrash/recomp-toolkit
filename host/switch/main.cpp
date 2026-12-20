@@ -146,6 +146,11 @@ bool setting_enabled(const char *name, const char *flag) {
     return file_exists(g_app_dir + "/" + flag);
 }
 
+void set_default_env(const char *name, const char *value) {
+    if (!os_getenv(name))
+        os_setenv(name, value);
+}
+
 bool dir_exists(const std::string &path) {
     OsStat st{};
     return os_stat(path.c_str(), &st) == 0 && st.is_dir;
@@ -826,12 +831,16 @@ static int switch_app_main(int argc, char **argv) {
                 interval = unsigned(n);
         }
         frame_metrics_enable(interval);
-        os_setenv("RECOMP_PROFILE_PERIOD_MS", "5");
-        os_setenv("RECOMP_PROFILE_REPORT_SECONDS", "0");
-        os_setenv("RECOMP_PROFILE_INTERVAL", "1");
-        os_setenv("RECOMP_PROFILE_TOP", "25");
+        set_default_env("RECOMP_PROFILE_PERIOD_MS", "5");
+        set_default_env("RECOMP_PROFILE_REPORT_SECONDS", "0");
+        set_default_env("RECOMP_PROFILE_INTERVAL", "1");
+        set_default_env("RECOMP_PROFILE_TOP", "25");
         profile_enable();
-        log_line("[switch] CPU sampling enabled: period=5ms frame_interval=%u", interval);
+        log_line("[switch] CPU sampling enabled: period=%sms report_seconds=%s top=%s "
+                 "frame_interval=%u",
+                 os_getenv("RECOMP_PROFILE_PERIOD_MS"),
+                 os_getenv("RECOMP_PROFILE_REPORT_SECONDS"), os_getenv("RECOMP_PROFILE_TOP"),
+                 interval);
     }
 
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
