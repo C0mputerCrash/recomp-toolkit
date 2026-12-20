@@ -139,6 +139,12 @@ bool file_exists(const std::string &path) {
     return os_stat(path.c_str(), &st) == 0 && st.is_regular;
 }
 
+bool setting_enabled(const char *name, const char *flag) {
+    if (const char *value = os_getenv(name))
+        return value[0] == '1' && value[1] == '\0';
+    return file_exists(g_app_dir + "/" + flag);
+}
+
 bool dir_exists(const std::string &path) {
     OsStat st{};
     return os_stat(path.c_str(), &st) == 0 && st.is_dir;
@@ -794,12 +800,13 @@ static int switch_app_main(int argc, char **argv) {
     }
     log_line("[switch] paths configured ok");
     switch_system_init(g_app_dir.c_str(), log_line);
-    if (file_exists(g_app_dir + "/frame-timing.flag"))
+    if (setting_enabled("RECOMP_FRAME_TIMING", "frame-timing.flag"))
         frame_timing_enable();
-    if (file_exists(g_app_dir + "/render-metrics.flag")) {
+    if (setting_enabled("RECOMP_RENDER_METRICS", "render-metrics.flag")) {
         frame_metrics_enable(120);
 #if defined(RECOMP_D3D9_DEKO3D)
-        os_setenv("RECOMP_DEKO3D_METRICS", "1");
+        if (!os_getenv("RECOMP_DEKO3D_METRICS"))
+            os_setenv("RECOMP_DEKO3D_METRICS", "1");
 #endif
         log_line("[switch] render metrics enabled");
     }

@@ -37,6 +37,11 @@ bool flag(const char *dir, const char *name) {
     struct stat st{};
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
+bool setting_enabled(const char *name, const char *dir, const char *flag_name) {
+    if (const char *value = os_getenv(name))
+        return value[0] == '1' && value[1] == '\0';
+    return flag(dir, flag_name);
+}
 void mode_hook(AppletHookType type, void *) {
     if (type == AppletHookType_OnExitRequest)
         exit_requested.store(true, std::memory_order_release);
@@ -115,9 +120,9 @@ void apply_mode() {
 
 void switch_system_init(const char *dir, void (*log)(const char *, ...)) {
     log_line = log;
-    force_docked = flag(dir, "force-docked.flag");
-    no_oc = flag(dir, "no-oc.flag");
-    profiling = flag(dir, "cpu-profile.flag");
+    force_docked = setting_enabled("RECOMP_FORCE_DOCKED", dir, "force-docked.flag");
+    no_oc = setting_enabled("RECOMP_NO_OC", dir, "no-oc.flag");
+    profiling = setting_enabled("RECOMP_CPU_PROFILE", dir, "cpu-profile.flag");
     if (!no_oc) {
         Result rc = smGetService(&service, "sys:clk");
         if (R_SUCCEEDED(rc)) {
