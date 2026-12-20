@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cstdio>
 #include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,29 @@ constexpr std::uint32_t descriptor_count = 16384;
 constexpr std::uint32_t max_batch_draws = 2048;
 constexpr std::size_t resident_buffer_limit = 96 * 1024 * 1024;
 constexpr std::size_t resident_buffer_min = 256 * 1024;
+
+bool same_stencil_face(const d3d9_gl::StencilFace &a, const d3d9_gl::StencilFace &b) {
+    return std::tie(a.func, a.fail, a.zfail, a.pass) == std::tie(b.func, b.fail, b.zfail, b.pass);
+}
+
+bool same_gpu_raster(const d3d9_gl::RasterPlan &a, const d3d9_gl::RasterPlan &b) {
+    const auto &x = a.draw;
+    const auto &y = b.draw;
+    return std::tie(a.x, a.y, a.width, a.height, a.min_z, a.max_z, a.left, a.top, a.right,
+                    a.bottom) == std::tie(b.x, b.y, b.width, b.height, b.min_z, b.max_z, b.left,
+                                          b.top, b.right, b.bottom) &&
+           std::tie(x.depth, x.depth_write, x.blend, x.stencil, x.cull, x.depth_func, x.front_face,
+                    x.cull_face, x.src_rgb, x.dst_rgb, x.src_alpha, x.dst_alpha, x.rgb_op,
+                    x.alpha_op, x.blend_color, x.color_mask, x.stencil_ref, x.stencil_read_mask,
+                    x.stencil_write_mask, x.depth_bias, x.slope_scale_depth_bias) ==
+               std::tie(y.depth, y.depth_write, y.blend, y.stencil, y.cull, y.depth_func,
+                        y.front_face, y.cull_face, y.src_rgb, y.dst_rgb, y.src_alpha, y.dst_alpha,
+                        y.rgb_op, y.alpha_op, y.blend_color, y.color_mask, y.stencil_ref,
+                        y.stencil_read_mask, y.stencil_write_mask, y.depth_bias,
+                        y.slope_scale_depth_bias) &&
+           same_stencil_face(x.front_stencil, y.front_stencil) &&
+           same_stencil_face(x.back_stencil, y.back_stencil);
+}
 #ifdef RECOMP_D3D9_DEKO3D_JIT
 constexpr std::size_t jit_code_limit = 32 * 1024 * 1024;
 constexpr std::size_t jit_shader_limit = 256;
@@ -695,6 +719,7 @@ struct Renderer::Impl {
     d3d9_gl::NativeViewport raster_viewport{};
     d3d9_gl::NativeScissor raster_scissor{};
     d3d9_gl::RasterPlan cached_raster{};
+    d3d9_gl::RasterPlan gpu_raster{};
     std::uint32_t raster_primitive = 0, raster_width = 0, raster_height = 0;
     std::uint64_t raster_revision = 0;
     bool raster_blending = false, raster_cached = false, raster_gpu_valid = false,
@@ -724,7 +749,7 @@ struct Renderer::Impl {
     std::uint64_t metric_start = 0, metric_frames = 0, metric_draws = 0, metric_bytes = 0,
                   metric_waits = 0;
     std::uint64_t metric_target_binds = 0, metric_vertex_binds = 0, metric_flushes = 0,
-                  metric_shader_flushes = 0;
+                  metric_shader_flushes = 0, metric_raster_binds = 0, metric_raster_reuses = 0;
     std::uint64_t metric_texture_barriers = 0;
     std::uint64_t metric_draw_calls = 0, metric_draw_samples = 0, metric_draw_ns = 0;
     std::uint64_t metric_wait_ns = 0, metric_acquire_ns = 0;
@@ -2705,7 +2730,6 @@ struct Renderer::Impl {
             out = cached_raster;
             return {};
         }
-        raster_gpu_valid = false;
         raster_cached = false;
         auto result =
             d3d9_gl::capture_raster(view, primitive, true, w, h, out, {true, true, blending});
@@ -3211,11 +3235,16 @@ struct Renderer::Impl {
         descriptors_valid = true;
         bind_targets(ptrs, has_depth ? &depth : nullptr);
         if (!raster_gpu_valid || raster_gpu_depth != has_depth ||
-            raster_gpu_stencil != has_stencil) {
+            raster_gpu_stencil != has_stencil || !same_gpu_raster(gpu_raster, raster)) {
             raster_state(raster, has_depth, has_stencil);
             raster_gpu_valid = true;
             raster_gpu_depth = has_depth;
             raster_gpu_stencil = has_stencil;
+            gpu_raster = raster;
+            if (metrics)
+                ++metric_raster_binds;
+        } else if (metrics) {
+            ++metric_raster_reuses;
         }
         const DkShader *shader_stages[] = {
             jit_vs     ? jit_vs
@@ -3460,6 +3489,7 @@ bool Renderer::present(std::string &error) {
                 stderr,
                 "[deko3d] frames=%llu wall_ms=%.3f gpu_sample_ms=%.3f draws=%llu upload_bytes=%llu "
                 "batch_waits=%llu target_binds=%llu vertex_binds=%llu cache_flushes=%llu "
+                "raster_binds/reuses=%llu/%llu "
                 "shader_flushes=%llu "
                 "constant_hits/misses=%llu/%llu "
                 "texture_barriers=%llu "
@@ -3477,6 +3507,8 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
                 (unsigned long long)i.metric_target_binds,
                 (unsigned long long)i.metric_vertex_binds, (unsigned long long)i.metric_flushes,
+                (unsigned long long)i.metric_raster_binds,
+                (unsigned long long)i.metric_raster_reuses,
                 (unsigned long long)i.metric_shader_flushes,
                 (unsigned long long)i.metric_constant_hits,
                 (unsigned long long)i.metric_constant_misses,
@@ -3502,6 +3534,7 @@ bool Renderer::present(std::string &error) {
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
             i.metric_target_binds = i.metric_vertex_binds = i.metric_flushes = 0;
+            i.metric_raster_binds = i.metric_raster_reuses = 0;
             i.metric_shader_flushes = 0;
             i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_texture_barriers = 0;
