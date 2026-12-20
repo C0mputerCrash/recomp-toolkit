@@ -111,7 +111,7 @@ bool image_format(std::uint32_t format, DkImageFormat &out) {
         out = DkImageFormat_BGRA8_Unorm;
         return true;
     case 23:
-        out = DkImageFormat_RGB565_Unorm;
+        out = DkImageFormat_BGR565_Unorm;
         return true;
     case 20:
     case 24:
@@ -4341,6 +4341,7 @@ struct Renderer::Impl {
         case DkImageFormat_R8_Unorm:
             return 1;
         case DkImageFormat_RGB565_Unorm:
+        case DkImageFormat_BGR565_Unorm:
         case DkImageFormat_RG8_Unorm:
         case DkImageFormat_RG8_Snorm:
         case DkImageFormat_R16_Unorm:

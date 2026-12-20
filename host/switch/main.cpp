@@ -263,7 +263,7 @@ void apply_switch_defaults() {
     else if (file_exists(g_app_dir + "/deko-bisect.flag"))
         os_setenv("RECOMP_DEKO3D_BISECT", "1");
     else
-        os_setenv("RECOMP_DEKO3D_BISECT", "1");
+        os_setenv("RECOMP_DEKO3D_BISECT", "0");
 #else
     if (!os_getenv("RECOMP_D3D9_BACKEND"))
         os_setenv("RECOMP_D3D9_BACKEND", "gl");
