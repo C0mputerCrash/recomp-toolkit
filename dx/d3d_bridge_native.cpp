@@ -3756,11 +3756,7 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     if (src.synced_destination == &dst && src.synced_source_revision == source_revision &&
         src.synced_destination_revision == dst.state().snapshot().revision)
         return;
-    auto snap = src.native.state().snapshot();
-    const auto &cur = dst.state().snapshot();
-    snap.render_targets = cur.render_targets;
-    snap.depth_stencil = cur.depth_stencil;
-    dst.state().restore_snapshot(snap);
+    dst.state().sync_snapshot(src.native.state().snapshot());
     bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);

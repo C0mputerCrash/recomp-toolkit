@@ -1816,6 +1816,104 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.transform_revision = next_transform_revision();
 }
 
+void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src) {
+    auto update = [](auto &dst, const auto &value) {
+        if (dst == value)
+            return false;
+        dst = value;
+        return true;
+    };
+    auto update_bytes = [](auto &dst, const auto &value) {
+        if (!std::memcmp(dst.data(), value.data(), dst.size() * sizeof(dst[0])))
+            return false;
+        dst = value;
+        return true;
+    };
+    bool differs = false;
+    bool raster = update(state_.render_states, src.render_states);
+    raster |= update(state_.render_state_valid, src.render_state_valid);
+    const NativeViewport v = src.viewport_explicit
+                                 ? src.viewport
+                                 : NativeViewport{0, 0, target_width_, target_height_, 0.0f, 1.0f};
+    const auto &old_v = state_.viewport;
+    if (old_v.x != v.x || old_v.y != v.y || old_v.width != v.width || old_v.height != v.height ||
+        old_v.min_z != v.min_z || old_v.max_z != v.max_z) {
+        state_.viewport = v;
+        raster = true;
+    }
+    const NativeScissor s = src.scissor_explicit
+                                ? src.scissor
+                                : NativeScissor{0, 0, static_cast<std::int32_t>(target_width_),
+                                                static_cast<std::int32_t>(target_height_)};
+    const auto &old_s = state_.scissor;
+    if (old_s.left != s.left || old_s.top != s.top || old_s.right != s.right ||
+        old_s.bottom != s.bottom) {
+        state_.scissor = s;
+        raster = true;
+    }
+    raster |= update(state_.viewport_explicit, src.viewport_explicit);
+    raster |= update(state_.scissor_explicit, src.scissor_explicit);
+    if (raster)
+        state_.raster_revision = next_raster_revision();
+
+    bool fixed = update(state_.texture_stage_states, src.texture_stage_states);
+    fixed |= update(state_.texture_stage_state_valid, src.texture_stage_state_valid);
+    fixed |= update_bytes(state_.material, src.material);
+    fixed |= update(state_.light_enabled, src.light_enabled);
+    fixed |= update(state_.clip_planes, src.clip_planes);
+    bool lights_equal = state_.lights.size() == src.lights.size();
+    if (lights_equal) {
+        auto a = state_.lights.begin();
+        auto b = src.lights.begin();
+        for (; a != state_.lights.end(); ++a, ++b) {
+            if (a->first != b->first || a->second.type != b->second.type ||
+                std::memcmp(a->second.values.data(), b->second.values.data(),
+                            sizeof(a->second.values))) {
+                lights_equal = false;
+                break;
+            }
+        }
+    }
+    if (!lights_equal) {
+        state_.lights = src.lights;
+        fixed = true;
+    }
+    if (fixed)
+        state_.fixed_revision = next_fixed_revision();
+    const bool transforms = update(state_.transforms, src.transforms);
+    if (transforms)
+        state_.transform_revision = next_transform_revision();
+
+    bool vs_constants = update_bytes(state_.vertex_float_constants, src.vertex_float_constants);
+    vs_constants |= update(state_.vertex_int_constants, src.vertex_int_constants);
+    vs_constants |= update(state_.vertex_bool_constants, src.vertex_bool_constants);
+    bool ps_constants = update_bytes(state_.pixel_float_constants, src.pixel_float_constants);
+    ps_constants |= update(state_.pixel_int_constants, src.pixel_int_constants);
+    ps_constants |= update(state_.pixel_bool_constants, src.pixel_bool_constants);
+    state_.constant_revision[0] += vs_constants;
+    state_.constant_revision[1] += ps_constants;
+
+    differs |= update(state_.sampler_states, src.sampler_states);
+    differs |= update(state_.sampler_state_valid, src.sampler_state_valid);
+    differs |= update(state_.textures, src.textures);
+    for (std::size_t i = 0; i < state_.streams.size(); ++i) {
+        const auto &a = state_.streams[i];
+        const auto &b = src.streams[i];
+        if (a.resource != b.resource || a.offset != b.offset || a.stride != b.stride ||
+            a.frequency != b.frequency) {
+            state_.streams[i] = b;
+            differs = true;
+        }
+    }
+    differs |= update(state_.indices, src.indices);
+    differs |= update(state_.fvf, src.fvf);
+    differs |= update(state_.declaration, src.declaration);
+    differs |= update(state_.vertex_shader, src.vertex_shader);
+    differs |= update(state_.pixel_shader, src.pixel_shader);
+    if (differs || raster || fixed || transforms || vs_constants || ps_constants)
+        changed();
+}
+
 bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock &block) const {
     if (recording_block_ || (type != native_state_block_all && type != native_state_block_pixel &&
                              type != native_state_block_vertex))

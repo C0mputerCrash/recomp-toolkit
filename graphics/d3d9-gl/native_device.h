@@ -345,6 +345,7 @@ class NativeDeviceState {
         return state_;
     }
     void restore_snapshot(const NativeDeviceSnapshot &snapshot);
+    void sync_snapshot(const NativeDeviceSnapshot &snapshot);
     bool create_state_block(std::uint32_t type, NativeStateBlock &block) const;
     bool begin_state_block();
     bool end_state_block(NativeStateBlock &block);
