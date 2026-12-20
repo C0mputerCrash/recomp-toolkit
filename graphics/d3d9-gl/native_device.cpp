@@ -704,6 +704,8 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
             resource.bytes =
                 std::make_shared<const std::vector<std::uint8_t>>(descriptor.byte_size);
         resources_.emplace(id, std::move(resource));
+        if (!is_buffer(descriptor.kind))
+            ++texture_revision_;
         return true;
     } catch (const std::bad_alloc &) {
         return false;
@@ -711,7 +713,13 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
 }
 
 bool CpuShadowResources::erase(std::uint32_t id) {
-    return resources_.erase(id) != 0;
+    const auto it = resources_.find(id);
+    if (it == resources_.end())
+        return false;
+    if (!is_buffer(it->second.descriptor.kind))
+        ++texture_revision_;
+    resources_.erase(it);
+    return true;
 }
 
 bool CpuShadowResources::contains(std::uint32_t id) const {
@@ -751,6 +759,8 @@ bool CpuShadowResources::set_texture_lod(std::uint32_t id, std::uint32_t value,
     // D3DPOOL_MANAGED only. Other pools keep LOD zero.
     if (resource.descriptor.pool == 1)
         resource.lod = std::min(value, resource.descriptor.levels - 1);
+    if (resource.lod != previous)
+        ++texture_revision_;
     return true;
 }
 
@@ -795,6 +805,7 @@ bool CpuShadowResources::write_subresource(std::uint32_t id,
                                                 it->second.descriptor.levels)] = {
             subresource, std::move(snapshot)};
         ++it->second.generation;
+        ++texture_revision_;
         return true;
     } catch (const std::bad_alloc &) {
         return false;

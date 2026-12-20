@@ -787,7 +787,8 @@ struct Renderer::Impl {
     std::array<std::size_t, 2> retired_image_bytes{};
     struct TextureBindingCache {
         std::uint32_t resource = 0, lod = 0, handle = 0, flags = 0;
-        std::uint64_t generation = 0;
+        std::uint64_t generation = 0, revision = 0;
+        const d3d9_gl::CpuShadowResources *owner = nullptr;
         std::array<std::uint32_t, 14> states{};
         std::bitset<14> valid_states{};
         Image *image = nullptr;
@@ -955,6 +956,18 @@ struct Renderer::Impl {
     bool default_attribute_valid = false;
     std::uint32_t bound_image_count = 0, bound_sampler_count = 0;
     bool targets_valid = false, vertices_valid = false, descriptors_valid = false;
+    struct ResolvedTargets {
+        const d3d9_gl::CpuShadowResources *owner = nullptr;
+        std::uint64_t revision = 0;
+        std::array<d3d9_gl::NativeTargetBinding, 4> colors{};
+        d3d9_gl::NativeTargetBinding depth{};
+        std::array<DkImageView, 4> views{};
+        std::array<bool, 4> present{};
+        DkImageView depth_view{};
+        DkImageFormat depth_format = DkImageFormat_None;
+        std::uint32_t width = 0, height = 0;
+        bool has_depth = false, has_stencil = false, valid = false;
+    } resolved_targets;
     bool descriptors_dirty = true, shader_data_dirty = true, cpu_l2_dirty = true;
     bool conservative_shader_flush = false;
     std::array<std::uint32_t, 256> raster_states{};
@@ -1856,6 +1869,7 @@ struct Renderer::Impl {
         retired_images[batch_slot].push_back(std::move(it->second));
         images.erase(it);
         targets_valid = false;
+        resolved_targets.valid = false;
         if (retired_image_bytes[batch_slot] >= 64u * 1024u * 1024u ||
             retired_images[batch_slot].size() >= 256)
             rotate_batch();
@@ -2716,6 +2730,31 @@ struct Renderer::Impl {
                  bool &has_stencil, DkImageFormat &depth_image_format, std::uint32_t &w,
                  std::uint32_t &h, std::string &error) {
         const auto &state = native.state().snapshot();
+        const auto &resources = native.resources();
+        auto &cached = resolved_targets;
+        const auto same_binding = [](const auto &a, const auto &b) {
+            return a.view == b.view && a.resource == b.resource && a.face == b.face &&
+                   a.level == b.level && a.volume == b.volume;
+        };
+        bool same = cached.valid && cached.owner == &resources &&
+                    cached.revision == resources.texture_revision() &&
+                    same_binding(cached.depth, state.depth_stencil);
+        for (unsigned i = 0; same && i < colors.size(); ++i)
+            same = same_binding(cached.colors[i], state.render_targets[i]);
+        if (same) {
+            w = cached.width;
+            h = cached.height;
+            has_depth = cached.has_depth;
+            has_stencil = cached.has_stencil;
+            depth_image_format = cached.depth_format;
+            depth = cached.depth_view;
+            for (unsigned i = 0; i < colors.size(); ++i) {
+                colors[i] = cached.views[i];
+                ptrs[i] = cached.present[i] ? &colors[i] : nullptr;
+            }
+            return true;
+        }
+        cached.valid = false;
         w = width;
         h = height;
         has_depth = false;
@@ -2804,6 +2843,22 @@ struct Renderer::Impl {
             }
         } else if (binding.view && binding.view != d3d9_gl::native_implicit_depth_descriptor_id)
             return false;
+        cached.owner = &resources;
+        cached.revision = resources.texture_revision();
+        cached.colors = state.render_targets;
+        cached.depth = state.depth_stencil;
+        for (unsigned i = 0; i < colors.size(); ++i) {
+            cached.present[i] = ptrs[i] != nullptr;
+            if (ptrs[i])
+                cached.views[i] = colors[i];
+        }
+        cached.depth_view = depth;
+        cached.depth_format = depth_image_format;
+        cached.width = w;
+        cached.height = h;
+        cached.has_depth = has_depth;
+        cached.has_stencil = has_stencil;
+        cached.valid = true;
         return true;
     }
 
@@ -3053,16 +3108,13 @@ struct Renderer::Impl {
             }
             const auto slot = pixel ? n : 17u + n;
             auto &cached = texture_bindings[slot];
-            std::uint32_t texture_lod = 0;
-            if (!native.resources().get_texture_lod(texture.value, texture_lod)) {
-                error = "invalid deko3d texture LOD";
-                return false;
-            }
-            const auto generation = native.resources().generation(texture.value);
-            if (cached.image && cached.resource == texture.value &&
-                cached.generation == generation && cached.lod == texture_lod &&
-                cached.states == snapshot.sampler_states[slot] &&
-                cached.valid_states == snapshot.sampler_state_valid[slot]) {
+            const auto &resources = native.resources();
+            const auto revision = resources.texture_revision();
+            const bool same_binding = cached.image && cached.owner == &resources &&
+                                      cached.resource == texture.value &&
+                                      cached.states == snapshot.sampler_states[slot] &&
+                                      cached.valid_states == snapshot.sampler_state_valid[slot];
+            auto use_cached = [&]() {
                 if (cached.image->rendered) {
                     texture_barrier_pending = true;
                     texture_vertex_barrier_pending |= !pixel;
@@ -3070,14 +3122,28 @@ struct Renderer::Impl {
                 }
                 c.handles[n] = cached.handle;
                 c.flags[n] = cached.flags;
+            };
+            if (same_binding && cached.revision == revision) {
+                use_cached();
+                continue;
+            }
+            std::uint32_t texture_lod = 0;
+            if (!resources.get_texture_lod(texture.value, texture_lod)) {
+                error = "invalid deko3d texture LOD";
+                return false;
+            }
+            const auto generation = resources.generation(texture.value);
+            if (same_binding && cached.generation == generation && cached.lod == texture_lod) {
+                cached.revision = revision;
+                use_cached();
                 continue;
             }
             NativeResourceDescriptor desc;
-            if (!native.resources().descriptor(texture.value, desc)) {
+            if (!resources.descriptor(texture.value, desc)) {
                 error = "missing texture descriptor";
                 return false;
             }
-            Image *image = resource_image(native.resources(), texture.value, error);
+            Image *image = resource_image(resources, texture.value, error);
             if (!image)
                 return false;
             if (image->rendered) {
@@ -3215,6 +3281,8 @@ struct Renderer::Impl {
                       c.handles[n],
                       kind,
                       generation,
+                      revision,
+                      &resources,
                       snapshot.sampler_states[slot],
                       snapshot.sampler_state_valid[slot],
                       image};
@@ -4971,6 +5039,7 @@ bool Renderer::present(std::string &error) {
     if (i.direct_present) {
         i.direct_slot = -1;
         i.targets_valid = false;
+        i.resolved_targets.valid = false;
     }
     if (phase.active) {
         i.watchdog_present_ns.store(os_monotonic_ns());
