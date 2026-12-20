@@ -1,5 +1,6 @@
 #include "d3d_bridge_native_internal.h"
 #include "guest_memory.h"
+#include "../platform/os.h"
 
 #include "../graphics/d3d9-gl/color_target_format.h"
 #include "../graphics/d3d9-gl/glsl_translator.h"
@@ -107,6 +108,8 @@ bool format_layout(uint32_t fmt, uint32_t width, uint32_t height, uint32_t &pitc
     case kFmtX4R4G4B4:
     case kFmtA8L8:
     case kFmtL16:
+    case 60u:
+    case 61u:
     case kFmtD16:
     case kFmtR16F:
         bpp = 2;
@@ -120,6 +123,8 @@ bool format_layout(uint32_t fmt, uint32_t width, uint32_t height, uint32_t &pitc
     case kFmtX8B8G8R8:
     case kFmtG16R16:
     case kFmtA2R10G10B10:
+    case 62u:
+    case 63u:
     case kFmtD24S8:
     case kFmtD24X8:
     case kFmtD32:
@@ -3631,6 +3636,34 @@ bool gl_texture_format_ok(uint32_t fmt) {
            bool(d3d9_gl::float_color_format(fmt));
 }
 
+bool texture_format_ok(uint32_t fmt) {
+    const char *backend = os_getenv("RECOMP_D3D9_BACKEND");
+    if (!backend || std::strcmp(backend, "deko3d") != 0)
+        return gl_texture_format_ok(fmt);
+    switch (fmt) {
+    case kFmtR8G8B8:
+    case kFmtX1R5G5B5:
+    case kFmtA1R5G5B5:
+    case kFmtA4R4G4B4:
+    case kFmtX4R4G4B4:
+    case kFmtA8B8G8R8:
+    case kFmtX8B8G8R8:
+    case kFmtG16R16:
+    case kFmtA2R10G10B10:
+    case kFmtA16B16G16R16:
+    case kFmtL8:
+    case kFmtA8L8:
+    case 60u:
+    case 61u:
+    case 62u:
+    case 63u:
+    case kFmtL16:
+        return true;
+    default:
+        return gl_texture_format_ok(fmt);
+    }
+}
+
 bool gl_render_target_format_ok(uint32_t fmt) {
     return fmt == d3d9_gl::null_render_target_format || bool(d3d9_gl::color_target_format(fmt));
 }
@@ -3692,7 +3725,7 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
             return gl_render_target_format_ok(fmt)
                        ? ok_status()
                        : err_status(StatusCode::NotAvailable, "unsupported RT surface format");
-        return gl_texture_format_ok(fmt)
+        return texture_format_ok(fmt)
                    ? ok_status()
                    : err_status(StatusCode::NotAvailable, "unsupported surface format");
     }
@@ -3710,7 +3743,7 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
                               "unsupported RT texture format " + std::to_string(fmt) +
                                   " (usage=" + std::to_string(req.usage) +
                                   ", resource type=" + std::to_string(req.resource_type) + ")");
-        if (!want_rt && !gl_texture_format_ok(fmt))
+        if (!want_rt && !texture_format_ok(fmt))
             return err_status(StatusCode::NotAvailable, "unsupported texture format");
         if (want_autogen && (fmt != kFmtA8R8G8B8 && fmt != kFmtX8R8G8B8))
             return err_status(StatusCode::NoAutogen, "format does not support autogen mipmaps");
@@ -3719,7 +3752,7 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
     if (req.resource_type == 2u || req.resource_type == 4u) { // VOLUME / VOLUMETEXTURE
         if (depth || want_rt || want_ds)
             return err_status(StatusCode::NotAvailable, "invalid volume usage");
-        return gl_texture_format_ok(fmt)
+        return texture_format_ok(fmt)
                    ? ok_status()
                    : err_status(StatusCode::NotAvailable, "unsupported volume format");
     }
