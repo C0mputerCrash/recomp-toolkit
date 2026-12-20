@@ -897,7 +897,7 @@ struct Renderer::Impl {
         std::int32_t base_vertex = 0;
         d3d9_gl::IndexRange range{};
     };
-    std::array<IndexRangeEntry, 4096> index_ranges{};
+    std::array<IndexRangeEntry, 16384> index_ranges{};
     std::uint64_t metric_index_hits = 0, metric_index_scans = 0;
     struct VertexLayout {
         std::array<DkVtxAttribState, 16> attributes{};
@@ -920,7 +920,7 @@ struct Renderer::Impl {
         d3d9_gl::BoundGeometry plan{};
         VertexLayout layout{};
     };
-    std::array<std::array<GeometryEntry, 4>, 512> geometry_cache{};
+    std::array<std::array<GeometryEntry, 4>, 2048> geometry_cache{};
     VertexLayout transient_layout{};
     std::uint64_t geometry_epoch = 1, geometry_clock = 0, metric_geometry_hits = 0,
                   metric_geometry_misses = 0;
@@ -930,13 +930,13 @@ struct Renderer::Impl {
         std::uint64_t hash = 0;
         std::uint32_t size = 0, offset = 0;
     };
-    std::array<ConstantUpload, 256> constant_uploads{};
+    std::array<ConstantUpload, 1024> constant_uploads{};
     struct LargeConstantUpload {
         std::vector<std::uint8_t> bytes;
         std::uint64_t hash = 0;
         std::uint32_t size = 0, offset = 0;
     };
-    std::array<LargeConstantUpload, 128> large_constant_uploads{};
+    std::array<LargeConstantUpload, 512> large_constant_uploads{};
     std::uint64_t metric_constant_hits = 0, metric_constant_misses = 0;
     std::array<Constants, 2> last_constants{};
     std::array<std::uint64_t, 2> uploaded_float_versions{};
