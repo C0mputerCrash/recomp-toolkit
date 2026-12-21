@@ -4,6 +4,7 @@
 #include "../../runtime/memory.h"
 #include "../../runtime/win32.h"
 #include "guest_abi.h"
+#include "effect_dependency_fixture.h"
 
 #include <csignal>
 #include <cstdio>
@@ -22,6 +23,92 @@ static void check(bool ok, const char *name) {
         ++g_failures;
         std::fprintf(stderr, "FAIL: %s\n", name);
     }
+}
+
+static void test_effect_shader_dependencies(uint32_t dev) {
+    const uint32_t bytes = heap_alloc(sizeof(effect_dependency_fxo), true, 16);
+    check(bytes != 0, "effect fixture allocation");
+    if (!bytes)
+        return;
+    std::memcpy(gm_ptr(bytes), effect_dependency_fxo, sizeof(effect_dependency_fxo));
+    wr32(sc(0x600), 0);
+    const auto create = tramp("d3dx9_40.dll", "D3DXCreateEffect");
+    const auto hr =
+        call_shim(create, {dev, bytes, sizeof(effect_dependency_fxo), 0, 0, 0, 0, sc(0x600), 0});
+    check(hr == 0, "create synthetic effect");
+    const uint32_t fx = rd32(sc(0x600));
+    if (hr || !fx)
+        return;
+    gm_put_str(sc(0x620), "offset", 32);
+    gm_put_str(sc(0x660), "tint", 32);
+    const uint32_t offset = call_method(fx, 9, {0, sc(0x620)});
+    const uint32_t tint = call_method(fx, 9, {0, sc(0x660)});
+    gm_put_str(sc(0x680), "image", 32);
+    const uint32_t image = call_method(fx, 9, {0, sc(0x680)});
+    check(offset != 0 && tint != 0 && image != 0, "find effect parameters");
+    wr32(sc(0x740), 0);
+    wr32(sc(0x744), 0);
+    check(call_method(dev, 23, {4, 4, 1, 0, 21, 1, sc(0x740), 0}) == 0,
+          "create first effect texture");
+    check(call_method(dev, 23, {4, 4, 1, 0, 21, 1, sc(0x744), 0}) == 0,
+          "create second effect texture");
+    const uint32_t first = rd32(sc(0x740)), second = rd32(sc(0x744));
+    check(first && second, "effect textures available");
+    check(call_method(fx, 52, {image, first}) == 0, "set initial effect texture");
+    wr32(sc(0x6c0), 0);
+    const auto begin = call_method(fx, 63, {sc(0x6c0), 1});
+    check(begin == 0 && rd32(sc(0x6c0)) == 1, "begin synthetic effect");
+    if (!begin) {
+        const auto pass = call_method(fx, 64, {0});
+        check(pass == 0, "begin synthetic pass");
+        if (!pass) {
+            auto constant = [&](uint32_t slot, uint32_t expected, const char *name) {
+                gm_zero(sc(0x700), 16);
+                check(call_method(dev, slot, {0, sc(0x700), 1}) == 0 && rd32(sc(0x700)) == expected,
+                      name);
+            };
+            constant(95, 0, "initial vertex constant");
+            constant(110, 0x3f800000u, "initial pixel constant");
+            check(call_method(fx, 65, {}) == 0, "unchanged commit");
+            check(call_method(fx, 30, {offset, 0x3f000000u}) == 0, "change vertex parameter");
+            check(call_method(fx, 65, {}) == 0, "commit vertex change");
+            constant(95, 0x3f000000u, "updated vertex constant");
+            constant(110, 0x3f800000u, "unchanged pixel constant");
+            gm_zero(sc(0x720), 16);
+            wr32(sc(0x720), 0x3e800000u);
+            check(call_method(fx, 20, {tint, sc(0x720), 16}) == 0, "change pixel parameter");
+            check(call_method(fx, 65, {}) == 0, "commit pixel change");
+            constant(110, 0x3e800000u, "updated pixel constant");
+            constant(95, 0x3f000000u, "unchanged vertex constant");
+            auto bound_texture = [&]() {
+                wr32(sc(0x748), 0);
+                check(call_method(dev, 64, {0, sc(0x748)}) == 0, "get effect texture");
+                return rd32(sc(0x748));
+            };
+            const uint32_t initial = bound_texture();
+            check(initial != 0, "initial sampler texture bound");
+            if (initial)
+                call_method(initial, 2, {});
+            check(call_method(fx, 52, {image, second}) == 0, "change effect texture");
+            check(call_method(fx, 65, {}) == 0, "commit sampler change");
+            const uint32_t updated = bound_texture();
+            check(updated != 0 && updated != initial, "updated sampler texture bound");
+            if (updated)
+                call_method(updated, 2, {});
+            check(call_method(fx, 65, {}) == 0, "unchanged sampler commit");
+            const uint32_t stable = bound_texture();
+            check(stable == updated, "unchanged sampler texture remains bound");
+            if (stable)
+                call_method(stable, 2, {});
+            check(call_method(fx, 66, {}) == 0, "end synthetic pass");
+        }
+        check(call_method(fx, 67, {}) == 0, "end synthetic effect");
+    }
+    call_method(fx, 2, {});
+    if (first)
+        call_method(first, 2, {});
+    if (second)
+        call_method(second, 2, {});
 }
 
 static uint32_t create_device_fixture(uint32_t factory) {
@@ -302,6 +389,8 @@ int main() {
         check(call_method(q, 7, {sc(0x584), 4, 1}) == 0 && rd32(sc(0x584)) == 1, "Query::GetData");
         call_method(q, 2, {});
     }
+
+    test_effect_shader_dependencies(dev);
 
     // Scene + Clear + Present
     check(call_method(dev, 41, {}) == 0, "BeginScene");
