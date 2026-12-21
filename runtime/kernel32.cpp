@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <initializer_list>
 #include "../platform/os.h"
+#include "../platform/switch_scheduler_condition.h"
 
 #include <setjmp.h>
 #include <stdio.h>
@@ -2721,7 +2722,11 @@ std::vector<GuestThread *> &threads() {
 }
 
 std::mutex g_sched_m;
+#ifdef __SWITCH__
+SwitchSchedulerCondition g_sched_cv;
+#else
 std::condition_variable_any g_sched_cv;
+#endif
 size_t g_baton = 0; // index of the thread allowed to run
 // Read by the host from the very thread that sets it, so a plain bool is the
 // whole of it: no other thread looks.
