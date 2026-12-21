@@ -7,6 +7,7 @@
 #include "../graphics/d3d9-gl/texture_upload.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "constant_data_hash.h"
+#include "arena_constant_cache.h"
 #include "id_cached_map.h"
 #include "os.h"
 #include "embedded.h"
@@ -1027,6 +1028,8 @@ struct Renderer::Impl {
         std::uint32_t size = 0, offset = 0;
     };
     std::array<ConstantUpload, 1024> constant_uploads{};
+    ArenaConstantCache<> arena_constant_cache;
+    bool use_arena_constant_cache = true;
     struct LargeConstantUpload {
         std::vector<std::uint8_t> bytes;
         std::uint64_t hash = 0;
@@ -2072,6 +2075,7 @@ struct Renderer::Impl {
         shader_uploads.clear();
         for (auto &entry : constant_uploads)
             entry.size = 0;
+        arena_constant_cache.reset();
         for (auto &entry : large_constant_uploads)
             entry.size = 0;
         for (auto &entry : sparse_constant_uploads)
@@ -2160,6 +2164,7 @@ struct Renderer::Impl {
         shader_uploads.clear();
         for (auto &entry : constant_uploads)
             entry.size = 0;
+        arena_constant_cache.reset();
         for (auto &entry : large_constant_uploads)
             entry.size = 0;
         for (auto &entry : sparse_constant_uploads)
@@ -2258,6 +2263,39 @@ struct Renderer::Impl {
     }
     bool upload_cached_constants(const void *src, std::size_t size, std::uint32_t &offset,
                                  std::uint64_t hash_hint = 0) {
+        // CPU-cached upload slices remain immutable until the batch is retired.
+        // Keep only their offsets in the cache and compare against the slice.
+        if (cached_uploads && use_arena_constant_cache) {
+            const auto *bytes = static_cast<const std::uint8_t *>(src);
+            std::uint64_t hash;
+            if (size <= constant_uploads[0].bytes.size()) {
+                hash = constant_data_hash(src, size);
+            } else if (hash_hint) {
+                hash = hash_hint;
+            } else {
+                hash = 14695981039346656037ull ^ size;
+                const auto stride = std::max<std::size_t>(sizeof(std::uint64_t), size / 16);
+                for (std::size_t pos = 0; pos + sizeof(std::uint64_t) <= size; pos += stride) {
+                    std::uint64_t word;
+                    std::memcpy(&word, bytes + pos, sizeof(word));
+                    hash = (hash ^ word) * 1099511628211ull;
+                }
+                hash ^= hash >> 32;
+            }
+            if (auto hit = arena_constant_cache.find(hash, src, size, data_cpu_base, data_offset)) {
+                offset = *hit;
+                if (metrics)
+                    ++metric_constant_hits;
+                return true;
+            }
+            if (!upload(src, size, DK_UNIFORM_BUF_ALIGNMENT, offset))
+                return false;
+            shader_data_dirty |= conservative_shader_flush;
+            arena_constant_cache.insert(hash, size, offset);
+            if (metrics)
+                ++metric_constant_misses;
+            return true;
+        }
         if (size > constant_uploads[0].bytes.size()) {
             const auto *bytes = static_cast<const std::uint8_t *>(src);
             std::uint64_t hash = hash_hint;
@@ -2627,6 +2665,8 @@ struct Renderer::Impl {
         metrics = metric_flag && metric_flag[0] == '1';
         const char *cached_flag = os_getenv("RECOMP_DEKO3D_CACHED_UPLOAD");
         cached_uploads = !cached_flag || cached_flag[0] != '0';
+        const char *arena_cache_flag = os_getenv("RECOMP_DEKO3D_ARENA_CONSTANT_CACHE");
+        use_arena_constant_cache = !arena_cache_flag || arena_cache_flag[0] != '0';
         const char *stage_flag = os_getenv("RECOMP_DEKO3D_STAGE_TIMING");
         stage_timing = metrics && stage_flag && stage_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");

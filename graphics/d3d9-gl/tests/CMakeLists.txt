@@ -189,6 +189,10 @@ add_executable(constant_data_hash_test ../../../platform/tests/constant_data_has
 target_compile_features(constant_data_hash_test PRIVATE cxx_std_17)
 add_test(NAME constant_data_hash_test COMMAND constant_data_hash_test)
 
+add_executable(arena_constant_cache_test ../../../platform/tests/arena_constant_cache_test.cpp)
+target_compile_features(arena_constant_cache_test PRIVATE cxx_std_17)
+add_test(NAME arena_constant_cache_test COMMAND arena_constant_cache_test)
+
 add_executable(bound_geometry_test bound_geometry_test.cpp)
 target_compile_features(bound_geometry_test PRIVATE cxx_std_17)
 add_test(NAME bound_geometry_test COMMAND bound_geometry_test)
