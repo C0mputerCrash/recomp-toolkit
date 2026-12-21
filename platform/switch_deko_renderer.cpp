@@ -1163,6 +1163,7 @@ struct Renderer::Impl {
                   metric_shader_flushes = 0, metric_raster_binds = 0, metric_raster_reuses = 0;
     std::uint64_t metric_texture_barriers = 0;
     std::uint64_t metric_draw_calls = 0, metric_draw_samples = 0, metric_draw_ns = 0;
+    std::uint64_t metric_present_ns = 0;
     enum DrawStage : unsigned {
         DrawPrepare,
         DrawShaders,
@@ -5722,6 +5723,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
 }
 bool Renderer::present(std::string &error) {
     auto &i = *impl_;
+    const auto present_start = i.metrics ? os_monotonic_ns() : 0;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
     ++i.jit_frame;
 #endif
@@ -5819,6 +5821,8 @@ bool Renderer::present(std::string &error) {
         i.watchdog_present_ns.store(os_monotonic_ns());
         ++i.watchdog_frames;
     }
+    if (present_start)
+        i.metric_present_ns += os_monotonic_ns() - present_start;
     if (i.metrics) {
         const auto now = os_monotonic_ns();
         if (!i.metric_start)
@@ -5840,7 +5844,7 @@ bool Renderer::present(std::string &error) {
                 "shader_flushes=%llu "
                 "constant_hits/misses=%llu/%llu "
                 "texture_barriers=%llu texture_cache_hits/misses=%llu/%llu "
-                "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
+                "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu present_cpu_ms=%.3f batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu geometry_hits=%llu geometry_misses=%llu "
                 "query_issues/polls/pending/flushes=%llu/%llu/%llu/%llu query_pages=%zu "
                 "jit_cache_hits_total=%llu "
@@ -5866,7 +5870,8 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_texture_misses,
                 i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
                                       : -1.,
-                (unsigned long long)i.metric_draw_samples, double(i.metric_wait_ns) / 1e6,
+                (unsigned long long)i.metric_draw_samples, double(i.metric_present_ns) / 1e6,
+                double(i.metric_wait_ns) / 1e6,
                 double(i.metric_acquire_ns) / 1e6, (unsigned long long)i.metric_index_hits,
                 (unsigned long long)i.metric_index_scans,
                 (unsigned long long)i.metric_geometry_hits,
@@ -5924,6 +5929,7 @@ bool Renderer::present(std::string &error) {
             i.metric_query_issues = i.metric_query_polls = i.metric_query_pending =
                 i.metric_query_flushes = 0;
             i.metric_draw_samples = i.metric_draw_ns = 0;
+            i.metric_present_ns = 0;
             i.metric_draw_stage_ns = {};
             i.metric_wait_ns = i.metric_acquire_ns = 0;
             i.metric_vertex = {};
