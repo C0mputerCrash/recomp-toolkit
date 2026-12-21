@@ -3160,7 +3160,19 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         return !value || strcmp(value, "0") != 0;
     }();
     if (threads()[me]->is_main && main_poll) {
-        g_sched_cv.wait_poll_for(g_sched_m, std::chrono::duration<double>(wait));
+        static bool use_event = [] {
+            const char *value = recomp_env("SCHED_MAIN_EVENT");
+            return !value || strcmp(value, "0") != 0;
+        }();
+        const auto duration = std::chrono::duration<double>(wait);
+        if (use_event) {
+            if (!g_sched_cv.wait_event_for(g_sched_m, duration)) {
+                use_event = false;
+                fprintf(stderr, "[sched] main event wait failed; using timed polling\n");
+            }
+        } else {
+            g_sched_cv.wait_poll_for(g_sched_m, duration);
+        }
         return;
     }
 #endif
