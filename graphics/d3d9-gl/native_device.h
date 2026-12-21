@@ -97,6 +97,9 @@ class CpuShadowResources {
                        std::size_t size);
     bool write_subresource(std::uint32_t id, const NativeSubresourceDescriptor &subresource,
                            const std::uint8_t *bytes, std::size_t size);
+    // Shares immutable storage with the caller instead of copying it.
+    bool write_subresource(std::uint32_t id, const NativeSubresourceDescriptor &subresource,
+                           std::shared_ptr<const std::vector<std::uint8_t>> bytes);
     NativeResourceSnapshot buffer_snapshot(std::uint32_t id) const;
     NativeResourceSnapshot texture_snapshot(std::uint32_t id, std::uint32_t face,
                                             std::uint32_t level) const;
@@ -259,7 +262,8 @@ struct NativeDeviceSnapshot {
     std::array<std::uint32_t, 16> pixel_bool_constants{};
     std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, fixed_revision = 0,
                   sampling_revision = 0, geometry_revision = 0, texture_binding_revision = 0,
-                  stream_binding_revision = 0, vertex_layout_revision = 0, target_binding_revision = 0;
+                  stream_binding_revision = 0, vertex_layout_revision = 0,
+                  target_binding_revision = 0;
     std::array<std::uint64_t, 2> constant_revision{};
 };
 

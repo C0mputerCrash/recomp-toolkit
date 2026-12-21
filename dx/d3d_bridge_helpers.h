@@ -3959,10 +3959,19 @@ struct D3d9HostResource {
                                                                shape.descriptor.depth,
                                                                pitch,
                                                                slice_pitch};
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+        // The unlock already merged the locked region into the full level.
+        (void)size;
+        if (!native_shadow_resources->write_subresource(
+                id, subresource, recomp::d3d::d3d9_level_shared_bytes(*value, face, level)))
+            return false;
+#else
         if (!native_shadow_resources->write_subresource(id, subresource, bytes, size))
             return false;
+#endif
+        // Other levels may still wait for their first synchronization, so a
+        // pending dirty state must survive the update of a single level.
         entry->second.texture_generations.clear();
-        entry->second.texture_dirty = false;
         return true;
     }
 
@@ -4121,6 +4130,13 @@ struct D3d9HostResource {
                     cpu.size / shape.descriptor.depth,
                 };
                 const auto existing = native_shadow_resources->texture_snapshot(id, face, level);
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+                const auto shared = recomp::d3d::d3d9_level_shared_bytes(*value, face, level);
+                if (existing && existing.bytes == shared) {
+                    entry.texture_generations[key] = cpu.generation;
+                    continue;
+                }
+#endif
                 if (existing && existing.bytes && existing.bytes->size() == bytes.size() &&
                     existing.subresource.width == subresource.width &&
                     existing.subresource.height == subresource.height &&
@@ -4131,8 +4147,12 @@ struct D3d9HostResource {
                     entry.texture_generations[key] = cpu.generation;
                     continue;
                 }
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+                if (!native_shadow_resources->write_subresource(id, subresource, shared))
+#else
                 if (!native_shadow_resources->write_subresource(id, subresource, bytes.data(),
                                                                 bytes.size()))
+#endif
                     return false;
                 entry.texture_generations[key] = cpu.generation;
             }

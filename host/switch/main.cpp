@@ -12,6 +12,7 @@
 #include "../../platform/os.h"
 #include "../../platform/frame_metrics.h"
 #include "../../platform/os_switch_paths.h"
+#include "../../platform/switch_memory.h"
 #include "../../runtime/layout.h"
 #include "../../runtime/loader.h"
 #include "../../runtime/memory.h"
@@ -1033,6 +1034,7 @@ static int switch_app_main(int argc, char **argv) {
         return 1;
     }
     log_memory_info("after-boot_load");
+    switch_memory_init();
     host_input_set_notify(dinput_host_input_changed);
     log_line("[switch] DirectInput notifier installed");
     log_line("[switch] calling boot_run");

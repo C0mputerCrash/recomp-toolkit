@@ -1294,6 +1294,9 @@ D3d9LevelLockResult d3d9_level_lock_prepare(D3d9Resource &resource,
                                             const D3d9LevelLockRequest &request);
 D3d9LevelLockResult d3d9_level_lock_commit(D3d9Resource &resource,
                                            const D3d9LevelLockRequest &request);
+// Immutable storage of one level, shared rather than copied. Null when empty.
+std::shared_ptr<const std::vector<std::uint8_t>>
+d3d9_level_shared_bytes(const D3d9Resource &resource, std::uint32_t face, std::uint32_t level);
 rust::Slice<const std::uint8_t> d3d9_level_bytes(const D3d9Resource &resource, std::uint32_t face,
                                                  std::uint32_t level);
 D3d9CpuTextureLevelResult d3d9_cpu_texture_snapshot_level(const D3d9Resource &resource,

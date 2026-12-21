@@ -4,6 +4,7 @@
 
 #include "../graphics/d3d9-gl/guest_texture_shadow.h"
 #include "../graphics/d3d9-gl/native_device.h"
+#include "../graphics/d3d9-gl/shared_bytes.h"
 
 #include <array>
 #include <cstdint>
@@ -50,7 +51,7 @@ struct D3d9Resource {
         uint32_t lock_offset = 0;
         uint32_t lock_size = 0;
         d3d9_gl::NativeTextureBox lock_box{};
-        std::vector<uint8_t> bytes;
+        d3d9_gl::SharedBytes bytes;
     };
     std::map<uint64_t, SubLevel> levels;
     uint32_t priority = 0;

@@ -721,8 +721,7 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
         Resource resource;
         resource.descriptor = descriptor;
         if (is_buffer(descriptor.kind))
-            resource.bytes =
-                std::make_shared<std::vector<std::uint8_t>>(descriptor.byte_size);
+            resource.bytes = std::make_shared<std::vector<std::uint8_t>>(descriptor.byte_size);
         resources_.emplace(id, std::move(resource));
         if (is_buffer(descriptor.kind))
             buffer_revision_ = next_buffer_revision();
@@ -829,7 +828,23 @@ bool CpuShadowResources::write_subresource(std::uint32_t id,
     if (size != expected)
         return false;
     try {
-        auto snapshot = std::make_shared<const std::vector<std::uint8_t>>(bytes, bytes + size);
+        return write_subresource(
+            id, subresource,
+            std::make_shared<const std::vector<std::uint8_t>>(bytes, bytes + size));
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+}
+
+bool CpuShadowResources::write_subresource(
+    std::uint32_t id, const NativeSubresourceDescriptor &subresource,
+    std::shared_ptr<const std::vector<std::uint8_t>> snapshot) {
+    auto it = resources_.find(id);
+    if (it == resources_.end() || is_buffer(it->second.descriptor.kind) ||
+        !texture_shape_valid(it->second.descriptor, subresource) || !snapshot ||
+        snapshot->size() != subresource.slice_pitch * subresource.depth)
+        return false;
+    try {
         it->second.subresources[subresource_key(subresource.face, subresource.level,
                                                 it->second.descriptor.levels)] = {
             subresource, std::move(snapshot)};

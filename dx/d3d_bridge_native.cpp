@@ -291,8 +291,7 @@ struct GuestTexture {
             sd.depth = kv.second.depth;
             sd.row_pitch = kv.second.pitch;
             sd.slice_pitch = kv.second.slice_pitch;
-            if (shadow.write_subresource(shadow_id, sd, kv.second.bytes.data(),
-                                         kv.second.bytes.size()))
+            if (shadow.write_subresource(shadow_id, sd, kv.second.bytes.share()))
                 shadow_generations[kv.first] = kv.second.generation;
         }
     }
@@ -1218,7 +1217,7 @@ Status guest_rect_unlock(GuestTexture &state, D3d9Resource &resource, std::size_
         if (after_gen != before_gen || lvl->bytes.empty()) {
             const auto snap = state.shadow.texture_snapshot(state.shadow_id, 0u, level);
             if (snap && snap.bytes && !snap.bytes->empty()) {
-                lvl->bytes = *snap.bytes;
+                lvl->bytes = snap.bytes;
                 ++lvl->generation;
                 state.shadow_generations[D3d9Resource::level_key(0u, level)] = lvl->generation;
             }
@@ -2526,7 +2525,8 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
                 sl.depth = ld;
                 sl.pitch = p;
                 sl.slice_pitch = sp;
-                sl.bytes.resize(size_t(sp) * size_t(ld));
+                sl.bytes.assign(size_t(sp) * size_t(ld), 0u);
+                auto *const volume_bytes = sl.bytes.writable();
                 for (uint32_t z = 0; z < ld; ++z) {
                     const uint32_t sz = std::min(sd - 1u, z * sd / ld);
                     std::vector<uint8_t> argb;
@@ -2543,7 +2543,7 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
                         return {
                             err_status(StatusCode::Unsupported, "D3DX volume encode unsupported"),
                             {}};
-                    std::memcpy(sl.bytes.data() + size_t(z) * sp, enc.data(), sp);
+                    std::memcpy(volume_bytes + size_t(z) * sp, enc.data(), sp);
                 }
                 resource.levels[D3d9Resource::level_key(f, l)] = std::move(sl);
             }
@@ -3000,6 +3000,12 @@ rust::Slice<const uint8_t> d3d9_level_bytes(const D3d9Resource &resource, uint32
     return {lvl->bytes.data(), lvl->bytes.size()};
 }
 
+std::shared_ptr<const std::vector<std::uint8_t>>
+d3d9_level_shared_bytes(const D3d9Resource &resource, uint32_t face, uint32_t level) {
+    const auto *lvl = resource.find_level(face, level);
+    return lvl && !lvl->bytes.empty() ? lvl->bytes.share() : nullptr;
+}
+
 D3d9CpuTextureLevelResult d3d9_cpu_texture_snapshot_face_level(const D3d9Resource &resource,
                                                                uint32_t face, uint32_t level) {
     const auto *lvl = resource.find_level(face, level);
@@ -3029,7 +3035,7 @@ D3d9BufferUnlockResult d3d9_level_unlock(D3d9Resource &resource, uint32_t face, 
     lvl->lock_readonly = false;
     if (!readonly && !bytes.empty()) {
         if (full && bytes.size() <= lvl->bytes.size()) {
-            std::memcpy(lvl->bytes.data(), bytes.data(), bytes.size());
+            std::memcpy(lvl->bytes.writable(), bytes.data(), bytes.size());
             ++lvl->generation;
         } else if (!full && bytes.size() >= lvl->lock_size) {
             const uint32_t fmt = resource.resource_type == 1u ? resource.surface_desc.format
@@ -3051,6 +3057,7 @@ D3d9BufferUnlockResult d3d9_level_unlock(D3d9Resource &resource, uint32_t face, 
                 }
             }
             if (row_bytes > 0) {
+                auto *const target = lvl->bytes.writable();
                 for (int32_t z = box.front; z < box.back; ++z) {
                     for (uint64_t r = 0; r < row_units; ++r) {
                         const uint64_t dst_off = uint64_t(z) * lvl->slice_pitch +
@@ -3058,7 +3065,7 @@ D3d9BufferUnlockResult d3d9_level_unlock(D3d9Resource &resource, uint32_t face, 
                         const uint64_t src_off = dst_off - lock_off;
                         if (src_off + row_bytes <= bytes.size() &&
                             dst_off + row_bytes <= lvl->bytes.size())
-                            std::memcpy(lvl->bytes.data() + dst_off, bytes.data() + src_off,
+                            std::memcpy(target + dst_off, bytes.data() + src_off,
                                         size_t(row_bytes));
                     }
                 }
@@ -3311,8 +3318,9 @@ Status d3d9_update_surface(D3d9Device &, D3d9Resource &source, uint32_t src_face
     if (src_start + (rows - 1u) * src->pitch + row_bytes > src->bytes.size() ||
         dst_start + (rows - 1u) * dst->pitch + row_bytes > dst->bytes.size())
         return err_status(StatusCode::InvalidArgument, "UpdateSurface out of range");
+    auto *const target = dst->bytes.writable();
     for (uint64_t r = 0; r < rows; ++r)
-        std::memcpy(dst->bytes.data() + dst_start + r * dst->pitch,
+        std::memcpy(target + dst_start + r * dst->pitch,
                     src->bytes.data() + src_start + r * src->pitch, size_t(row_bytes));
     ++dst->generation;
     return ok_status();

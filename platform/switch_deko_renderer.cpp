@@ -13,6 +13,7 @@
 #include "shader_variant_cache.h"
 #include "id_cached_map.h"
 #include "window_upload_cache.h"
+#include "switch_memory.h"
 #include "os.h"
 #include "embedded.h"
 #include "../runtime/win32.h"
@@ -55,6 +56,9 @@ constexpr std::size_t resident_pooled_min = 4 * 1024;
 constexpr std::size_t resident_page_size = 1024 * 1024;
 constexpr std::uint32_t resident_slice_alignment = 256;
 constexpr std::uint32_t dynamic_buffer_usage = 0x200;
+// Idle images are dropped below the low mark, until the high mark is reached.
+constexpr std::size_t host_heap_low = 160 * 1024 * 1024;
+constexpr std::size_t host_heap_high = 256 * 1024 * 1024;
 
 struct BufferWindow {
     std::size_t offset = 0, size = 0;
@@ -99,6 +103,8 @@ DkMemBlock block(DkDevice device, std::uint32_t size, std::uint32_t flags) {
 DkMemBlock image_block(DkDevice device, std::uint32_t size, std::uint32_t flags, void *&storage) {
     const auto allocation = aligned(size, DK_MEMBLOCK_ALIGNMENT);
     storage = memalign(DK_MEMBLOCK_ALIGNMENT, allocation);
+    if (!storage && switch_memory_release_reserve())
+        storage = memalign(DK_MEMBLOCK_ALIGNMENT, allocation);
     if (!storage)
         return nullptr;
     DkMemBlockMaker maker;
@@ -512,6 +518,9 @@ struct Image {
     std::vector<std::weak_ptr<const std::vector<std::uint8_t>>> uploaded;
     std::array<std::uint32_t, 2> descriptor{};
     bool rendered = false;
+    // The CPU shadow can restore the contents, so the image may be dropped.
+    bool restorable = false;
+    std::uint64_t last_used_ns = 0;
     ~Image() {
         if (page && allocation_size)
             page->arena.release(page_offset, std::uint32_t(allocation_size));
@@ -835,6 +844,8 @@ struct Renderer::Impl {
     std::vector<std::weak_ptr<ImagePage>> image_pages;
     std::array<std::vector<std::unique_ptr<Image>>, 2> retired_images;
     std::array<std::size_t, 2> retired_image_bytes{};
+    std::uint64_t frame_ns = 0, heap_checked_ns = 0;
+    std::size_t heap_free = 0, evicted_images = 0;
     struct TextureBindingCache {
         std::uint32_t resource = 0, lod = 0, handle = 0, flags = 0;
         std::uint64_t generation = 0, revision = 0;
@@ -966,8 +977,7 @@ struct Renderer::Impl {
         std::uint32_t id = 0;
     };
     std::array<BufferGeneration, 256> index_generations{};
-    std::uint64_t index_generation(const d3d9_gl::CpuShadowResources &resources,
-                                   std::uint32_t id) {
+    std::uint64_t index_generation(const d3d9_gl::CpuShadowResources &resources, std::uint32_t id) {
         auto &entry = index_generations[(id ^ (id >> 8)) & (index_generations.size() - 1)];
         const auto revision = resources.buffer_revision();
         if (entry.owner != &resources || entry.revision != revision || entry.id != id)
@@ -1509,8 +1519,9 @@ struct Renderer::Impl {
                                     request.base_vertex, request.min_vertex, request.num_vertices,
                                     range))
             return false;
-        entry = {snapshot.bytes,     index.generation,     index.format,        request.start, count,
-                 request.min_vertex, request.num_vertices, request.base_vertex, range};
+        entry = {snapshot.bytes, index.generation,   index.format,         request.start,
+                 count,          request.min_vertex, request.num_vertices, request.base_vertex,
+                 range};
         return true;
     }
 
@@ -1523,7 +1534,8 @@ struct Renderer::Impl {
         using namespace d3d9_gl;
         const auto &state = native.state();
         const auto &s = state.snapshot();
-        const auto generation = request.indexed ? index_generation(native.resources(), s.indices) : 0;
+        const auto generation =
+            request.indexed ? index_generation(native.resources(), s.indices) : 0;
         auto hash = s.declaration * 16777619u ^ request.start;
         hash = (hash ^ request.type) * 16777619u ^ request.primitive_count;
         const auto indices = request.indexed ? s.indices : 0u;
@@ -1762,9 +1774,9 @@ struct Renderer::Impl {
         const auto count = layout.stream_count;
         // A token is assigned only when an immutable layout is rebuilt.
         const bool same_layout = vertices_valid && bound_layout_token == layout.binding_token;
-        bool same_attrs = same_layout ||
-                          (vertices_valid && !std::memcmp(attrs, bound_attributes.data(),
-                                                          sizeof(bound_attributes)));
+        bool same_attrs =
+            same_layout || (vertices_valid &&
+                            !std::memcmp(attrs, bound_attributes.data(), sizeof(bound_attributes)));
         if (vertices_valid && !same_attrs) {
             same_attrs = true;
             for (unsigned n = 0; same_attrs && n < 16; ++n) {
@@ -2134,16 +2146,15 @@ struct Renderer::Impl {
                     }
                     ++seconds;
                     if (err || seconds == 1 || seconds == 3 || seconds % 5 == 0) {
-                        std::fprintf(stderr,
-                                     "[deko3d] fence-wait timeout %us err_state=%d slot=%u "
-                                     "frame=%llu wait_draws=%u wait_bytes=%u wait_subs=%u "
-                                     "prev_draws=%u prev_bytes=%u prev_subs=%u\n",
-                                     seconds, int(err), batch_slot,
-                                     (unsigned long long)(present_count + 1),
-                                     slot_draws[batch_slot], slot_bytes[batch_slot],
-                                     slot_submissions[batch_slot], slot_draws[batch_slot ^ 1u],
-                                     slot_bytes[batch_slot ^ 1u],
-                                     slot_submissions[batch_slot ^ 1u]);
+                        std::fprintf(
+                            stderr,
+                            "[deko3d] fence-wait timeout %us err_state=%d slot=%u "
+                            "frame=%llu wait_draws=%u wait_bytes=%u wait_subs=%u "
+                            "prev_draws=%u prev_bytes=%u prev_subs=%u\n",
+                            seconds, int(err), batch_slot, (unsigned long long)(present_count + 1),
+                            slot_draws[batch_slot], slot_bytes[batch_slot],
+                            slot_submissions[batch_slot], slot_draws[batch_slot ^ 1u],
+                            slot_bytes[batch_slot ^ 1u], slot_submissions[batch_slot ^ 1u]);
                         if (seconds == 1)
                             dump_bisect_ring(batch_slot);
                         std::fflush(stderr);
@@ -2197,6 +2208,54 @@ struct Renderer::Impl {
         if (retired_image_bytes[batch_slot] >= 64u * 1024u * 1024u ||
             retired_images[batch_slot].size() >= 256)
             rotate_batch();
+    }
+    // Runs between frames, when no draw holds an image pointer.
+    void trim_images() {
+        const auto now = os_monotonic_ns();
+        for (auto &binding : texture_bindings)
+            if (binding.image)
+                binding.image->last_used_ns = frame_ns;
+        frame_ns = now;
+        const bool pressure = switch_memory_pressure();
+        if (now - heap_checked_ns < 1000000000ull)
+            return;
+        heap_checked_ns = now;
+        heap_free = switch_memory_free();
+        if (heap_free >= host_heap_low && !pressure)
+            return;
+        const auto wanted = host_heap_high > heap_free ? host_heap_high - heap_free : 0;
+        const std::uint64_t idle_ns = pressure ? 2000000000ull : 10000000000ull;
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> idle;
+        for (const auto &[id, image] : images)
+            if (image->restorable && now - image->last_used_ns >= idle_ns)
+                idle.push_back({image->last_used_ns, id});
+        std::sort(idle.begin(), idle.end());
+        std::size_t dropped = 0, count = 0;
+        for (const auto &[used, id] : idle) {
+            if (dropped >= wanted)
+                break;
+            const auto it = images.find(id);
+            for (auto &binding : texture_bindings)
+                if (binding.resource == id)
+                    binding = {};
+            dropped += it->second->allocation_size;
+            ++count;
+            discard_image(it);
+        }
+        if (count) {
+            // Both batches must pass their fences before the memory is free.
+            rotate_batch();
+            rotate_batch();
+            heap_free = switch_memory_free();
+        }
+        evicted_images += count;
+        if (heap_free >= host_heap_low)
+            switch_memory_rearm();
+        if (count || pressure)
+            std::fprintf(stderr,
+                         "[deko3d-memory] dropped=%zu images, %zu MiB idle textures, "
+                         "heap_free=%zu MiB pressure=%d\n",
+                         count, dropped >> 20, heap_free >> 20, pressure ? 1 : 0);
     }
     void mark_image_rendered(Image *image) {
         if (image && !image->rendered) {
@@ -2564,13 +2623,15 @@ struct Renderer::Impl {
             if (!out.page) {
                 // Large contiguous heap allocations can fail late in a game.
                 // Try smaller pages before falling back to an individual image.
-                constexpr std::uint32_t capacities[] = {image_page_size, 1024u * 1024u, 256u * 1024u};
+                constexpr std::uint32_t capacities[] = {image_page_size, 1024u * 1024u,
+                                                        256u * 1024u};
                 for (auto capacity : capacities) {
                     if (size > capacity || alignment > capacity)
                         continue;
                     auto page = std::make_shared<ImagePage>(capacity);
                     page->memory = image_block(device, capacity, flags, page->storage);
-                    if (!page->memory || !page->arena.allocate(std::uint32_t(size), alignment, offset))
+                    if (!page->memory ||
+                        !page->arena.allocate(std::uint32_t(size), alignment, offset))
                         continue;
                     image_pages.push_back(page);
                     out.page = std::move(page);
@@ -2621,9 +2682,9 @@ struct Renderer::Impl {
             if (cursor.sequence[step] < cursor.frames.size())
                 frame = &cursor.frames[cursor.sequence[step]];
         }
-        if (frame && (frame->width <= 0 || frame->height <= 0 || frame->width > 256 ||
-                      frame->height > 256 ||
-                      frame->pixels.size() != std::size_t(frame->width) * frame->height))
+        if (frame &&
+            (frame->width <= 0 || frame->height <= 0 || frame->width > 256 || frame->height > 256 ||
+             frame->pixels.size() != std::size_t(frame->width) * frame->height))
             frame = nullptr;
         const bool fallback = !frame;
         const int w = frame ? frame->width : 16, h = frame ? frame->height : 22;
@@ -2681,7 +2742,7 @@ struct Renderer::Impl {
         }
         image_barrier();
         DkImageRect src{std::uint32_t(x0 - left), std::uint32_t(y0 - top), 0,
-                        std::uint32_t(x1 - x0), std::uint32_t(y1 - y0), 1};
+                        std::uint32_t(x1 - x0),   std::uint32_t(y1 - y0),  1};
         DkImageRect dst{std::uint32_t(x0), std::uint32_t(y0), 0, src.width, src.height, 1};
         dkCmdBufBlitImage(commands, &cursor_image->view, &src, &destination, &dst,
                           DkBlitFlag_ModeAlphaBlend | DkBlitFlag_FilterNearest, 0);
@@ -2786,10 +2847,10 @@ struct Renderer::Impl {
         for (unsigned n = 0; n < 2; ++n) {
             command_blocks[n] = block(device, command_size,
                                       DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-            data_blocks[n] = block(device, data_size,
-                                   (cached_uploads ? DkMemBlockFlags_CpuCached
-                                                   : DkMemBlockFlags_CpuUncached) |
-                                       DkMemBlockFlags_GpuCached);
+            data_blocks[n] =
+                block(device, data_size,
+                      (cached_uploads ? DkMemBlockFlags_CpuCached : DkMemBlockFlags_CpuUncached) |
+                          DkMemBlockFlags_GpuCached);
         }
         std::fprintf(stderr, "[deko3d] upload_cpu_cached=%d\n", int(cached_uploads));
         command_memory = command_blocks[0];
@@ -3090,7 +3151,7 @@ struct Renderer::Impl {
             return true;
         }
         if (auto hit = window_uploads.find(id, snapshot.generation, window.offset, window.size,
-                                            snapshot.bytes)) {
+                                           snapshot.bytes)) {
             gpu_address = address(*hit);
             if (metrics)
                 ++metric_window_hits;
@@ -3126,8 +3187,10 @@ struct Renderer::Impl {
         }
         const auto generation = resources.generation(id);
         auto found = images.find(id);
-        if (found != images.end() && found->second->generation == generation)
+        if (found != images.end() && found->second->generation == generation) {
+            found->second->last_used_ns = frame_ns;
             return found->second.get();
+        }
         DkImageFormat format;
         if (!image_format(desc.format, format)) {
             error = "unsupported D3D9 image format " + std::to_string(desc.format);
@@ -3297,6 +3360,9 @@ struct Renderer::Impl {
             }
         }
         result->generation = generation;
+        result->last_used_ns = frame_ns;
+        // Render targets, depth buffers and generated mips exist only on the GPU.
+        result->restorable = desc.kind != NativeResourceKind::surface && !(desc.usage & 0x403u);
         // The transfer must complete before this image is sampled.
         mark_image_rendered(result);
         if (owned) {
@@ -3320,7 +3386,8 @@ struct Renderer::Impl {
             op.batch_draws = draws;
             op.batch_bytes = data_offset;
             op.batch_subs = batch_submissions;
-            op.upload_delta = data_offset >= bisect_bytes_mark ? data_offset - bisect_bytes_mark : 0;
+            op.upload_delta =
+                data_offset >= bisect_bytes_mark ? data_offset - bisect_bytes_mark : 0;
             op.tex_copy_res = id;
             op.tex_copy_w = bisect_last_w;
             op.tex_copy_h = bisect_last_h;
@@ -3530,8 +3597,8 @@ struct Renderer::Impl {
                                bool simple_output = false) {
         if (!jit)
             return nullptr;
-        auto &last = last_jit[pixel ? (simple_output ? (samplers_2d ? 4 : 3)
-                                                    : (samplers_2d ? 2 : 1)) : 0];
+        auto &last =
+            last_jit[pixel ? (simple_output ? (samplers_2d ? 4 : 3) : (samplers_2d ? 2 : 1)) : 0];
         if (last.program != &program) {
             const auto key = std::make_tuple(&program, samplers_2d, simple_output);
             auto found = jit_gpu.find(key);
@@ -3705,19 +3772,21 @@ struct Renderer::Impl {
         const auto *program_key = fixed ? nullptr : &p;
         // A D3D9 constant update may touch registers this shader never reads.
         // Keep the prepared block when all statically referenced inputs agree.
-        if (!fixed && !p.ir.relative_constants &&
-            cache.device == &s && cache.program == program_key && cache.revision != revision &&
+        if (!fixed && !p.ir.relative_constants && cache.device == &s &&
+            cache.program == program_key && cache.revision != revision &&
             cache.pixel_states == pixel_states && cache.transform_revision == transform_revision &&
             cache.raster_revision == raster_revision && cache.raster == key &&
             cache.float_count == float_count) {
             const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
             const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
-            const auto *floats = pixel ? s.pixel_float_constants.data() : s.vertex_float_constants.data();
-            const auto float_size = pixel ? s.pixel_float_constants.size() : s.vertex_float_constants.size();
+            const auto *floats =
+                pixel ? s.pixel_float_constants.data() : s.vertex_float_constants.data();
+            const auto float_size =
+                pixel ? s.pixel_float_constants.size() : s.vertex_float_constants.size();
             const bool same = cache.source_ints == ints && cache.source_bools == bools &&
                               shader_float_inputs_match(p.float_registers, p.ir.float_definitions,
-                                                        cache.value.floats.data(), floats, float_size,
-                                                        float_count);
+                                                        cache.value.floats.data(), floats,
+                                                        float_size, float_count);
             if (same)
                 cache.revision = revision;
         }
@@ -3782,8 +3851,8 @@ struct Renderer::Impl {
         const unsigned mask = p.ir.sampled_slots & (pixel ? 0xffffu : 0x0fu);
         auto &prepared = prepared_textures[pixel ? 1 : 0];
         if (prepared.device == &snapshot && prepared.resources == &resources &&
-            prepared.destination == &c &&
-            prepared.revision == resources.texture_revision() && prepared.mask == mask &&
+            prepared.destination == &c && prepared.revision == resources.texture_revision() &&
+            prepared.mask == mask &&
             (prepared.sampling == snapshot.sampling_revision ||
              prepared.sampling_key.matches(snapshot, pixel, mask))) {
             prepared.sampling = snapshot.sampling_revision;
@@ -4803,7 +4872,8 @@ struct Renderer::Impl {
             if (!selected) {
                 PixelVariant variant{};
                 auto select = [&](bool tex_2d, bool simple) {
-                    const auto *shader = jit_shader(*pp, true, jit_vs ? vp : nullptr, tex_2d, simple);
+                    const auto *shader =
+                        jit_shader(*pp, true, jit_vs ? vp : nullptr, tex_2d, simple);
                     if (shader) {
                         const unsigned slot = simple ? (tex_2d ? 4u : 3u) : (tex_2d ? 2u : 1u);
                         variant = {last_jit[slot].gpu, tex_2d, simple};
@@ -4811,8 +4881,7 @@ struct Renderer::Impl {
                     return shader != nullptr;
                 };
                 if (!(simple_output && use_2d && select(true, true)) &&
-                    !(simple_output && select(false, true)) &&
-                    !(use_2d && select(true, false)))
+                    !(simple_output && select(false, true)) && !(use_2d && select(true, false)))
                     select(false, false);
                 // Failed and pending variants are retried on the next frame.
                 pixel_variants.insert(key, variant);
@@ -4938,7 +5007,8 @@ struct Renderer::Impl {
                 index_address = address(index_offset);
             } else {
                 NativeResourceSnapshot temporary;
-                const auto &snap = bound_buffer_snapshot(native.resources(), 16, s.indices, temporary);
+                const auto &snap =
+                    bound_buffer_snapshot(native.resources(), 16, s.indices, temporary);
                 const auto unit = geometry.index.gl_type == 0x1403 ? 2u : 4u;
                 const BufferWindow window{geometry.index.byte_offset,
                                           std::size_t(geometry.primitive.count) * unit};
@@ -5094,8 +5164,7 @@ struct Renderer::Impl {
                     op.mrt_mask |= 1u << n;
             op.depth_res = s.depth_stencil.resource;
             op.depth_fmt = std::uint32_t(depth_image_format);
-            op.flags = (raster.draw.blend ? 1u : 0u) |
-                       (has_depth && raster.draw.depth ? 2u : 0u) |
+            op.flags = (raster.draw.blend ? 1u : 0u) | (has_depth && raster.draw.depth ? 2u : 0u) |
                        (has_depth && raster.draw.depth && raster.draw.depth_write ? 4u : 0u) |
                        (has_stencil && raster.draw.stencil ? 8u : 0u) |
                        (raster.draw.cull ? 16u : 0u) | (raster.draw.alpha_test ? 32u : 0u) |
@@ -5179,9 +5248,8 @@ struct Renderer::Impl {
         std::fprintf(stderr,
                      "[deko3d-bisect] INTERP %s hash=%016llx insts=%zu jit_hits=%llu "
                      "jit_misses=%llu frame=%llu\n",
-                     pixel ? "ps" : "vs", (unsigned long long)hash, insts,
-                     (unsigned long long)hits, (unsigned long long)misses,
-                     (unsigned long long)(present_count + 1));
+                     pixel ? "ps" : "vs", (unsigned long long)hash, insts, (unsigned long long)hits,
+                     (unsigned long long)misses, (unsigned long long)(present_count + 1));
         std::fflush(stderr);
     }
 
@@ -5243,8 +5311,7 @@ struct Renderer::Impl {
                     break;
                 const bool err = dkQueueIsInErrorState(queue);
                 if (result != DkResult_Timeout) {
-                    std::fprintf(stderr,
-                                 "[deko3d-bisect] FENCE-ERROR result=%d err_state=%d\n",
+                    std::fprintf(stderr, "[deko3d-bisect] FENCE-ERROR result=%d err_state=%d\n",
                                  int(result), int(err));
                     print_bisect_op("ERR", op, double(os_monotonic_ns() - start) / 1e6);
                     dump_bisect_ring(batch_slot);
@@ -5730,6 +5797,7 @@ bool Renderer::present(std::string &error) {
     Impl::RenderPhase phase(i, "present");
     if (i.batch_submissions >= 128)
         i.rotate_batch();
+    i.trim_images();
     if (dkQueueIsInErrorState(i.queue)) {
         error = "deko3d queue entered an error state";
         return false;
@@ -5844,7 +5912,8 @@ bool Renderer::present(std::string &error) {
                 "shader_flushes=%llu "
                 "constant_hits/misses=%llu/%llu "
                 "texture_barriers=%llu texture_cache_hits/misses=%llu/%llu "
-                "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu present_cpu_ms=%.3f batch_wait_ms=%.3f acquire_ms=%.3f "
+                "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu present_cpu_ms=%.3f "
+                "batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu geometry_hits=%llu geometry_misses=%llu "
                 "query_issues/polls/pending/flushes=%llu/%llu/%llu/%llu query_pages=%zu "
                 "jit_cache_hits_total=%llu "
@@ -5871,9 +5940,8 @@ bool Renderer::present(std::string &error) {
                 i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
                                       : -1.,
                 (unsigned long long)i.metric_draw_samples, double(i.metric_present_ns) / 1e6,
-                double(i.metric_wait_ns) / 1e6,
-                double(i.metric_acquire_ns) / 1e6, (unsigned long long)i.metric_index_hits,
-                (unsigned long long)i.metric_index_scans,
+                double(i.metric_wait_ns) / 1e6, double(i.metric_acquire_ns) / 1e6,
+                (unsigned long long)i.metric_index_hits, (unsigned long long)i.metric_index_scans,
                 (unsigned long long)i.metric_geometry_hits,
                 (unsigned long long)i.metric_geometry_misses,
                 (unsigned long long)i.metric_query_issues, (unsigned long long)i.metric_query_polls,
@@ -5891,12 +5959,12 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_window_draws,
                 (unsigned long long)i.metric_sparse_bytes,
                 (unsigned long long)i.metric_sparse_reserved,
-                (unsigned long long)i.metric_clean_bytes,
-                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
-                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
-                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
-                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3],
-                (unsigned long long)i.metric_pixel_2d, (unsigned long long)i.metric_pixel_simple);
+                (unsigned long long)i.metric_clean_bytes, (unsigned long long)i.metric_vertex[0],
+                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
+                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
+                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
+                (unsigned long long)i.metric_pixel[3], (unsigned long long)i.metric_pixel_2d,
+                (unsigned long long)i.metric_pixel_simple);
             if (i.stage_timing && i.metric_draw_samples) {
                 const auto us = [&](Impl::DrawStage stage) {
                     return double(i.metric_draw_stage_ns[stage]) / (1000. * i.metric_draw_samples);
@@ -5910,6 +5978,15 @@ bool Renderer::present(std::string &error) {
                              us(Impl::DrawConstants), us(Impl::DrawTextures), us(Impl::DrawUpload),
                              us(Impl::DrawCommands), us(Impl::DrawTail));
             }
+            std::size_t image_bytes = 0;
+            for (const auto &[id, image] : i.images)
+                image_bytes += image->allocation_size;
+            std::fprintf(stderr,
+                         "[deko3d-memory] heap_free_mib=%zu images_mib=%zu image_pages=%zu "
+                         "retired_mib=%zu evicted_total=%zu\n",
+                         i.heap_free >> 20, image_bytes >> 20, i.image_pages.size(),
+                         (i.retired_image_bytes[0] + i.retired_image_bytes[1]) >> 20,
+                         i.evicted_images);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -6161,8 +6238,8 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
 void Renderer::release(std::uint32_t resource) {
     auto &i = *impl_;
     ++i.geometry_epoch;
-    auto &generation = i.index_generations[(resource ^ (resource >> 8)) &
-                                           (i.index_generations.size() - 1)];
+    auto &generation =
+        i.index_generations[(resource ^ (resource >> 8)) & (i.index_generations.size() - 1)];
     if (generation.id == resource)
         generation = {};
     for (auto &cached : i.bound_buffer_snapshots)

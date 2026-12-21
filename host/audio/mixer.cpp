@@ -59,6 +59,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -530,8 +531,9 @@ uint32_t align_down(uint32_t bytes, uint32_t frame) {
 // A stereo float segment holding the channel's PCM from `from` to `to`, with
 // unpanned. Stereo whatever the source is, so the player's pan can attenuate
 // one side of a mono sound too. Allocation only: no player is
-// touched, so this is safe under the data lock.
-std::shared_ptr<Segment> make_segment(const Channel &ch, uint32_t from, uint32_t to) {
+// touched, so this is safe under the data lock. Null when memory runs out: the
+// sound stays silent instead of ending the program.
+std::shared_ptr<Segment> make_segment(const Channel &ch, uint32_t from, uint32_t to) try {
     uint32_t frame_bytes = host_audio_frame_bytes(ch.bits, ch.channels);
     if (!frame_bytes || to <= from || to > ch.pcm.size())
         return nullptr;
@@ -547,6 +549,8 @@ std::shared_ptr<Segment> make_segment(const Channel &ch, uint32_t from, uint32_t
     s->l.resize(written);
     s->r.resize(written);
     return written ? s : nullptr;
+} catch (const std::bad_alloc &) {
+    return nullptr;
 }
 
 // Everything one scheduling needs, gathered under the data lock and carried

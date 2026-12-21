@@ -8,6 +8,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <switch.h>
+
 // Horizon offers a homebrew NRO no dynamic loader, child processes, directory
 // notifications, registry or signal-based faults; each reports os.h's failure.
 
@@ -209,7 +211,12 @@ void os_write_stderr_raw(const char *s, size_t n) {
 }
 
 void os_exit_immediately(int code) {
-    _Exit(code);
+    // Leaving through the loader unmaps the program. Threads still running in it
+    // would then fault, so end the whole process instead.
+    (void)code;
+    fsync(STDERR_FILENO);
+    svcExitProcess();
+    __builtin_unreachable();
 }
 
 // No socket service is initialised: every socket reports WSAENETDOWN.
