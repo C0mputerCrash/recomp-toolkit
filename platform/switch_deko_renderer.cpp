@@ -3,6 +3,7 @@
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/texture_upload.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
+#include "id_cached_map.h"
 #include "os.h"
 #include "embedded.h"
 #ifdef RECOMP_D3D9_DEKO3D_JIT
@@ -899,7 +900,7 @@ struct Renderer::Impl {
     std::size_t resident_bytes = 0;
     std::uint64_t metric_resident_hits = 0, metric_resident_uploads = 0,
                   metric_resident_fallbacks = 0;
-    std::map<std::uint32_t, ResidentEntry> resident_buffers;
+    IdCachedMap<ResidentEntry> resident_buffers;
     std::vector<std::weak_ptr<ResidentPage>> resident_pages;
     std::array<std::vector<std::shared_ptr<ResidentBuffer>>, 2> buffer_pins;
     struct BoundBufferSnapshot {
@@ -2753,15 +2754,14 @@ struct Renderer::Impl {
         const auto size = snapshot.bytes->size();
         if (!(snapshot.resource.usage & 0x200u) && size >= resident_pooled_min &&
             size <= resident_buffer_limit) {
-            auto resident = resident_buffers.find(id);
-            if (resident != resident_buffers.end() &&
-                resident->second.generation != snapshot.generation) {
-                resident_buffers.erase(resident);
-                resident = resident_buffers.end();
+            auto *resident = resident_buffers.find(id);
+            if (resident && resident->generation != snapshot.generation) {
+                resident_buffers.erase(id);
+                resident = nullptr;
             }
-            if (metrics && resident != resident_buffers.end())
+            if (metrics && resident)
                 ++metric_resident_hits;
-            if (resident == resident_buffers.end()) {
+            if (!resident) {
                 if (auto buffer = allocate_resident_buffer(size)) {
                     auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(buffer->memory));
                     std::memcpy(dst + buffer->offset, snapshot.bytes->data(), size);
@@ -2770,16 +2770,14 @@ struct Renderer::Impl {
                         metric_bytes += size;
                         ++metric_resident_uploads;
                     }
-                    resident =
-                        resident_buffers
-                            .emplace(id, ResidentEntry{snapshot.generation, std::move(buffer)})
-                            .first;
+                    resident = resident_buffers.insert(
+                        id, ResidentEntry{snapshot.generation, std::move(buffer)});
                 }
             }
-            if (resident != resident_buffers.end()) {
-                pin_buffer(resident->second.buffer);
-                gpu_address = dkMemBlockGetGpuAddr(resident->second.buffer->memory) +
-                              resident->second.buffer->offset;
+            if (resident) {
+                pin_buffer(resident->buffer);
+                gpu_address = dkMemBlockGetGpuAddr(resident->buffer->memory) +
+                              resident->buffer->offset;
                 return true;
             }
             if (metrics)
@@ -2808,16 +2806,16 @@ struct Renderer::Impl {
             error = "invalid D3D9 buffer window";
             return false;
         }
-        const auto full = uploads.find({id, snapshot.generation});
-        if (full != uploads.end()) {
-            gpu_address = address(full->second) + window.offset;
-            return true;
-        }
         if (!(snapshot.resource.usage & dynamic_buffer_usage) ||
             window.size > snapshot.bytes->size() / 4 || window.size > data_size) {
             if (!upload_resource(id, snapshot, gpu_address, error))
                 return false;
             gpu_address += window.offset;
+            return true;
+        }
+        const auto full = uploads.find({id, snapshot.generation});
+        if (full != uploads.end()) {
+            gpu_address = address(full->second) + window.offset;
             return true;
         }
         const auto key = std::make_tuple(id, snapshot.generation, window.offset, window.size);

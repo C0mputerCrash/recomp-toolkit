@@ -161,6 +161,10 @@ add_executable(buffer_generation_cache_test buffer_generation_cache_test.cpp)
 target_compile_features(buffer_generation_cache_test PRIVATE cxx_std_17)
 add_test(NAME buffer_generation_cache_test COMMAND buffer_generation_cache_test)
 
+add_executable(id_cached_map_test ../../../platform/tests/id_cached_map_test.cpp)
+target_compile_features(id_cached_map_test PRIVATE cxx_std_17)
+add_test(NAME id_cached_map_test COMMAND id_cached_map_test)
+
 add_executable(bound_geometry_test bound_geometry_test.cpp)
 target_compile_features(bound_geometry_test PRIVATE cxx_std_17)
 add_test(NAME bound_geometry_test COMMAND bound_geometry_test)

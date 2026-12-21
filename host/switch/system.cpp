@@ -24,6 +24,7 @@ std::atomic<u32> measured_cpu{0}, measured_gpu{0}, measured_mem{0};
 std::atomic<unsigned> presents{0};
 std::atomic<bool> boost{false};
 uint64_t boost_started = 0;
+uint64_t clock_check_due = 0;
 std::atomic<bool> dirty{true}, stopping{false};
 std::atomic<bool> exit_requested{false}, exit_locked{false};
 std::atomic<unsigned> changed{0};
@@ -115,6 +116,11 @@ void apply_mode() {
                  boost ? "cpu-boost-on-load" : "standard");
     }
     clock_rates();
+    // sys-clk applies overrides asynchronously. Read the rates again after
+    // its next polling cycle so the log also shows the effective clocks.
+    clock_check_due = connected && changed.load(std::memory_order_acquire)
+                          ? os_monotonic_ns() + 2000000000ull
+                          : 0;
 }
 } // namespace
 
@@ -147,6 +153,10 @@ void switch_system_init(const char *dir, void (*log)(const char *, ...)) {
 void switch_system_poll() {
     if (dirty.exchange(false, std::memory_order_acq_rel))
         apply_mode();
+    if (clock_check_due && os_monotonic_ns() >= clock_check_due) {
+        clock_check_due = 0;
+        clock_rates();
+    }
     if (boost.load(std::memory_order_acquire) && boost_started &&
         os_monotonic_ns() - boost_started >= 300000000000ull &&
         boost.exchange(false, std::memory_order_acq_rel)) {
