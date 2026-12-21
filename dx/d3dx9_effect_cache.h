@@ -3,6 +3,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <string>
 #include <string_view>
@@ -22,6 +23,7 @@ class EffectCompileCache {
         std::string source;
         uint32_t flags;
         bool native;
+        size_t source_hash;
         EffectCompileResult result;
         size_t payload;
     };
@@ -34,8 +36,10 @@ class EffectCompileCache {
         : max_bytes_(max_bytes), max_entries_(max_entries) {}
 
     const EffectCompileResult *find(const EffectCompileKey &key) {
+        const auto hash = std::hash<std::string_view>{}(key.source);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->flags == key.flags && it->native == key.native && it->source == key.source) {
+            if (it->source_hash == hash && it->flags == key.flags && it->native == key.native &&
+                it->source == key.source) {
                 entries_.splice(entries_.begin(), entries_, it);
                 return &entries_.front().result;
             }
@@ -63,6 +67,7 @@ class EffectCompileCache {
         entries_.push_front({std::string(key.source),
                              key.flags,
                              key.native,
+                             std::hash<std::string_view>{}(key.source),
                              {{data, data + size}, messages},
                              payload});
         bytes_ += payload;

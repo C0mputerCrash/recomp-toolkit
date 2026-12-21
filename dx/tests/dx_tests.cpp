@@ -14823,6 +14823,57 @@ static void test_effect_compile_disk_cache() {
     auto replay = find_native_fxo_replay(reader, key.source, key.flags);
     CHECK(replay && replay->bytes == std::vector<uint8_t>({1, 2, 3, 4}));
     CHECK(replay && replay->diagnostics == "warning");
+    NativeFxoReplayCache ram_reader(reader, 1024, 4);
+    auto ram_first = ram_reader.find(key.source, key.flags);
+    auto ram_second = ram_reader.find(key.source, key.flags);
+    CHECK(ram_first && ram_second && ram_first->bytes == ram_second->bytes);
+    CHECK(ram_second && ram_second->diagnostics == "warning");
+    CHECK(ram_reader.stats().hits == 1 && ram_reader.stats().reads == 1);
+    CHECK(!ram_reader.find(key.source, 0));
+    CHECK(!ram_reader.find("other source", key.flags));
+    CHECK(!NativeFxoReplayCache(reader, 1, 1).find("missing", key.flags));
+    // Pack the exact on-disk record and exercise the same validation used on Switch.
+    const std::string slot = writer.slot_path(key);
+    int pack_fd = os_fd_open(slot.c_str(), OS_O_RDONLY);
+    CHECK(pack_fd >= 0);
+    if (pack_fd >= 0) {
+        OsStat st{};
+        const bool valid = os_fd_stat(pack_fd, &st) == 0 && st.size >= 40 && st.size < 1024;
+        CHECK(valid);
+        std::vector<uint8_t> record(valid ? size_t(st.size) : 0);
+        CHECK(!record.empty() && os_fd_read(pack_fd, record.data(), record.size()) == int64_t(record.size()));
+        os_fd_close(pack_fd);
+        std::vector<uint8_t> pack{'R','K','F','X','P','K','0','1', 1,0,0,0, 0,0,0,0};
+        for (unsigned n = 0; n < 4; ++n)
+            pack.push_back(uint8_t(record.size() >> (n * 8)));
+        pack.insert(pack.end(), record.begin(), record.end());
+        pack_fd = os_fd_open(reader.pack_path().c_str(), OS_O_WRONLY | OS_O_CREAT | OS_O_TRUNC);
+        CHECK(pack_fd >= 0);
+        if (pack_fd >= 0) {
+            CHECK(os_fd_write(pack_fd, pack.data(), pack.size()) == int64_t(pack.size()));
+            os_fd_close(pack_fd);
+            NativeFxoReplayCache packed(reader);
+            auto packed_hit = packed.find(key.source, key.flags);
+            CHECK(packed_hit && packed_hit->bytes == std::vector<uint8_t>({1, 2, 3, 4}));
+            CHECK(packed_hit && packed_hit->diagnostics == "warning");
+            CHECK(packed.stats().pack_hits == 1 && packed.stats().reads == 0);
+            CHECK(!packed.find(key.source, 0));
+            NativeFxoPack invalid;
+            CHECK(!invalid.open(reader.pack_path(), "wrong identity"));
+            pack.back() ^= 1;
+            pack_fd = os_fd_open(reader.pack_path().c_str(), OS_O_WRONLY | OS_O_TRUNC);
+            CHECK(pack_fd >= 0);
+            if (pack_fd >= 0) {
+                CHECK(os_fd_write(pack_fd, pack.data(), pack.size()) == int64_t(pack.size()));
+                os_fd_close(pack_fd);
+                CHECK(!invalid.open(reader.pack_path(), "host-and-compiler-build-A"));
+                NativeFxoReplayCache fallback(reader);
+                CHECK(fallback.find(key.source, key.flags).has_value());
+                CHECK(fallback.stats().reads == 1 && fallback.stats().pack_hits == 0);
+            }
+            CHECK(os_unlink(reader.pack_path().c_str()) == 0);
+        }
+    }
     CHECK(!find_native_fxo_replay(reader, key.source, 0));
     CHECK(!find_native_fxo_replay(reader, "other source", key.flags));
     CHECK(!find_native_fxo_replay(EffectCompileDiskCache(dir, "wrong identity"), key.source,

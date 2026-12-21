@@ -3,7 +3,9 @@
 #include "../platform/os.h"
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <utility>
 
 class EffectCompileDiskCache {
@@ -154,6 +156,14 @@ class EffectCompileDiskCache {
         return path_for(bucket_for(key), way);
     }
 
+    std::string pack_path() const {
+        return dir_ + "/replay.rkfxpack";
+    }
+
+    const std::string &identity() const {
+        return identity_;
+    }
+
     std::optional<EffectCompileResult> find(const EffectCompileKey &key,
                                             bool diagnose_miss = false) const {
         if (!eligible(key))
@@ -217,6 +227,166 @@ class EffectCompileDiskCache {
             return true;
         os_unlink(temporary.c_str());
         return false;
+    }
+};
+
+// A pack contains complete, checksummed RKFXO001 records. Views refer to
+// data_ and remain valid until this object is destroyed.
+class NativeFxoPack {
+    struct Record {
+        std::string_view source, bytes, diagnostics;
+        uint32_t flags;
+    };
+    std::vector<uint8_t> data_;
+    std::unordered_multimap<size_t, Record> records_;
+
+    static uint32_t u32(const uint8_t *p) {
+        return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+    }
+
+    static uint64_t hash(const uint8_t *p, size_t n) {
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+
+  public:
+    NativeFxoPack() = default;
+    NativeFxoPack(const NativeFxoPack &) = delete;
+    NativeFxoPack &operator=(const NativeFxoPack &) = delete;
+
+    bool open(const std::string &path, std::string_view identity) {
+        records_.clear();
+        data_.clear();
+        OsStat st{};
+        if (identity.empty() || identity.size() > 256 || os_lstat(path.c_str(), &st) ||
+            !st.is_regular || st.is_symlink || st.size < 16 || st.size > (32u << 20))
+            return false;
+        const int fd = os_fd_open(path.c_str(), OS_O_RDONLY);
+        if (fd < 0)
+            return false;
+        bool ok = !os_fd_stat(fd, &st) && st.is_regular && st.size >= 16 && st.size <= (32u << 20);
+        if (ok) {
+            data_.resize(size_t(st.size));
+            size_t pos = 0;
+            while (pos < data_.size()) {
+                const int64_t n = os_fd_read(fd, data_.data() + pos, data_.size() - pos);
+                if (n <= 0 || uint64_t(n) > data_.size() - pos) {
+                    ok = false;
+                    break;
+                }
+                pos += size_t(n);
+            }
+            uint8_t extra;
+            if (ok && os_fd_read(fd, &extra, 1) != 0)
+                ok = false;
+        }
+        os_fd_close(fd);
+        auto reject = [&] {
+            records_.clear();
+            data_.clear();
+            return false;
+        };
+        if (!ok || std::memcmp(data_.data(), "RKFXPK01", 8) || u32(data_.data() + 12))
+            return reject();
+        const uint32_t count = u32(data_.data() + 8);
+        if (count > 512)
+            return reject();
+        size_t pos = 16;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (data_.size() - pos < 4)
+                return reject();
+            const size_t size = u32(data_.data() + pos);
+            pos += 4;
+            if (size < 40 || size > (1u << 20) || size > data_.size() - pos)
+                return reject();
+            const uint8_t *p = data_.data() + pos;
+            if (std::memcmp(p, "RKFXO001", 8) || u32(p + 12) != 1 ||
+                hash(p, size - 8) != (uint64_t(u32(p + size - 8)) |
+                                       uint64_t(u32(p + size - 4)) << 32))
+                return reject();
+            const uint32_t flags = u32(p + 8), ids = u32(p + 16), src = u32(p + 20);
+            const uint32_t bytes = u32(p + 24), diag = u32(p + 28);
+            if (!bytes || uint64_t(40) + ids + src + bytes + diag != size)
+                return reject();
+            const char *q = reinterpret_cast<const char *>(p + 32);
+            if (std::string_view(q, ids) != identity)
+                return reject();
+            q += ids;
+            Record r{{q, src}, {q + src, bytes}, {q + src + bytes, diag}, flags};
+            const size_t key = std::hash<std::string_view>{}(r.source);
+            const auto range = records_.equal_range(key);
+            for (auto it = range.first; it != range.second; ++it)
+                if (it->second.flags == flags && it->second.source == r.source)
+                    return reject();
+            records_.emplace(key, r);
+            pos += size;
+        }
+        return pos == data_.size() ? true : reject();
+    }
+
+    std::optional<EffectCompileResult> find(std::string_view source, uint32_t flags) const {
+        const auto range = records_.equal_range(std::hash<std::string_view>{}(source));
+        for (auto it = range.first; it != range.second; ++it) {
+            const auto &r = it->second;
+            if (r.flags == flags && r.source == source)
+                return EffectCompileResult{{r.bytes.begin(), r.bytes.end()}, std::string(r.diagnostics)};
+        }
+        return std::nullopt;
+    }
+
+    size_t size() const { return records_.size(); }
+};
+
+// Replay directories are read-only for the duration of a run. Keep verified
+// results in RAM so repeated effects avoid SD opens and checksum scans. The
+// disk cache still verifies the complete key and checksum on the first read.
+class NativeFxoReplayCache {
+    const EffectCompileDiskCache &disk_;
+    NativeFxoPack pack_;
+    EffectCompileCache memory_;
+    std::mutex mutex_;
+    uint64_t hits_ = 0, reads_ = 0, pack_hits_ = 0;
+
+  public:
+    explicit NativeFxoReplayCache(const EffectCompileDiskCache &disk,
+                                  size_t max_bytes = 8u << 20, size_t max_entries = 128,
+                                  bool enable_pack = true)
+        : disk_(disk), memory_(max_bytes, max_entries) {
+        if (enable_pack)
+            pack_.open(disk.pack_path(), disk.identity());
+    }
+
+    std::optional<EffectCompileResult> find(std::string_view source, uint32_t flags,
+                                            bool diagnose_miss = false) {
+        const EffectCompileKey key{source, flags, true};
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto hit = pack_.find(source, flags)) {
+            ++pack_hits_;
+            return hit;
+        }
+        if (const auto *hit = memory_.find(key)) {
+            ++hits_;
+            return *hit;
+        }
+        ++reads_;
+        auto result = disk_.find(key, diagnose_miss);
+        if (result && result->diagnostics.find('\0') == std::string::npos)
+            memory_.insert(key, result->bytes.data(), result->bytes.size(),
+                           result->diagnostics.c_str());
+        return result;
+    }
+
+    struct Stats {
+        uint64_t hits, reads, pack_hits;
+        size_t entries, bytes, pack_entries;
+    };
+    Stats stats() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {hits_, reads_, pack_hits_, memory_.size(), memory_.bytes(), pack_.size()};
     }
 };
 

@@ -1088,16 +1088,43 @@ void EfxCompiler_CompileEffect(X86 *c) {
     const bool force_vkd3d = force && std::strcmp(force, "1") == 0;
 #if defined(RECOMP_NO_VKD3D)
     (void)force_vkd3d;
-    const uint64_t source_fnv = source_fingerprint(compiler.source.data(), compiler.source.size());
     const auto *replay_disk = native_fxo_replay_disk();
     if (replay_disk) {
-        auto hit = find_native_fxo_replay(*replay_disk, compiler.source, flags, true);
+        static const bool use_ram = [] {
+            const char *v = recomp_env("D3DX_FXO_REPLAY_RAM");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        static const bool use_pack = [] {
+            const char *v = recomp_env("D3DX_FXO_PACK");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        static NativeFxoReplayCache replay_cache(*replay_disk, 8u << 20, 128, use_ram && use_pack);
+        static const bool reported_pack = [&] {
+            if (use_ram && use_pack)
+                std::fprintf(stderr, "[d3dx-fxo-pack] entries=%zu\n", replay_cache.stats().pack_entries);
+            return true;
+        }();
+        (void)reported_pack;
+        auto hit = use_ram ? replay_cache.find(compiler.source, flags, true)
+                           : find_native_fxo_replay(*replay_disk, compiler.source, flags, true);
+        if (use_ram) {
+            const auto stats = replay_cache.stats();
+            if ((stats.hits + stats.reads + stats.pack_hits) % 128 == 0)
+                std::fprintf(stderr,
+                             "[d3dx-fxo-ram] hits=%llu disk_lookups=%llu pack_hits=%llu "
+                             "pack_entries=%zu entries=%zu bytes=%zu\n",
+                             (unsigned long long)stats.hits, (unsigned long long)stats.reads,
+                             (unsigned long long)stats.pack_hits, stats.pack_entries,
+                             stats.entries, stats.bytes);
+        }
         static unsigned lookups = 0;
         if (trace_shader_sources() || !hit || lookups < 128)
             std::fprintf(stderr,
                          "[d3dx-native-fxo-replay] %s source=%016llx flags=%08x bytes=%zu "
                          "source_bytes=%zu\n",
-                         hit ? "hit" : "miss", (unsigned long long)source_fnv, flags,
+                         hit ? "hit" : "miss",
+                         (unsigned long long)source_fingerprint(compiler.source.data(),
+                                                                compiler.source.size()), flags,
                          hit ? hit->bytes.size() : size_t(0), compiler.source.size());
         if (lookups < 128)
             ++lookups;
@@ -1107,6 +1134,7 @@ void EfxCompiler_CompileEffect(X86 *c) {
             return;
         }
     }
+    const uint64_t source_fnv = source_fingerprint(compiler.source.data(), compiler.source.size());
     if (auto saved = fxo_source_capture().save(source_fnv, flags, compiler.source))
         std::fprintf(stderr,
                      "[d3dx-fxo-source] saved source=%016llx flags=%08x bytes=%zu path=%s\n",
