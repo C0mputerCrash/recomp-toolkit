@@ -500,6 +500,7 @@ struct Image {
     DkMemBlock memory{};
     void *storage = nullptr;
     std::shared_ptr<ImagePage> page;
+    std::uint32_t page_offset = 0;
     DkImage image{};
     DkImageView view{};
     DkImageFormat format = DkImageFormat_None;
@@ -510,6 +511,8 @@ struct Image {
     std::array<std::uint32_t, 2> descriptor{};
     bool rendered = false;
     ~Image() {
+        if (page && allocation_size)
+            page->arena.release(page_offset, std::uint32_t(allocation_size));
         if (memory && !page)
             dkMemBlockDestroy(memory);
         std::free(storage);
@@ -2544,8 +2547,17 @@ struct Renderer::Impl {
                     it = image_pages.erase(it);
                     continue;
                 }
-                if (page->arena.allocate(std::uint32_t(size), alignment, offset)) {
+                bool reused = false;
+                if (page->arena.allocate(std::uint32_t(size), alignment, offset, &reused)) {
                     out.page = std::move(page);
+                    if (reused) {
+                        // Retired images have passed their GPU fence. Restore the
+                        // zero-initialized backing promised by a fresh allocation.
+                        std::memset(static_cast<std::uint8_t *>(out.page->storage) + offset, 0,
+                                    std::size_t(size));
+                        dkCmdBufBarrier(commands, DkBarrier_None,
+                                        DkInvalidateFlags_L2Cache | DkInvalidateFlags_Image);
+                    }
                     break;
                 }
                 ++it;
@@ -2573,6 +2585,7 @@ struct Renderer::Impl {
             out.memory = image_block(device, std::uint32_t(size), flags, out.storage);
         if (!out.memory)
             return false;
+        out.page_offset = offset;
         dkImageInitialize(&out.image, &layout, out.memory, offset);
         dkImageViewDefaults(&out.view, &out.image);
         out.format = format;
