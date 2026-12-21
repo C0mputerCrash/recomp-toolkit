@@ -55,6 +55,10 @@
 #include <vector>
 #include <filesystem>
 
+// Invalidates draw-time shadow validation when a resource becomes dirty or is
+// recreated, including aliases of the same underlying resource.
+inline std::atomic<std::uint64_t> d3d9_native_shadow_epoch{1};
+
 inline bool d3d9_gl_translate_native(bool pixel, const std::uint32_t *bytecode,
                                      std::size_t word_count,
                                      const d3d9_gl::shader_ir::GlslShaderVariant &variant,
@@ -128,6 +132,11 @@ struct D3d9HostDevice {
     bool gl_renderer = false;
 #if defined(RECOMP_D3D9_DEKO3D)
     std::unique_ptr<d3d9_deko::Renderer> deko_renderer;
+    std::array<uint32_t, d3d9_gl::native_sampler_slot_count> synced_textures{};
+    std::array<uint32_t, 16> synced_streams{};
+    uint32_t synced_indices = 0;
+    uint64_t synced_shadow_epoch = 0;
+    bool synced_geometry = false, synced_index = false;
     bool deko_enabled() const {
         return bool(deko_renderer);
     }
@@ -2668,40 +2677,64 @@ struct D3d9HostDevice {
     template <class Lookup>
     void sync_deko_draw_resources(Lookup lookup, bool bound_geometry, bool indexed) {
         const auto &state = native_device.state().snapshot();
+        const auto epoch = d3d9_native_shadow_epoch.load(std::memory_order_relaxed);
+        bool same = synced_shadow_epoch == epoch && synced_textures == state.textures &&
+                    (!bound_geometry || synced_geometry) && (!indexed || synced_index);
+        for (size_t n = 0; same && bound_geometry && n < synced_streams.size(); ++n)
+            same = synced_streams[n] == state.streams[n].resource;
+        if (same && (!indexed || synced_indices == state.indices))
+            return;
+        const bool previous_valid = synced_shadow_epoch == epoch;
+        bool valid = true;
         auto sync_texture = [&](uint32_t id) {
             if (!id)
                 return;
             const auto *resource = lookup(id);
-            if (!resource || resource->sync_native_texture_if_dirty(id))
+            if (resource && resource->sync_native_texture_if_dirty(id))
+                return;
+            valid = false;
+            if (!resource)
                 return;
             static std::atomic<uint32_t> warned{0};
             if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
                 LOGW("d3d9: deko3d texture shadow sync failed for resource %u", id);
         };
-        for (const uint32_t id : state.textures)
-            sync_texture(id);
-        if (!bound_geometry)
-            return;
-        for (const auto &stream : state.streams) {
+        for (size_t n = 0; n < state.textures.size(); ++n)
+            if (!previous_valid || synced_textures[n] != state.textures[n])
+                sync_texture(state.textures[n]);
+        for (size_t n = 0; bound_geometry && n < state.streams.size(); ++n) {
+            const auto &stream = state.streams[n];
+            if (previous_valid && synced_geometry && synced_streams[n] == stream.resource)
+                continue;
             if (!stream.resource)
                 continue;
             const auto *resource = lookup(stream.resource);
-            if (resource && !resource->native_buffer_view(stream.resource)) {
+            if (!resource || !resource->native_buffer_view(stream.resource)) {
+                valid = false;
                 static std::atomic<uint32_t> warned{0};
                 if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
                     LOGW("d3d9: deko3d vertex buffer shadow sync failed for resource %u",
                          stream.resource);
             }
         }
-        if (indexed && state.indices) {
+        if (bound_geometry && indexed && state.indices &&
+            !(previous_valid && synced_index && synced_indices == state.indices)) {
             const auto *resource = lookup(state.indices);
-            if (resource && !resource->native_buffer_view(state.indices)) {
+            if (!resource || !resource->native_buffer_view(state.indices)) {
+                valid = false;
                 static std::atomic<uint32_t> warned{0};
                 if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
                     LOGW("d3d9: deko3d index buffer shadow sync failed for resource %u",
                          state.indices);
             }
         }
+        synced_shadow_epoch = valid ? epoch : 0;
+        synced_textures = state.textures;
+        for (size_t n = 0; n < synced_streams.size(); ++n)
+            synced_streams[n] = state.streams[n].resource;
+        synced_indices = state.indices;
+        synced_geometry = bound_geometry;
+        synced_index = bound_geometry && indexed;
     }
 #endif
     template <class Lookup>
@@ -3786,6 +3819,7 @@ struct D3d9HostResource {
         native_shadow_entries.erase(id);
         auto &entry = native_shadow_entries[id];
         entry.view.emplace(resources, id);
+        d3d9_native_shadow_epoch.fetch_add(1, std::memory_order_relaxed);
         // Render-target/depth-stencil/surface contents live on the GPU unless
         // a CPU write explicitly marks the shadow dirty.
         entry.texture_dirty =
@@ -3837,6 +3871,7 @@ struct D3d9HostResource {
     }
 
     void mark_native_buffer_shadow_dirty() const {
+        d3d9_native_shadow_epoch.fetch_add(1, std::memory_order_relaxed);
         for (auto &[id, entry] : native_shadow_entries) {
             (void)id;
             entry.buffer_dirty = true;
@@ -3852,6 +3887,8 @@ struct D3d9HostResource {
              descriptor.kind != d3d9_gl::NativeResourceKind::index_buffer) ||
             !native_shadow_resources->buffer_snapshot(id))
             return;
+        if (native_shadow_entries.size() > 1)
+            d3d9_native_shadow_epoch.fetch_add(1, std::memory_order_relaxed);
         for (auto &[resource_id, resource_entry] : native_shadow_entries)
             resource_entry.buffer_dirty = resource_id != id;
     }
@@ -3872,6 +3909,7 @@ struct D3d9HostResource {
     }
 
     void mark_native_texture_shadow_dirty() const {
+        d3d9_native_shadow_epoch.fetch_add(1, std::memory_order_relaxed);
         for (auto &[id, entry] : native_shadow_entries) {
             (void)id;
             entry.texture_dirty = true;

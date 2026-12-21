@@ -37,6 +37,17 @@ uint32_t dx_d3d9_present_count() {
     return g_d3d9_presents.load(std::memory_order_relaxed);
 }
 static std::atomic<uint32_t> g_frame_draws{0};
+// Writable native staging must be copied before a draw while a lock is open.
+// Track transitions so the usual unlocked case can skip the binding scan.
+static std::atomic<uint32_t> g_writable_native_buffers{0};
+static void d3d9_note_native_buffer_lock(bool before, bool after) {
+    if (before == after)
+        return;
+    if (after)
+        g_writable_native_buffers.fetch_add(1);
+    else
+        g_writable_native_buffers.fetch_sub(1);
+}
 // A loading screen shows a still movie in a handful of draws while a worker
 // decodes assets, and only one guest thread runs at a time. After such a frame
 // the presenting thread hands its time to runnable workers until the budget
@@ -597,6 +608,8 @@ static bool d3d9_sync_locked_buffers(X86 *c, ComObj *dev) {
         com_ret(c, D3DERR_INVALIDCALL);
         return false;
     }
+    if (dev->d3d9_device->gl_renderer_enabled() && !g_writable_native_buffers.load())
+        return true;
     auto callbacks = guest_memory_callbacks();
     const auto native_memory = d3d9_native_guest_memory(callbacks);
     auto *host = dev && dev->d3d9_device ? dev->d3d9_device.get() : nullptr;
@@ -1690,10 +1703,12 @@ static void d3d9_release_staging(D3d9HostResource *h,
     if (!h)
         return;
     if (h->native_guest_buffer.staging_address()) {
+        const bool was_writable = h->native_guest_buffer.sync_pending();
         auto callbacks = guest_memory_callbacks();
         const auto status = native_budget ? h->native_guest_buffer.release(
                                                 *native_budget, d3d9_native_guest_memory(callbacks))
                                           : d3d9_gl::NativeGuestBufferStatus::invalid_request;
+        d3d9_note_native_buffer_lock(was_writable, h->native_guest_buffer.sync_pending());
         if (status != d3d9_gl::NativeGuestBufferStatus::ok)
             LOGW("d3d9: native GL guest buffer release failed (%u)", static_cast<unsigned>(status));
     }
@@ -6307,9 +6322,11 @@ static void buffer_lock_wgpu(X86 *c) {
             return;
         }
         auto callbacks = guest_memory_callbacks();
+        const bool was_writable = resource.native_guest_buffer.sync_pending();
         auto result = resource.native_guest_buffer.lock(
             *resource.native_shadow_resources, o->id, device->native_buffer_budget,
             d3d9_native_guest_memory(callbacks), arg(c, 1), arg(c, 2), arg(c, 4), arg(c, 3));
+        d3d9_note_native_buffer_lock(was_writable, resource.native_guest_buffer.sync_pending());
         com_ret(c, d3d9_native_guest_buffer_hresult(result.status));
         return;
     }
@@ -6354,9 +6371,11 @@ static void buffer_unlock_wgpu(X86 *c) {
             return;
         }
         auto callbacks = guest_memory_callbacks();
+        const bool was_writable = resource.native_guest_buffer.sync_pending();
         const auto status = resource.native_guest_buffer.unlock(
             *resource.native_shadow_resources, o->id, device->native_buffer_budget,
             d3d9_native_guest_memory(callbacks));
+        d3d9_note_native_buffer_lock(was_writable, resource.native_guest_buffer.sync_pending());
         if (status == d3d9_gl::NativeGuestBufferStatus::ok)
             resource.mark_native_buffer_shadow_clean(o->id);
         else
