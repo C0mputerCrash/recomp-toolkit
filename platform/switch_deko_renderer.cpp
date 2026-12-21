@@ -9,6 +9,7 @@
 #include "id_cached_map.h"
 #include "os.h"
 #include "embedded.h"
+#include "../runtime/win32.h"
 #ifdef RECOMP_D3D9_DEKO3D_JIT
 #include "../graphics/d3d9-deko/shader_2d.h"
 #include "../graphics/d3d9-deko/shader_cache.h"
@@ -28,9 +29,13 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <malloc.h>
+#include <cstdlib>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+extern "C" bool switch_deko_cursor_position(int *x, int *y);
 
 namespace d3d9_deko {
 namespace {
@@ -81,6 +86,25 @@ DkMemBlock block(DkDevice device, std::uint32_t size, std::uint32_t flags) {
     dkMemBlockMakerDefaults(&maker, device, aligned(size, DK_MEMBLOCK_ALIGNMENT));
     maker.flags = flags;
     return dkMemBlockCreate(&maker);
+}
+
+// Supply image backing storage explicitly so allocation failure can be handled
+// before dkMemBlockCreate (which raises a fatal error on allocation failure).
+DkMemBlock image_block(DkDevice device, std::uint32_t size, std::uint32_t flags, void *&storage) {
+    const auto allocation = aligned(size, DK_MEMBLOCK_ALIGNMENT);
+    storage = memalign(DK_MEMBLOCK_ALIGNMENT, allocation);
+    if (!storage)
+        return nullptr;
+    DkMemBlockMaker maker;
+    dkMemBlockMakerDefaults(&maker, device, allocation);
+    maker.flags = flags;
+    maker.storage = storage;
+    auto memory = dkMemBlockCreate(&maker);
+    if (!memory) {
+        std::free(storage);
+        storage = nullptr;
+    }
+    return memory;
 }
 
 void deko_debug(void *, const char *context, DkResult result, const char *message) {
@@ -458,15 +482,19 @@ bool fixed_vertex_constants(const d3d9_gl::NativeDeviceState &device,
 constexpr std::uint32_t image_page_size = 8u * 1024u * 1024u;
 struct ImagePage {
     DkMemBlock memory{};
-    ImagePageArena arena{image_page_size};
+    void *storage = nullptr;
+    ImagePageArena arena;
+    explicit ImagePage(std::uint32_t capacity) : arena(capacity) {}
     ~ImagePage() {
         if (memory)
             dkMemBlockDestroy(memory);
+        std::free(storage);
     }
 };
 
 struct Image {
     DkMemBlock memory{};
+    void *storage = nullptr;
     std::shared_ptr<ImagePage> page;
     DkImage image{};
     DkImageView view{};
@@ -480,6 +508,7 @@ struct Image {
     ~Image() {
         if (memory && !page)
             dkMemBlockDestroy(memory);
+        std::free(storage);
     }
 };
 
@@ -774,6 +803,11 @@ struct Renderer::Impl {
     DkMemBlock swap_memory{};
     std::array<DkImage, 3> swap_images{};
     std::unique_ptr<Image> backbuffer, depthbuffer;
+    std::unique_ptr<Image> cursor_image;
+    HostCursor cursor;
+    std::uint64_t cursor_revision = 0, cursor_started = 0;
+    std::size_t cursor_uploaded_step = SIZE_MAX;
+    bool cursor_uploaded_fallback = false;
     bool direct_present = false;
     int direct_slot = -1;
     DkImageView direct_view{};
@@ -1321,6 +1355,7 @@ struct Renderer::Impl {
             target.reset();
         backbuffer.reset();
         depthbuffer.reset();
+        cursor_image.reset();
         if (swapchain)
             dkSwapchainDestroy(swapchain);
         if (swap_memory)
@@ -2448,17 +2483,26 @@ struct Renderer::Impl {
                 ++it;
             }
             if (!out.page) {
-                auto page = std::make_shared<ImagePage>();
-                page->memory = block(device, image_page_size, flags);
-                if (!page->memory || !page->arena.allocate(std::uint32_t(size), alignment, offset))
-                    return false;
-                image_pages.push_back(page);
-                out.page = std::move(page);
+                // Large contiguous heap allocations can fail late in a game.
+                // Try smaller pages before falling back to an individual image.
+                constexpr std::uint32_t capacities[] = {image_page_size, 1024u * 1024u, 256u * 1024u};
+                for (auto capacity : capacities) {
+                    if (size > capacity || alignment > capacity)
+                        continue;
+                    auto page = std::make_shared<ImagePage>(capacity);
+                    page->memory = image_block(device, capacity, flags, page->storage);
+                    if (!page->memory || !page->arena.allocate(std::uint32_t(size), alignment, offset))
+                        continue;
+                    image_pages.push_back(page);
+                    out.page = std::move(page);
+                    break;
+                }
             }
-            out.memory = out.page->memory;
-        } else {
-            out.memory = block(device, std::uint32_t(size), flags);
+            if (out.page)
+                out.memory = out.page->memory;
         }
+        if (!out.memory)
+            out.memory = image_block(device, std::uint32_t(size), flags, out.storage);
         if (!out.memory)
             return false;
         dkImageInitialize(&out.image, &layout, out.memory, offset);
@@ -2467,6 +2511,101 @@ struct Renderer::Impl {
         out.type = type;
         out.allocation_size = size;
         return true;
+    }
+
+    // The native swapchain bypasses the OpenGL cursor overlay. Composite the
+    // same host cursor with the Deko 2D engine after copying the backbuffer.
+    void draw_cursor(const DkImageView &destination) {
+        int x = 0, y = 0;
+        if (!switch_deko_cursor_position(&x, &y))
+            return;
+        if (host_cursor_snapshot(&cursor_revision, &cursor)) {
+            cursor_started = os_monotonic_ns();
+            cursor_uploaded_step = SIZE_MAX;
+        }
+        if ((!cursor.visible && (cursor.handle || !host_cursor_visible())) ||
+            (!cursor.handle && !host_cursor_visible()))
+            return;
+        std::size_t step = 0;
+        const HostCursorFrame *frame = nullptr;
+        if (cursor.visible && !cursor.frames.empty() && !cursor.sequence.empty() &&
+            cursor.rates.size() == cursor.sequence.size()) {
+            std::uint64_t total = 0;
+            for (auto rate : cursor.rates)
+                total += rate;
+            if (total) {
+                auto tick = ((os_monotonic_ns() - cursor_started) * 60 / 1000000000ull) % total;
+                while (step + 1 < cursor.rates.size() && tick >= cursor.rates[step])
+                    tick -= cursor.rates[step++];
+            }
+            if (cursor.sequence[step] < cursor.frames.size())
+                frame = &cursor.frames[cursor.sequence[step]];
+        }
+        if (frame && (frame->width <= 0 || frame->height <= 0 || frame->width > 256 ||
+                      frame->height > 256 ||
+                      frame->pixels.size() != std::size_t(frame->width) * frame->height))
+            frame = nullptr;
+        const bool fallback = !frame;
+        const int w = frame ? frame->width : 16, h = frame ? frame->height : 22;
+        const int left = x - (frame ? frame->hot_x : 0), top = y - (frame ? frame->hot_y : 0);
+        const int x0 = std::max(0, left), y0 = std::max(0, top);
+        const int x1 = std::min(int(width), left + w), y1 = std::min(int(height), top + h);
+        if (x1 <= x0 || y1 <= y0)
+            return;
+        if (!cursor_image) {
+            auto image = std::make_unique<Image>();
+            if (!make_image(*image, DkImageFormat_RGBA8_Unorm, DkImageType_2D, 256, 256, 1, 1,
+                            false))
+                return;
+            cursor_image = std::move(image);
+        }
+        if (cursor_uploaded_step != step || cursor_uploaded_fallback != fallback) {
+            std::vector<std::uint8_t> pixels(std::size_t(w) * h * 4, 0);
+            for (int row = 0; row < h; ++row) {
+                for (int col = 0; col < w; ++col) {
+                    const auto n = std::size_t(row * w + col);
+                    if (frame) {
+                        const auto p = frame->pixels[n];
+                        pixels[n * 4] = std::uint8_t(p >> 16);
+                        pixels[n * 4 + 1] = std::uint8_t(p >> 8);
+                        pixels[n * 4 + 2] = std::uint8_t(p);
+                        pixels[n * 4 + 3] = std::uint8_t(p >> 24);
+                    } else {
+                        const int edge = std::min(row / 2 + 1, 8);
+                        const bool arrow = row < 15 && col <= edge;
+                        const bool stem = row >= 11 && row < 21 && col >= 4 + (row - 11) / 3 &&
+                                          col <= 6 + (row - 11) / 3;
+                        if (!arrow && !stem)
+                            continue;
+                        const bool border = col == 0 || row == 0 || (arrow && col == edge) ||
+                                            (stem && (col == 4 + (row - 11) / 3 ||
+                                                      col == 6 + (row - 11) / 3 || row == 20)) ||
+                                            row == 14;
+                        pixels[n * 4] = pixels[n * 4 + 1] = pixels[n * 4 + 2] = border ? 0 : 255;
+                        pixels[n * 4 + 3] = 255;
+                    }
+                }
+            }
+            std::uint32_t offset = 0;
+            if (!upload(pixels.data(), pixels.size(), 256, offset))
+                return;
+            cpu_l2_dirty = true;
+            invalidate_cpu_writes();
+            image_barrier();
+            DkCopyBuf src{address(offset), 0, 0};
+            DkImageRect area{0, 0, 0, std::uint32_t(w), std::uint32_t(h), 1};
+            dkCmdBufCopyBufferToImage(commands, &src, &cursor_image->view, &area, 0);
+            copy_pending = pending = true;
+            cursor_uploaded_step = step;
+            cursor_uploaded_fallback = fallback;
+        }
+        image_barrier();
+        DkImageRect src{std::uint32_t(x0 - left), std::uint32_t(y0 - top), 0,
+                        std::uint32_t(x1 - x0), std::uint32_t(y1 - y0), 1};
+        DkImageRect dst{std::uint32_t(x0), std::uint32_t(y0), 0, src.width, src.height, 1};
+        dkCmdBufBlitImage(commands, &cursor_image->view, &src, &destination, &dst,
+                          DkBlitFlag_ModeAlphaBlend | DkBlitFlag_FilterNearest, 0);
+        pending = true;
     }
     bool init(std::uint32_t w, std::uint32_t h, std::uint32_t color, std::uint32_t depth,
               std::string &error) {
@@ -5524,6 +5663,7 @@ bool Renderer::present(std::string &error) {
         i.copy_pending = true;
         i.pending = true;
     }
+    i.draw_cursor(dst);
     i.submit();
     if (i.bisect_world_active && i.bisect_mode == 1) {
         Impl::BisectOp op;

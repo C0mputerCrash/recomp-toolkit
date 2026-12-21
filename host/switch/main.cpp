@@ -73,6 +73,12 @@ SDL_Window *switch_window() {
 #endif
 }
 SDL_GameController *g_controller = nullptr;
+#if defined(RECOMP_D3D9_DEKO3D)
+PadState g_native_pad{};
+std::atomic<bool> g_native_pad_connected{false};
+std::atomic<int> g_cursor_draw_x{kDefaultWidth / 2}, g_cursor_draw_y{kDefaultHeight / 2};
+std::atomic<bool> g_cursor_used{false};
+#endif
 std::atomic<bool> g_close_requested{false};
 bool g_close_sent = false;
 int g_guest_w = kDefaultWidth;
@@ -353,6 +359,11 @@ void post_mouse_move(double x, double y, const char *source, unsigned source_bit
     g_cursor_y = std::clamp(y, 0.0, double(std::max(1, g_guest_h) - 1));
     const int32_t gx = int32_t(std::lround(g_cursor_x));
     const int32_t gy = int32_t(std::lround(g_cursor_y));
+#if defined(RECOMP_D3D9_DEKO3D)
+    g_cursor_draw_x.store(gx, std::memory_order_relaxed);
+    g_cursor_draw_y.store(gy, std::memory_order_relaxed);
+    g_cursor_used.store(true, std::memory_order_relaxed);
+#endif
     if (gx == old_x && gy == old_y)
         return;
     if (!(g_input_sources_seen & source_bit)) {
@@ -426,6 +437,33 @@ void open_first_controller() {
 }
 
 #if defined(RECOMP_D3D9_DEKO3D)
+// Read the current Npad directly. SDL's controller can retain the handheld
+// device across docking, even after the active input source changes.
+void poll_deko_pad() {
+    static bool left = false, right = false, plus = false;
+    padUpdate(&g_native_pad);
+    const bool connected = padIsConnected(&g_native_pad);
+    const bool was_connected = g_native_pad_connected.exchange(connected);
+    if (connected != was_connected)
+        log_line("[switch-input] native pad connected=%d handheld=%d style=%x", int(connected),
+                 int(padIsHandheld(&g_native_pad)), unsigned(padGetStyleSet(&g_native_pad)));
+    const u64 buttons = connected ? padGetButtons(&g_native_pad) : 0;
+    const bool new_left = (buttons & HidNpadButton_A) != 0;
+    const bool new_right = (buttons & HidNpadButton_B) != 0;
+    const bool new_plus = (buttons & HidNpadButton_Plus) != 0;
+    if (new_left != left)
+        post_mouse_button(0, new_left, "native-pad");
+    if (new_right != right)
+        post_mouse_button(1, new_right, "native-pad");
+    if (new_plus != plus) {
+        host_input_key(0x35, new_plus);
+        host_post_key_message(new_plus ? WM_KEYDOWN_ : WM_KEYUP_, 0x1B, 0);
+    }
+    left = new_left;
+    right = new_right;
+    plus = new_plus;
+}
+
 // SDL's Switch video driver creates an EGL surface for every SDL window.
 // The deko3d swapchain owns the native window, so poll touch directly.
 void poll_deko_touch() {
@@ -553,12 +591,25 @@ void pump_sdl_events() {
     }
 
 #if defined(RECOMP_D3D9_DEKO3D)
+    poll_deko_pad();
     poll_deko_touch();
     poll_deko_mouse();
 #endif
     const uint32_t now_ms = SDL_GetTicks();
     const double dt = g_last_tick_ms ? std::min(0.25, (now_ms - g_last_tick_ms) * 0.001) : 0.0;
     g_last_tick_ms = now_ms;
+#if defined(RECOMP_D3D9_DEKO3D)
+    if (g_native_pad_connected.load() && dt > 0.0) {
+        const auto stick = padGetStickPos(&g_native_pad, 0);
+        const auto axis = [](int v) {
+            const double n = std::clamp(double(v) / 32767.0, -1.0, 1.0);
+            return std::abs(n) < 0.18 ? 0.0 : n;
+        };
+        const double ax = axis(stick.x), ay = -axis(stick.y);
+        if (ax || ay)
+            post_mouse_move(g_cursor_x + ax * 640.0 * dt, g_cursor_y + ay * 640.0 * dt, "stick", 1);
+    }
+#else
     if (g_controller && dt > 0.0) {
         const auto norm_axis = [](SDL_GameController *c, SDL_GameControllerAxis axis) -> double {
             const double v = double(SDL_GameControllerGetAxis(c, axis)) / 32767.0;
@@ -577,6 +628,7 @@ void pump_sdl_events() {
             g_close_requested.store(true, std::memory_order_release);
         }
     }
+#endif
 }
 
 void on_tick() {
@@ -694,6 +746,17 @@ void note_timeline() {
 
 extern "C" {
 
+#if defined(RECOMP_D3D9_DEKO3D)
+bool switch_deko_cursor_position(int *x, int *y) {
+    if (!g_native_pad_connected.load(std::memory_order_relaxed) &&
+        !g_cursor_used.load(std::memory_order_relaxed))
+        return false;
+    *x = g_cursor_draw_x.load(std::memory_order_relaxed);
+    *y = g_cursor_draw_y.load(std::memory_order_relaxed);
+    return true;
+}
+#endif
+
 void switch_hid_guard_log_unavailable(const char *api) {
     const char *expected = nullptr;
     g_hid_guard_api.compare_exchange_strong(expected, api ? api : "unknown API",
@@ -716,6 +779,10 @@ void host_set_display_mode(int w, int h, int bpp) {
     if (w > 0 && h > 0 && (w != g_guest_w || h != g_guest_h)) {
         g_cursor_x = g_cursor_x * w / std::max(1, g_guest_w);
         g_cursor_y = g_cursor_y * h / std::max(1, g_guest_h);
+#if defined(RECOMP_D3D9_DEKO3D)
+        g_cursor_draw_x.store(int(std::lround(g_cursor_x)), std::memory_order_relaxed);
+        g_cursor_draw_y.store(int(std::lround(g_cursor_y)), std::memory_order_relaxed);
+#endif
         g_guest_w = w;
         g_guest_h = h;
         host_input_motion(int32_t(std::lround(g_cursor_x)), int32_t(std::lround(g_cursor_y)), 0, 0);
@@ -853,7 +920,7 @@ static int switch_app_main(int argc, char **argv) {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetMainReady();
 #if defined(RECOMP_D3D9_DEKO3D)
-    constexpr Uint32 sdl_flags = SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS;
+    constexpr Uint32 sdl_flags = SDL_INIT_EVENTS;
 #else
     constexpr Uint32 sdl_flags = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS;
 #endif
@@ -874,10 +941,16 @@ static int switch_app_main(int argc, char **argv) {
     } hid_lifetime;
     const Result hid_result = hidInitialize();
     hid_lifetime.acquired = R_SUCCEEDED(hid_result);
+    if (hid_lifetime.acquired) {
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        padInitializeDefault(&g_native_pad);
+    }
     log_line("[switch] HID lifetime acquired=%d shared=%d rc=%08x", int(hid_lifetime.acquired),
              int(hidGetSharedmemAddr() != nullptr), unsigned(hid_result));
 #endif
+#if !defined(RECOMP_D3D9_DEKO3D)
     open_first_controller();
+#endif
 
     std::string error;
 #if defined(RECOMP_D3D9_DEKO3D)
