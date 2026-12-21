@@ -937,9 +937,18 @@ struct Renderer::Impl {
         std::uint32_t size = 0, offset = 0;
     };
     std::array<LargeConstantUpload, 512> large_constant_uploads{};
+    struct SparseConstantUpload {
+        const ShaderProgram *program = nullptr;
+        std::uint64_t hash = 0;
+        std::uint32_t offset = 0;
+        std::vector<std::array<float, 4>> values;
+    };
+    std::array<SparseConstantUpload, 512> sparse_constant_uploads{};
     std::uint64_t metric_constant_hits = 0, metric_constant_misses = 0;
+    std::uint64_t metric_sparse_bytes = 0, metric_sparse_reserved = 0;
     std::array<Constants, 2> last_constants{};
     std::array<std::uint64_t, 2> uploaded_float_versions{};
+    std::array<const ShaderProgram *, 2> uploaded_sparse_program{};
     struct DrawConstants {
         Constants value{};
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
@@ -1898,6 +1907,8 @@ struct Renderer::Impl {
             entry.size = 0;
         for (auto &entry : large_constant_uploads)
             entry.size = 0;
+        for (auto &entry : sparse_constant_uploads)
+            entry.program = nullptr;
         constants_valid = {};
         default_attribute_valid = false;
         invalidate_bindings();
@@ -1981,6 +1992,8 @@ struct Renderer::Impl {
             entry.size = 0;
         for (auto &entry : large_constant_uploads)
             entry.size = 0;
+        for (auto &entry : sparse_constant_uploads)
+            entry.program = nullptr;
         constants_valid = {};
         default_attribute_valid = false;
         invalidate_bindings();
@@ -2136,21 +2149,86 @@ struct Renderer::Impl {
             ++metric_constant_misses;
         return true;
     }
+    bool upload_sparse_constants(const ShaderProgram &program, const Constants &value,
+                                 std::size_t size, std::uint64_t hash, std::uint32_t &offset) {
+        const auto key = hash ^ (std::uint64_t(reinterpret_cast<std::uintptr_t>(&program)) >> 4);
+        auto &entry = sparse_constant_uploads[key & (sparse_constant_uploads.size() - 1)];
+        bool same = entry.program == &program && entry.hash == hash &&
+                    entry.values.size() == program.float_registers.size();
+        for (std::size_t n = 0; same && n < program.float_registers.size(); ++n)
+            same = !std::memcmp(entry.values[n].data(),
+                                value.floats.data() + program.float_registers[n] * 4, 16);
+        if (same) {
+            offset = entry.offset;
+            if (metrics)
+                ++metric_constant_hits;
+            return true;
+        }
+        if (!reserve(size, std::max<unsigned>(DK_UNIFORM_BUF_ALIGNMENT, 256u), offset))
+            return false;
+        auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
+        entry.program = nullptr;
+        entry.values.resize(program.float_registers.size());
+        // Statically addressed shaders cannot read the other registers. Keep
+        // their original UBO offsets while avoiding writes to unused slots.
+        for (std::size_t n = 0; n < program.float_registers.size(); ++n) {
+            const auto reg = program.float_registers[n];
+            const auto *src = value.floats.data() + reg * 4;
+            std::memcpy(dst + reg * 16, src, 16);
+            std::memcpy(entry.values[n].data(), src, 16);
+        }
+        entry.hash = hash;
+        entry.offset = offset;
+        entry.program = &program;
+        if (metrics) {
+            ++metric_constant_misses;
+            metric_sparse_bytes += program.float_registers.size() * 16;
+            metric_sparse_reserved += size;
+        }
+        return true;
+    }
+    static bool sparse_constants(const ShaderProgram &program, std::size_t count) {
+        return !program.ir.relative_constants && count > 64 && !program.float_registers.empty() &&
+               program.float_registers.back() < count &&
+               program.float_registers.size() <= count / 2;
+    }
     bool upload_constants(unsigned stage, const Constants &value, std::size_t float_size,
                           std::uint32_t &offset, std::uint32_t &state_offset,
-                          std::uint64_t float_version = 0, std::uint64_t float_hash = 0) {
+                          std::uint64_t float_version = 0, std::uint64_t float_hash = 0,
+                          const ShaderProgram *program = nullptr) {
         constexpr auto full_float_size = sizeof(value.floats);
         constexpr auto state_size = sizeof(Constants) - full_float_size;
         auto &last = last_constants[stage];
         auto *last_state = reinterpret_cast<std::uint8_t *>(&last) + full_float_size;
         const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + full_float_size;
-        if (!constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
-            ((!float_version || uploaded_float_versions[stage] != float_version) &&
-             std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0)) {
-            if (!upload_cached_constants(value.floats.data(), float_size, constant_offsets[stage],
-                                         float_hash))
-                return false;
-            std::memcpy(last.floats.data(), value.floats.data(), float_size);
+        const bool sparse = program && float_hash && sparse_constants(*program, float_size / 16);
+        const auto *sparse_program = sparse ? program : nullptr;
+        bool changed = !constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
+                       uploaded_sparse_program[stage] != sparse_program;
+        if (!changed && (!float_version || uploaded_float_versions[stage] != float_version)) {
+            if (sparse) {
+                for (const auto reg : program->float_registers)
+                    if (std::memcmp(last.floats.data() + reg * 4, value.floats.data() + reg * 4,
+                                    16)) {
+                        changed = true;
+                        break;
+                    }
+            } else
+                changed = std::memcmp(last.floats.data(), value.floats.data(), float_size) != 0;
+        }
+        if (changed) {
+            if (sparse) {
+                if (!upload_sparse_constants(*program, value, float_size, float_hash,
+                                             constant_offsets[stage]))
+                    return false;
+                for (const auto reg : program->float_registers)
+                    std::memcpy(last.floats.data() + reg * 4, value.floats.data() + reg * 4, 16);
+            } else {
+                if (!upload_cached_constants(value.floats.data(), float_size,
+                                             constant_offsets[stage], float_hash))
+                    return false;
+                std::memcpy(last.floats.data(), value.floats.data(), float_size);
+            }
             uploaded_float_sizes[stage] = float_size;
         }
         if (!constants_valid[stage] || std::memcmp(last_state, state, state_size) != 0) {
@@ -2162,6 +2240,7 @@ struct Renderer::Impl {
         state_offset = state_offsets[stage];
         constants_valid[stage] = true;
         uploaded_float_versions[stage] = float_version;
+        uploaded_sparse_program[stage] = sparse_program;
         return true;
     }
     DkGpuAddr address(std::uint32_t offset) const {
@@ -3156,7 +3235,8 @@ struct Renderer::Impl {
                 if (p.ir.relative_constants) {
                     std::copy_n(source.begin(), count, out.floats.begin());
                 } else {
-                    std::fill_n(out.floats.begin(), count, 0.f);
+                    if (!sparse_constants(p, float_count))
+                        std::fill_n(out.floats.begin(), count, 0.f);
                     for (const auto reg : p.float_registers)
                         if (std::size_t(reg) * 4 + 4 <= count)
                             std::copy_n(source.begin() + reg * 4, 4, out.floats.begin() + reg * 4);
@@ -4227,9 +4307,9 @@ struct Renderer::Impl {
         if ((!fixed_vs && !fast_vs && !jit_vs && !upload_shader(*vp, vcode)) ||
             (!fixed_ps && !fast_ps && !jit_ps && !upload_shader(*pp, pcode)) ||
             !upload_constants(0, vc, vs_float_size, vu, vstate, draw_constants[0].float_version,
-                              draw_constants[0].float_hash) ||
+                              draw_constants[0].float_hash, fixed_vs ? nullptr : vp) ||
             !upload_constants(1, pc, ps_float_size, pu, pstate, draw_constants[1].float_version,
-                              draw_constants[1].float_hash)) {
+                              draw_constants[1].float_hash, fixed_ps ? nullptr : pp)) {
             error = "deko3d shader upload arena exhausted";
             return false;
         }
@@ -5213,6 +5293,7 @@ bool Renderer::present(std::string &error) {
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
                 "resident_bytes=%zu resident_hits/uploads/fallbacks=%llu/%llu/%llu "
                 "window_hits/uploads/bytes/draws=%llu/%llu/%llu/%llu "
+                "sparse_uniform_written/reserved=%llu/%llu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
@@ -5245,11 +5326,13 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_window_hits,
                 (unsigned long long)i.metric_window_uploads,
                 (unsigned long long)i.metric_window_bytes,
-                (unsigned long long)i.metric_window_draws, (unsigned long long)i.metric_vertex[0],
-                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
-                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
-                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
-                (unsigned long long)i.metric_pixel[3]);
+                (unsigned long long)i.metric_window_draws,
+                (unsigned long long)i.metric_sparse_bytes,
+                (unsigned long long)i.metric_sparse_reserved,
+                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
+                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
+                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
+                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -5257,6 +5340,7 @@ bool Renderer::present(std::string &error) {
             i.metric_raster_binds = i.metric_raster_reuses = 0;
             i.metric_shader_flushes = 0;
             i.metric_constant_hits = i.metric_constant_misses = 0;
+            i.metric_sparse_bytes = i.metric_sparse_reserved = 0;
             i.metric_texture_barriers = 0;
             i.metric_resident_hits = i.metric_resident_uploads = i.metric_resident_fallbacks = 0;
             i.metric_window_hits = i.metric_window_uploads = i.metric_window_bytes =
