@@ -25,9 +25,13 @@ inline std::uint64_t hash_bytes(const void *data, std::size_t size,
     return hash;
 }
 
-inline std::string filename(const std::string &source) {
+inline std::uint64_t source_hash(const std::string &source) {
     auto hash = hash_bytes(compiler_id, sizeof(compiler_id) - 1);
-    hash = hash_bytes(source.data(), source.size(), hash);
+    return hash_bytes(source.data(), source.size(), hash);
+}
+
+inline std::string filename(const std::string &source) {
+    const auto hash = source_hash(source);
     char name[24];
     std::snprintf(name, sizeof(name), "%016llx.d9k", (unsigned long long)hash);
     return name;

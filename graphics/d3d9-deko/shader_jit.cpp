@@ -1,6 +1,7 @@
 #include "shader_jit.h"
 #include "shader_2d.h"
 #include "shader_cache.h"
+#include "shader_cache_pack.h"
 #include "shader_specialize.h"
 #include "jit_sources.h"
 #include "uam_api.h"
@@ -58,6 +59,8 @@ struct ShaderJit::Impl {
     pthread_t thread{};
     std::size_t accepted = 0;
     std::uint64_t cache_hits = 0, cache_misses = 0;
+    shader_cache::Pack cache_pack;
+    std::string pack_resources;
     bool started = false, stopping = false;
 
     static void *run(void *arg) {
@@ -127,8 +130,13 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
             return Status::unsupported;
         }
         const char *resources = os_getenv("RECOMP_RESOURCES_DIR");
+        if (resources && resources[0] && i.pack_resources != resources) {
+            i.pack_resources = resources;
+            i.cache_pack.open(i.pack_resources + "/deko-cache.d9pk");
+        }
         if (resources && resources[0] &&
-            shader_cache::load(std::string(resources) + "/deko-cache", source, dksh)) {
+            (i.cache_pack.load(source, dksh) ||
+             shader_cache::load(std::string(resources) + "/deko-cache", source, dksh))) {
             ++i.cache_hits;
             return Status::ready;
         }

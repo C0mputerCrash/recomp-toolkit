@@ -179,3 +179,19 @@ python tools/build_deko_shader_2d_cache.py --compiler <deko_uam_host> --base-cac
 Copy the output's `deko-cache` beside the NRO. The manifest records the base
 and variant counts. The original cache is left untouched. With render metrics
 enabled, `ps_2d` counts draws using a specialized pixel shader.
+
+## Optional packed shader cache
+
+The Switch can read the existing D9K files from a single indexed file, reducing
+the number of SD file opens during shader loading. Generate it with
+
+```text
+python tools/pack_deko_shader_cache.py <deko-cache-directory> <resources-directory>/deko-cache.d9pk
+```
+
+Place the pack beside the NRO. Keep the original `deko-cache` directory as a
+fallback for missing or damaged entries. The reader verifies the complete
+shader source, DKSH header and checksum on each hit. Invalid packs are ignored.
+The pack is limited to 32 MiB and is loaded once on the first shader request.
+It uses additional RAM equal to the pack size. Timing on Switch remains to be
+measured.
