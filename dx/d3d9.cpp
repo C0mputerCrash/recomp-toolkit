@@ -40,6 +40,11 @@ uint32_t dx_d3d9_present_count() {
 }
 static std::atomic<uint32_t> g_frame_draws{0};
 #if defined(_WIN32)
+static uint64_t draw_study_shadow_revision() {
+    return (d3d9_native_shadow_epoch.load(std::memory_order_relaxed) * 1099511628211ull) ^
+           (d3d9_native_buffer_shadow_epoch.load(std::memory_order_relaxed) * 16777619ull) ^
+           d3d9_native_texture_shadow_epoch.load(std::memory_order_relaxed);
+}
 struct DrawBatchStudy {
     struct Key {
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
@@ -83,7 +88,7 @@ struct DrawBatchStudy {
         add(s.declaration);
         add(s.fvf);
         add(s.indices);
-        add(d3d9_native_shadow_epoch.load(std::memory_order_relaxed));
+        add(draw_study_shadow_revision());
         add(r.type);
         add(r.start);
         add(uint32_t(r.base_vertex));
@@ -132,7 +137,7 @@ struct DrawBatchStudy {
             last.device == &s && last.geometry == s.geometry_revision &&
             last.sampling == s.sampling_revision && last.raster == s.raster_revision &&
             last.fixed == s.fixed_revision && last.pixel_constants == s.constant_revision[1] &&
-            last.shadow == d3d9_native_shadow_epoch.load(std::memory_order_relaxed) &&
+            last.shadow == draw_study_shadow_revision() &&
             last.vertex_shader == s.vertex_shader && last.pixel_shader == s.pixel_shader &&
             p.type == r.type && p.indexed == r.indexed && p.start == r.start &&
             p.base_vertex == r.base_vertex && p.min_vertex == r.min_vertex &&
@@ -149,7 +154,7 @@ struct DrawBatchStudy {
             run = 1;
         }
         last = {&s, r, s.geometry_revision, s.sampling_revision, s.raster_revision, s.fixed_revision,
-                s.constant_revision[1], d3d9_native_shadow_epoch.load(std::memory_order_relaxed),
+                s.constant_revision[1], draw_study_shadow_revision(),
                 s.vertex_shader, s.pixel_shader, s.constant_revision[0]};
     }
     void present() {
