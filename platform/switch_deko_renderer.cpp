@@ -1,4 +1,5 @@
 #include "../graphics/d3d9-deko/renderer.h"
+#include "../graphics/d3d9-deko/raster_bindings.h"
 #include "../graphics/d3d9-deko/shader_program.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/texture_upload.h"
@@ -60,28 +61,6 @@ bool vertex_buffer_window(std::size_t bytes, std::uint32_t offset, std::uint32_t
     return true;
 }
 
-bool same_stencil_face(const d3d9_gl::StencilFace &a, const d3d9_gl::StencilFace &b) {
-    return std::tie(a.func, a.fail, a.zfail, a.pass) == std::tie(b.func, b.fail, b.zfail, b.pass);
-}
-
-bool same_gpu_raster(const d3d9_gl::RasterPlan &a, const d3d9_gl::RasterPlan &b) {
-    const auto &x = a.draw;
-    const auto &y = b.draw;
-    return std::tie(a.x, a.y, a.width, a.height, a.min_z, a.max_z, a.left, a.top, a.right,
-                    a.bottom) == std::tie(b.x, b.y, b.width, b.height, b.min_z, b.max_z, b.left,
-                                          b.top, b.right, b.bottom) &&
-           std::tie(x.depth, x.depth_write, x.blend, x.stencil, x.cull, x.depth_func, x.front_face,
-                    x.cull_face, x.src_rgb, x.dst_rgb, x.src_alpha, x.dst_alpha, x.rgb_op,
-                    x.alpha_op, x.blend_color, x.color_mask, x.stencil_ref, x.stencil_read_mask,
-                    x.stencil_write_mask, x.depth_bias, x.slope_scale_depth_bias) ==
-               std::tie(y.depth, y.depth_write, y.blend, y.stencil, y.cull, y.depth_func,
-                        y.front_face, y.cull_face, y.src_rgb, y.dst_rgb, y.src_alpha, y.dst_alpha,
-                        y.rgb_op, y.alpha_op, y.blend_color, y.color_mask, y.stencil_ref,
-                        y.stencil_read_mask, y.stencil_write_mask, y.depth_bias,
-                        y.slope_scale_depth_bias) &&
-           same_stencil_face(x.front_stencil, y.front_stencil) &&
-           same_stencil_face(x.back_stencil, y.back_stencil);
-}
 #ifdef RECOMP_D3D9_DEKO3D_JIT
 constexpr std::size_t jit_code_limit = 32 * 1024 * 1024;
 constexpr std::size_t jit_shader_limit = 256;
@@ -3813,57 +3792,81 @@ struct Renderer::Impl {
     }
 
     void raster_state(const d3d9_gl::RasterPlan &r, bool depth, bool stencil,
-                      DkImageFormat depth_image_format = DkImageFormat_None) {
+                      DkImageFormat depth_image_format = DkImageFormat_None,
+                      unsigned changed = all_raster_bindings) {
         const auto &s = r.draw;
-        DkViewport vp{float(r.x), float(r.y), float(r.width), float(r.height), r.min_z, r.max_z};
-        DkScissor sc{r.left, r.top, r.right - r.left, r.bottom - r.top};
-        dkCmdBufSetViewports(commands, 0, &vp, 1);
-        dkCmdBufSetScissors(commands, 0, &sc, 1);
-        DkRasterizerState rs;
-        dkRasterizerStateDefaults(&rs);
-        rs.frontFace = s.front_face == 0x0900 ? DkFrontFace_CW : DkFrontFace_CCW;
-        rs.cullMode = !s.cull ? DkFace_None : s.cull_face == 0x0404 ? DkFace_Front : DkFace_Back;
-        const float bias_scale = depth ? depth_bias_scale(depth_image_format) : 0.f;
-        rs.depthBiasEnableMask = (bias_scale != 0.f && (s.depth_bias || s.slope_scale_depth_bias))
-                                     ? DkPolygonFlag_Fill
-                                     : 0;
-        dkCmdBufBindRasterizerState(commands, &rs);
-        dkCmdBufSetDepthBias(commands, s.depth_bias * bias_scale, 0.f, s.slope_scale_depth_bias);
-        DkColorState cs;
-        dkColorStateDefaults(&cs);
-        cs.blendEnableMask = s.blend ? 15 : 0;
-        dkCmdBufBindColorState(commands, &cs);
-        DkColorWriteState cw;
-        dkColorWriteStateDefaults(&cw);
-        for (unsigned i = 0; i < 4; ++i)
-            dkColorWriteStateSetMask(&cw, i, s.color_mask[i]);
-        dkCmdBufBindColorWriteState(commands, &cw);
-        DkBlendState bs;
-        dkBlendStateDefaults(&bs);
-        dkBlendStateSetFactors(&bs, blend_factor(s.src_rgb), blend_factor(s.dst_rgb),
-                               blend_factor(s.src_alpha), blend_factor(s.dst_alpha));
-        dkBlendStateSetOps(&bs, blend_op(s.rgb_op), blend_op(s.alpha_op));
-        const DkBlendState blend_states[4] = {bs, bs, bs, bs};
-        dkCmdBufBindBlendStates(commands, 0, blend_states, 4);
-        dkCmdBufSetBlendConst(commands, s.blend_color[0], s.blend_color[1], s.blend_color[2],
-                              s.blend_color[3]);
-        DkDepthStencilState ds;
-        dkDepthStencilStateDefaults(&ds);
-        ds.depthTestEnable = depth && s.depth;
-        ds.depthWriteEnable = depth && s.depth && s.depth_write;
-        ds.depthCompareOp = compare_op(s.depth_func);
-        ds.stencilTestEnable = stencil && s.stencil;
-        ds.stencilFrontCompareOp = compare_op(s.front_stencil.func);
-        ds.stencilBackCompareOp = compare_op(s.back_stencil.func);
-        ds.stencilFrontFailOp = stencil_op(s.front_stencil.fail);
-        ds.stencilFrontDepthFailOp = stencil_op(s.front_stencil.zfail);
-        ds.stencilFrontPassOp = stencil_op(s.front_stencil.pass);
-        ds.stencilBackFailOp = stencil_op(s.back_stencil.fail);
-        ds.stencilBackDepthFailOp = stencil_op(s.back_stencil.zfail);
-        ds.stencilBackPassOp = stencil_op(s.back_stencil.pass);
-        dkCmdBufBindDepthStencilState(commands, &ds);
-        dkCmdBufSetStencil(commands, DkFace_FrontAndBack, std::uint8_t(s.stencil_write_mask),
-                           std::uint8_t(s.stencil_ref), std::uint8_t(s.stencil_read_mask));
+        if (changed & viewport_binding) {
+            DkViewport vp{float(r.x),      float(r.y), float(r.width),
+                          float(r.height), r.min_z,    r.max_z};
+            dkCmdBufSetViewports(commands, 0, &vp, 1);
+        }
+        if (changed & scissor_binding) {
+            DkScissor sc{r.left, r.top, r.right - r.left, r.bottom - r.top};
+            dkCmdBufSetScissors(commands, 0, &sc, 1);
+        }
+        if (changed & rasterizer_binding) {
+            DkRasterizerState rs;
+            dkRasterizerStateDefaults(&rs);
+            rs.frontFace = s.front_face == 0x0900 ? DkFrontFace_CW : DkFrontFace_CCW;
+            rs.cullMode = !s.cull                 ? DkFace_None
+                          : s.cull_face == 0x0404 ? DkFace_Front
+                                                  : DkFace_Back;
+            const float bias_scale = depth ? depth_bias_scale(depth_image_format) : 0.f;
+            rs.depthBiasEnableMask =
+                (bias_scale != 0.f && (s.depth_bias || s.slope_scale_depth_bias))
+                    ? DkPolygonFlag_Fill
+                    : 0;
+            dkCmdBufBindRasterizerState(commands, &rs);
+            dkCmdBufSetDepthBias(commands, s.depth_bias * bias_scale, 0.f,
+                                 s.slope_scale_depth_bias);
+        }
+        if (changed & color_binding) {
+            DkColorState cs;
+            dkColorStateDefaults(&cs);
+            cs.blendEnableMask = s.blend ? 15 : 0;
+            dkCmdBufBindColorState(commands, &cs);
+        }
+        if (changed & color_mask_binding) {
+            DkColorWriteState cw;
+            dkColorWriteStateDefaults(&cw);
+            for (unsigned i = 0; i < 4; ++i)
+                dkColorWriteStateSetMask(&cw, i, s.color_mask[i]);
+            dkCmdBufBindColorWriteState(commands, &cw);
+        }
+        if (changed & blend_binding) {
+            DkBlendState bs;
+            dkBlendStateDefaults(&bs);
+            dkBlendStateSetFactors(&bs, blend_factor(s.src_rgb), blend_factor(s.dst_rgb),
+                                   blend_factor(s.src_alpha), blend_factor(s.dst_alpha));
+            dkBlendStateSetOps(&bs, blend_op(s.rgb_op), blend_op(s.alpha_op));
+            const DkBlendState blend_states[4] = {bs, bs, bs, bs};
+            dkCmdBufBindBlendStates(commands, 0, blend_states, 4);
+        }
+        if (changed & blend_color_binding) {
+            dkCmdBufSetBlendConst(commands, s.blend_color[0], s.blend_color[1], s.blend_color[2],
+                                  s.blend_color[3]);
+        }
+        if (changed & depth_stencil_binding) {
+            DkDepthStencilState ds;
+            dkDepthStencilStateDefaults(&ds);
+            ds.depthTestEnable = depth && s.depth;
+            ds.depthWriteEnable = depth && s.depth && s.depth_write;
+            ds.depthCompareOp = compare_op(s.depth_func);
+            ds.stencilTestEnable = stencil && s.stencil;
+            ds.stencilFrontCompareOp = compare_op(s.front_stencil.func);
+            ds.stencilBackCompareOp = compare_op(s.back_stencil.func);
+            ds.stencilFrontFailOp = stencil_op(s.front_stencil.fail);
+            ds.stencilFrontDepthFailOp = stencil_op(s.front_stencil.zfail);
+            ds.stencilFrontPassOp = stencil_op(s.front_stencil.pass);
+            ds.stencilBackFailOp = stencil_op(s.back_stencil.fail);
+            ds.stencilBackDepthFailOp = stencil_op(s.back_stencil.zfail);
+            ds.stencilBackPassOp = stencil_op(s.back_stencil.pass);
+            dkCmdBufBindDepthStencilState(commands, &ds);
+        }
+        if (changed & stencil_ref_binding) {
+            dkCmdBufSetStencil(commands, DkFace_FrontAndBack, std::uint8_t(s.stencil_write_mask),
+                               std::uint8_t(s.stencil_ref), std::uint8_t(s.stencil_read_mask));
+        }
     }
 
     void check_pipeline() {
@@ -4660,11 +4663,13 @@ struct Renderer::Impl {
         }
         descriptors_valid = true;
         bind_resolved_targets();
-        if (!raster_gpu_valid || raster_gpu_depth != has_depth ||
-            raster_gpu_stencil != has_stencil ||
-            (has_depth && raster_gpu_depth_format != depth_image_format) ||
-            !same_gpu_raster(gpu_raster, raster)) {
-            raster_state(raster, has_depth, has_stencil, depth_image_format);
+        const bool full_raster = !raster_gpu_valid || raster_gpu_depth != has_depth ||
+                                 raster_gpu_stencil != has_stencil ||
+                                 (has_depth && raster_gpu_depth_format != depth_image_format);
+        const unsigned raster_changes =
+            full_raster ? all_raster_bindings : changed_raster_bindings(gpu_raster, raster);
+        if (raster_changes) {
+            raster_state(raster, has_depth, has_stencil, depth_image_format, raster_changes);
             raster_gpu_valid = true;
             raster_gpu_depth = has_depth;
             raster_gpu_stencil = has_stencil;
