@@ -2817,6 +2817,10 @@ GuestThread *cur_thread() {
     if (threads().empty()) {
         GuestThread *m = new GuestThread();
         m->is_main = true;
+#ifdef __SWITCH__
+        char stack_anchor;
+        m->host_stack_anchor = reinterpret_cast<uintptr_t>(&stack_anchor);
+#endif
         m->index = 0;
         m->id = 1;
         m->teb = TEB_BASE;
@@ -3147,6 +3151,19 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         return;
     if (wait > 1.0)
         wait = 1.0;
+#ifdef __SWITCH__
+    // Keep the main guest off the native condition-variable wait that appears
+    // in recurring Switch instruction-abort reports. Workers retain the
+    // existing blocking path. Set RECOMP_SCHED_MAIN_POLL=0 for comparison.
+    static const bool main_poll = [] {
+        const char *value = recomp_env("SCHED_MAIN_POLL");
+        return !value || strcmp(value, "0") != 0;
+    }();
+    if (threads()[me]->is_main && main_poll) {
+        g_sched_cv.wait_poll_for(g_sched_m, std::chrono::duration<double>(wait));
+        return;
+    }
+#endif
     g_sched_cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
 }
 
