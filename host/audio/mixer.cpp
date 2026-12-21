@@ -39,7 +39,7 @@
 #include "../audio.h"
 #include "../audio_capture.h"
 #include "sink.h"
-#include "lanczos_kernel.h"
+#include "resample.h"
 #include "../../dx/host_api.h"
 // The arithmetic lives in audio_math.cpp; this file is the engine.
 
@@ -223,26 +223,7 @@ void *g_music_context = nullptr;
 
 // One frame of a segment at fractional position `pos`, into `l`/`r`.
 inline void sample_at(const Segment &s, double pos, float *l, float *r) {
-    const int n = int(s.frames());
-    const int i = int(pos);
-    const float frac = float(pos - i);
-    float sl = 0.0f, sr = 0.0f;
-    for (int k = -2; k <= 3; ++k) {
-        int j = i + k;
-        if (s.loop) {
-            j %= n;
-            if (j < 0)
-                j += n;
-        } else if (j < 0)
-            j = 0;
-        else if (j >= n)
-            j = n - 1;
-        const float w = audio_lanczos::weight(frac - float(k));
-        sl += s.l[j] * w;
-        sr += s.r[j] * w;
-    }
-    *l = sl;
-    *r = sr;
+    audio_resample::sample(s.l.data(), s.r.data(), int(s.frames()), s.loop, pos, l, r);
 }
 
 // Render mutex held. Adds `frames` of this player into the mix.
