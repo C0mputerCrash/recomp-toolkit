@@ -969,6 +969,12 @@ struct EfxObject {
     mutable std::vector<LayoutEntry> layouts;
 
     mutable uint64_t const_version = 0;
+    // The effect's parameter layout and shader table are immutable after loading.
+    // Unknown state dependencies keep the original per-state evaluation path.
+    mutable bool dependencies_initialized = false;
+    mutable bool dependencies_known = false;
+    mutable std::vector<size_t> constant_dependencies;
+    mutable std::vector<size_t> sampler_dependencies;
 };
 
 struct ParamShape {
@@ -3244,6 +3250,22 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
         object.layouts = build_ctab_layouts(effect, *ctab, object.ctab_params);
     }
 
+    if (changed.has_value() && ctx.since.has_value() && object.dependencies_known) {
+        const auto newer = [&](size_t idx, uint64_t since) {
+            return effect_param_version(effect, idx) > since;
+        };
+        const bool constants_dirty =
+            std::any_of(object.constant_dependencies.begin(), object.constant_dependencies.end(),
+                        [&](size_t idx) { return newer(idx, *changed); });
+        const bool samplers_dirty =
+            std::any_of(object.sampler_dependencies.begin(), object.sampler_dependencies.end(),
+                        [&](size_t idx) { return newer(idx, *ctx.since); });
+        if (!constants_dirty && !samplers_dirty) {
+            object.const_version = ctx.now;
+            return true;
+        }
+    }
+
     auto stale = [&](size_t idx) {
         return !changed.has_value() || effect_param_version(effect, idx) > *changed;
     };
@@ -3329,6 +3351,41 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
                     return false;
             }
         }
+    }
+    if (!object.dependencies_initialized) {
+        object.dependencies_initialized = true;
+        object.dependencies_known = true;
+        auto &constants = object.constant_dependencies;
+        auto &samplers = object.sampler_dependencies;
+        for (size_t i = 0; i < ctab->size(); ++i) {
+            const size_t idx = object.ctab_params[i];
+            if ((*ctab)[i].register_set == kD3dxrsFloat4) {
+                constants.push_back(idx);
+            } else if ((*ctab)[i].register_set == kD3dxrsSampler) {
+                const auto *states = sampler_param_states(effect, idx);
+                if (!states) {
+                    object.dependencies_known = false;
+                    continue;
+                }
+                for (const auto &state : *states) {
+                    const auto *deps = state_deps(effect, state);
+                    if (!deps) {
+                        object.dependencies_known = false;
+                        continue;
+                    }
+                    samplers.insert(samplers.end(), deps->begin(), deps->end());
+                }
+            }
+        }
+        if (object.preshader)
+            constants.insert(constants.end(), object.preshader->params.begin(),
+                             object.preshader->params.end());
+        const auto unique = [](std::vector<size_t> &deps) {
+            std::sort(deps.begin(), deps.end());
+            deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+        };
+        unique(constants);
+        unique(samplers);
     }
     object.const_version = ctx.now;
     return true;
