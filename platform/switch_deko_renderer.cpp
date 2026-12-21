@@ -952,7 +952,8 @@ struct Renderer::Impl {
     struct GeometryEntry {
         const d3d9_gl::NativeDeviceState *owner = nullptr;
         const ShaderProgram *shader = nullptr;
-        std::uint64_t epoch = 0, index_generation = 0, last_used = 0, revision = 0;
+        std::uint64_t epoch = 0, index_generation = 0, last_used = 0, revision = 0,
+                      layout_revision = 0;
         std::uint32_t declaration = 0, indices = 0;
         d3d9_gl::BoundDrawRequest request{};
         std::array<d3d9_gl::NativeStreamBinding, 16> streams{};
@@ -1465,8 +1466,12 @@ struct Renderer::Impl {
         if (&shader != &fixed_vertex_program) {
             for (auto &entry : ways) {
                 if (entry.owner == &state && entry.epoch == geometry_epoch &&
-                    entry.revision == s.geometry_revision && entry.shader == &shader &&
-                    entry.index_generation == generation && same_request(entry)) {
+                    (entry.revision == s.geometry_revision ||
+                     (entry.layout_revision == s.vertex_layout_revision &&
+                      entry.indices == indices)) &&
+                    entry.shader == &shader && entry.index_generation == generation &&
+                    same_request(entry)) {
+                    entry.revision = s.geometry_revision;
                     entry.last_used = ++geometry_clock;
                     selected = &entry.plan;
                     cached = &entry;
@@ -1510,6 +1515,7 @@ struct Renderer::Impl {
             if (same) {
                 entry.last_used = clock;
                 entry.revision = s.geometry_revision;
+                entry.layout_revision = s.vertex_layout_revision;
                 entry.shader = &shader;
                 selected = &entry.plan;
                 cached = &entry;
@@ -1537,6 +1543,7 @@ struct Renderer::Impl {
             entry.owner = &state;
             entry.shader = &shader;
             entry.revision = s.geometry_revision;
+            entry.layout_revision = s.vertex_layout_revision;
             entry.epoch = geometry_epoch;
             entry.last_used = clock;
             entry.declaration = s.declaration;
@@ -3460,8 +3467,6 @@ struct Renderer::Impl {
             cache.raster = key;
             cache.float_count = float_count;
         }
-        cache.value.handles.fill(0);
-        cache.value.flags.fill(0);
         return cache.value;
     }
 
@@ -3493,6 +3498,8 @@ struct Renderer::Impl {
         if (metrics)
             ++metric_texture_misses;
         prepared = {};
+        c.handles.fill(0);
+        c.flags.fill(0);
         const auto view = native.draw_view();
         for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
             const auto n = std::countr_zero(remaining);

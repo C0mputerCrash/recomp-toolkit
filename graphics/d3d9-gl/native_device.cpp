@@ -71,33 +71,33 @@ bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> 
 
 std::uint64_t next_shader_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 std::uint64_t next_sampling_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 std::uint64_t next_transform_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 std::uint64_t next_raster_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 std::uint64_t next_fixed_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 std::uint64_t next_geometry_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 std::uint64_t next_buffer_revision() {
     static std::atomic<std::uint64_t> revision{0};
-    return ++revision;
+    return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 } // namespace
 
@@ -604,6 +604,7 @@ NativeDeviceState::NativeDeviceState() {
     state_.geometry_revision = next_geometry_revision();
     state_.sampling_revision = next_sampling_revision();
     state_.stream_binding_revision = state_.geometry_revision;
+    state_.vertex_layout_revision = state_.geometry_revision;
     state_.texture_binding_revision = state_.sampling_revision;
     state_.raster_revision = next_raster_revision();
     state_.fixed_revision = next_fixed_revision();
@@ -1376,6 +1377,7 @@ bool NativeDeviceState::set_stream_source(std::uint32_t stream,
         const bool resource_changed = current.resource != binding.resource;
         state_.streams[stream] = binding;
         state_.geometry_revision = next_geometry_revision();
+        state_.vertex_layout_revision = state_.geometry_revision;
         if (resource_changed)
             state_.stream_binding_revision = state_.geometry_revision;
         changed();
@@ -1394,6 +1396,7 @@ bool NativeDeviceState::set_stream_frequency(std::uint32_t stream, std::uint32_t
     if (state_.streams[stream].frequency != frequency) {
         state_.streams[stream].frequency = frequency;
         state_.geometry_revision = next_geometry_revision();
+        state_.vertex_layout_revision = state_.geometry_revision;
         changed();
     }
     return true;
@@ -1439,6 +1442,7 @@ bool NativeDeviceState::set_declaration(std::uint32_t declaration) {
         state_.declaration = declaration;
         state_.fvf = 0;
         state_.geometry_revision = next_geometry_revision();
+        state_.vertex_layout_revision = state_.geometry_revision;
         changed();
     }
     return true;
@@ -1484,8 +1488,10 @@ bool NativeDeviceState::register_vertex_declaration(std::uint32_t handle,
     try {
         std::vector<NativeVertexElement> declaration(elements, elements + count);
         declarations_.insert_or_assign(handle, std::move(declaration));
-        if (state_.declaration == handle)
+        if (state_.declaration == handle) {
             state_.geometry_revision = next_geometry_revision();
+            state_.vertex_layout_revision = state_.geometry_revision;
+        }
         changed();
         return true;
     } catch (const std::bad_alloc &) {
@@ -1500,6 +1506,7 @@ bool NativeDeviceState::destroy_vertex_declaration(std::uint32_t handle) {
         state_.declaration = 0;
         state_.fvf = 0;
         state_.geometry_revision = next_geometry_revision();
+        state_.vertex_layout_revision = state_.geometry_revision;
         changed();
     }
     return true;
@@ -1528,6 +1535,7 @@ bool NativeDeviceState::set_fvf_declaration(std::uint32_t handle, std::uint32_t 
         state_.declaration = handle;
         state_.fvf = fvf;
         state_.geometry_revision = next_geometry_revision();
+        state_.vertex_layout_revision = state_.geometry_revision;
         changed();
     }
     return true;
@@ -1905,6 +1913,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.geometry_revision = next_geometry_revision();
     state_.texture_binding_revision = state_.sampling_revision;
     state_.stream_binding_revision = state_.geometry_revision;
+    state_.vertex_layout_revision = state_.geometry_revision;
 }
 
 void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
@@ -2008,7 +2017,7 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
             state_.texture_binding_revision = state_.sampling_revision;
         differs |= sampling;
     }
-    bool geometry = false, stream_resources = false;
+    bool geometry = false, vertex_layout = false, stream_resources = false;
     for (std::size_t i = 0; i < state_.streams.size(); ++i) {
         const auto &a = state_.streams[i];
         const auto &b = src.streams[i];
@@ -2018,15 +2027,19 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
             state_.streams[i] = b;
             differs = true;
             geometry = true;
+            vertex_layout = true;
         }
     }
     geometry |= update(state_.indices, src.indices);
-    geometry |= update(state_.fvf, src.fvf);
-    geometry |= update(state_.declaration, src.declaration);
+    vertex_layout |= update(state_.fvf, src.fvf);
+    vertex_layout |= update(state_.declaration, src.declaration);
+    geometry |= vertex_layout;
     if (geometry)
         state_.geometry_revision = next_geometry_revision();
     if (stream_resources)
         state_.stream_binding_revision = state_.geometry_revision;
+    if (vertex_layout)
+        state_.vertex_layout_revision = state_.geometry_revision;
     differs |= geometry;
     differs |= update(state_.vertex_shader, src.vertex_shader);
     differs |= update(state_.pixel_shader, src.pixel_shader);
@@ -2418,6 +2431,9 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                 next.geometry_revision = next_geometry_revision();
             if (block.streams.any())
                 next.stream_binding_revision = next.geometry_revision;
+            if (block.streams.any() || block.stream_frequencies.any() || block.declaration ||
+                block.fvf)
+                next.vertex_layout_revision = next.geometry_revision;
             if (block.textures.any() ||
                 std::any_of(block.values.sampler_state_valid.begin(),
                             block.values.sampler_state_valid.end(),
