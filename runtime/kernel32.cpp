@@ -2700,6 +2700,10 @@ struct GuestThread {
     std::vector<GuestApc> apcs;
     bool alertable = false;
     double slice_started = 0.0;
+#ifdef __SWITCH__
+    uintptr_t host_stack_anchor = 0;
+    unsigned host_stack_peak = 0;
+#endif
     jmp_buf exit_jmp;
     uint32_t exit_code = 0;
 };
@@ -3088,6 +3092,21 @@ void thread_finish_exit_process();
 void sched_wait_locked(size_t me, double until, double max_slice) {
     FRAME_METRIC_SCOPE(Scheduler);
     double now = sched_now();
+#ifdef __SWITCH__
+    // Sample native stack depth at the wait seen in Switch crash reports.
+    // This is a lower bound, measured relative to the guest thread entry.
+    auto *stack_thread = threads()[me];
+    const auto here = reinterpret_cast<uintptr_t>(&now);
+    if (stack_thread->host_stack_anchor > here) {
+        const auto depth = stack_thread->host_stack_anchor - here;
+        const unsigned bucket = unsigned(depth / (256 * 1024));
+        if (bucket >= 2 && bucket > stack_thread->host_stack_peak) {
+            stack_thread->host_stack_peak = bucket;
+            std::fprintf(stderr, "[switch-stack] guest_tid=%u wait_depth_kib=%u\n",
+                         stack_thread->id, unsigned(depth / 1024));
+        }
+    }
+#endif
     if (until && until <= now)
         return;
 
@@ -4135,6 +4154,10 @@ void *thread_host_main(void *arg) {
     // scheduling class; only the baton holder runs, so this adds no load.
     os_thread_prefer_performance();
     GuestThread *t = (GuestThread *)arg;
+#ifdef __SWITCH__
+    char stack_anchor;
+    t->host_stack_anchor = reinterpret_cast<uintptr_t>(&stack_anchor);
+#endif
     t_self = t->index;
     t_is_guest = true;
     t_ctx = &t->ctx;
@@ -4346,7 +4369,14 @@ bool thread_spawn(uint32_t h) {
         return false;
     }
     threads().push_back(t);
-    OsThread *host = os_thread_create(thread_host_main, t, 0);
+    // Translated guest calls use native C++ frames on this host stack. Allow
+    // extra space for nested calls and scheduler waits on Switch.
+#ifdef __SWITCH__
+    constexpr size_t host_stack_bytes = 2 * 1024 * 1024;
+#else
+    constexpr size_t host_stack_bytes = 0;
+#endif
+    OsThread *host = os_thread_create(thread_host_main, t, host_stack_bytes);
     if (!host) {
         threads().pop_back();
         if (loader_tls().index != 0xffffffffu)
