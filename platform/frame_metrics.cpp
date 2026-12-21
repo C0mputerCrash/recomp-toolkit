@@ -6,9 +6,9 @@
 #include <atomic>
 #include <cstdio>
 
+std::atomic<bool> frame_metrics_enabled{false};
 namespace {
 constexpr unsigned count = unsigned(FrameMetric::Count);
-std::atomic<bool> enabled{false};
 std::atomic<uint64_t> elapsed[count]{};
 constexpr unsigned effect_count = unsigned(EffectMetric::Count);
 constexpr const char *effect_names[effect_count] = {
@@ -54,12 +54,9 @@ void frame_timing_present() {
 
 void frame_metrics_enable(unsigned n) {
     interval = n ? n : 120;
-    enabled.store(true, std::memory_order_release);
+    frame_metrics_enabled.store(true, std::memory_order_release);
 }
-FrameMetricScope::FrameMetricScope(FrameMetric kind) {
-    if (!enabled.load(std::memory_order_relaxed))
-        return;
-    active = true;
+void FrameMetricScope::begin(FrameMetric kind) {
     previous = current;
     started = os_monotonic_ns();
     if (previous >= 0)
@@ -67,27 +64,22 @@ FrameMetricScope::FrameMetricScope(FrameMetric kind) {
     current = int(kind);
     since = started;
 }
-FrameMetricScope::~FrameMetricScope() {
-    if (!active)
-        return;
+void FrameMetricScope::end() {
     const uint64_t now = os_monotonic_ns();
     elapsed[current].fetch_add(now - since, std::memory_order_relaxed);
     current = previous;
     since = now;
 }
-EffectMetricScope::EffectMetricScope(EffectMetric value) : kind(value) {
-    if (enabled.load(std::memory_order_relaxed))
-        started = os_monotonic_ns();
+void EffectMetricScope::begin() {
+    started = os_monotonic_ns();
 }
-EffectMetricScope::~EffectMetricScope() {
-    if (!started)
-        return;
+void EffectMetricScope::end() {
     const auto index = unsigned(kind);
     effect_elapsed[index].fetch_add(os_monotonic_ns() - started, std::memory_order_relaxed);
     effect_calls[index].fetch_add(1, std::memory_order_relaxed);
 }
 unsigned frame_metrics_present() {
-    if (!enabled.load(std::memory_order_relaxed))
+    if (!frame_metrics_enabled.load(std::memory_order_relaxed))
         return false;
     const uint64_t now = os_monotonic_ns();
     if (last) {

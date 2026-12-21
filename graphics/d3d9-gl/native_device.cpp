@@ -607,6 +607,7 @@ NativeDeviceState::NativeDeviceState() {
     state_.vertex_layout_revision = state_.geometry_revision;
     state_.texture_binding_revision = state_.sampling_revision;
     state_.raster_revision = next_raster_revision();
+    state_.target_binding_revision = state_.raster_revision;
     state_.fixed_revision = next_fixed_revision();
     state_.transform_revision = next_transform_revision();
     for (std::uint32_t state = 0; state < state_.render_states.size(); ++state) {
@@ -1093,6 +1094,7 @@ bool NativeDeviceState::set_render_target(std::uint32_t slot, const NativeTarget
         current.face != target.face || current.level != target.level ||
         current.volume != target.volume) {
         state_.render_targets[slot] = target;
+        state_.target_binding_revision = next_raster_revision();
         changed();
     }
     return true;
@@ -1111,6 +1113,7 @@ bool NativeDeviceState::set_depth_stencil(const NativeTargetBinding &target) {
         current.face != target.face || current.level != target.level ||
         current.volume != target.volume) {
         state_.depth_stencil = target;
+        state_.target_binding_revision = next_raster_revision();
         changed();
     }
     return true;
@@ -1906,6 +1909,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
                           static_cast<std::int32_t>(target_height_)};
     state_.revision = next_revision;
     state_.raster_revision = next_raster_revision();
+    state_.target_binding_revision = state_.raster_revision;
     state_.fixed_revision = next_fixed_revision();
     state_.constant_revision = next_constants;
     state_.transform_revision = next_transform_revision();

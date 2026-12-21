@@ -1032,7 +1032,7 @@ void BinkGetSummary(X86 *c) {
 void BinkGetRealtime(X86 *c) {
     set_eax(c, 0);
     uint32_t rec = arg(c, 0), out = arg(c, 1);
-    if (!rec || !out || !gm_valid(out, BINK_REALTIME_BYTES))
+    if (!rec || !gm_valid(rec, 0x18) || !out || !gm_valid(out, BINK_REALTIME_BYTES))
         return;
     memset(g_mem + out, 0, BINK_REALTIME_BYTES);
     wr32(out + 0x00, rd32(rec + 0x14));

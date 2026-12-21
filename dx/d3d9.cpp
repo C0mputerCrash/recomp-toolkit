@@ -39,6 +39,12 @@ uint32_t dx_d3d9_present_count() {
     return g_d3d9_presents.load(std::memory_order_relaxed);
 }
 static std::atomic<uint32_t> g_frame_draws{0};
+// The loading heuristic only distinguishes at most 64 draws from a busy frame.
+// Avoid an atomic read-modify-write for every draw after that threshold.
+static inline void note_frame_draw() {
+    if (g_frame_draws.load(std::memory_order_relaxed) <= 64)
+        g_frame_draws.fetch_add(1, std::memory_order_relaxed);
+}
 #if defined(_WIN32)
 static uint64_t draw_study_shadow_revision() {
     return (d3d9_native_shadow_epoch.load(std::memory_order_relaxed) * 1099511628211ull) ^
@@ -5990,7 +5996,7 @@ void Dev_DrawPrimitive(X86 *c) {
     if (DrawBatchStudy::enabled())
         g_draw_batch_study.reset_run();
 #endif
-    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
+    note_frame_draw();
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives from vertex %u, from the bound stream", g_draws,
@@ -6030,7 +6036,7 @@ void Dev_DrawPrimitive(X86 *c) {
 
 // (this, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount)
 void Dev_DrawIndexedPrimitive(X86 *c) {
-    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
+    note_frame_draw();
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives, %u vertices from index %u, indexed", g_draws,
@@ -6081,7 +6087,7 @@ void Dev_DrawPrimitiveUP(X86 *c) {
     if (DrawBatchStudy::enabled())
         g_draw_batch_study.reset_run();
 #endif
-    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
+    note_frame_draw();
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting()) {
         LOGW("d3d9: draw %u: %s, %u primitives, %u-byte vertices inline at %08x", g_draws,
@@ -6139,7 +6145,7 @@ void Dev_DrawIndexedPrimitiveUP(X86 *c) {
     if (DrawBatchStudy::enabled())
         g_draw_batch_study.reset_run();
 #endif
-    g_frame_draws.fetch_add(1, std::memory_order_relaxed);
+    note_frame_draw();
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
         LOGW("d3d9: draw %u: %s, %u primitives, %u vertices of %u bytes inline at %08x, "

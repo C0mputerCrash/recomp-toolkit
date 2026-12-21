@@ -1035,7 +1035,8 @@ struct Renderer::Impl {
     bool targets_valid = false, vertices_valid = false, descriptors_valid = false;
     struct ResolvedTargets {
         const d3d9_gl::CpuShadowResources *owner = nullptr;
-        std::uint64_t revision = 0;
+        const d3d9_gl::NativeDeviceState *device = nullptr;
+        std::uint64_t revision = 0, binding_revision = 0;
         std::array<d3d9_gl::NativeTargetBinding, 4> colors{};
         d3d9_gl::NativeTargetBinding depth{};
         std::array<DkImageView, 4> views{};
@@ -3062,11 +3063,16 @@ struct Renderer::Impl {
                    a.level == b.level && a.volume == b.volume;
         };
         bool same = cached.valid && cached.owner == &resources &&
-                    cached.revision == resources.texture_revision() &&
-                    same_binding(cached.depth, state.depth_stencil);
-        for (unsigned i = 0; same && i < colors.size(); ++i)
-            same = same_binding(cached.colors[i], state.render_targets[i]);
+                    cached.revision == resources.texture_revision();
+        if (same && (cached.device != &native.state() ||
+                     cached.binding_revision != state.target_binding_revision)) {
+            same = same_binding(cached.depth, state.depth_stencil);
+            for (unsigned i = 0; same && i < colors.size(); ++i)
+                same = same_binding(cached.colors[i], state.render_targets[i]);
+        }
         if (same) {
+            cached.device = &native.state();
+            cached.binding_revision = state.target_binding_revision;
             w = cached.width;
             h = cached.height;
             has_depth = cached.has_depth;
@@ -3169,7 +3175,9 @@ struct Renderer::Impl {
         } else if (binding.view && binding.view != d3d9_gl::native_implicit_depth_descriptor_id)
             return false;
         cached.owner = &resources;
+        cached.device = &native.state();
         cached.revision = resources.texture_revision();
+        cached.binding_revision = state.target_binding_revision;
         cached.colors = state.render_targets;
         cached.depth = state.depth_stencil;
         for (unsigned i = 0; i < colors.size(); ++i) {
