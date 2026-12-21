@@ -3698,6 +3698,10 @@ Status d3d9_check_device_format(const D3d9CheckDeviceFormatRequest &req) {
         return err_status(StatusCode::InvalidArgument, "invalid adapter");
     if (req.device_type != 1u || !adapter_display_format_ok(req.adapter_format))
         return err_status(StatusCode::NotAvailable, "unsupported device or adapter format");
+    // D3DUSAGE_QUERY_LEGACYBUMPMAP and D3DUSAGE_QUERY_VERTEXTEXTURE. The caps
+    // report neither, so a game that asks must get the same answer here.
+    if (req.usage & (0x00008000u | 0x00100000u))
+        return err_status(StatusCode::NotAvailable, "usage query is not supported");
     const uint32_t fmt = req.check_format;
     if (fmt == d3d9_gl::null_render_target_format) {
         return req.usage == 1u && (req.resource_type == 1u || req.resource_type == 3u)

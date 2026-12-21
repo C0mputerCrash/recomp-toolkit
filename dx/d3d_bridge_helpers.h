@@ -70,6 +70,22 @@ inline bool d3d9_gl_translate_native(bool pixel, const std::uint32_t *bytecode,
                                                   &error);
 }
 
+// The interface of a shader translated without a variant, kept per bytecode:
+// every draw asks for the same few shaders.
+inline const d3d9_gl::shader_ir::GlslShaderSource *
+d3d9_gl_probe_native(bool pixel, const std::vector<std::uint32_t> &bytecode, std::string &error) {
+    static thread_local std::array<
+        std::map<std::vector<std::uint32_t>, d3d9_gl::shader_ir::GlslShaderSource>, 2>
+        probes;
+    auto &known = probes[pixel];
+    if (const auto it = known.find(bytecode); it != known.end())
+        return &it->second;
+    d3d9_gl::shader_ir::GlslShaderSource translated;
+    if (!d3d9_gl_translate_native(pixel, bytecode.data(), bytecode.size(), {}, translated, error))
+        return nullptr;
+    return &known.emplace(bytecode, std::move(translated)).first->second;
+}
+
 #include "../graphics/d3d9-gl/texture_snapshot_cache.h"
 
 #if !defined(RECOMP_D3D9_GL_NATIVE_ONLY)
@@ -2426,17 +2442,15 @@ struct D3d9HostDevice {
             std::vector<uint32_t> vc, pc;
             if (!native_state.shader_bytecode(false, vc) || !native_state.shader_bytecode(true, pc))
                 return finish(Code::Backend, "D3D9 GL Draw could not read shader bytecode");
-            d3d9_gl::shader_ir::GlslShaderSource vertex_probe, pixel_probe;
             std::string translation_error;
-            const d3d9_gl::shader_ir::GlslShaderVariant empty_variant{};
-            const bool vertex_ok = d3d9_gl_translate_native(
-                false, vc.data(), vc.size(), empty_variant, vertex_probe, translation_error);
-            const bool pixel_ok =
-                vertex_ok && d3d9_gl_translate_native(true, pc.data(), pc.size(), empty_variant,
-                                                      pixel_probe, translation_error);
-            if (!vertex_ok || !pixel_ok)
+            const auto *vertex_shader = d3d9_gl_probe_native(false, vc, translation_error);
+            const auto *pixel_shader =
+                vertex_shader ? d3d9_gl_probe_native(true, pc, translation_error) : nullptr;
+            if (!vertex_shader || !pixel_shader)
                 return finish(Code::Unsupported,
                               "D3D9 GL Draw could not translate the bound shaders");
+            const auto &vertex_probe = *vertex_shader;
+            const auto &pixel_probe = *pixel_shader;
             struct SamplingMetadata {
                 uint32_t sampled_stages = 0;
                 uint32_t bound_stages = 0;
@@ -4012,7 +4026,11 @@ struct D3d9HostResource {
         auto entry = native_shadow_entries.find(id);
         if (!native_shadow_resources || entry == native_shadow_entries.end() || !entry->second.view)
             return {SnapshotStatus::readback_failed};
-        if (entry->second.texture_dirty) {
+        // A render target starts out clean, so one that is sampled before its
+        // first draw has no shadow yet.
+        if (entry->second.texture_dirty ||
+            entry->second.view->cpu_texture_snapshot_face_level(0, 0).status.code !=
+                d3d9_gl::NativeStatusCode::Ok) {
             const auto texture = texture_descriptor();
             if (texture.status.code != recomp::d3d::StatusCode::Ok)
                 return {SnapshotStatus::invalid_resource};

@@ -143,10 +143,9 @@ struct DrawBatchStudy {
             last.device == &s && last.geometry == s.geometry_revision &&
             last.sampling == s.sampling_revision && last.raster == s.raster_revision &&
             last.fixed == s.fixed_revision && last.pixel_constants == s.constant_revision[1] &&
-            last.shadow == draw_study_shadow_revision() &&
-            last.vertex_shader == s.vertex_shader && last.pixel_shader == s.pixel_shader &&
-            p.type == r.type && p.indexed == r.indexed && p.start == r.start &&
-            p.base_vertex == r.base_vertex && p.min_vertex == r.min_vertex &&
+            last.shadow == draw_study_shadow_revision() && last.vertex_shader == s.vertex_shader &&
+            last.pixel_shader == s.pixel_shader && p.type == r.type && p.indexed == r.indexed &&
+            p.start == r.start && p.base_vertex == r.base_vertex && p.min_vertex == r.min_vertex &&
             p.num_vertices == r.num_vertices && p.primitive_count == r.primitive_count;
         if (compatible) {
             if (last.vertex_constants == s.constant_revision[0])
@@ -159,9 +158,17 @@ struct DrawBatchStudy {
         } else {
             run = 1;
         }
-        last = {&s, r, s.geometry_revision, s.sampling_revision, s.raster_revision, s.fixed_revision,
-                s.constant_revision[1], draw_study_shadow_revision(),
-                s.vertex_shader, s.pixel_shader, s.constant_revision[0]};
+        last = {&s,
+                r,
+                s.geometry_revision,
+                s.sampling_revision,
+                s.raster_revision,
+                s.fixed_revision,
+                s.constant_revision[1],
+                draw_study_shadow_revision(),
+                s.vertex_shader,
+                s.pixel_shader,
+                s.constant_revision[0]};
     }
     void present() {
         reset_run();
@@ -173,9 +180,10 @@ struct DrawBatchStudy {
                      "adjacent_same=%llu adjacent_vs_changed=%llu runs=%llu longest=%llu "
                      "frame_groups=%llu grouped=%llu largest_group=%llu\n",
                      frames, (unsigned long long)draws, (unsigned long long)eligible,
-                     (unsigned long long)same, (unsigned long long)changed, (unsigned long long)runs,
-                     (unsigned long long)longest, (unsigned long long)groups,
-                     (unsigned long long)grouped, (unsigned long long)largest_group);
+                     (unsigned long long)same, (unsigned long long)changed,
+                     (unsigned long long)runs, (unsigned long long)longest,
+                     (unsigned long long)groups, (unsigned long long)grouped,
+                     (unsigned long long)largest_group);
         std::fflush(stderr);
         *this = {};
     }
@@ -211,7 +219,9 @@ static void yield_after_light_frame() {
     }
     last = os_monotonic_ns();
 }
+void sched_metrics_present();
 static void note_d3d9_present(int w, int h) {
+    sched_metrics_present();
 #if defined(_WIN32)
     if (DrawBatchStudy::enabled())
         g_draw_batch_study.present();
@@ -5895,14 +5905,13 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
             LOGW("d3d9: GL bound geometry skipped: vertex shader bytecode unavailable");
             return;
         }
-        d3d9_gl::shader_ir::GlslShaderSource translated;
         std::string translation_error;
-        if (!d3d9_gl_translate_native(false, code.data(), code.size(),
-                                      d3d9_gl::shader_ir::GlslShaderVariant{}, translated,
-                                      translation_error)) {
+        const auto *probe = d3d9_gl_probe_native(false, code, translation_error);
+        if (!probe) {
             LOGW("d3d9: GL bound geometry skipped: vertex shader translation failed");
             return;
         }
+        const auto &translated = *probe;
         const auto lookup = [dev](uint32_t id,
                                   d3d9_gl::BufferSnapshotKind kind) -> const D3d9HostResource * {
             const ComObj *resource = com_get(id);
@@ -7949,10 +7958,9 @@ static void d3d9_constant_b(X86 *c, bool pixel, bool set) {
         std::array<uint32_t, 16> values;
         for (uint32_t i = 0; i < count; ++i)
             values[i] = rd32(data + i * 4);
-        com_ret(c,
-                bridge_result(c, dev->d3d9_device->set_shader_constants_b(
-                                     pixel, start,
-                                     rust::Slice<const uint32_t>(values.data(), count))));
+        com_ret(c, bridge_result(
+                       c, dev->d3d9_device->set_shader_constants_b(
+                              pixel, start, rust::Slice<const uint32_t>(values.data(), count))));
         return;
     }
     recomp::d3d::ValuesResult result = dev->d3d9_device->shader_constants_b(pixel, start, count);

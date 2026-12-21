@@ -92,6 +92,17 @@ if(RECOMP_SWITCH AND TARGET recomp_gen)
 endif()
 
 if(RECOMP_D3D9_GL_NATIVE_ONLY)
+  # A desktop host over the native D3D9 and D3DX shims, for measuring and
+  # checking on a development machine the code path the console build runs.
+  if(NOT RECOMP_SWITCH AND TARGET recomp_gen)
+    recomp_host(recomp_headless GEN OPT 2
+      SOURCES ${HOST}/headless_main.cpp ${HOST}/input.cpp ${HOST}/input_gate.cpp ${HOST}/no_compositor.cpp
+              ${HOST}/script.cpp ${HOST}/input_script.cpp ${HOST}/input_script_host.cpp
+              ${HOST}/page_overlay.cpp ${HOST}/audio/mixer.cpp ${HOST}/audio/sdl_sink.cpp
+              ${HOST}/audio_math.cpp ${HOST}/audio_capture.cpp
+      LIBS recomp_platform recomp_runtime recomp_dx recomp_mods lua host_common)
+    recomp_link_sdl(recomp_headless)
+  endif()
   return()
 endif()
 

@@ -32,6 +32,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <array>
 #include <map>
 #include <atomic>
 #include <memory>
@@ -3094,11 +3095,85 @@ void tls_clear_slot_everywhere(uint32_t i) {
 
 void thread_finish_exit_process();
 
+static bool sched_metrics_enabled() {
+    static const bool enabled = [] {
+        const char *value = recomp_env("SCHED_METRICS");
+        return value && strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+struct MainWaitMetrics {
+    uint64_t baton_ns = 0, blocked_ns = 0, calls = 0;
+    uint64_t report_start = 0, frames = 0;
+    struct Reason {
+        const char *why = nullptr;
+        uint64_t ns = 0, calls = 0;
+    };
+    // Baton time by guest thread, without the time slept while holding it.
+    std::array<uint64_t, 64> held_ns{}, idle_ns{}, handoffs{};
+    std::array<Reason, 24> reasons{};
+};
+
+static MainWaitMetrics main_wait_metrics;
+static uint64_t sched_metrics_switched = 0;
+static const char *sched_metrics_main_why = "start";
+
+void sched_metrics_handoff_locked(size_t from, const char *why) {
+    if (!sched_metrics_enabled())
+        return;
+    const uint64_t now = os_monotonic_ns();
+    auto &m = main_wait_metrics;
+    if (sched_metrics_switched && from < m.held_ns.size()) {
+        m.held_ns[from] += now - sched_metrics_switched;
+        ++m.handoffs[from];
+    }
+    sched_metrics_switched = now;
+    if (from == 0)
+        sched_metrics_main_why = why ? why : "?";
+}
+
+// The scheduler lock is held on entry and exit, including across every wait.
+struct MainWaitScope {
+    uint64_t start = 0;
+    size_t self = 0;
+    bool baton = false;
+    MainWaitScope(size_t me) : self(me) {
+        if (sched_metrics_enabled() && (threads()[me]->is_main || g_baton == me)) {
+            start = os_monotonic_ns();
+            baton = g_baton != me;
+        }
+    }
+    ~MainWaitScope() {
+        if (!start)
+            return;
+        const uint64_t elapsed = os_monotonic_ns() - start;
+        if (!baton && self < main_wait_metrics.idle_ns.size())
+            main_wait_metrics.idle_ns[self] += elapsed;
+        if (!threads()[self]->is_main)
+            return;
+        if (baton) {
+            for (auto &reason : main_wait_metrics.reasons) {
+                if (reason.why && strcmp(reason.why, sched_metrics_main_why) != 0)
+                    continue;
+                reason.why = sched_metrics_main_why;
+                reason.ns += elapsed;
+                ++reason.calls;
+                break;
+            }
+            main_wait_metrics.baton_ns += elapsed;
+        } else
+            main_wait_metrics.blocked_ns += elapsed;
+        ++main_wait_metrics.calls;
+    }
+};
+
 // Caller holds g_sched_m. Waits until `until` (an absolute monotonic time, or
 // 0 for "no deadline, wake when something changes"). The lock is released
 // across a host slice, so the host may call back into the runtime - signalling
 // a guest event, most obviously - without deadlocking against the scheduler.
 void sched_wait_locked(size_t me, double until, double max_slice) {
+    MainWaitScope metrics(me);
     FRAME_METRIC_SCOPE(Scheduler);
     double now = sched_now();
 #ifdef __SWITCH__
@@ -3201,7 +3276,10 @@ struct Handoff {
 Handoff g_handoffs[16];
 uint32_t g_handoff_count = 0;
 
+void sched_metrics_handoff_locked(size_t from, const char *why);
+
 void record_handoff_locked(size_t from, size_t to, const char *why) {
+    sched_metrics_handoff_locked(from, why);
     g_handoffs[g_handoff_count % 16] = Handoff{from, to, why};
     ++g_handoff_count;
 }
@@ -3718,6 +3796,47 @@ double sched_slice_seconds() {
 }
 
 } // namespace
+
+void sched_metrics_present() {
+    if (!sched_metrics_enabled() || !t_is_guest || t_self != 0)
+        return;
+    std::unique_lock<std::mutex> lock(g_sched_m);
+    auto &m = main_wait_metrics;
+    const uint64_t now = os_monotonic_ns();
+    if (!m.report_start) {
+        m = {};
+        m.report_start = now;
+        return;
+    }
+    ++m.frames;
+    const uint64_t elapsed = now - m.report_start;
+    if (m.frames < 120 && elapsed < 10000000000ull)
+        return;
+    const auto report = m;
+    m = {};
+    m.report_start = now;
+    std::array<std::pair<uint32_t, uint32_t>, 64> ids{};
+    for (size_t n = 0; n < ids.size() && n < threads().size(); ++n)
+        ids[n] = {threads()[n]->id, threads()[n]->start};
+    lock.unlock();
+    const double scale = 1e6 * report.frames;
+    fprintf(stderr,
+            "[sched-metrics] frames=%llu wall_ms=%.3f main_baton_ms=%.3f "
+            "main_blocked_ms=%.3f waits=%llu\n",
+            (unsigned long long)report.frames, elapsed / scale, report.baton_ns / scale,
+            report.blocked_ns / scale, (unsigned long long)report.calls);
+    for (size_t n = 0; n < report.held_ns.size(); ++n)
+        if (report.held_ns[n] / scale >= 0.05)
+            fprintf(stderr,
+                    "[sched-metrics] thread=%zu id=%u start=%08x held_ms=%.3f idle_ms=%.3f "
+                    "handoffs=%.1f\n",
+                    n, ids[n].first, ids[n].second, report.held_ns[n] / scale,
+                    report.idle_ns[n] / scale, double(report.handoffs[n]) / report.frames);
+    for (const auto &reason : report.reasons)
+        if (reason.why && reason.ns / scale >= 0.05)
+            fprintf(stderr, "[sched-metrics] main_wait=%s ms=%.3f calls=%.1f\n", reason.why,
+                    reason.ns / scale, double(reason.calls) / report.frames);
+}
 
 // Blocks the calling guest thread for `ms`, letting everything else run. The
 // message loop uses it so a wait for a message is a real wait rather than a
