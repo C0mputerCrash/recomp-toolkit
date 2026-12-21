@@ -1,4 +1,5 @@
 #include "shader_jit.h"
+#include "shader_2d.h"
 #include "shader_cache.h"
 #include "shader_specialize.h"
 #include "jit_sources.h"
@@ -52,7 +53,7 @@ struct ShaderJit::Impl {
     };
     std::mutex mutex;
     std::condition_variable wake;
-    std::map<const ShaderProgram *, Entry> entries;
+    std::map<std::pair<const ShaderProgram *, bool>, Entry> entries;
     std::deque<Entry *> jobs;
     pthread_t thread{};
     std::size_t accepted = 0;
@@ -110,15 +111,19 @@ ShaderJit::ShaderJit() : impl_(std::make_unique<Impl>()) {}
 ShaderJit::~ShaderJit() = default;
 
 ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
-                                     std::vector<std::uint8_t> &dksh, std::string &error) {
+                                     std::vector<std::uint8_t> &dksh, std::string &error,
+                                     bool samplers_2d) {
+    if (samplers_2d && !pixel)
+        return Status::unsupported;
     auto &i = *impl_;
     std::lock_guard<std::mutex> lock(i.mutex);
-    auto found = i.entries.find(&program);
+    const auto key = std::make_pair(&program, samplers_2d);
+    auto found = i.entries.find(key);
     if (found == i.entries.end()) {
         auto source =
             specialize(program, pixel, jit_sources::common, jit_sources::vsh, jit_sources::fsh);
-        if (source.empty()) {
-            i.entries[&program].status = Status::unsupported;
+        if (source.empty() || (samplers_2d && !specialize_pixel_sampler_2d(source))) {
+            i.entries[key].status = Status::unsupported;
             return Status::unsupported;
         }
         const char *resources = os_getenv("RECOMP_RESOURCES_DIR");
@@ -129,23 +134,29 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
         }
         ++i.cache_misses;
         dump_source(resources, source, pixel);
+        // Specialized variants are shipped as offline-compiled cache entries.
+        // Fall back to the generic shader when the cache lacks this variant.
+        if (samplers_2d) {
+            i.entries[key].status = Status::unsupported;
+            return Status::unsupported;
+        }
         const char *runtime_uam = os_getenv("RECOMP_DEKO3D_RUNTIME_UAM");
         if (!runtime_uam || runtime_uam[0] != '1') {
-            i.entries[&program].status = Status::unsupported;
+            i.entries[key].status = Status::unsupported;
             return Status::unsupported;
         }
         if (i.accepted >= 128) {
-            i.entries[&program].status = Status::unsupported;
+            i.entries[key].status = Status::unsupported;
             return Status::unsupported;
         }
         if (!i.start()) {
             error = "cannot start UAM compiler thread";
-            auto &entry = i.entries[&program];
+            auto &entry = i.entries[key];
             entry.status = Status::failed;
             entry.error = error;
             return Status::failed;
         }
-        auto &entry = i.entries[&program];
+        auto &entry = i.entries[key];
         ++i.accepted;
         entry.pixel = pixel;
         entry.source = std::move(source);

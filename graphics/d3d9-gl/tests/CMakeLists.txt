@@ -15,6 +15,10 @@ add_executable(deko_image_page_arena_test deko_image_page_arena_test.cpp)
 target_compile_features(deko_image_page_arena_test PRIVATE cxx_std_17)
 add_test(NAME deko_image_page_arena_test COMMAND deko_image_page_arena_test)
 
+add_executable(deko_shader_2d_test deko_shader_2d_test.cpp)
+target_compile_features(deko_shader_2d_test PRIVATE cxx_std_17)
+add_test(NAME deko_shader_2d_test COMMAND deko_shader_2d_test)
+
 add_executable(shader_ir_test shader_ir_test.cpp ../shader_ir.cpp)
 target_include_directories(shader_ir_test PRIVATE ..)
 target_compile_features(shader_ir_test PRIVATE cxx_std_17)

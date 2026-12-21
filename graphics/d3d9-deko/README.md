@@ -164,3 +164,18 @@ and the alternating progress files. It is independent of
 `RECOMP_DEKO3D_METRICS`, which still reports frame counters without the watchdog.
 Disable the watchdog for performance measurements because phase tracking adds
 clock reads and atomic stores to the draw path.
+
+## Offline 2D pixel shader variants
+
+The renderer selects a 2D-only pixel shader when all sampled slots contain
+ordinary 2D textures or are unbound. If the matching variant is absent, it
+uses the generic shader. Build a new cache directory from an existing cache
+with the host UAM compiler:
+
+```text
+python tools/build_deko_shader_2d_cache.py --compiler <deko_uam_host> --base-cache <existing-deko-cache> --output <new-directory>
+```
+
+Copy the output's `deko-cache` beside the NRO. The manifest records the base
+and variant counts. The original cache is left untouched. With render metrics
+enabled, `ps_2d` counts draws using a specialized pixel shader.

@@ -1,5 +1,6 @@
 #include "uam_api.h"
 #include "../shader_cache.h"
+#include "../shader_2d.h"
 
 #include <algorithm>
 #include <chrono>
@@ -99,22 +100,75 @@ int verify_cache(const std::filesystem::path &source, const std::string &directo
     return count && !failed ? 0 : 1;
 }
 
+int specialize_cache_2d(const std::filesystem::path &input_dir,
+                        const std::filesystem::path &output_dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(input_dir, ec) || ec ||
+        std::filesystem::exists(output_dir, ec) || ec ||
+        !std::filesystem::create_directories(output_dir, ec) || ec)
+        return 2;
+    unsigned compiled = 0, skipped = 0, failed = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(input_dir)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".d9k")
+            continue;
+        std::ifstream input(entry.path(), std::ios::binary);
+        std::array<std::uint32_t, 6> header{};
+        if (!input.read(reinterpret_cast<char *>(header.data()), sizeof(header)) ||
+            header[0] != d3d9_deko::shader_cache::magic ||
+            header[1] != d3d9_deko::shader_cache::version ||
+            header[2] > d3d9_deko::shader_cache::max_size) {
+            ++failed;
+            continue;
+        }
+        std::string source(header[2], '\0');
+        std::vector<std::uint8_t> original;
+        if (!input.read(source.data(), source.size()) ||
+            entry.path().filename().string() != d3d9_deko::shader_cache::filename(source) ||
+            !d3d9_deko::shader_cache::load(input_dir.string(), source, original)) {
+            ++failed;
+            continue;
+        }
+        if (!d3d9_deko::specialize_pixel_sampler_2d(source)) {
+            ++skipped;
+            continue;
+        }
+        auto result = uam::compile(uam::Stage::Fragment, source.c_str());
+        if (!result.ok ||
+            !d3d9_deko::shader_cache::save(output_dir.string(), source, result.dksh)) {
+            std::cerr << entry.path() << ": " << result.log << '\n';
+            ++failed;
+        } else {
+            ++compiled;
+        }
+    }
+    std::cout << "2D variants compiled=" << compiled << " skipped=" << skipped
+              << " failed=" << failed << '\n';
+    return compiled && !failed ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     if (argc != 4 ||
         (std::string(argv[1]) != "vert" && std::string(argv[1]) != "frag" &&
          std::string(argv[1]) != "--batch" && std::string(argv[1]) != "--cache-batch" &&
-         std::string(argv[1]) != "--verify-cache")) {
+         std::string(argv[1]) != "--verify-cache" &&
+         std::string(argv[1]) != "--specialize-cache-2d")) {
         std::cerr
             << "Usage: deko_uam_host <vert|frag> <source> <output>\n"
                "       deko_uam_host --batch|--cache-batch <source-directory> <output-directory>\n"
-               "       deko_uam_host --verify-cache <source-directory> <cache-directory>\n";
+               "       deko_uam_host --verify-cache <source-directory> <cache-directory>\n"
+               "       deko_uam_host --specialize-cache-2d <cache-directory> <new-directory>\n";
         return 2;
     }
     if (std::string(argv[1]) == "--verify-cache")
         return verify_cache(argv[2], argv[3]);
     uam::init(true);
+    if (std::string(argv[1]) == "--specialize-cache-2d") {
+        const int result = specialize_cache_2d(argv[2], argv[3]);
+        uam::shutdown();
+        return result;
+    }
     const bool batch = std::string(argv[1]) == "--batch" || std::string(argv[1]) == "--cache-batch";
     const int result =
         batch ? compile_batch(argv[2], argv[3], std::string(argv[1]) == "--cache-batch")
