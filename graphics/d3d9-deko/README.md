@@ -156,3 +156,11 @@ Without the file, frames 120, 1200 and 3600 are captured as before. Each
 capture writes the backbuffer and swap image, logs their RGB difference and
 counts nonblack and chromatic pixels. The filename includes a session ID.
 Capture stalls the GPU and writes to the SD card, so disable it for timing.
+
+## Optional watchdog
+
+Set `RECOMP_DEKO3D_WATCHDOG=1` to enable GPU call and per-draw phase tracking
+and the alternating progress files. It is independent of
+`RECOMP_DEKO3D_METRICS`, which still reports frame counters without the watchdog.
+Disable the watchdog for performance measurements because phase tracking adds
+clock reads and atomic stores to the draw path.

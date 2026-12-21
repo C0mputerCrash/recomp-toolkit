@@ -88,6 +88,9 @@ class CpuShadowResources {
     std::uint64_t texture_revision() const {
         return texture_revision_;
     }
+    std::uint64_t buffer_revision() const {
+        return buffer_revision_;
+    }
     bool get_texture_lod(std::uint32_t id, std::uint32_t &value) const;
     bool set_texture_lod(std::uint32_t id, std::uint32_t value, std::uint32_t &previous);
     bool update_buffer(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,
@@ -115,6 +118,7 @@ class CpuShadowResources {
     };
     std::unordered_map<std::uint32_t, Resource> resources_;
     std::uint64_t texture_revision_ = 1;
+    std::uint64_t buffer_revision_ = 0;
 };
 
 // Small value views which adapt the native CPU shadow to the existing GL

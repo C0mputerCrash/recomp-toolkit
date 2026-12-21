@@ -95,6 +95,10 @@ std::uint64_t next_geometry_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return ++revision;
 }
+std::uint64_t next_buffer_revision() {
+    static std::atomic<std::uint64_t> revision{0};
+    return ++revision;
+}
 } // namespace
 
 NativeResourceDescriptor make_native_buffer_descriptor(NativeResourceKind kind,
@@ -716,7 +720,9 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
             resource.bytes =
                 std::make_shared<const std::vector<std::uint8_t>>(descriptor.byte_size);
         resources_.emplace(id, std::move(resource));
-        if (!is_buffer(descriptor.kind))
+        if (is_buffer(descriptor.kind))
+            buffer_revision_ = next_buffer_revision();
+        else
             ++texture_revision_;
         return true;
     } catch (const std::bad_alloc &) {
@@ -728,7 +734,9 @@ bool CpuShadowResources::erase(std::uint32_t id) {
     const auto it = resources_.find(id);
     if (it == resources_.end())
         return false;
-    if (!is_buffer(it->second.descriptor.kind))
+    if (is_buffer(it->second.descriptor.kind))
+        buffer_revision_ = next_buffer_revision();
+    else
         ++texture_revision_;
     resources_.erase(it);
     return true;
@@ -795,6 +803,7 @@ bool CpuShadowResources::update_buffer(std::uint32_t id, std::size_t offset,
         }
         it->second.bytes = std::move(updated);
         ++it->second.generation;
+        buffer_revision_ = next_buffer_revision();
         return true;
     } catch (const std::bad_alloc &) {
         return false;

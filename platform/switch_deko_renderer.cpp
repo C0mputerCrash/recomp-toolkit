@@ -902,6 +902,28 @@ struct Renderer::Impl {
     std::map<std::uint32_t, ResidentEntry> resident_buffers;
     std::vector<std::weak_ptr<ResidentPage>> resident_pages;
     std::array<std::vector<std::shared_ptr<ResidentBuffer>>, 2> buffer_pins;
+    struct BoundBufferSnapshot {
+        const d3d9_gl::CpuShadowResources *owner = nullptr;
+        std::uint64_t revision = 0;
+        std::uint32_t id = 0;
+        d3d9_gl::NativeResourceSnapshot snapshot;
+    };
+    // Keep one snapshot per vertex slot and one for the index buffer. The
+    // resource revision also changes on deletion and ID reuse.
+    std::array<BoundBufferSnapshot, 17> bound_buffer_snapshots{};
+    const d3d9_gl::NativeResourceSnapshot &
+    bound_buffer_snapshot(const d3d9_gl::CpuShadowResources &resources, unsigned slot,
+                          std::uint32_t id) {
+        auto &cached = bound_buffer_snapshots[slot];
+        const auto revision = resources.buffer_revision();
+        if (cached.owner != &resources || cached.revision != revision || cached.id != id) {
+            cached.snapshot = resources.buffer_snapshot(id);
+            cached.owner = &resources;
+            cached.revision = revision;
+            cached.id = id;
+        }
+        return cached.snapshot;
+    }
     struct IndexRangeEntry {
         std::weak_ptr<const std::vector<std::uint8_t>> bytes;
         std::uint32_t format = 0, start = 0, count = 0, min_vertex = 0, num_vertices = 0;
@@ -2592,7 +2614,10 @@ struct Renderer::Impl {
         const char *uncapped = os_getenv("RECOMP_RENDER_UNCAPPED");
         if (uncapped && uncapped[0] == '1')
             dkSwapchainSetSwapInterval(swapchain, 0);
-        if (metrics && !watchdog) {
+        // Per-draw watchdog phase tracking uses atomic stores and a clock read.
+        // Keep it independent of the inexpensive frame counters for normal play.
+        const char *watchdog_flag = os_getenv("RECOMP_DEKO3D_WATCHDOG");
+        if (watchdog_flag && watchdog_flag[0] == '1' && !watchdog) {
             const char *resources = os_getenv("RECOMP_RESOURCES_DIR");
             if (resources && resources[0]) {
                 progress_paths[0] = std::string(resources) + "/deko-progress-0.txt";
@@ -4444,7 +4469,8 @@ struct Renderer::Impl {
             for (unsigned slot = 0; slot < layout.source_count; ++slot) {
                 const auto source = layout.sources[slot];
                 const auto &binding = s.streams[source];
-                const auto snap = native.resources().buffer_snapshot(binding.resource);
+                const auto &snap =
+                    bound_buffer_snapshot(native.resources(), slot, binding.resource);
                 if (!snap || binding.offset > snap.bytes->size()) {
                     error = "missing D3D9 vertex buffer snapshot";
                     return false;
@@ -4475,7 +4501,7 @@ struct Renderer::Impl {
                 }
                 index_address = address(index_offset);
             } else {
-                auto snap = native.resources().buffer_snapshot(s.indices);
+                const auto &snap = bound_buffer_snapshot(native.resources(), 16, s.indices);
                 const auto unit = geometry.index.gl_type == 0x1403 ? 2u : 4u;
                 const BufferWindow window{geometry.index.byte_offset,
                                           std::size_t(geometry.primitive.count) * unit};
@@ -5656,6 +5682,9 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
 void Renderer::release(std::uint32_t resource) {
     auto &i = *impl_;
     ++i.geometry_epoch;
+    for (auto &cached : i.bound_buffer_snapshots)
+        if (cached.id == resource)
+            cached = {};
     for (auto &binding : i.texture_bindings)
         if (binding.resource == resource)
             binding = {};
