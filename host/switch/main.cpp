@@ -88,6 +88,8 @@ double g_cursor_y = kDefaultHeight * 0.5;
 uint8_t g_mouse_buttons = 0;
 uint32_t g_last_tick_ms = 0;
 uint32_t g_last_log_sync_ms = 0;
+uint32_t g_last_log_flush_ms = 0;
+long g_last_log_sync_position = -1;
 uint64_t g_present_count = 0;
 bool g_finger_active = false;
 SDL_TouchID g_touch_id = 0;
@@ -226,7 +228,7 @@ void init_sd_logging() {
     ensure_dir(g_app_dir + "/shader-cache");
     g_log_path = g_app_dir + "/switch-latest.log";
     if (std::freopen(g_log_path.c_str(), "w", stderr)) {
-        // Runtime diagnostics reach stderr line by line; on_tick syncs every 500 ms.
+        // Flush the stream every 500 ms; sync changed data periodically.
         static char log_buffer[16384];
         std::setvbuf(stderr, log_buffer, _IOFBF, sizeof log_buffer);
         g_log = stderr;
@@ -660,10 +662,19 @@ void on_tick() {
     }
     pump_sdl_events();
     const uint32_t now_ms = SDL_GetTicks();
-    if (g_log && now_ms - g_last_log_sync_ms >= 500) {
-        g_last_log_sync_ms = now_ms;
+    if (g_log && now_ms - g_last_log_flush_ms >= 500) {
+        g_last_log_flush_ms = now_ms;
         std::fflush(g_log);
-        ::fsync(STDERR_FILENO);
+        // SD-card sync can stall the game even when no log data changed.
+        // Keep the stream current for diagnostics and sync changed data
+        // periodically to limit stalls during loading and rendering.
+        if (now_ms - g_last_log_sync_ms >= 5000) {
+            g_last_log_sync_ms = now_ms;
+            const long position = std::ftell(g_log);
+            if (position >= 0 && position != g_last_log_sync_position &&
+                ::fsync(STDERR_FILENO) == 0)
+                g_last_log_sync_position = position;
+        }
     }
     if (g_close_requested.load(std::memory_order_acquire) && !g_close_sent) {
         g_close_sent = true;
