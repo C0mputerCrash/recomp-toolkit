@@ -2,6 +2,7 @@
 #include "../graphics/d3d9-deko/image_page_arena.h"
 #include "../graphics/d3d9-deko/raster_bindings.h"
 #include "../graphics/d3d9-deko/shader_program.h"
+#include "../graphics/d3d9-deko/upload_visibility.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/texture_upload.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
@@ -704,6 +705,9 @@ struct Renderer::Impl {
     DkMemBlock command_memory{}, data{}, code{}, descriptors{}, samplers{};
     DkGpuAddr data_gpu_base = 0;
     std::uint8_t *data_cpu_base = nullptr;
+    bool cached_uploads = true;
+    UploadVisibility upload_visibility{};
+    std::uint64_t metric_clean_bytes = 0;
     DkMemBlock timing_memory{};
     DkFence timing_fence{};
     bool timing_recording = false, timing_waiting = false, timing_failed = false;
@@ -1916,6 +1920,13 @@ struct Renderer::Impl {
     }
     void submit() {
         GpuCall call(*this, "submit");
+        if (cached_uploads) {
+            upload_visibility.publish(data_offset, [&](std::uint32_t start, std::uint32_t size) {
+                armDCacheClean(data_cpu_base + start, size);
+                if (metrics)
+                    metric_clean_bytes += size;
+            });
+        }
         if (copy_pending) {
             dkCmdBufBarrier(commands, DkBarrier_Full, 0);
             copy_pending = false;
@@ -2051,6 +2062,7 @@ struct Renderer::Impl {
             release_command_overflow(n);
         batch_submissions = 0;
         data_offset = 0;
+        upload_visibility.reset();
         bisect_bytes_mark = 0;
         bisect_chunk_draws = 0;
         cpu_l2_dirty = true;
@@ -2138,6 +2150,7 @@ struct Renderer::Impl {
         release_command_overflow(batch_slot);
         batch_submissions = 0;
         data_offset = 0;
+        upload_visibility.reset();
         bisect_bytes_mark = 0;
         bisect_chunk_draws = 0;
         cpu_l2_dirty = true;
@@ -2612,6 +2625,8 @@ struct Renderer::Impl {
               std::string &error) {
         const char *metric_flag = os_getenv("RECOMP_DEKO3D_METRICS");
         metrics = metric_flag && metric_flag[0] == '1';
+        const char *cached_flag = os_getenv("RECOMP_DEKO3D_CACHED_UPLOAD");
+        cached_uploads = !cached_flag || cached_flag[0] != '0';
         const char *stage_flag = os_getenv("RECOMP_DEKO3D_STAGE_TIMING");
         stage_timing = metrics && stage_flag && stage_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
@@ -2703,9 +2718,12 @@ struct Renderer::Impl {
         for (unsigned n = 0; n < 2; ++n) {
             command_blocks[n] = block(device, command_size,
                                       DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-            data_blocks[n] =
-                block(device, data_size, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+            data_blocks[n] = block(device, data_size,
+                                   (cached_uploads ? DkMemBlockFlags_CpuCached
+                                                   : DkMemBlockFlags_CpuUncached) |
+                                       DkMemBlockFlags_GpuCached);
         }
+        std::fprintf(stderr, "[deko3d] upload_cpu_cached=%d\n", int(cached_uploads));
         command_memory = command_blocks[0];
         data = data_blocks[0];
         if (!command_memory || !data || !command_blocks[1] || !data_blocks[1]) {
@@ -5748,7 +5766,7 @@ bool Renderer::present(std::string &error) {
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
                 "resident_bytes=%zu resident_hits/uploads/fallbacks=%llu/%llu/%llu "
                 "window_hits/uploads/bytes/draws=%llu/%llu/%llu/%llu "
-                "sparse_uniform_written/reserved=%llu/%llu "
+                "sparse_uniform_written/reserved=%llu/%llu cpu_clean_bytes=%llu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu ps_2d=%llu ps_simple=%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
@@ -5786,6 +5804,7 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_window_draws,
                 (unsigned long long)i.metric_sparse_bytes,
                 (unsigned long long)i.metric_sparse_reserved,
+                (unsigned long long)i.metric_clean_bytes,
                 (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
                 (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
                 (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
@@ -5812,6 +5831,7 @@ bool Renderer::present(std::string &error) {
             i.metric_shader_flushes = 0;
             i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_sparse_bytes = i.metric_sparse_reserved = 0;
+            i.metric_clean_bytes = 0;
             i.metric_texture_barriers = 0;
             i.metric_texture_hits = i.metric_texture_misses = 0;
             i.metric_resident_hits = i.metric_resident_uploads = i.metric_resident_fallbacks = 0;

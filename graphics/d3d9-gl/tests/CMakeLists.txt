@@ -19,6 +19,10 @@ add_executable(deko_shader_2d_test deko_shader_2d_test.cpp)
 target_compile_features(deko_shader_2d_test PRIVATE cxx_std_17)
 add_test(NAME deko_shader_2d_test COMMAND deko_shader_2d_test)
 
+add_executable(deko_upload_visibility_test deko_upload_visibility_test.cpp)
+target_compile_features(deko_upload_visibility_test PRIVATE cxx_std_17)
+add_test(NAME deko_upload_visibility_test COMMAND deko_upload_visibility_test)
+
 add_executable(deko_shader_cache_pack_test deko_shader_cache_pack_test.cpp)
 target_compile_features(deko_shader_cache_pack_test PRIVATE cxx_std_17)
 add_test(NAME deko_shader_cache_pack_test COMMAND deko_shader_cache_pack_test)
