@@ -9,6 +9,7 @@
 #include "constant_data_hash.h"
 #include "arena_constant_cache.h"
 #include "shader_constant_inputs.h"
+#include "shader_variant_cache.h"
 #include "id_cached_map.h"
 #include "os.h"
 #include "embedded.h"
@@ -696,6 +697,12 @@ struct Renderer::Impl {
         JitGpu *gpu = nullptr;
     };
     std::array<LastJit, 5> last_jit{};
+    struct PixelVariant {
+        JitGpu *gpu = nullptr;
+        bool texture_2d = false, simple = false;
+    };
+    using PixelVariantCache = ShaderVariantCache<PixelVariant>;
+    PixelVariantCache pixel_variants{};
     std::array<std::vector<std::unique_ptr<JitGpu>>, 2> retired_jit;
     std::array<std::size_t, 2> retired_jit_bytes{};
     std::size_t jit_bytes = 0, jit_count = 0;
@@ -3488,6 +3495,7 @@ struct Renderer::Impl {
             }
             if (victim == jit_gpu.end())
                 break;
+            pixel_variants.reset();
             auto &gpu = *victim->second;
             for (auto &last : last_jit)
                 if (last.gpu == &gpu)
@@ -4774,21 +4782,33 @@ struct Renderer::Impl {
             const bool use_2d = pp->ir.sampled_slots && prepared_textures[1].samplers_2d;
             const bool simple_output =
                 !raster.draw.alpha_test && !s.render_states[28] && !s.render_states[194];
-            if (simple_output && use_2d) {
-                jit_ps = jit_shader(*pp, true, jit_vs ? vp : nullptr, true, true);
-                pixel_2d = jit_ps != nullptr;
-                pixel_simple = jit_ps != nullptr;
+            const PixelVariantCache::Key key{pp, jit_vs ? vp : nullptr, jit_frame, use_2d,
+                                             simple_output};
+            auto selected = pixel_variants.find(key);
+            if (!selected) {
+                PixelVariant variant{};
+                auto select = [&](bool tex_2d, bool simple) {
+                    const auto *shader = jit_shader(*pp, true, jit_vs ? vp : nullptr, tex_2d, simple);
+                    if (shader) {
+                        const unsigned slot = simple ? (tex_2d ? 4u : 3u) : (tex_2d ? 2u : 1u);
+                        variant = {last_jit[slot].gpu, tex_2d, simple};
+                    }
+                    return shader != nullptr;
+                };
+                if (!(simple_output && use_2d && select(true, true)) &&
+                    !(simple_output && select(false, true)) &&
+                    !(use_2d && select(true, false)))
+                    select(false, false);
+                // Failed and pending variants are retried on the next frame.
+                pixel_variants.insert(key, variant);
+                selected = variant;
             }
-            if (simple_output && !jit_ps) {
-                jit_ps = jit_shader(*pp, true, jit_vs ? vp : nullptr, false, true);
-                pixel_simple = jit_ps != nullptr;
+            if (selected->gpu) {
+                selected->gpu->last_used = ++jit_clock;
+                jit_ps = &selected->gpu->shader;
+                pixel_2d = selected->texture_2d;
+                pixel_simple = selected->simple;
             }
-            if (use_2d && !jit_ps) {
-                jit_ps = jit_shader(*pp, true, jit_vs ? vp : nullptr, true);
-                pixel_2d = jit_ps != nullptr;
-            }
-            if (!jit_ps)
-                jit_ps = jit_shader(*pp, true, jit_vs ? vp : nullptr);
         }
 #endif
         std::size_t needed_upload = 1024u * 1024u;

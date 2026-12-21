@@ -193,6 +193,10 @@ add_executable(arena_constant_cache_test ../../../platform/tests/arena_constant_
 target_compile_features(arena_constant_cache_test PRIVATE cxx_std_17)
 add_test(NAME arena_constant_cache_test COMMAND arena_constant_cache_test)
 
+add_executable(shader_variant_cache_test ../../../platform/tests/shader_variant_cache_test.cpp)
+target_compile_features(shader_variant_cache_test PRIVATE cxx_std_17)
+add_test(NAME shader_variant_cache_test COMMAND shader_variant_cache_test)
+
 add_executable(shader_constant_inputs_test ../../../platform/tests/shader_constant_inputs_test.cpp)
 target_compile_features(shader_constant_inputs_test PRIVATE cxx_std_17)
 add_test(NAME shader_constant_inputs_test COMMAND shader_constant_inputs_test)
