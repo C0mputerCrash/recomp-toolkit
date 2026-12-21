@@ -1042,7 +1042,7 @@ struct Renderer::Impl {
         DkImageView depth_view{};
         DkImageFormat depth_format = DkImageFormat_None;
         std::uint32_t width = 0, height = 0;
-        bool has_depth = false, has_stencil = false, valid = false;
+        bool has_depth = false, has_stencil = false, valid = false, bound = false;
     } resolved_targets;
     bool descriptors_dirty = true, shader_data_dirty = true, cpu_l2_dirty = true;
     bool conservative_shader_flush = false;
@@ -1090,6 +1090,20 @@ struct Renderer::Impl {
                   metric_shader_flushes = 0, metric_raster_binds = 0, metric_raster_reuses = 0;
     std::uint64_t metric_texture_barriers = 0;
     std::uint64_t metric_draw_calls = 0, metric_draw_samples = 0, metric_draw_ns = 0;
+    enum DrawStage : unsigned {
+        DrawPrepare,
+        DrawShaders,
+        DrawGeometry,
+        DrawRaster,
+        DrawConstants,
+        DrawTextures,
+        DrawUpload,
+        DrawCommands,
+        DrawTail,
+        DrawStageCount
+    };
+    std::array<std::uint64_t, DrawStageCount> metric_draw_stage_ns{};
+    bool stage_timing = false;
     std::uint64_t metric_wait_ns = 0, metric_acquire_ns = 0;
     std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
@@ -1224,14 +1238,26 @@ struct Renderer::Impl {
 
     struct DrawTiming {
         Impl &owner;
-        std::uint64_t start = 0;
+        std::uint64_t start = 0, last = 0;
+        DrawStage stage = DrawPrepare;
         explicit DrawTiming(Impl &owner) : owner(owner) {
             if (owner.metrics && (owner.metric_draw_calls++ % 64) == 0)
-                start = os_monotonic_ns();
+                last = start = os_monotonic_ns();
+        }
+        void mark(DrawStage next) {
+            if (!start || !owner.stage_timing)
+                return;
+            const auto now = os_monotonic_ns();
+            owner.metric_draw_stage_ns[stage] += now - last;
+            last = now;
+            stage = next;
         }
         ~DrawTiming() {
             if (start) {
-                owner.metric_draw_ns += os_monotonic_ns() - start;
+                const auto now = os_monotonic_ns();
+                owner.metric_draw_ns += now - start;
+                if (owner.stage_timing)
+                    owner.metric_draw_stage_ns[stage] += now - last;
                 ++owner.metric_draw_samples;
             }
         }
@@ -1632,6 +1658,17 @@ struct Renderer::Impl {
             bound_targets = current;
             targets_valid = true;
         }
+    }
+    void bind_resolved_targets() {
+        auto &cached = resolved_targets;
+        if (targets_valid && cached.bound)
+            return;
+        std::array<const DkImageView *, 4> colors{};
+        for (unsigned n = 0; n < colors.size(); ++n)
+            if (cached.present[n])
+                colors[n] = &cached.views[n];
+        bind_targets(colors, cached.has_depth ? &cached.depth_view : nullptr);
+        cached.bound = true;
     }
     void bind_vertices(const DkVtxAttribState *attrs, const DkVtxBufferState *streams,
                        const DkBufExtents *buffers, unsigned count) {
@@ -2378,6 +2415,8 @@ struct Renderer::Impl {
               std::string &error) {
         const char *metric_flag = os_getenv("RECOMP_DEKO3D_METRICS");
         metrics = metric_flag && metric_flag[0] == '1';
+        const char *stage_flag = os_getenv("RECOMP_DEKO3D_STAGE_TIMING");
+        stage_timing = metrics && stage_flag && stage_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
         capture = capture_flag && capture_flag[0] == '1';
         auto load_target_frame = [&](std::uint64_t fallback) {
@@ -3028,12 +3067,12 @@ struct Renderer::Impl {
             depth_image_format = cached.depth_format;
             depth = cached.depth_view;
             for (unsigned i = 0; i < colors.size(); ++i) {
-                colors[i] = cached.views[i];
-                ptrs[i] = cached.present[i] ? &colors[i] : nullptr;
+                ptrs[i] = cached.present[i] ? &cached.views[i] : nullptr;
             }
             return true;
         }
         cached.valid = false;
+        cached.bound = false;
         w = width;
         h = height;
         has_depth = false;
@@ -3128,8 +3167,10 @@ struct Renderer::Impl {
         cached.depth = state.depth_stencil;
         for (unsigned i = 0; i < colors.size(); ++i) {
             cached.present[i] = ptrs[i] != nullptr;
-            if (ptrs[i])
+            if (ptrs[i]) {
                 cached.views[i] = colors[i];
+                ptrs[i] = &cached.views[i];
+            }
         }
         cached.depth_view = depth;
         cached.depth_format = depth_image_format;
@@ -4209,6 +4250,7 @@ struct Renderer::Impl {
             fixed_pixel_stage_owner = &s;
         }
         const unsigned stage_count = fixed_ps ? fixed_pixel_stage_count : 0;
+        timing.mark(DrawShaders);
         phase.set("draw-shaders");
         const auto *vp = fixed_vs ? &fixed_vertex : program(native.state(), false, error);
         if (!vp)
@@ -4216,6 +4258,7 @@ struct Renderer::Impl {
         const auto *pp = fixed_ps ? &fixed_pixel : program(native.state(), true, error);
         if (!pp)
             return false;
+        timing.mark(DrawGeometry);
         auto view = DrawDeviceView(native.state());
         BoundGeometry inline_geometry;
         const BoundGeometry *selected_geometry = &inline_geometry;
@@ -4230,6 +4273,7 @@ struct Renderer::Impl {
             return false;
         }
         const BoundGeometry &geometry = *selected_geometry;
+        timing.mark(DrawRaster);
         std::array<DkImageView, 4> colors;
         std::array<const DkImageView *, 4> ptrs{};
         DkImageView depth{};
@@ -4249,6 +4293,7 @@ struct Renderer::Impl {
                     std::to_string(rs.value);
             return false;
         }
+        timing.mark(DrawConstants);
         // Relative addressing expands const_limit() to the full shader-visible range.
         // Fixed-function shaders use their own constant layout.
         const unsigned vs_float_count =
@@ -4381,6 +4426,7 @@ struct Renderer::Impl {
             pc.params[30] = float(fast.color);
             pc.params[31] = float(fast.sampler);
         }
+        timing.mark(DrawTextures);
         phase.set("draw-textures");
         if (!bind_textures(native, *vp, false, vc, error) ||
             !bind_textures(native, *pp, true, pc, error))
@@ -4394,6 +4440,7 @@ struct Renderer::Impl {
         } else if (copy_pending) {
             image_barrier();
         }
+        timing.mark(DrawUpload);
         const DkShader *jit_vs = nullptr, *jit_ps = nullptr;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         if (!fixed_vs && !fast_vs)
@@ -4521,6 +4568,7 @@ struct Renderer::Impl {
                     return false;
             }
         }
+        timing.mark(DrawCommands);
         phase.set("draw-commands");
         const auto invalidation = (shader_data_dirty ? DkInvalidateFlags_Shader : 0u) |
                                   (descriptors_dirty ? DkInvalidateFlags_Descriptors : 0u) |
@@ -4546,7 +4594,7 @@ struct Renderer::Impl {
             bound_sampler_count = sampler_count;
         }
         descriptors_valid = true;
-        bind_targets(ptrs, has_depth ? &depth : nullptr);
+        bind_resolved_targets();
         if (!raster_gpu_valid || raster_gpu_depth != has_depth ||
             raster_gpu_stencil != has_stencil ||
             (has_depth && raster_gpu_depth_format != depth_image_format) ||
@@ -4607,6 +4655,7 @@ struct Renderer::Impl {
             dkCmdBufDraw(commands, prim, geometry.primitive.count,
                          geometry.shader.vertices.instances,
                          compact_vertices ? 0 : geometry.first_vertex, 0);
+        timing.mark(DrawTail);
         pending = true;
         ++draws;
         ++metric_draws;
@@ -5201,7 +5250,7 @@ bool Renderer::clear(const d3d9_gl::NativeD3d9Device &device, std::uint32_t flag
     if (impl_->copy_pending)
         impl_->image_barrier();
     const auto vp = device.state().get_viewport();
-    impl_->bind_targets(ptrs, has_depth ? &depth : nullptr);
+    impl_->bind_resolved_targets();
     const float rgba[] = {float((color >> 16) & 255) / 255.f, float((color >> 8) & 255) / 255.f,
                           float(color & 255) / 255.f, float(color >> 24) / 255.f};
     for (std::size_t n = 0; n < (count ? count : 1); ++n) {
@@ -5421,7 +5470,8 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_constant_hits,
                 (unsigned long long)i.metric_constant_misses,
                 (unsigned long long)i.metric_texture_barriers,
-                (unsigned long long)i.metric_texture_hits, (unsigned long long)i.metric_texture_misses,
+                (unsigned long long)i.metric_texture_hits,
+                (unsigned long long)i.metric_texture_misses,
                 i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
                                       : -1.,
                 (unsigned long long)i.metric_draw_samples, double(i.metric_wait_ns) / 1e6,
@@ -5448,6 +5498,19 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
                 (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
                 (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3]);
+            if (i.stage_timing && i.metric_draw_samples) {
+                const auto us = [&](Impl::DrawStage stage) {
+                    return double(i.metric_draw_stage_ns[stage]) / (1000. * i.metric_draw_samples);
+                };
+                std::fprintf(stderr,
+                             "[deko3d-stages] samples=%llu prepare_us=%.2f shaders_us=%.2f "
+                             "geometry_us=%.2f raster_us=%.2f constants_us=%.2f textures_us=%.2f "
+                             "upload_us=%.2f commands_us=%.2f tail_us=%.2f\n",
+                             (unsigned long long)i.metric_draw_samples, us(Impl::DrawPrepare),
+                             us(Impl::DrawShaders), us(Impl::DrawGeometry), us(Impl::DrawRaster),
+                             us(Impl::DrawConstants), us(Impl::DrawTextures), us(Impl::DrawUpload),
+                             us(Impl::DrawCommands), us(Impl::DrawTail));
+            }
             std::fflush(stderr);
             i.metric_start = now;
             i.metric_frames = i.metric_draws = i.metric_bytes = i.metric_waits = 0;
@@ -5466,6 +5529,7 @@ bool Renderer::present(std::string &error) {
             i.metric_query_issues = i.metric_query_polls = i.metric_query_pending =
                 i.metric_query_flushes = 0;
             i.metric_draw_samples = i.metric_draw_ns = 0;
+            i.metric_draw_stage_ns = {};
             i.metric_wait_ns = i.metric_acquire_ns = 0;
             i.metric_vertex = {};
             i.metric_pixel = {};
