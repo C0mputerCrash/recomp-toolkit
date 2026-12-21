@@ -351,6 +351,11 @@ endif()
 # no audio device. Labelled `gpu`: the renderer tests need a device.
 # report_lock.cpp is a source here rather than host_common, because the script
 # never linked boot.cpp into this suite.
+if(NOT CMAKE_CROSSCOMPILING)
+  add_executable(lanczos_kernel_test ${HOST}/tests/lanczos_kernel_test.cpp)
+  target_compile_features(lanczos_kernel_test PRIVATE cxx_std_17)
+  add_test(NAME lanczos_kernel_test COMMAND lanczos_kernel_test)
+endif()
 if(NOT IOS AND NOT ANDROID)
 recomp_host(host_tests UI_LAYER
   SOURCES ${HOST}/tests/host_tests.cpp ${HOST}/tests/test_frame_builder.cpp
