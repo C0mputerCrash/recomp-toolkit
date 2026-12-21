@@ -29,6 +29,7 @@
 #include <initializer_list>
 #include <cstdlib>
 #include <atomic>
+#include <array>
 #include <cmath>
 #include <exception>
 
@@ -7124,6 +7125,25 @@ void Dev_SetSamplerState(X86 *c) {
     com_ret(c, bridge_result(c, dev->d3d9_device->set_sampler_state(sampler, type, arg(c, 3))));
 }
 
+template <typename T> class D3d9ConstantUpload {
+    std::array<T, 64> local;
+    std::vector<T> overflow;
+    size_t count;
+
+  public:
+    D3d9ConstantUpload(size_t count, const void *source) : count(count) {
+        if (count > local.size())
+            overflow.resize(count);
+        memcpy(data(), source, count * sizeof(T));
+    }
+    T *data() {
+        return overflow.empty() ? local.data() : overflow.data();
+    }
+    size_t size() const {
+        return count;
+    }
+};
+
 // (this, StartRegister, pConstantData, Vector4fCount)
 void Dev_SetVertexShaderConstantF(X86 *c) {
     ComObj *dev = this_device9(c);
@@ -7140,8 +7160,7 @@ void Dev_SetVertexShaderConstantF(X86 *c) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    std::vector<float> values(count * 4);
-    memcpy(values.data(), gm_ptr(data), count * 16);
+    D3d9ConstantUpload<float> values(count * 4, gm_ptr(data));
     com_ret(c, bridge_result(
                    c, dev->d3d9_device->set_shader_constants_f(
                           false, start, rust::Slice<const float>(values.data(), values.size()))));
@@ -7166,8 +7185,7 @@ void Dev_SetPixelShaderConstantF(X86 *c) {
         com_ret(c, D3D_OK9);
         return;
     }
-    std::vector<float> values(count * 4);
-    memcpy(values.data(), gm_ptr(data), count * 16);
+    D3d9ConstantUpload<float> values(count * 4, gm_ptr(data));
     com_ret(c, bridge_result(
                    c, dev->d3d9_device->set_shader_constants_f(
                           true, start, rust::Slice<const float>(values.data(), values.size()))));
@@ -7732,8 +7750,7 @@ static void d3d9_constant_i(X86 *c, bool pixel, bool set) {
         return;
     }
     if (set) {
-        std::vector<int32_t> values(count * 4);
-        memcpy(values.data(), gm_ptr(data), count * 16);
+        D3d9ConstantUpload<int32_t> values(count * 4, gm_ptr(data));
         com_ret(c, bridge_result(c, dev->d3d9_device->set_shader_constants_i(
                                         pixel, start,
                                         rust::Slice<const int32_t>(values.data(), values.size()))));
@@ -7765,13 +7782,13 @@ static void d3d9_constant_b(X86 *c, bool pixel, bool set) {
         return;
     }
     if (set) {
-        std::vector<uint32_t> values(count);
+        std::array<uint32_t, 16> values;
         for (uint32_t i = 0; i < count; ++i)
             values[i] = rd32(data + i * 4);
         com_ret(c,
                 bridge_result(c, dev->d3d9_device->set_shader_constants_b(
                                      pixel, start,
-                                     rust::Slice<const uint32_t>(values.data(), values.size()))));
+                                     rust::Slice<const uint32_t>(values.data(), count))));
         return;
     }
     recomp::d3d::ValuesResult result = dev->d3d9_device->shader_constants_b(pixel, start, count);

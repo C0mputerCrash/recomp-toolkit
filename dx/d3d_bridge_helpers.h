@@ -136,6 +136,7 @@ struct D3d9HostDevice {
     std::array<uint32_t, 16> synced_streams{};
     uint32_t synced_indices = 0;
     uint64_t synced_shadow_epoch = 0;
+    uint64_t synced_sampling_revision = 0, synced_geometry_revision = 0;
     bool synced_geometry = false, synced_index = false;
     bool deko_enabled() const {
         return bool(deko_renderer);
@@ -2678,12 +2679,21 @@ struct D3d9HostDevice {
     void sync_deko_draw_resources(Lookup lookup, bool bound_geometry, bool indexed) {
         const auto &state = native_device.state().snapshot();
         const auto epoch = d3d9_native_shadow_epoch.load(std::memory_order_relaxed);
+        if (synced_shadow_epoch == epoch && synced_sampling_revision == state.sampling_revision &&
+            (!bound_geometry ||
+             (synced_geometry && synced_geometry_revision == state.geometry_revision)) &&
+            (!indexed || synced_index))
+            return;
         bool same = synced_shadow_epoch == epoch && synced_textures == state.textures &&
                     (!bound_geometry || synced_geometry) && (!indexed || synced_index);
         for (size_t n = 0; same && bound_geometry && n < synced_streams.size(); ++n)
             same = synced_streams[n] == state.streams[n].resource;
-        if (same && (!indexed || synced_indices == state.indices))
+        if (same && (!indexed || synced_indices == state.indices)) {
+            synced_sampling_revision = state.sampling_revision;
+            if (bound_geometry)
+                synced_geometry_revision = state.geometry_revision;
             return;
+        }
         const bool previous_valid = synced_shadow_epoch == epoch;
         bool valid = true;
         auto sync_texture = [&](uint32_t id) {
@@ -2729,6 +2739,8 @@ struct D3d9HostDevice {
             }
         }
         synced_shadow_epoch = valid ? epoch : 0;
+        synced_sampling_revision = state.sampling_revision;
+        synced_geometry_revision = state.geometry_revision;
         synced_textures = state.textures;
         for (size_t n = 0; n < synced_streams.size(); ++n)
             synced_streams[n] = state.streams[n].resource;
