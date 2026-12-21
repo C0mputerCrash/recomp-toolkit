@@ -881,6 +881,7 @@ struct Renderer::Impl {
     };
     struct ResidentBuffer {
         DkMemBlock memory{};
+        DkGpuAddr gpu_address = 0;
         std::size_t size = 0;
         std::size_t *total = nullptr;
         std::shared_ptr<ResidentPage> page;
@@ -915,6 +916,20 @@ struct Renderer::Impl {
     // Keep one snapshot per vertex slot and one for the index buffer. The
     // resource revision also changes on deletion and ID reuse.
     std::array<BoundBufferSnapshot, 17> bound_buffer_snapshots{};
+    struct BufferGeneration {
+        const d3d9_gl::CpuShadowResources *owner = nullptr;
+        std::uint64_t revision = 0, generation = 0;
+        std::uint32_t id = 0;
+    };
+    std::array<BufferGeneration, 256> index_generations{};
+    std::uint64_t index_generation(const d3d9_gl::CpuShadowResources &resources,
+                                   std::uint32_t id) {
+        auto &entry = index_generations[(id ^ (id >> 8)) & (index_generations.size() - 1)];
+        const auto revision = resources.buffer_revision();
+        if (entry.owner != &resources || entry.revision != revision || entry.id != id)
+            entry = {&resources, revision, resources.generation(id), id};
+        return entry.generation;
+    }
     const d3d9_gl::NativeResourceSnapshot &
     bound_buffer_snapshot(const d3d9_gl::CpuShadowResources &resources, unsigned slot,
                           std::uint32_t id, d3d9_gl::NativeResourceSnapshot &temporary) {
@@ -1458,7 +1473,7 @@ struct Renderer::Impl {
         using namespace d3d9_gl;
         const auto &state = native.state();
         const auto &s = state.snapshot();
-        const auto generation = request.indexed ? native.resources().generation(s.indices) : 0;
+        const auto generation = request.indexed ? index_generation(native.resources(), s.indices) : 0;
         auto hash = s.declaration * 16777619u ^ request.start;
         hash = (hash ^ request.type) * 16777619u ^ request.primitive_count;
         const auto indices = request.indexed ? s.indices : 0u;
@@ -2753,6 +2768,7 @@ struct Renderer::Impl {
             buffer->size = allocation;
             resident_bytes += allocation;
         }
+        buffer->gpu_address = dkMemBlockGetGpuAddr(buffer->memory) + buffer->offset;
         return buffer;
     }
 
@@ -2789,8 +2805,7 @@ struct Renderer::Impl {
             }
             if (resident) {
                 pin_buffer(resident->buffer);
-                gpu_address = dkMemBlockGetGpuAddr(resident->buffer->memory) +
-                              resident->buffer->offset;
+                gpu_address = resident->buffer->gpu_address;
                 return true;
             }
             if (metrics)
@@ -5818,6 +5833,10 @@ bool Renderer::read_color(const d3d9_gl::CpuShadowResources &resources,
 void Renderer::release(std::uint32_t resource) {
     auto &i = *impl_;
     ++i.geometry_epoch;
+    auto &generation = i.index_generations[(resource ^ (resource >> 8)) &
+                                           (i.index_generations.size() - 1)];
+    if (generation.id == resource)
+        generation = {};
     for (auto &cached : i.bound_buffer_snapshots)
         if (cached.id == resource)
             cached = {};
