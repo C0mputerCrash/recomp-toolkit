@@ -113,7 +113,7 @@ class CpuShadowResources {
         NativeResourceDescriptor descriptor;
         std::uint64_t generation = 1;
         std::uint32_t lod = 0;
-        std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+        std::shared_ptr<std::vector<std::uint8_t>> bytes;
         std::map<std::uint64_t, Subresource> subresources;
     };
     std::unordered_map<std::uint32_t, Resource> resources_;

@@ -204,6 +204,7 @@ NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResources &resources, std::ui
             shadow_stamp_ = snapshot.generation;
             return NativeGuestBufferStatus::ok;
         }
+        snapshot = {};
         if (!resources.update_buffer(resource_id, min_start, scratch_.data(), span))
             return NativeGuestBufferStatus::invalid_resource;
     } else {
@@ -231,6 +232,7 @@ NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResources &resources, std::ui
                 std::memcpy(merged.data() + (start - min_start),
                             scratch_.data() + (start - min_start), end - start);
         }
+        snapshot = {};
         if (!resources.update_buffer(resource_id, min_start, merged.data(), merged.size()))
             return NativeGuestBufferStatus::invalid_resource;
     }

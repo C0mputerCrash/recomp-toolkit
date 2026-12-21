@@ -718,7 +718,7 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
         resource.descriptor = descriptor;
         if (is_buffer(descriptor.kind))
             resource.bytes =
-                std::make_shared<const std::vector<std::uint8_t>>(descriptor.byte_size);
+                std::make_shared<std::vector<std::uint8_t>>(descriptor.byte_size);
         resources_.emplace(id, std::move(resource));
         if (is_buffer(descriptor.kind))
             buffer_revision_ = next_buffer_revision();
@@ -794,14 +794,18 @@ bool CpuShadowResources::update_buffer(std::uint32_t id, std::size_t offset,
     if (!size)
         return true;
     try {
-        std::shared_ptr<std::vector<std::uint8_t>> updated;
-        if (offset == 0 && size == it->second.descriptor.byte_size) {
-            updated = std::make_shared<std::vector<std::uint8_t>>(bytes, bytes + size);
+        auto &storage = it->second.bytes;
+        // Published snapshots remain immutable while held. With no readers,
+        // update the owned storage directly instead of copying the whole buffer.
+        if (storage.use_count() == 1) {
+            std::memmove(storage->data() + offset, bytes, size);
+        } else if (offset == 0 && size == it->second.descriptor.byte_size) {
+            storage = std::make_shared<std::vector<std::uint8_t>>(bytes, bytes + size);
         } else {
-            updated = std::make_shared<std::vector<std::uint8_t>>(*it->second.bytes);
+            auto updated = std::make_shared<std::vector<std::uint8_t>>(*storage);
             std::memcpy(updated->data() + offset, bytes, size);
+            storage = std::move(updated);
         }
-        it->second.bytes = std::move(updated);
         ++it->second.generation;
         buffer_revision_ = next_buffer_revision();
         return true;

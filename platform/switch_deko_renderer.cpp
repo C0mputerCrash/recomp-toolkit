@@ -913,11 +913,19 @@ struct Renderer::Impl {
     std::array<BoundBufferSnapshot, 17> bound_buffer_snapshots{};
     const d3d9_gl::NativeResourceSnapshot &
     bound_buffer_snapshot(const d3d9_gl::CpuShadowResources &resources, unsigned slot,
-                          std::uint32_t id) {
+                          std::uint32_t id, d3d9_gl::NativeResourceSnapshot &temporary) {
         auto &cached = bound_buffer_snapshots[slot];
         const auto revision = resources.buffer_revision();
         if (cached.owner != &resources || cached.revision != revision || cached.id != id) {
-            cached.snapshot = resources.buffer_snapshot(id);
+            auto snapshot = resources.buffer_snapshot(id);
+            // Dynamic snapshots must not keep the previous buffer version
+            // alive across the next guest update.
+            if (snapshot && (snapshot.resource.usage & dynamic_buffer_usage)) {
+                cached = {};
+                temporary = std::move(snapshot);
+                return temporary;
+            }
+            cached.snapshot = std::move(snapshot);
             cached.owner = &resources;
             cached.revision = revision;
             cached.id = id;
@@ -926,6 +934,7 @@ struct Renderer::Impl {
     }
     struct IndexRangeEntry {
         std::weak_ptr<const std::vector<std::uint8_t>> bytes;
+        std::uint64_t generation = 0;
         std::uint32_t format = 0, start = 0, count = 0, min_vertex = 0, num_vertices = 0;
         std::int32_t base_vertex = 0;
         d3d9_gl::IndexRange range{};
@@ -1382,7 +1391,8 @@ struct Renderer::Impl {
                        request.num_vertices, index.format})
             hash = (hash ^ v) * 16777619u;
         auto &entry = self.index_ranges[hash & (self.index_ranges.size() - 1)];
-        if (entry.format == index.format && entry.start == request.start && entry.count == count &&
+        if (entry.generation == index.generation && entry.format == index.format &&
+            entry.start == request.start && entry.count == count &&
             entry.base_vertex == request.base_vertex && entry.min_vertex == request.min_vertex &&
             entry.num_vertices == request.num_vertices && entry.bytes.lock() == snapshot.bytes) {
             range = entry.range;
@@ -1396,7 +1406,7 @@ struct Renderer::Impl {
                                     request.base_vertex, request.min_vertex, request.num_vertices,
                                     range))
             return false;
-        entry = {snapshot.bytes,     index.format,         request.start,       count,
+        entry = {snapshot.bytes,     index.generation,     index.format,        request.start, count,
                  request.min_vertex, request.num_vertices, request.base_vertex, range};
         return true;
     }
@@ -4469,8 +4479,9 @@ struct Renderer::Impl {
             for (unsigned slot = 0; slot < layout.source_count; ++slot) {
                 const auto source = layout.sources[slot];
                 const auto &binding = s.streams[source];
+                NativeResourceSnapshot temporary;
                 const auto &snap =
-                    bound_buffer_snapshot(native.resources(), slot, binding.resource);
+                    bound_buffer_snapshot(native.resources(), slot, binding.resource, temporary);
                 if (!snap || binding.offset > snap.bytes->size()) {
                     error = "missing D3D9 vertex buffer snapshot";
                     return false;
@@ -4501,7 +4512,8 @@ struct Renderer::Impl {
                 }
                 index_address = address(index_offset);
             } else {
-                const auto &snap = bound_buffer_snapshot(native.resources(), 16, s.indices);
+                NativeResourceSnapshot temporary;
+                const auto &snap = bound_buffer_snapshot(native.resources(), 16, s.indices, temporary);
                 const auto unit = geometry.index.gl_type == 0x1403 ? 2u : 4u;
                 const BufferWindow window{geometry.index.byte_offset,
                                           std::size_t(geometry.primitive.count) * unit};
