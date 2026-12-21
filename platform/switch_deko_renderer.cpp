@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <atomic>
 #include <bitset>
 #include <cmath>
@@ -794,6 +795,16 @@ struct Renderer::Impl {
         Image *image = nullptr;
     };
     std::array<TextureBindingCache, d3d9_gl::native_sampler_slot_count> texture_bindings{};
+    struct PreparedTextures {
+        const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
+        const d3d9_gl::CpuShadowResources *resources = nullptr;
+        std::uint64_t sampling = 0, revision = 0;
+        unsigned mask = 0;
+        std::array<std::uint32_t, 16> handles{}, flags{};
+        std::array<Image *, 16> images{};
+    };
+    std::array<PreparedTextures, 2> prepared_textures{};
+    std::uint64_t metric_texture_hits = 0, metric_texture_misses = 0;
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
     std::map<std::pair<bool, std::uint32_t>, const ShaderProgram *> bound_programs;
@@ -2003,6 +2014,7 @@ struct Renderer::Impl {
         uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
+        prepared_textures = {};
         retired_image_bytes[batch_slot] += it->second->allocation_size;
         retired_images[batch_slot].push_back(std::move(it->second));
         images.erase(it);
@@ -3380,11 +3392,34 @@ struct Renderer::Impl {
     bool bind_textures(const d3d9_gl::NativeD3d9Device &native, const ShaderProgram &p, bool pixel,
                        Constants &c, std::string &error) {
         using namespace d3d9_gl;
-        const auto view = native.draw_view();
         const auto &snapshot = native.state().snapshot();
-        for (unsigned n = 0; n < (pixel ? 16u : 4u); ++n) {
-            if (!p.ir.samples(n))
-                continue;
+        const auto &resources = native.resources();
+        const unsigned mask = p.ir.sampled_slots & (pixel ? 0xffffu : 0x0fu);
+        auto &prepared = prepared_textures[pixel ? 1 : 0];
+        if (prepared.device == &snapshot && prepared.resources == &resources &&
+            prepared.sampling == snapshot.sampling_revision &&
+            prepared.revision == resources.texture_revision() && prepared.mask == mask) {
+            if (metrics)
+                ++metric_texture_hits;
+            c.handles = prepared.handles;
+            c.flags = prepared.flags;
+            for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+                const auto n = std::countr_zero(remaining);
+                auto *image = prepared.images[n];
+                if (image && image->rendered) {
+                    texture_barrier_pending = true;
+                    texture_vertex_barrier_pending |= !pixel;
+                    image->rendered = false;
+                }
+            }
+            return true;
+        }
+        if (metrics)
+            ++metric_texture_misses;
+        prepared = {};
+        const auto view = native.draw_view();
+        for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+            const auto n = std::countr_zero(remaining);
             const auto stage = pixel ? n : 257u + n;
             auto texture = view.texture(stage);
             if (texture.status.code != NativeStatusCode::Ok) {
@@ -3397,7 +3432,6 @@ struct Renderer::Impl {
             }
             const auto slot = pixel ? n : 17u + n;
             auto &cached = texture_bindings[slot];
-            const auto &resources = native.resources();
             const auto revision = resources.texture_revision();
             const bool same_binding = cached.image && cached.owner == &resources &&
                                       cached.resource == texture.value &&
@@ -3575,6 +3609,18 @@ struct Renderer::Impl {
                       snapshot.sampler_states[slot],
                       snapshot.sampler_state_valid[slot],
                       image};
+        }
+        prepared.device = &snapshot;
+        prepared.resources = &resources;
+        prepared.sampling = snapshot.sampling_revision;
+        prepared.revision = resources.texture_revision();
+        prepared.mask = mask;
+        prepared.handles = c.handles;
+        prepared.flags = c.flags;
+        for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+            const auto n = std::countr_zero(remaining);
+            if (c.flags[n] != 4)
+                prepared.images[n] = texture_bindings[pixel ? n : 17u + n].image;
         }
         return true;
     }
@@ -5314,7 +5360,7 @@ bool Renderer::present(std::string &error) {
                 "raster_binds/reuses=%llu/%llu "
                 "shader_flushes=%llu "
                 "constant_hits/misses=%llu/%llu "
-                "texture_barriers=%llu "
+                "texture_barriers=%llu texture_cache_hits/misses=%llu/%llu "
                 "draw_cpu_sample_us=%.3f draw_cpu_samples=%llu batch_wait_ms=%.3f acquire_ms=%.3f "
                 "index_hits=%llu index_scans=%llu geometry_hits=%llu geometry_misses=%llu "
                 "query_issues/polls/pending/flushes=%llu/%llu/%llu/%llu query_pages=%zu "
@@ -5337,6 +5383,7 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_constant_hits,
                 (unsigned long long)i.metric_constant_misses,
                 (unsigned long long)i.metric_texture_barriers,
+                (unsigned long long)i.metric_texture_hits, (unsigned long long)i.metric_texture_misses,
                 i.metric_draw_samples ? double(i.metric_draw_ns) / (1000. * i.metric_draw_samples)
                                       : -1.,
                 (unsigned long long)i.metric_draw_samples, double(i.metric_wait_ns) / 1e6,
@@ -5372,6 +5419,7 @@ bool Renderer::present(std::string &error) {
             i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_sparse_bytes = i.metric_sparse_reserved = 0;
             i.metric_texture_barriers = 0;
+            i.metric_texture_hits = i.metric_texture_misses = 0;
             i.metric_resident_hits = i.metric_resident_uploads = i.metric_resident_fallbacks = 0;
             i.metric_window_hits = i.metric_window_uploads = i.metric_window_bytes =
                 i.metric_window_draws = 0;
