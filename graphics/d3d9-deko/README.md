@@ -195,3 +195,20 @@ shader source, DKSH header and checksum on each hit. Invalid packs are ignored.
 The pack is limited to 32 MiB and is loaded once on the first shader request.
 It uses additional RAM equal to the pack size. Timing on Switch remains to be
 measured.
+
+## Optional simple-output pixel variants
+
+When alpha testing, fog and sRGB writes are disabled, the renderer can use
+a precompiled pixel shader without those output operations. The 2D sampler
+specialization is preferred when available. Other states and missing variants
+use the existing shader paths.
+
+Generate a replacement pack from the existing individual D9K files:
+
+```text
+python tools/build_deko_simple_output_pack.py --compiler <deko_uam_host> --base-cache <deko-cache-directory> --output <new-pack-file>
+```
+
+Keep the original `deko-cache` directory beside the pack for fallback.
+`ps_simple` in render metrics counts draws using a simple-output variant.
+Hardware measurements are needed to determine the performance impact.

@@ -1,6 +1,7 @@
 #include "uam_api.h"
 #include "../shader_cache.h"
 #include "../shader_2d.h"
+#include "../shader_simple_output.h"
 
 #include <algorithm>
 #include <chrono>
@@ -100,8 +101,8 @@ int verify_cache(const std::filesystem::path &source, const std::string &directo
     return count && !failed ? 0 : 1;
 }
 
-int specialize_cache_2d(const std::filesystem::path &input_dir,
-                        const std::filesystem::path &output_dir) {
+int specialize_cache(const std::filesystem::path &input_dir,
+                     const std::filesystem::path &output_dir, bool simple_output) {
     std::error_code ec;
     if (!std::filesystem::is_directory(input_dir, ec) || ec ||
         std::filesystem::exists(output_dir, ec) || ec ||
@@ -128,7 +129,9 @@ int specialize_cache_2d(const std::filesystem::path &input_dir,
             ++failed;
             continue;
         }
-        if (!d3d9_deko::specialize_pixel_sampler_2d(source)) {
+        const bool specialized = simple_output ? d3d9_deko::specialize_pixel_simple_output(source)
+                                               : d3d9_deko::specialize_pixel_sampler_2d(source);
+        if (!specialized) {
             ++skipped;
             continue;
         }
@@ -141,8 +144,8 @@ int specialize_cache_2d(const std::filesystem::path &input_dir,
             ++compiled;
         }
     }
-    std::cout << "2D variants compiled=" << compiled << " skipped=" << skipped
-              << " failed=" << failed << '\n';
+    std::cout << (simple_output ? "Simple output" : "2D") << " variants compiled=" << compiled
+              << " skipped=" << skipped << " failed=" << failed << '\n';
     return compiled && !failed ? 0 : 1;
 }
 
@@ -153,19 +156,23 @@ int main(int argc, char **argv) {
         (std::string(argv[1]) != "vert" && std::string(argv[1]) != "frag" &&
          std::string(argv[1]) != "--batch" && std::string(argv[1]) != "--cache-batch" &&
          std::string(argv[1]) != "--verify-cache" &&
-         std::string(argv[1]) != "--specialize-cache-2d")) {
+         std::string(argv[1]) != "--specialize-cache-2d" &&
+         std::string(argv[1]) != "--specialize-cache-simple")) {
         std::cerr
             << "Usage: deko_uam_host <vert|frag> <source> <output>\n"
                "       deko_uam_host --batch|--cache-batch <source-directory> <output-directory>\n"
                "       deko_uam_host --verify-cache <source-directory> <cache-directory>\n"
-               "       deko_uam_host --specialize-cache-2d <cache-directory> <new-directory>\n";
+               "       deko_uam_host --specialize-cache-2d|--specialize-cache-simple "
+               "<cache-directory> <new-directory>\n";
         return 2;
     }
     if (std::string(argv[1]) == "--verify-cache")
         return verify_cache(argv[2], argv[3]);
     uam::init(true);
-    if (std::string(argv[1]) == "--specialize-cache-2d") {
-        const int result = specialize_cache_2d(argv[2], argv[3]);
+    if (std::string(argv[1]) == "--specialize-cache-2d" ||
+        std::string(argv[1]) == "--specialize-cache-simple") {
+        const int result = specialize_cache(argv[2], argv[3],
+                                            std::string(argv[1]) == "--specialize-cache-simple");
         uam::shutdown();
         return result;
     }
