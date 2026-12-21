@@ -12,6 +12,7 @@
 #include "shader_constant_inputs.h"
 #include "shader_variant_cache.h"
 #include "id_cached_map.h"
+#include "window_upload_cache.h"
 #include "os.h"
 #include "embedded.h"
 #include "../runtime/win32.h"
@@ -871,12 +872,7 @@ struct Renderer::Impl {
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
     std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
-    struct WindowUpload {
-        std::weak_ptr<const std::vector<std::uint8_t>> bytes;
-        std::uint32_t offset = 0;
-    };
-    std::map<std::tuple<std::uint32_t, std::uint64_t, std::size_t, std::size_t>, WindowUpload>
-        window_uploads;
+    WindowUploadCache<> window_uploads;
     std::uint64_t metric_window_hits = 0, metric_window_uploads = 0, metric_window_bytes = 0,
                   metric_window_draws = 0;
     struct ResidentPage {
@@ -3092,17 +3088,16 @@ struct Renderer::Impl {
             gpu_address += window.offset;
             return true;
         }
+        if (auto hit = window_uploads.find(id, snapshot.generation, window.offset, window.size,
+                                            snapshot.bytes)) {
+            gpu_address = address(*hit);
+            if (metrics)
+                ++metric_window_hits;
+            return true;
+        }
         const auto full = uploads.find({id, snapshot.generation});
         if (full != uploads.end()) {
             gpu_address = address(full->second) + window.offset;
-            return true;
-        }
-        const auto key = std::make_tuple(id, snapshot.generation, window.offset, window.size);
-        auto found = window_uploads.find(key);
-        if (found != window_uploads.end() && found->second.bytes.lock() == snapshot.bytes) {
-            gpu_address = address(found->second.offset);
-            if (metrics)
-                ++metric_window_hits;
             return true;
         }
         std::uint32_t offset = 0;
@@ -3110,7 +3105,8 @@ struct Renderer::Impl {
             error = "deko3d buffer window arena exhausted";
             return false;
         }
-        window_uploads[key] = {snapshot.bytes, offset};
+        window_uploads.insert(id, snapshot.generation, window.offset, window.size, snapshot.bytes,
+                              offset);
         gpu_address = address(offset);
         if (metrics) {
             ++metric_window_uploads;
