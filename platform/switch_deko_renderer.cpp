@@ -951,6 +951,8 @@ struct Renderer::Impl {
     std::array<const ShaderProgram *, 2> uploaded_sparse_program{};
     struct DrawConstants {
         Constants value{};
+        std::array<std::int32_t, 64> source_ints{};
+        std::array<std::uint32_t, 16> source_bools{};
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const ShaderProgram *program = nullptr;
         std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, float_version = 0;
@@ -3296,6 +3298,30 @@ struct Renderer::Impl {
         const auto transform_revision = fixed ? s.transform_revision : 0;
         const auto raster_revision = fixed ? s.raster_revision : 0;
         const auto *program_key = fixed ? nullptr : &p;
+        // A D3D9 constant update may touch registers this shader never reads.
+        // Keep the prepared block when all statically referenced inputs agree.
+        if (!fixed && !p.ir.relative_constants && p.float_registers.size() <= 32 &&
+            cache.device == &s && cache.program == program_key && cache.revision != revision &&
+            cache.pixel_states == pixel_states && cache.transform_revision == transform_revision &&
+            cache.raster_revision == raster_revision && cache.raster == key &&
+            cache.float_count == float_count) {
+            const auto &ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
+            const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
+            const auto *floats = pixel ? s.pixel_float_constants.data() : s.vertex_float_constants.data();
+            const auto float_size = pixel ? s.pixel_float_constants.size() : s.vertex_float_constants.size();
+            bool same = cache.source_ints == ints && cache.source_bools == bools;
+            for (const auto reg : p.float_registers) {
+                if (!same)
+                    break;
+                if (reg >= float_count || reg >= float_size / 4)
+                    continue;
+                if (std::memcmp(cache.value.floats.data() + reg * 4, floats + reg * 4, 16) &&
+                    p.ir.float_definitions.find(reg) == p.ir.float_definitions.end())
+                    same = false;
+            }
+            if (same)
+                cache.revision = revision;
+        }
         rebuilt = cache.device != &s || cache.program != program_key ||
                   cache.revision != revision || cache.pixel_states != pixel_states ||
                   cache.transform_revision != transform_revision ||
@@ -3311,6 +3337,10 @@ struct Renderer::Impl {
             cache.value.params = {};
             cache.value.bias = {};
             constants(s, p, pixel, fixed, raster, float_count, cache.value);
+            if (!fixed && !p.ir.relative_constants && p.float_registers.size() <= 32) {
+                cache.source_ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
+                cache.source_bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
+            }
             cache.float_hash = 0;
             if (!fixed && !p.ir.relative_constants && float_count > 64) {
                 std::uint64_t hash = 14695981039346656037ull ^ float_count;
