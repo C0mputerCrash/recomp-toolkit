@@ -2,6 +2,7 @@
 #include "../graphics/d3d9-deko/image_page_arena.h"
 #include "../graphics/d3d9-deko/raster_bindings.h"
 #include "../graphics/d3d9-deko/shader_program.h"
+#include "../graphics/d3d9-deko/texture_sampling_cache.h"
 #include "../graphics/d3d9-deko/upload_visibility.h"
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/texture_upload.h"
@@ -851,6 +852,7 @@ struct Renderer::Impl {
         unsigned mask = 0;
         bool samplers_2d = false;
         std::array<Image *, 16> images{};
+        TextureSamplingKey sampling_key;
     };
     std::array<PreparedTextures, 2> prepared_textures{};
     std::uint64_t image_write_epoch = 1;
@@ -3784,8 +3786,10 @@ struct Renderer::Impl {
         auto &prepared = prepared_textures[pixel ? 1 : 0];
         if (prepared.device == &snapshot && prepared.resources == &resources &&
             prepared.destination == &c &&
-            prepared.sampling == snapshot.sampling_revision &&
-            prepared.revision == resources.texture_revision() && prepared.mask == mask) {
+            prepared.revision == resources.texture_revision() && prepared.mask == mask &&
+            (prepared.sampling == snapshot.sampling_revision ||
+             prepared.sampling_key.matches(snapshot, pixel, mask))) {
+            prepared.sampling = snapshot.sampling_revision;
             if (metrics)
                 ++metric_texture_hits;
             // The destination is the stage's persistent constant block. Its
@@ -4010,6 +4014,7 @@ struct Renderer::Impl {
         prepared.revision = resources.texture_revision();
         prepared.checked_write_epoch = image_write_epoch;
         prepared.mask = mask;
+        prepared.sampling_key.capture(snapshot, pixel, mask);
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         prepared.samplers_2d = pixel && pixel_samplers_are_2d(mask, c.flags);
 #endif
