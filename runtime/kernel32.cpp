@@ -32,6 +32,7 @@
 #include <time.h>
 
 #include <map>
+#include <atomic>
 #include <memory>
 #include <chrono>
 #include <condition_variable>
@@ -2758,6 +2759,9 @@ static void (*g_thread_exit_observer)() = nullptr;
 // queued here under the scheduler lock and applied by the next thread to enter
 // the scheduler, which by construction is the baton holder.
 std::vector<uint32_t> g_host_signals;
+// Only inspect the vector while holding g_sched_m. The flag lets ordinary
+// checkpoints skip the lock when no host event has been queued.
+std::atomic<bool> g_host_signals_pending{false};
 // ---------------------------------------------------------------------------
 // Idling on the run thread.
 //
@@ -3401,6 +3405,7 @@ void apply_host_signals_locked() {
             o->signalled = true;
     }
     g_host_signals.clear();
+    g_host_signals_pending.store(false, std::memory_order_release);
 }
 
 void sched_expire_locked() {
@@ -3718,6 +3723,7 @@ void guest_event_signal_from_host(uint32_t handle) {
         return;
     g_sched_m.lock();
     g_host_signals.push_back(handle);
+    g_host_signals_pending.store(true, std::memory_order_release);
     g_sched_cv.notify_all();
     g_sched_m.unlock();
 }
@@ -3799,7 +3805,7 @@ void sched_checkpoint() {
     // Drain first and unconditionally: a guest with no worker threads never
     // reaches the scheduler proper, and a signal it never applied is a wait
     // that never ends.
-    if (!g_host_signals.empty()) {
+    if (g_host_signals_pending.load(std::memory_order_acquire)) {
         g_sched_m.lock();
         apply_host_signals_locked();
         g_sched_m.unlock();

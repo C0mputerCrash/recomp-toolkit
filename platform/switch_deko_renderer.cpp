@@ -3,6 +3,7 @@
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/texture_upload.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
+#include "constant_data_hash.h"
 #include "id_cached_map.h"
 #include "os.h"
 #include "embedded.h"
@@ -2212,16 +2213,7 @@ struct Renderer::Impl {
             return true;
         }
         const auto *bytes = static_cast<const std::uint8_t *>(src);
-        std::uint64_t hash = 14695981039346656037ull;
-        std::size_t pos = 0;
-        for (; pos + sizeof(std::uint64_t) <= size; pos += sizeof(std::uint64_t)) {
-            std::uint64_t word;
-            std::memcpy(&word, bytes + pos, sizeof(word));
-            hash = (hash ^ word) * 1099511628211ull;
-        }
-        for (; pos < size; ++pos)
-            hash = (hash ^ bytes[pos]) * 1099511628211ull;
-        hash ^= hash >> 32;
+        const auto hash = constant_data_hash(src, size);
         auto &entry = constant_uploads[hash & (constant_uploads.size() - 1)];
         if (entry.size == size && entry.hash == hash &&
             !std::memcmp(entry.bytes.data(), src, size)) {
