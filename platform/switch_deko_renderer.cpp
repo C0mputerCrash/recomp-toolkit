@@ -681,6 +681,8 @@ struct Renderer::Impl {
     DkQueue queue{};
     DkCmdBuf commands{};
     DkMemBlock command_memory{}, data{}, code{}, descriptors{}, samplers{};
+    DkGpuAddr data_gpu_base = 0;
+    std::uint8_t *data_cpu_base = nullptr;
     DkMemBlock timing_memory{};
     DkFence timing_fence{};
     bool timing_recording = false, timing_waiting = false, timing_failed = false;
@@ -949,6 +951,7 @@ struct Renderer::Impl {
         std::array<d3d9_gl::NativeResourceDescriptor, 16> descriptors{};
         std::array<unsigned, 16> sources{};
         unsigned source_count = 0, stream_count = 0, packed_mask = 0;
+        std::uint64_t binding_token = 0;
         bool valid = false, has_dynamic = false;
     };
     struct GeometryEntry {
@@ -967,6 +970,7 @@ struct Renderer::Impl {
     };
     std::array<std::array<GeometryEntry, 4>, 2048> geometry_cache{};
     VertexLayout transient_layout{};
+    std::uint64_t next_layout_token = 0, bound_layout_token = 0;
     std::uint64_t geometry_epoch = 1, geometry_clock = 0, metric_geometry_hits = 0,
                   metric_geometry_misses = 0;
     std::uint32_t data_offset = 0, image_count = 0, sampler_count = 0, draws = 0;
@@ -1042,6 +1046,10 @@ struct Renderer::Impl {
         std::array<d3d9_gl::NativeTargetBinding, 4> colors{};
         d3d9_gl::NativeTargetBinding depth{};
         std::array<DkImageView, 4> views{};
+        // Explicit targets remain owned by images until discard_image invalidates
+        // this cache. Retain their pointers to avoid tree lookups on every draw.
+        std::array<Image *, 4> color_images{};
+        Image *depth_image = nullptr;
         std::array<bool, 4> present{};
         DkImageView depth_view{};
         DkImageFormat depth_format = DkImageFormat_None;
@@ -1627,6 +1635,9 @@ struct Renderer::Impl {
             ++next.stream_count;
         }
         next.valid = true;
+        next.binding_token = ++next_layout_token;
+        if (!next.binding_token)
+            next.binding_token = ++next_layout_token;
         layout = next;
         return true;
     }
@@ -1680,10 +1691,15 @@ struct Renderer::Impl {
         bind_targets(colors, cached.has_depth ? &cached.depth_view : nullptr);
         cached.bound = true;
     }
-    void bind_vertices(const DkVtxAttribState *attrs, const DkVtxBufferState *streams,
-                       const DkBufExtents *buffers, unsigned count) {
-        bool same_attrs = vertices_valid &&
-                          !std::memcmp(attrs, bound_attributes.data(), sizeof(bound_attributes));
+    void bind_vertices(const VertexLayout &layout, const DkBufExtents *buffers) {
+        const auto *attrs = layout.attributes.data();
+        const auto *streams = layout.streams.data();
+        const auto count = layout.stream_count;
+        // A token is assigned only when an immutable layout is rebuilt.
+        const bool same_layout = vertices_valid && bound_layout_token == layout.binding_token;
+        bool same_attrs = same_layout ||
+                          (vertices_valid && !std::memcmp(attrs, bound_attributes.data(),
+                                                          sizeof(bound_attributes)));
         if (vertices_valid && !same_attrs) {
             same_attrs = true;
             for (unsigned n = 0; same_attrs && n < 16; ++n) {
@@ -1696,7 +1712,7 @@ struct Renderer::Impl {
         }
         bool same_streams = vertices_valid && count == bound_stream_count;
         bool same_buffers = same_streams;
-        if (same_streams)
+        if (same_streams && !same_layout)
             same_streams = !std::memcmp(streams, bound_streams.data(), count * sizeof(*streams));
         for (unsigned n = 0; n < count; ++n) {
             same_buffers &= buffers[n].addr == bound_buffers[n].addr &&
@@ -1721,6 +1737,7 @@ struct Renderer::Impl {
             std::copy_n(buffers, count, bound_buffers.begin());
         }
         bound_stream_count = count;
+        bound_layout_token = layout.binding_token;
         vertices_valid = true;
     }
     void bind_uniform(unsigned key, DkStage stage, unsigned slot, std::uint32_t offset,
@@ -2068,6 +2085,8 @@ struct Renderer::Impl {
         release_retired_jit(batch_slot);
         command_memory = command_blocks[batch_slot];
         data = data_blocks[batch_slot];
+        data_gpu_base = dkMemBlockGetGpuAddr(data);
+        data_cpu_base = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data));
         dkCmdBufClear(commands);
         dkCmdBufAddMemory(commands, command_memory, 0, command_size);
         release_command_overflow(batch_slot);
@@ -2123,7 +2142,7 @@ struct Renderer::Impl {
     bool upload(const void *src, std::size_t size, std::uint32_t alignment, std::uint32_t &offset) {
         if (!src || !size || !reserve(size, std::max(alignment, 256u), offset))
             return false;
-        std::memcpy(static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset, src, size);
+        std::memcpy(data_cpu_base + offset, src, size);
         return true;
     }
     bool upload_blend_palette(const d3d9_gl::NativeDeviceState &device, unsigned count,
@@ -2250,7 +2269,7 @@ struct Renderer::Impl {
         }
         if (!reserve(size, std::max<unsigned>(DK_UNIFORM_BUF_ALIGNMENT, 256u), offset))
             return false;
-        auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
+        auto *dst = data_cpu_base + offset;
         entry.program = nullptr;
         entry.values.resize(program.float_registers.size());
         // Statically addressed shaders cannot read the other registers. Keep
@@ -2328,7 +2347,7 @@ struct Renderer::Impl {
         return true;
     }
     DkGpuAddr address(std::uint32_t offset) const {
-        return dkMemBlockGetGpuAddr(data) + offset;
+        return data_gpu_base + offset;
     }
     bool backbuffer_view(DkImageView &view, std::string &error) {
         if (!direct_present) {
@@ -2516,6 +2535,8 @@ struct Renderer::Impl {
             error = "deko3d batch allocation failed";
             return false;
         }
+        data_gpu_base = dkMemBlockGetGpuAddr(data);
+        data_cpu_base = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data));
         const auto vsize = aligned(sizeof(shaders::vsh), DK_SHADER_CODE_ALIGNMENT);
         const auto fsize = aligned(sizeof(shaders::fsh), DK_SHADER_CODE_ALIGNMENT);
         const auto dsize = aligned(sizeof(shaders::depth_fsh), DK_SHADER_CODE_ALIGNMENT);
@@ -2954,7 +2975,7 @@ struct Renderer::Impl {
                         if (!reserve(slice * depth, 256, offset))
                             return false;
                     }
-                    auto *dst = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(data)) + offset;
+                    auto *dst = data_cpu_base + offset;
                     if (!expand_bump && !unpack_color && sub.row_pitch == plan.row_bytes) {
                         const auto *source = snap.bytes->data() +
                                              first_z * std::size_t(sub.slice_pitch) +
@@ -3015,8 +3036,17 @@ struct Renderer::Impl {
         result->generation = generation;
         // The transfer must complete before this image is sampled.
         result->rendered = true;
-        if (owned)
+        if (owned) {
             images.emplace(id, std::move(owned));
+            // A previously unresolved target may now have an entry in images.
+            if (resolved_targets.valid) {
+                for (const auto &binding : resolved_targets.colors)
+                    if (binding.view && binding.resource == id)
+                        resolved_targets.valid = false;
+                if (resolved_targets.depth.view && resolved_targets.depth.resource == id)
+                    resolved_targets.valid = false;
+            }
+        }
         guard.committed = true;
         if (bisect_did_upload && bisect_world_active) {
             BisectOp op;
@@ -3076,6 +3106,8 @@ struct Renderer::Impl {
         }
         cached.valid = false;
         cached.bound = false;
+        cached.color_images = {};
+        cached.depth_image = nullptr;
         w = width;
         h = height;
         has_depth = false;
@@ -3110,6 +3142,7 @@ struct Renderer::Impl {
                 Image *image = resource_image(native.resources(), binding.resource, error);
                 if (!image)
                     return false;
+                cached.color_images[i] = image;
                 colors[i] = image->view;
                 if (image->type == DkImageType_Cubemap)
                     colors[i].type = DkImageType_2DArray;
@@ -3150,6 +3183,8 @@ struct Renderer::Impl {
                        : binding.view ? resource_image(native.resources(), binding.resource, error)
                                       : nullptr;
         if (image) {
+            if (binding.view && binding.view != d3d9_gl::native_implicit_depth_descriptor_id)
+                cached.depth_image = image;
             depth = image->view;
             has_depth = true;
             has_stencil = image->format == DkImageFormat_Z24S8;
@@ -3171,11 +3206,21 @@ struct Renderer::Impl {
         cached.colors = state.render_targets;
         cached.depth = state.depth_stencil;
         for (unsigned i = 0; i < colors.size(); ++i) {
+            if (cached.colors[i].view && !cached.color_images[i]) {
+                const auto it = images.find(cached.colors[i].resource);
+                if (it != images.end())
+                    cached.color_images[i] = it->second.get();
+            }
             cached.present[i] = ptrs[i] != nullptr;
             if (ptrs[i]) {
                 cached.views[i] = colors[i];
                 ptrs[i] = &cached.views[i];
             }
+        }
+        if (cached.depth.view && !cached.depth_image) {
+            const auto it = images.find(cached.depth.resource);
+            if (it != images.end())
+                cached.depth_image = it->second.get();
         }
         cached.depth_view = depth;
         cached.depth_format = depth_image_format;
@@ -4641,8 +4686,7 @@ struct Renderer::Impl {
                          (s.render_states[167] ? 256 : blend_matrices) * sizeof(BlendMatrix));
         if (!pp->words.empty() && !fast_ps && !jit_ps)
             bind_storage(2, DkStage_Fragment, 0, pcode, pp->words.size() * sizeof(Word));
-        bind_vertices(layout.attributes.data(), layout.streams.data(), buffers,
-                      layout.stream_count);
+        bind_vertices(layout, buffers);
         auto prim = static_cast<DkPrimitive>(geometry.primitive.mode);
         if (request.indexed) {
             const auto format =
@@ -4751,12 +4795,23 @@ struct Renderer::Impl {
                 }
             }
         }
-        for (unsigned n = 0; n < s.render_targets.size(); ++n)
-            if (s.render_targets[n].view && raster.draw.color_mask[n])
+        for (unsigned n = 0; n < s.render_targets.size(); ++n) {
+            if (!s.render_targets[n].view || !raster.draw.color_mask[n])
+                continue;
+            if (resolved_targets.valid) {
+                if (auto *image = resolved_targets.color_images[n])
+                    image->rendered = true;
+            } else
                 mark_rendered(s.render_targets[n].resource);
+        }
         if (s.depth_stencil.view && ((raster.draw.depth && raster.draw.depth_write) ||
-                                     (raster.draw.stencil && raster.draw.stencil_write_mask)))
-            mark_rendered(s.depth_stencil.resource);
+                                     (raster.draw.stencil && raster.draw.stencil_write_mask))) {
+            if (resolved_targets.valid) {
+                if (auto *image = resolved_targets.depth_image)
+                    image->rendered = true;
+            } else
+                mark_rendered(s.depth_stencil.resource);
+        }
         if (trace_active())
             trace_draw_state(native, request, up, vertices, vertex_bytes, indices, index_bytes,
                              geometry, vp, pp, fixed_vs, fast_vs, jit_vs, fixed_ps, fast_ps, jit_ps,
