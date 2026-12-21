@@ -8,6 +8,7 @@
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "constant_data_hash.h"
 #include "arena_constant_cache.h"
+#include "shader_constant_inputs.h"
 #include "id_cached_map.h"
 #include "os.h"
 #include "embedded.h"
@@ -834,13 +835,15 @@ struct Renderer::Impl {
     struct PreparedTextures {
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const d3d9_gl::CpuShadowResources *resources = nullptr;
+        const Constants *destination = nullptr;
         std::uint64_t sampling = 0, revision = 0;
+        std::uint64_t checked_write_epoch = 0;
         unsigned mask = 0;
         bool samplers_2d = false;
-        std::array<std::uint32_t, 16> handles{}, flags{};
         std::array<Image *, 16> images{};
     };
     std::array<PreparedTextures, 2> prepared_textures{};
+    std::uint64_t image_write_epoch = 1;
     std::uint64_t metric_texture_hits = 0, metric_texture_misses = 0;
     std::vector<std::uint32_t> free_descriptors;
     std::map<std::vector<std::uint32_t>, ShaderProgram> shaders;
@@ -2186,10 +2189,16 @@ struct Renderer::Impl {
             retired_images[batch_slot].size() >= 256)
             rotate_batch();
     }
+    void mark_image_rendered(Image *image) {
+        if (image && !image->rendered) {
+            image->rendered = true;
+            ++image_write_epoch;
+        }
+    }
     void mark_rendered(std::uint32_t resource) {
         const auto it = images.find(resource);
         if (it != images.end())
-            it->second->rendered = true;
+            mark_image_rendered(it->second.get());
     }
     bool reserve(std::size_t size, std::uint32_t alignment, std::uint32_t &offset) {
         if (size > data_size)
@@ -3270,7 +3279,7 @@ struct Renderer::Impl {
         }
         result->generation = generation;
         // The transfer must complete before this image is sampled.
-        result->rendered = true;
+        mark_image_rendered(result);
         if (owned) {
             images.emplace(id, std::move(owned));
             // A previously unresolved target may now have an entry in images.
@@ -3676,7 +3685,7 @@ struct Renderer::Impl {
         const auto *program_key = fixed ? nullptr : &p;
         // A D3D9 constant update may touch registers this shader never reads.
         // Keep the prepared block when all statically referenced inputs agree.
-        if (!fixed && !p.ir.relative_constants && p.float_registers.size() <= 32 &&
+        if (!fixed && !p.ir.relative_constants &&
             cache.device == &s && cache.program == program_key && cache.revision != revision &&
             cache.pixel_states == pixel_states && cache.transform_revision == transform_revision &&
             cache.raster_revision == raster_revision && cache.raster == key &&
@@ -3685,16 +3694,10 @@ struct Renderer::Impl {
             const auto &bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
             const auto *floats = pixel ? s.pixel_float_constants.data() : s.vertex_float_constants.data();
             const auto float_size = pixel ? s.pixel_float_constants.size() : s.vertex_float_constants.size();
-            bool same = cache.source_ints == ints && cache.source_bools == bools;
-            for (const auto reg : p.float_registers) {
-                if (!same)
-                    break;
-                if (reg >= float_count || reg >= float_size / 4)
-                    continue;
-                if (std::memcmp(cache.value.floats.data() + reg * 4, floats + reg * 4, 16) &&
-                    p.ir.float_definitions.find(reg) == p.ir.float_definitions.end())
-                    same = false;
-            }
+            const bool same = cache.source_ints == ints && cache.source_bools == bools &&
+                              shader_float_inputs_match(p.float_registers, p.ir.float_definitions,
+                                                        cache.value.floats.data(), floats, float_size,
+                                                        float_count);
             if (same)
                 cache.revision = revision;
         }
@@ -3713,7 +3716,7 @@ struct Renderer::Impl {
             cache.value.params = {};
             cache.value.bias = {};
             constants(s, p, pixel, fixed, raster, float_count, cache.value);
-            if (!fixed && !p.ir.relative_constants && p.float_registers.size() <= 32) {
+            if (!fixed && !p.ir.relative_constants) {
                 cache.source_ints = pixel ? s.pixel_int_constants : s.vertex_int_constants;
                 cache.source_bools = pixel ? s.pixel_bool_constants : s.vertex_bool_constants;
             }
@@ -3759,20 +3762,25 @@ struct Renderer::Impl {
         const unsigned mask = p.ir.sampled_slots & (pixel ? 0xffffu : 0x0fu);
         auto &prepared = prepared_textures[pixel ? 1 : 0];
         if (prepared.device == &snapshot && prepared.resources == &resources &&
+            prepared.destination == &c &&
             prepared.sampling == snapshot.sampling_revision &&
             prepared.revision == resources.texture_revision() && prepared.mask == mask) {
             if (metrics)
                 ++metric_texture_hits;
-            c.handles = prepared.handles;
-            c.flags = prepared.flags;
-            for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
-                const auto n = std::countr_zero(remaining);
-                auto *image = prepared.images[n];
-                if (image && image->rendered) {
-                    texture_barrier_pending = true;
-                    texture_vertex_barrier_pending |= !pixel;
-                    image->rendered = false;
+            // The destination is the stage's persistent constant block. Its
+            // handles and flags stay valid until this binding is rebuilt.
+            // Only rescan sampled images after a new image write.
+            if (prepared.checked_write_epoch != image_write_epoch) {
+                for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+                    const auto n = std::countr_zero(remaining);
+                    auto *image = prepared.images[n];
+                    if (image && image->rendered) {
+                        texture_barrier_pending = true;
+                        texture_vertex_barrier_pending |= !pixel;
+                        image->rendered = false;
+                    }
                 }
+                prepared.checked_write_epoch = image_write_epoch;
             }
             return true;
         }
@@ -3976,14 +3984,14 @@ struct Renderer::Impl {
         }
         prepared.device = &snapshot;
         prepared.resources = &resources;
+        prepared.destination = &c;
         prepared.sampling = snapshot.sampling_revision;
         prepared.revision = resources.texture_revision();
+        prepared.checked_write_epoch = image_write_epoch;
         prepared.mask = mask;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         prepared.samplers_2d = pixel && pixel_samplers_are_2d(mask, c.flags);
 #endif
-        prepared.handles = c.handles;
-        prepared.flags = c.flags;
         for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
             const auto n = std::countr_zero(remaining);
             if (c.flags[n] != 4)
@@ -5089,7 +5097,7 @@ struct Renderer::Impl {
                 continue;
             if (resolved_targets.valid) {
                 if (auto *image = resolved_targets.color_images[n])
-                    image->rendered = true;
+                    mark_image_rendered(image);
             } else
                 mark_rendered(s.render_targets[n].resource);
         }
@@ -5097,7 +5105,7 @@ struct Renderer::Impl {
                                      (raster.draw.stencil && raster.draw.stencil_write_mask))) {
             if (resolved_targets.valid) {
                 if (auto *image = resolved_targets.depth_image)
-                    image->rendered = true;
+                    mark_image_rendered(image);
             } else
                 mark_rendered(s.depth_stencil.resource);
         }
