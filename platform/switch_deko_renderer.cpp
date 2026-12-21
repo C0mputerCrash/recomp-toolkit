@@ -1,4 +1,5 @@
 #include "../graphics/d3d9-deko/renderer.h"
+#include "../graphics/d3d9-deko/image_page_arena.h"
 #include "../graphics/d3d9-deko/raster_bindings.h"
 #include "../graphics/d3d9-deko/shader_program.h"
 #include "../graphics/d3d9-gl/live_raster.h"
@@ -453,8 +454,19 @@ bool fixed_vertex_constants(const d3d9_gl::NativeDeviceState &device,
     return true;
 }
 
+constexpr std::uint32_t image_page_size = 8u * 1024u * 1024u;
+struct ImagePage {
+    DkMemBlock memory{};
+    ImagePageArena arena{image_page_size};
+    ~ImagePage() {
+        if (memory)
+            dkMemBlockDestroy(memory);
+    }
+};
+
 struct Image {
     DkMemBlock memory{};
+    std::shared_ptr<ImagePage> page;
     DkImage image{};
     DkImageView view{};
     DkImageFormat format = DkImageFormat_None;
@@ -465,7 +477,7 @@ struct Image {
     std::array<std::uint32_t, 2> descriptor{};
     bool rendered = false;
     ~Image() {
-        if (memory)
+        if (memory && !page)
             dkMemBlockDestroy(memory);
     }
 };
@@ -767,6 +779,7 @@ struct Renderer::Impl {
     std::array<std::unique_ptr<Image>, 4> empty_targets;
     std::uint32_t empty_width = 0, empty_height = 0;
     std::map<std::uint32_t, std::unique_ptr<Image>> images;
+    std::vector<std::weak_ptr<ImagePage>> image_pages;
     std::array<std::vector<std::unique_ptr<Image>>, 2> retired_images;
     std::array<std::size_t, 2> retired_image_bytes{};
     struct TextureBindingCache {
@@ -2393,7 +2406,8 @@ struct Renderer::Impl {
         return true;
     }
     bool make_image(Image &out, DkImageFormat format, DkImageType type, std::uint32_t w,
-                    std::uint32_t h, std::uint32_t d, std::uint32_t levels, bool render) {
+                    std::uint32_t h, std::uint32_t d, std::uint32_t levels, bool render,
+                    bool pooled = false) {
         DkImageLayoutMaker maker;
         dkImageLayoutMakerDefaults(&maker, device);
         maker.type = type;
@@ -2413,12 +2427,38 @@ struct Renderer::Impl {
         auto size = dkImageLayoutGetSize(&layout);
         if (!size || size > UINT32_MAX)
             return false;
-        out.memory =
-            block(device, std::uint32_t(size),
-                  DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image | DkMemBlockFlags_ZeroFillInit);
+        constexpr unsigned flags =
+            DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image | DkMemBlockFlags_ZeroFillInit;
+        std::uint32_t offset = 0;
+        const auto alignment = dkImageLayoutGetAlignment(&layout);
+        if (pooled && size <= image_page_size && alignment && alignment <= image_page_size) {
+            for (auto it = image_pages.begin(); it != image_pages.end();) {
+                auto page = it->lock();
+                if (!page) {
+                    it = image_pages.erase(it);
+                    continue;
+                }
+                if (page->arena.allocate(std::uint32_t(size), alignment, offset)) {
+                    out.page = std::move(page);
+                    break;
+                }
+                ++it;
+            }
+            if (!out.page) {
+                auto page = std::make_shared<ImagePage>();
+                page->memory = block(device, image_page_size, flags);
+                if (!page->memory || !page->arena.allocate(std::uint32_t(size), alignment, offset))
+                    return false;
+                image_pages.push_back(page);
+                out.page = std::move(page);
+            }
+            out.memory = out.page->memory;
+        } else {
+            out.memory = block(device, std::uint32_t(size), flags);
+        }
         if (!out.memory)
             return false;
-        dkImageInitialize(&out.image, &layout, out.memory, 0);
+        dkImageInitialize(&out.image, &layout, out.memory, offset);
         dkImageViewDefaults(&out.view, &out.image);
         out.format = format;
         out.type = type;
@@ -2885,7 +2925,7 @@ struct Renderer::Impl {
         } guard{*this};
         if (owned &&
             !make_image(*result, format, type, desc.width, desc.height, desc.depth, desc.levels,
-                        (desc.usage & 3u) != 0 || desc.kind == NativeResourceKind::surface)) {
+                        (desc.usage & 3u) != 0 || desc.kind == NativeResourceKind::surface, true)) {
             error = "D3D9 image allocation failed";
             return nullptr;
         }

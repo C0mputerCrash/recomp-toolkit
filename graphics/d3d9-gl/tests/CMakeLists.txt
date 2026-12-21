@@ -11,6 +11,10 @@ add_executable(deko_raster_bindings_test deko_raster_bindings_test.cpp)
 target_compile_features(deko_raster_bindings_test PRIVATE cxx_std_17)
 add_test(NAME deko_raster_bindings_test COMMAND deko_raster_bindings_test)
 
+add_executable(deko_image_page_arena_test deko_image_page_arena_test.cpp)
+target_compile_features(deko_image_page_arena_test PRIVATE cxx_std_17)
+add_test(NAME deko_image_page_arena_test COMMAND deko_image_page_arena_test)
+
 add_executable(shader_ir_test shader_ir_test.cpp ../shader_ir.cpp)
 target_include_directories(shader_ir_test PRIVATE ..)
 target_compile_features(shader_ir_test PRIVATE cxx_std_17)
