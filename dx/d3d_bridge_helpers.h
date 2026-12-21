@@ -138,7 +138,7 @@ struct D3d9HostDevice {
     std::array<uint32_t, 16> synced_streams{};
     uint32_t synced_indices = 0;
     uint64_t synced_shadow_epoch = 0, synced_buffer_epoch = 0, synced_texture_epoch = 0;
-    uint64_t synced_sampling_revision = 0, synced_geometry_revision = 0;
+    uint64_t synced_texture_binding_revision = 0, synced_stream_binding_revision = 0;
     bool synced_geometry = false, synced_index = false;
     bool deko_enabled() const {
         return bool(deko_renderer);
@@ -2686,10 +2686,10 @@ struct D3d9HostDevice {
         const bool resources_valid = synced_shadow_epoch == epoch;
         const bool textures_valid = resources_valid && synced_texture_epoch == texture_epoch;
         const bool buffers_valid = resources_valid && synced_buffer_epoch == buffer_epoch;
-        if (textures_valid && synced_sampling_revision == state.sampling_revision &&
+        if (textures_valid && synced_texture_binding_revision == state.texture_binding_revision &&
             (!bound_geometry || (buffers_valid && synced_geometry &&
-                                 synced_geometry_revision == state.geometry_revision &&
-                                 (!indexed || synced_index))))
+                                 synced_stream_binding_revision == state.stream_binding_revision &&
+                                 (!indexed || (synced_index && synced_indices == state.indices)))))
             return;
         bool valid = true;
         auto sync_texture = [&](uint32_t id) {
@@ -2705,12 +2705,12 @@ struct D3d9HostDevice {
             if (warned.fetch_add(1, std::memory_order_relaxed) < 16)
                 LOGW("d3d9: deko3d texture shadow sync failed for resource %u", id);
         };
-        if (!textures_valid || synced_sampling_revision != state.sampling_revision) {
+        if (!textures_valid || synced_texture_binding_revision != state.texture_binding_revision) {
             for (size_t n = 0; n < state.textures.size(); ++n)
                 if (!textures_valid || synced_textures[n] != state.textures[n])
                     sync_texture(state.textures[n]);
             synced_textures = state.textures;
-            synced_sampling_revision = state.sampling_revision;
+            synced_texture_binding_revision = state.texture_binding_revision;
         }
         // Buffer uploads do not invalidate texture shadows. Likewise, a change
         // in sampling state need not revisit every vertex stream.
@@ -2718,8 +2718,8 @@ struct D3d9HostDevice {
             synced_geometry = false;
             synced_index = false;
         }
-        if (bound_geometry && (!synced_geometry ||
-                               synced_geometry_revision != state.geometry_revision)) {
+        if (bound_geometry &&
+            (!synced_geometry || synced_stream_binding_revision != state.stream_binding_revision)) {
             for (size_t n = 0; n < state.streams.size(); ++n) {
                 const auto id = state.streams[n].resource;
                 if ((synced_geometry && synced_streams[n] == id) || !id)
@@ -2735,7 +2735,7 @@ struct D3d9HostDevice {
             for (size_t n = 0; n < synced_streams.size(); ++n)
                 synced_streams[n] = state.streams[n].resource;
             synced_geometry = true;
-            synced_geometry_revision = state.geometry_revision;
+            synced_stream_binding_revision = state.stream_binding_revision;
         }
         if (bound_geometry && indexed && state.indices &&
             !(synced_index && synced_indices == state.indices)) {

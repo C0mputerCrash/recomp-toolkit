@@ -603,6 +603,8 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 NativeDeviceState::NativeDeviceState() {
     state_.geometry_revision = next_geometry_revision();
     state_.sampling_revision = next_sampling_revision();
+    state_.stream_binding_revision = state_.geometry_revision;
+    state_.texture_binding_revision = state_.sampling_revision;
     state_.raster_revision = next_raster_revision();
     state_.fixed_revision = next_fixed_revision();
     state_.transform_revision = next_transform_revision();
@@ -1068,6 +1070,7 @@ bool NativeDeviceState::set_texture(std::uint32_t sampler, std::uint32_t resourc
     if (state_.textures[stage] != resource) {
         state_.textures[stage] = resource;
         state_.sampling_revision = next_sampling_revision();
+        state_.texture_binding_revision = state_.sampling_revision;
         changed();
     }
     return true;
@@ -1370,8 +1373,11 @@ bool NativeDeviceState::set_stream_source(std::uint32_t stream,
     const auto &current = state_.streams[stream];
     if (current.resource != binding.resource || current.offset != binding.offset ||
         current.stride != binding.stride || current.frequency != binding.frequency) {
+        const bool resource_changed = current.resource != binding.resource;
         state_.streams[stream] = binding;
         state_.geometry_revision = next_geometry_revision();
+        if (resource_changed)
+            state_.stream_binding_revision = state_.geometry_revision;
         changed();
     }
     return true;
@@ -1897,6 +1903,8 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.transform_revision = next_transform_revision();
     state_.sampling_revision = next_sampling_revision();
     state_.geometry_revision = next_geometry_revision();
+    state_.texture_binding_revision = state_.sampling_revision;
+    state_.stream_binding_revision = state_.geometry_revision;
 }
 
 void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
@@ -1992,17 +2000,21 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     if (!previous || previous->sampling != src.sampling_revision) {
         bool sampling = update(state_.sampler_states, src.sampler_states);
         sampling |= update(state_.sampler_state_valid, src.sampler_state_valid);
-        sampling |= update(state_.textures, src.textures);
+        const bool textures = update(state_.textures, src.textures);
+        sampling |= textures;
         if (sampling)
             state_.sampling_revision = next_sampling_revision();
+        if (textures)
+            state_.texture_binding_revision = state_.sampling_revision;
         differs |= sampling;
     }
-    bool geometry = false;
+    bool geometry = false, stream_resources = false;
     for (std::size_t i = 0; i < state_.streams.size(); ++i) {
         const auto &a = state_.streams[i];
         const auto &b = src.streams[i];
         if (a.resource != b.resource || a.offset != b.offset || a.stride != b.stride ||
             a.frequency != b.frequency) {
+            stream_resources |= a.resource != b.resource;
             state_.streams[i] = b;
             differs = true;
             geometry = true;
@@ -2013,6 +2025,8 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     geometry |= update(state_.declaration, src.declaration);
     if (geometry)
         state_.geometry_revision = next_geometry_revision();
+    if (stream_resources)
+        state_.stream_binding_revision = state_.geometry_revision;
     differs |= geometry;
     differs |= update(state_.vertex_shader, src.vertex_shader);
     differs |= update(state_.pixel_shader, src.pixel_shader);
@@ -2402,11 +2416,15 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             if (block.streams.any() || block.stream_frequencies.any() || block.indices ||
                 block.declaration || block.fvf)
                 next.geometry_revision = next_geometry_revision();
+            if (block.streams.any())
+                next.stream_binding_revision = next.geometry_revision;
             if (block.textures.any() ||
                 std::any_of(block.values.sampler_state_valid.begin(),
                             block.values.sampler_state_valid.end(),
                             [](const auto &states) { return states.any(); }))
                 next.sampling_revision = next_sampling_revision();
+            if (block.textures.any())
+                next.texture_binding_revision = next.sampling_revision;
             if (block.values.render_state_valid.any() || block.viewport || block.scissor)
                 next.raster_revision = next_raster_revision();
             if (block.material || block.all_lights || !block.values.lights.empty() ||
