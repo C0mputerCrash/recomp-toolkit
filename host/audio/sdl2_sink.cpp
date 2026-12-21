@@ -1,10 +1,12 @@
 // sdl2_sink.cpp - SDL2 audio callback sink for platforms using SDL2 (Nintendo Switch).
 #include "sink.h"
+#include "../../platform/os.h"
 
 #include <SDL2/SDL.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace {
@@ -105,6 +107,40 @@ class Sdl2Sink final : public AudioSink {
 
 } // namespace
 
+#ifdef __SWITCH__
+std::unique_ptr<AudioSink> make_switch_audout_sink();
+namespace {
+class SwitchPreferredSink final : public AudioSink {
+  public:
+    bool start(double rate, std::function<void(float *, float *, uint32_t)> render) override {
+        if (sink_) return sink_->running();
+        const char *selection = recomp_env("SWITCH_AUDIO_SINK");
+        if (!selection || std::string(selection) != "sdl") {
+            auto native = make_switch_audout_sink();
+            if (native->start(rate, render)) {
+                sink_ = std::move(native);
+                return true;
+            }
+            std::fprintf(stderr, "[host] audout unavailable, falling back to SDL2\n");
+        }
+        auto sdl = std::make_unique<Sdl2Sink>();
+        if (!sdl->start(rate, std::move(render))) return false;
+        sink_ = std::move(sdl);
+        return true;
+    }
+    void stop() override { if (sink_) { sink_->stop(); sink_.reset(); } }
+    bool running() const override { return sink_ && sink_->running(); }
+    void pause(bool paused) override { if (sink_) sink_->pause(paused); }
+  private:
+    std::unique_ptr<AudioSink> sink_;
+};
+} // namespace
+#endif
+
 std::unique_ptr<AudioSink> make_sdl_sink() {
+#ifdef __SWITCH__
+    return std::make_unique<SwitchPreferredSink>();
+#else
     return std::make_unique<Sdl2Sink>();
+#endif
 }

@@ -58,6 +58,7 @@ endfunction()
 
 if(RECOMP_SWITCH AND TARGET recomp_gen)
   set(RECOMP_SWITCH_AUDIO_SOURCES ${HOST}/audio/mixer.cpp ${HOST}/audio/sdl2_sink.cpp
+                                  ${HOST}/audio/switch_audout_sink.cpp
                                   ${HOST}/audio_math.cpp ${HOST}/audio_capture.cpp)
   if(RECOMP_AUDIO_MIDI)
     list(APPEND RECOMP_SWITCH_AUDIO_SOURCES ${HOST}/audio/midi_synth.cpp)
