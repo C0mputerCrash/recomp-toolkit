@@ -32,12 +32,145 @@
 #include <array>
 #include <cmath>
 #include <exception>
+#include <unordered_map>
 
 static std::atomic<uint32_t> g_d3d9_presents{0};
 uint32_t dx_d3d9_present_count() {
     return g_d3d9_presents.load(std::memory_order_relaxed);
 }
 static std::atomic<uint32_t> g_frame_draws{0};
+#if defined(_WIN32)
+struct DrawBatchStudy {
+    struct Key {
+        const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
+        d3d9_gl::BoundDrawRequest request{};
+        uint64_t geometry = 0, sampling = 0, raster = 0, fixed = 0, pixel_constants = 0, shadow = 0;
+        uint32_t vertex_shader = 0, pixel_shader = 0;
+        uint64_t vertex_constants = 0;
+    } last{};
+    uint64_t draws = 0, eligible = 0, same = 0, changed = 0, runs = 0, longest = 0, run = 0;
+    std::unordered_map<uint64_t, uint64_t> frame_groups;
+    uint64_t grouped = 0, groups = 0, largest_group = 0;
+    unsigned frames = 0;
+    static bool enabled() {
+        static const bool value = [] {
+            const char *v = os_getenv("RECOMP_D3D9_BATCH_STUDY");
+            return v && v[0] == '1';
+        }();
+        return value;
+    }
+    void reset_run() {
+        last.device = nullptr;
+        run = 0;
+    }
+    void draw(const d3d9_gl::NativeDeviceSnapshot &s, const d3d9_gl::BoundDrawRequest &r) {
+        ++draws;
+        if (!s.vertex_shader || !s.pixel_shader || s.render_states[27]) {
+            reset_run();
+            return;
+        }
+        ++eligible;
+        uint64_t hash = 14695981039346656037ull;
+        auto add = [&](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
+        auto bytes = [&](const auto &value) {
+            const auto *p = reinterpret_cast<const unsigned char *>(&value);
+            for (size_t i = 0; i < sizeof(value); ++i)
+                add(p[i]);
+        };
+        add(reinterpret_cast<uintptr_t>(&s));
+        add(s.vertex_shader);
+        add(s.pixel_shader);
+        add(s.declaration);
+        add(s.fvf);
+        add(s.indices);
+        add(d3d9_native_shadow_epoch.load(std::memory_order_relaxed));
+        add(r.type);
+        add(r.start);
+        add(uint32_t(r.base_vertex));
+        add(r.min_vertex);
+        add(r.num_vertices);
+        add(r.primitive_count);
+        bytes(s.render_states);
+        bytes(s.render_state_valid);
+        bytes(s.sampler_states);
+        bytes(s.sampler_state_valid);
+        bytes(s.textures);
+        bytes(s.pixel_float_constants);
+        bytes(s.pixel_int_constants);
+        bytes(s.pixel_bool_constants);
+        bytes(s.vertex_int_constants);
+        bytes(s.vertex_bool_constants);
+        for (const auto &stream : s.streams) {
+            add(stream.resource);
+            add(stream.offset);
+            add(stream.stride);
+            add(stream.frequency);
+        }
+        for (const auto &target : s.render_targets) {
+            add(target.view);
+            add(target.resource);
+            add(target.face);
+            add(target.level);
+            add(target.volume);
+        }
+        add(s.depth_stencil.view);
+        add(s.depth_stencil.resource);
+        add(s.depth_stencil.face);
+        add(s.depth_stencil.level);
+        add(s.depth_stencil.volume);
+        bytes(s.viewport);
+        bytes(s.scissor);
+        auto [group, inserted] = frame_groups.emplace(hash, 0);
+        ++group->second;
+        if (inserted)
+            ++groups;
+        else
+            ++grouped;
+        largest_group = std::max(largest_group, group->second);
+        const auto &p = last.request;
+        const bool compatible =
+            last.device == &s && last.geometry == s.geometry_revision &&
+            last.sampling == s.sampling_revision && last.raster == s.raster_revision &&
+            last.fixed == s.fixed_revision && last.pixel_constants == s.constant_revision[1] &&
+            last.shadow == d3d9_native_shadow_epoch.load(std::memory_order_relaxed) &&
+            last.vertex_shader == s.vertex_shader && last.pixel_shader == s.pixel_shader &&
+            p.type == r.type && p.indexed == r.indexed && p.start == r.start &&
+            p.base_vertex == r.base_vertex && p.min_vertex == r.min_vertex &&
+            p.num_vertices == r.num_vertices && p.primitive_count == r.primitive_count;
+        if (compatible) {
+            if (last.vertex_constants == s.constant_revision[0])
+                ++same;
+            else
+                ++changed;
+            if (run == 1)
+                ++runs;
+            longest = std::max(longest, ++run);
+        } else {
+            run = 1;
+        }
+        last = {&s, r, s.geometry_revision, s.sampling_revision, s.raster_revision, s.fixed_revision,
+                s.constant_revision[1], d3d9_native_shadow_epoch.load(std::memory_order_relaxed),
+                s.vertex_shader, s.pixel_shader, s.constant_revision[0]};
+    }
+    void present() {
+        reset_run();
+        frame_groups.clear();
+        if (++frames < 120)
+            return;
+        std::fprintf(stderr,
+                     "[d3d9-batch-study] frames=%u indexed=%llu eligible=%llu "
+                     "adjacent_same=%llu adjacent_vs_changed=%llu runs=%llu longest=%llu "
+                     "frame_groups=%llu grouped=%llu largest_group=%llu\n",
+                     frames, (unsigned long long)draws, (unsigned long long)eligible,
+                     (unsigned long long)same, (unsigned long long)changed, (unsigned long long)runs,
+                     (unsigned long long)longest, (unsigned long long)groups,
+                     (unsigned long long)grouped, (unsigned long long)largest_group);
+        std::fflush(stderr);
+        *this = {};
+    }
+};
+static thread_local DrawBatchStudy g_draw_batch_study;
+#endif
 // Writable native staging must be copied before a draw while a lock is open.
 // Track transitions so the usual unlocked case can skip the binding scan.
 static std::atomic<uint32_t> g_writable_native_buffers{0};
@@ -68,6 +201,10 @@ static void yield_after_light_frame() {
     last = os_monotonic_ns();
 }
 static void note_d3d9_present(int w, int h) {
+#if defined(_WIN32)
+    if (DrawBatchStudy::enabled())
+        g_draw_batch_study.present();
+#endif
     g_d3d9_presents.fetch_add(1, std::memory_order_relaxed);
     host_display_note_d3d9_present(w, h);
     yield_after_light_frame();
@@ -5844,6 +5981,10 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
 
 // (this, PrimitiveType, StartVertex, PrimitiveCount)
 void Dev_DrawPrimitive(X86 *c) {
+#if defined(_WIN32)
+    if (DrawBatchStudy::enabled())
+        g_draw_batch_study.reset_run();
+#endif
     g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
@@ -5903,6 +6044,10 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
         return;
     const d3d9_gl::BoundDrawRequest request{arg(c, 1),          prim_count, true,     arg(c, 5),
                                             (int32_t)arg(c, 2), arg(c, 3),  arg(c, 4)};
+#if defined(_WIN32)
+    if (DrawBatchStudy::enabled())
+        g_draw_batch_study.draw(dev->d3d9_device->native_device.state().snapshot(), request);
+#endif
     d3d9_validate_gl_geometry(dev, request);
 #if defined(_WIN32)
     d3d9_validate_gl_program(dev);
@@ -5927,6 +6072,10 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
 // game draws.
 
 void Dev_DrawPrimitiveUP(X86 *c) {
+#if defined(_WIN32)
+    if (DrawBatchStudy::enabled())
+        g_draw_batch_study.reset_run();
+#endif
     g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting()) {
@@ -5981,6 +6130,10 @@ void Dev_DrawPrimitiveUP(X86 *c) {
 // (this, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
 //  pIndexData, IndexDataFormat, pVertexStreamZeroData, Stride)
 void Dev_DrawIndexedPrimitiveUP(X86 *c) {
+#if defined(_WIN32)
+    if (DrawBatchStudy::enabled())
+        g_draw_batch_study.reset_run();
+#endif
     g_frame_draws.fetch_add(1, std::memory_order_relaxed);
     FRAME_METRIC_SCOPE(Draw);
     if (draw_worth_reporting())
