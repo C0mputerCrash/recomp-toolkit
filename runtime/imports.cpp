@@ -886,6 +886,7 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     if (planner->plan && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
         !(d.flags & kDispatchSlow) && !sched_in_atomic() && !sched_exit_begun()) {
         ImportPlan plan;
+        plan.graphics_only = planner->graphics_only;
         const ImportRun run = planner->plan(c, plan);
         if (run == ImportRun::later) {
             ++recomp_import_calls;
@@ -904,6 +905,8 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
             sched_import_leave();
             return true;
         }
+    } else if (planner->plan) {
+        import_queue_note_foreign(); // the planner did not see this call
     }
     import_queue_drain(tramps()[idx].desc.c_str());
     return false;

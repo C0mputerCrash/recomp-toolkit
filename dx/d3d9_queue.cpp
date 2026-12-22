@@ -61,12 +61,80 @@ std::vector<uint32_t> g_locked;
 std::unordered_map<uint32_t, uint64_t> g_unlocks; // where each buffer was last unlocked
 Buffers g_bound{};
 
+// Geometry bindings wait for the next draw, where only the changed ones are queued.
+struct Geometry {
+    std::array<std::array<uint32_t, 3>, 16> streams{}; // buffer, offset, stride
+    std::array<uint32_t, 16> frequencies{};
+    uint32_t indices = 0;
+};
+struct {
+    uint32_t device = 0;
+    Geometry sent, wanted;
+    // Bit 16 stands for the indices.
+    uint32_t known_streams = 0, known_frequencies = 0;
+    uint32_t dirty_streams = 0, dirty_frequencies = 0;
+} g_geometry;
+
+void flush_geometry() {
+    auto &g = g_geometry;
+    if (!(g.dirty_streams | g.dirty_frequencies))
+        return;
+    uint32_t args[3 + 16 * 3 + 1 + 16], count = 3, streams = 0, frequencies = 0;
+    for (uint32_t n = 0; n < 16; ++n) {
+        const uint32_t bit = 1u << n;
+        if (!(g.dirty_streams & bit) ||
+            ((g.known_streams & bit) && g.sent.streams[n] == g.wanted.streams[n]))
+            continue;
+        streams |= bit;
+        for (uint32_t value : g.wanted.streams[n])
+            args[count++] = value;
+        g.sent.streams[n] = g.wanted.streams[n];
+    }
+    if ((g.dirty_streams & 1u << 16) &&
+        !((g.known_streams & 1u << 16) && g.sent.indices == g.wanted.indices)) {
+        streams |= 1u << 16;
+        args[count++] = g.wanted.indices;
+        g.sent.indices = g.wanted.indices;
+    }
+    for (uint32_t n = 0; n < 16; ++n) {
+        const uint32_t bit = 1u << n;
+        if (!(g.dirty_frequencies & bit) ||
+            ((g.known_frequencies & bit) && g.sent.frequencies[n] == g.wanted.frequencies[n]))
+            continue;
+        frequencies |= bit;
+        args[count++] = g.wanted.frequencies[n];
+        g.sent.frequencies[n] = g.wanted.frequencies[n];
+    }
+    g.known_streams |= g.dirty_streams;
+    g.known_frequencies |= g.dirty_frequencies;
+    g.dirty_streams = g.dirty_frequencies = 0;
+    if (!(streams | frequencies))
+        return;
+    args[0] = g.device;
+    args[1] = streams;
+    args[2] = frequencies;
+    import_queue_push_own(d3d9_set_geometry, args, count, "geometry");
+}
+
+void forget_geometry() {
+    g_geometry.known_streams = g_geometry.known_frequencies = 0;
+}
+
+void geometry_device(uint32_t device) {
+    if (g_geometry.device == device)
+        return;
+    flush_geometry();
+    forget_geometry();
+    g_geometry.device = device;
+}
+
 void forget_targets() {
     g_known.viewport_valid = false;
     g_known.target = 0;
     g_known.target_sizes.clear();
     g_known.bound_target = 0;
     g_known.surfaces.clear();
+    forget_geometry();
 }
 
 void forget_all() {
@@ -100,6 +168,8 @@ ImportRun later(X86 *, ImportPlan &) {
 // The draw reads a buffer that is still locked from the guest's memory.
 ImportRun draw(X86 *, ImportPlan &) {
     ++g_draws;
+    check_foreign();
+    flush_geometry();
     for (uint32_t buffer : g_locked)
         if (std::find(g_bound.begin(), g_bound.end(), buffer) != g_bound.end())
             return ImportRun::now;
@@ -107,14 +177,32 @@ ImportRun draw(X86 *, ImportPlan &) {
 }
 
 ImportRun set_stream(X86 *c, ImportPlan &) {
-    if (arg(c, 1) < 16)
-        g_bound[arg(c, 1)] = arg(c, 2);
-    return ImportRun::later;
+    const uint32_t stream = arg(c, 1);
+    if (stream >= 16)
+        return ImportRun::later;
+    g_bound[stream] = arg(c, 2);
+    geometry_device(arg(c, 0));
+    g_geometry.wanted.streams[stream] = {arg(c, 2), arg(c, 3), arg(c, 4)};
+    g_geometry.dirty_streams |= 1u << stream;
+    return ImportRun::done;
+}
+
+ImportRun set_frequency(X86 *c, ImportPlan &) {
+    const uint32_t stream = arg(c, 1);
+    if (stream >= 16)
+        return ImportRun::later;
+    geometry_device(arg(c, 0));
+    g_geometry.wanted.frequencies[stream] = arg(c, 2);
+    g_geometry.dirty_frequencies |= 1u << stream;
+    return ImportRun::done;
 }
 
 ImportRun set_indices(X86 *c, ImportPlan &) {
     g_bound[16] = arg(c, 1);
-    return ImportRun::later;
+    geometry_device(arg(c, 0));
+    g_geometry.wanted.indices = arg(c, 1);
+    g_geometry.dirty_streams |= 1u << 16;
+    return ImportRun::done;
 }
 
 template <uint32_t Index, uint32_t Bytes> ImportRun with_block(X86 *c, ImportPlan &plan) {
@@ -377,24 +465,30 @@ struct Rule {
     ImportPlanner planner;
 };
 
+// Calls that touch nothing but the graphics layer's own state.
+constexpr ImportPlanner graphics(ImportRun (*plan)(X86 *, ImportPlan &),
+                                 void (*ran)(const uint32_t *, uint32_t) = nullptr) {
+    return {plan, ran, false, true};
+}
+
 const Rule kRules[] = {
     {"IDirect3DDevice9::SetStreamSource", {set_stream}},
-    {"IDirect3DDevice9::SetStreamSourceFreq", {later}},
+    {"IDirect3DDevice9::SetStreamSourceFreq", {set_frequency}},
     {"IDirect3DDevice9::SetIndices", {set_indices}},
-    {"IDirect3DDevice9::SetVertexDeclaration", {later}},
+    {"IDirect3DDevice9::SetVertexDeclaration", graphics(later)},
     {"IDirect3DDevice9::SetFVF", {later}},
-    {"IDirect3DDevice9::SetVertexShader", {later}},
-    {"IDirect3DDevice9::SetPixelShader", {later}},
-    {"IDirect3DDevice9::SetTexture", {later}},
-    {"IDirect3DDevice9::SetRenderState", {later}},
-    {"IDirect3DDevice9::SetSamplerState", {later}},
-    {"IDirect3DDevice9::SetTextureStageState", {later}},
+    {"IDirect3DDevice9::SetVertexShader", graphics(later)},
+    {"IDirect3DDevice9::SetPixelShader", graphics(later)},
+    {"IDirect3DDevice9::SetTexture", graphics(later)},
+    {"IDirect3DDevice9::SetRenderState", graphics(later)},
+    {"IDirect3DDevice9::SetSamplerState", graphics(later)},
+    {"IDirect3DDevice9::SetTextureStageState", graphics(later)},
     {"IDirect3DDevice9::SetDepthStencilSurface", {later}},
-    {"IDirect3DDevice9::SetScissorRect", {with_block<1, 16>}},
-    {"IDirect3DDevice9::SetTransform", {with_block<2, 64>}},
-    {"IDirect3DDevice9::SetVertexShaderConstantF", {with_array<2, 3, 16>}},
-    {"IDirect3DDevice9::SetPixelShaderConstantF", {with_array<2, 3, 16>}},
-    {"IDirect3DDevice9::SetViewport", {set_viewport}},
+    {"IDirect3DDevice9::SetScissorRect", graphics(with_block<1, 16>)},
+    {"IDirect3DDevice9::SetTransform", graphics(with_block<2, 64>)},
+    {"IDirect3DDevice9::SetVertexShaderConstantF", graphics(with_array<2, 3, 16>)},
+    {"IDirect3DDevice9::SetPixelShaderConstantF", graphics(with_array<2, 3, 16>)},
+    {"IDirect3DDevice9::SetViewport", graphics(set_viewport)},
     {"IDirect3DDevice9::GetViewport", {get_viewport, got_viewport}},
     {"IDirect3DDevice9::SetRenderTarget", {set_target}},
     {"IDirect3DDevice9::GetRenderTarget", {get_target, got_target}},
@@ -405,33 +499,33 @@ const Rule kRules[] = {
     {"IDirect3DDevice9::EndScene", {later}},
     {"IDirect3DDevice9::Clear", {clear}},
     {"IDirect3DDevice9::StretchRect", {stretch}},
-    {"IDirect3DDevice9::DrawPrimitive", {draw}},
-    {"IDirect3DDevice9::DrawIndexedPrimitive", {draw}},
+    {"IDirect3DDevice9::DrawPrimitive", graphics(draw)},
+    {"IDirect3DDevice9::DrawIndexedPrimitive", graphics(draw)},
     {"IDirect3DDevice9::Present", {present, nullptr, true}},
     {"IDirect3DVertexBuffer9::Lock", {lock, locked}},
     {"IDirect3DIndexBuffer9::Lock", {lock, locked}},
     {"IDirect3DVertexBuffer9::Unlock", {unlock}},
     {"IDirect3DIndexBuffer9::Unlock", {unlock}},
-    {"ID3DXEffect::SetTechnique", {set_technique, technique_set}},
-    {"ID3DXEffect::SetTexture", {set_value, learn_handle}},
-    {"ID3DXEffect::SetFloat", {set_value, learn_handle}},
-    {"ID3DXEffect::SetInt", {set_value, learn_handle}},
-    {"ID3DXEffect::SetBool", {set_value, learn_handle}},
-    {"ID3DXEffect::SetValue", {set_blocks<1>, learn_handle}},
-    {"ID3DXEffect::SetFloatArray", {set_blocks<4>, learn_handle}},
-    {"ID3DXEffect::SetIntArray", {set_blocks<4>, learn_handle}},
-    {"ID3DXEffect::SetBoolArray", {set_blocks<4>, learn_handle}},
-    {"ID3DXEffect::SetVector", {set_block<16>, learn_handle}},
-    {"ID3DXEffect::SetVectorArray", {set_blocks<16>, learn_handle}},
-    {"ID3DXEffect::SetMatrix", {set_block<64>, learn_handle}},
-    {"ID3DXEffect::SetMatrixArray", {set_blocks<64>, learn_handle}},
-    {"ID3DXEffect::SetMatrixTranspose", {set_block<64>, learn_handle}},
-    {"ID3DXEffect::SetMatrixTransposeArray", {set_blocks<64>, learn_handle}},
-    {"ID3DXEffect::Begin", {begin, began}},
-    {"ID3DXEffect::BeginPass", {later}},
-    {"ID3DXEffect::CommitChanges", {later}},
-    {"ID3DXEffect::EndPass", {later}},
-    {"ID3DXEffect::End", {later}},
+    {"ID3DXEffect::SetTechnique", graphics(set_technique, technique_set)},
+    {"ID3DXEffect::SetTexture", graphics(set_value, learn_handle)},
+    {"ID3DXEffect::SetFloat", graphics(set_value, learn_handle)},
+    {"ID3DXEffect::SetInt", graphics(set_value, learn_handle)},
+    {"ID3DXEffect::SetBool", graphics(set_value, learn_handle)},
+    {"ID3DXEffect::SetValue", graphics(set_blocks<1>, learn_handle)},
+    {"ID3DXEffect::SetFloatArray", graphics(set_blocks<4>, learn_handle)},
+    {"ID3DXEffect::SetIntArray", graphics(set_blocks<4>, learn_handle)},
+    {"ID3DXEffect::SetBoolArray", graphics(set_blocks<4>, learn_handle)},
+    {"ID3DXEffect::SetVector", graphics(set_block<16>, learn_handle)},
+    {"ID3DXEffect::SetVectorArray", graphics(set_blocks<16>, learn_handle)},
+    {"ID3DXEffect::SetMatrix", graphics(set_block<64>, learn_handle)},
+    {"ID3DXEffect::SetMatrixArray", graphics(set_blocks<64>, learn_handle)},
+    {"ID3DXEffect::SetMatrixTranspose", graphics(set_block<64>, learn_handle)},
+    {"ID3DXEffect::SetMatrixTransposeArray", graphics(set_blocks<64>, learn_handle)},
+    {"ID3DXEffect::Begin", graphics(begin, began)},
+    {"ID3DXEffect::BeginPass", graphics(later)},
+    {"ID3DXEffect::CommitChanges", graphics(later)},
+    {"ID3DXEffect::EndPass", graphics(later)},
+    {"ID3DXEffect::End", graphics(later)},
     {"ID3DXEffect::SetStateManager", {nullptr, manager_set}},
 };
 
@@ -459,4 +553,8 @@ const ImportPlanner *find(const char *, const char *name) {
 
 void d3d9_queue_register() {
     import_queue_set_planners(find);
+    import_queue_set_flush([] {
+        check_foreign();
+        flush_geometry();
+    });
 }

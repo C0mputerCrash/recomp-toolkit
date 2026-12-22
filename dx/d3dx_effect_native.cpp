@@ -1196,6 +1196,7 @@ struct D3dxEffect {
     uint64_t source_hash = 0;
     uint32_t device_id = 0;
     std::vector<EfxParam> params;
+    std::vector<uint64_t> versions; // of params, side by side for the checks before a draw
     std::vector<EfxTechnique> techniques;
     std::vector<EfxParam> annotations;
     std::unordered_map<uint32_t, EfxObject> objects;
@@ -1215,9 +1216,14 @@ struct D3dxEffect {
     mutable ChildState children{};
     std::unordered_map<std::vector<uint8_t>, size_t, BytesHash> param_names;
     uint64_t pass_version = 0;
+    // The device's texture bindings as the last BeginPass or CommitChanges left them.
+    const D3d9Device *pass_device = nullptr;
+    uint64_t pass_textures = 0;
     rust::Vec<D3dxEffectCommand> spare_commands;
     rust::Vec<float> spare_values;
     mutable std::unordered_map<uint32_t, ParamTarget> targets;
+    // Recently used entries of targets.
+    mutable std::array<std::pair<uint32_t, const ParamTarget *>, 64> recent_targets{};
     std::map<std::pair<uint32_t, bool>, CachedKeys> saved_keys;
     mutable bool texture_params_init = false;
     mutable std::vector<size_t> texture_params;
@@ -1989,13 +1995,20 @@ std::optional<ParamTarget> effect_resolve_target(const D3dxEffect &effect, uint3
 }
 
 const ParamTarget *effect_target(const D3dxEffect &effect, uint32_t handle) {
-    if (const auto it = effect.targets.find(handle); it != effect.targets.end())
+    auto &recent = effect.recent_targets[handle & 63u];
+    if (recent.second && recent.first == handle)
+        return recent.second;
+    if (const auto it = effect.targets.find(handle); it != effect.targets.end()) {
+        recent = {handle, &it->second};
         return &it->second;
+    }
     auto resolved = effect_resolve_target(effect, handle);
     if (!resolved.has_value())
         return nullptr;
-    if (effect.targets.size() >= 4096u)
+    if (effect.targets.size() >= 4096u) {
         effect.targets.clear();
+        effect.recent_targets.fill({});
+    }
     auto [it, _] = effect.targets.emplace(handle, std::move(*resolved));
     return &it->second;
 }
@@ -2021,9 +2034,17 @@ bool effect_shared(const D3dxEffect &effect, size_t index) {
     return index < effect.params.size() && (effect.params[index].flags & kFxParamShared) != 0;
 }
 
+void effect_set_version(D3dxEffect &effect, size_t index, uint64_t version) {
+    if (effect.versions.size() != effect.params.size())
+        effect.versions.resize(effect.params.size());
+    effect.params[index].version = effect.versions[index] = version;
+}
+
 uint64_t effect_param_version(const D3dxEffect &effect, size_t index) {
+    if (!effect.pool)
+        return index < effect.versions.size() ? effect.versions[index] : 0;
     const auto &p = effect.params[index];
-    if (effect.pool && p.pool_version)
+    if (p.pool_version)
         return std::max(p.version, p.pool_version->load(std::memory_order_acquire));
     return p.version;
 }
@@ -2107,7 +2128,7 @@ void effect_sync_shared(D3dxEffect &effect, std::optional<size_t> root) {
         if (param.version != 0 && ver == param.version)
             return;
         param.value.numeric = e->value;
-        param.version = std::max(param.version, ver);
+        effect_set_version(effect, index, std::max(param.version, ver));
     } else if (param.value.kind == EfxValue::Kind::Object) {
         param.value.objects = effect_pool_objects(effect, index);
     }
@@ -2145,7 +2166,7 @@ void effect_publish_shared(D3dxEffect &effect, std::optional<size_t> root) {
 
 void effect_touch(D3dxEffect &effect, std::optional<size_t> root) {
     if (root.has_value())
-        effect.params[*root].version = next_version();
+        effect_set_version(effect, *root, next_version());
     effect_publish_shared(effect, root);
 }
 
@@ -2242,10 +2263,10 @@ bool set_float_fast(D3dxEffect &effect, uint32_t handle, uint32_t setter,
     if (data.size() != words * 4u)
         return false;
 
-    const auto it = effect.targets.find(handle);
-    if (it == effect.targets.end())
+    const ParamTarget *known = effect_target(effect, handle);
+    if (!known)
         return false;
-    const ParamTarget &target = it->second;
+    const ParamTarget &target = *known;
     const EfxType &ty = *target.ty;
     bool class_ok = false;
     if (setter == kSetVector)
@@ -3931,12 +3952,6 @@ D3dxEffectRunResult run_error(Status status) {
     return res;
 }
 
-bool bindings_equal(const D3d9Bindings &a, const D3d9Bindings &b) {
-    return a.textures == b.textures && a.vertex_textures == b.vertex_textures &&
-           a.streams == b.streams && a.indices == b.indices && a.vertex_shader == b.vertex_shader &&
-           a.pixel_shader == b.pixel_shader && a.declaration == b.declaration;
-}
-
 D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device, const EfxPass &pass,
                                  uint32_t index, bool commit) {
     const char *label = commit ? "ID3DXEffect::CommitChanges" : "ID3DXEffect::BeginPass";
@@ -3963,7 +3978,16 @@ D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device, const E
     }
     const auto revision = device.native.state().revision();
     const bool recording = device.native.state().recording_state_block();
-    const auto before = d3d9_current_bindings(device);
+    const auto &state = device.native.state().snapshot();
+    const auto bindings = [&state] {
+        return std::array<uint64_t, 6>{state.texture_binding_revision,
+                                       state.stream_binding_revision,
+                                       state.indices,
+                                       state.declaration,
+                                       state.vertex_shader,
+                                       state.pixel_shader};
+    };
+    const auto before = bindings();
     StateSink sink{false, &device, nullptr, &values};
     if (!apply_states(effect, sink, pass, ctx, err)) {
         effect.spare_values = std::move(values);
@@ -3977,13 +4001,10 @@ D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device, const E
     out.commands = std::move(commands);
     out.reserved = false;
     out.bindings_changed = false;
-    if (recording || device.native.state().recording_state_block() ||
-        revision != device.native.state().revision()) {
-        const auto after = d3d9_current_bindings(device);
-        out.bindings_changed = !bindings_equal(before.live, after.live) ||
-                               before.recording_active != after.recording_active ||
-                               !bindings_equal(before.recording, after.recording);
-    }
+    out.bindings_changed = recording || device.native.state().recording_state_block() ||
+                           (revision != device.native.state().revision() && before != bindings());
+    effect.pass_device = &device;
+    effect.pass_textures = state.texture_binding_revision;
     return out;
 }
 
@@ -4005,13 +4026,14 @@ std::vector<uint8_t> pass_shader_bytes(const D3dxEffect &effect, const EfxPass &
 }
 
 void clear_lost_textures(D3dxEffect &effect, const D3d9Device &device) {
-    for (auto &param : effect.params) {
+    for (size_t n = 0; n < effect.params.size(); ++n) {
+        auto &param = effect.params[n];
         if (!param.type_.texture() || param.value.kind != EfxValue::Kind::Object)
             continue;
         for (uint32_t &id : param.value.objects) {
             if (id != 0 && device_resource_pool(device, id) == kD3dPoolDefault) {
                 id = 0;
-                param.version = next_version();
+                effect_set_version(effect, n, next_version());
             }
         }
     }
@@ -4166,7 +4188,7 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
     const ParamTarget *target_ptr = effect_target(effect, handle);
     if (!target_ptr)
         return invalid_call("ID3DXEffect::SetValue");
-    const ParamTarget target = *target_ptr;
+    const ParamTarget &target = *target_ptr;
     if (target.ty->class_ == kFxcObject || target.ty->class_ == kFxcStruct)
         return invalid_call("ID3DXEffect::SetValue");
     effect_sync_shared(effect, target.root);
@@ -4282,7 +4304,7 @@ Status d3dx_effect_set_raw(D3dxEffect &effect, uint32_t handle, uint32_t offset,
     const ParamTarget *target_ptr = effect_target(effect, handle);
     if (!target_ptr)
         return invalid_call("ID3DXEffect::SetRawValue");
-    const ParamTarget target = *target_ptr;
+    const ParamTarget &target = *target_ptr;
     if (target.ty->class_ == kFxcObject || target.ty->class_ == kFxcStruct)
         return invalid_call("ID3DXEffect::SetRawValue");
     effect_sync_shared(effect, target.root);
@@ -4378,13 +4400,19 @@ D3dxEffectTextureSetResult d3dx_effect_set_texture(D3dxEffect &effect, uint32_t 
     const ParamTarget *target_ptr = effect_target(effect, handle);
     if (!target_ptr || !target_ptr->ty->texture() || !target_ptr->root.has_value())
         return {invalid_call("ID3DXEffect::SetTexture"), 0u, false};
-    const ParamTarget target = *target_ptr;
+    const ParamTarget &target = *target_ptr;
     const size_t root = *target.root;
     effect_sync_shared(effect, root);
     const uint32_t previous = effect_target_object(effect, target);
     auto &v = effect.params[root].value;
     if (v.kind != EfxValue::Kind::Object)
         return {invalid_call("ID3DXEffect::SetTexture"), 0u, false};
+    if (previous == id && !v.objects.empty() && !effect.manager_mode &&
+        (effect.pass < 0 ||
+         (effect.pass_device &&
+          effect.pass_device->native.state().snapshot().texture_binding_revision ==
+              effect.pass_textures)))
+        return {ok_status(), previous, false};
     if (target.object.has_value()) {
         if (*target.object < v.objects.size())
             v.objects[*target.object] = id;

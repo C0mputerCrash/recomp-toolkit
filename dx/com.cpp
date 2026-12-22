@@ -3,8 +3,10 @@
 #include "dx.h"
 #include "../runtime/loader.h"
 #include "../runtime/memory.h"
+#include "../runtime/win32.h"
 
 #include <string.h>
+#include <algorithm>
 #include <bitset>
 #include <deque>
 
@@ -76,9 +78,18 @@ std::vector<ComObj *> &table() {
     return *v;
 }
 
-void publish_table() {
-    g_com_table = table().data();
-    g_com_count = (uint32_t)table().size();
+// The render thread reads the table without the baton, so a full one stays
+// allocated when a larger copy takes its place.
+void publish_object(ComObj *object) {
+    auto &current = table();
+    if (current.size() == current.capacity()) {
+        auto &old = *new std::vector<ComObj *>(std::move(current));
+        current.reserve(std::max<size_t>(16384, old.size() * 2));
+        current.assign(old.begin(), old.end());
+    }
+    current.push_back(object);
+    g_com_table = current.data();
+    g_com_count = (uint32_t)current.size();
 }
 
 } // namespace
@@ -90,7 +101,7 @@ void com_reset() {
     oleaut32_reset();
     objects().clear();
     table().clear();
-    publish_table();
+    g_com_count = 0;
     // Objects held guest heap blocks that mem_init() already discarded; the
     // vtables did too, so rebuild them at their new addresses.
     for (uint32_t i = 0; i < IF_COUNT; ++i)
@@ -100,14 +111,14 @@ void com_reset() {
 }
 
 ComObj *com_new(ComKind kind) {
+    SchedBaton baton;
     objects().emplace_back();
     ComObj &o = objects().back();
     o.id = (uint32_t)objects().size(); // ids are 1-based; 0 means none
     o.kind = kind;
     o.refs = 1;
     o.alive = true;
-    table().push_back(&o);
-    publish_table();
+    publish_object(&o);
     return &o;
 }
 
@@ -139,6 +150,7 @@ uint32_t com_view(ComObj *o, ComIface iface) {
         LOGW("dx: %s has no vtable; was com_define called?", com_iface_name(iface));
         return 0;
     }
+    SchedBaton baton;
     uint32_t a = heap_alloc(COM_VIEW_SIZE, true, 16);
     if (!a) {
         LOGW("dx: out of guest memory for a %s view", com_iface_name(iface));
@@ -374,6 +386,7 @@ int32_t com_release(ComObj *o) {
 void com_destroy(ComObj *o) {
     if (!o || !o->alive)
         return;
+    SchedBaton baton;
     o->refs = 0;
     if ((size_t)o->kind < COM_KIND_LIMIT && g_dtor[o->kind])
         g_dtor[o->kind](o);

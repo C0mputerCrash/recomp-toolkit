@@ -85,6 +85,15 @@ struct SehState {
         while (pool_size)
             delete pool[--pool_size];
     }
+    // The removed frame is almost always the newest one.
+    void drop_frame(size_t i) {
+        SehFrame *f = frames[i];
+        if (i + 1 == frames.size())
+            frames.pop_back();
+        else
+            frames.erase(frames.begin() + i);
+        release_frame(f);
+    }
 
     uint64_t generation = 0;
     std::vector<SehFrame *> frames;
@@ -364,8 +373,7 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
             continue;
         if (old->registration > reg)
             break;
-        state.frames.erase(state.frames.begin() + i);
-        state.release_frame(old);
+        state.drop_frame(i);
     }
     SehFrame *f = state.acquire_frame();
     f->cpu = c;
@@ -439,10 +447,8 @@ void recomp_seh_frame_leave(X86 *c) {
                  f->establishing_eip, c->eip, c->r[R_ESP]);
             if (f->active_landing)
                 f->retired = true; // intercept still needs this stable environment
-            else {
-                state.frames.erase(state.frames.begin() + i);
-                state.release_frame(f);
-            }
+            else
+                state.drop_frame(i);
             removed = true;
         }
     }

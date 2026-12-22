@@ -20,10 +20,11 @@ namespace {
 
 constexpr uint32_t kRingBytes = 2u << 20;
 constexpr uint32_t kHeaderBytes = 32;
+constexpr uint32_t kGraphicsOnly = 1;
 constexpr size_t kHostStackBytes = 8u << 20; // a draw may compile a shader
 
 struct Header {
-    uint32_t bytes; // whole record; the rest of the ring when `fn` is null
+    uint32_t bytes; // whole record; the rest of the ring when `fn` is null. Bit 0: kGraphicsOnly
     uint32_t eax;
     void (*fn)(X86 *);
     const char *what;
@@ -48,6 +49,7 @@ uint64_t g_tail_seen = 0, g_frame_end = 0;
 thread_local bool t_worker = false;
 
 const ImportPlanner *(*g_find)(const char *, const char *) = nullptr;
+void (*g_flush)() = nullptr;
 
 struct Report {
     uint64_t queued = 0, bytes = 0, drain_ns = 0, full_ns = 0, frame_ns = 0, lock_ns = 0;
@@ -110,8 +112,13 @@ void finish(uint64_t tail) {
 void wait_for_work(uint64_t tail) {
     const auto ready = [&] { return g_head.at.load(std::memory_order_acquire) != tail; };
     const uint64_t start = os_monotonic_ns();
-    sched_import_leave();
-    if (!spin(ready)) {
+    // Most gaps are shorter than giving the baton away and taking it back.
+    const auto shared = [&] {
+        sched_share_baton();
+        return ready();
+    };
+    if (!spin(shared)) {
+        sched_import_leave();
         g_sleeps.fetch_add(1, std::memory_order_relaxed);
         std::unique_lock<std::mutex> lock(g_mutex);
         g_worker_sleeps.store(true);
@@ -131,13 +138,52 @@ void note_failure(const Header &header, uint32_t eax) {
     }
 }
 
+// Room for one record; returns its offset in the ring and moves `head` to it.
+uint32_t reserve(uint32_t bytes, uint64_t &head) {
+    head = g_head.at.load(std::memory_order_relaxed);
+    const uint32_t offset = uint32_t(head % kRingBytes);
+    const uint32_t rest = kRingBytes - offset;
+    const uint32_t skip = bytes + kHeaderBytes > rest ? rest : 0;
+    if (head + skip + bytes - g_tail_seen > kRingBytes) {
+        g_tail_seen = g_tail.at.load(std::memory_order_acquire);
+        if (head + skip + bytes - g_tail_seen > kRingBytes) {
+            const uint64_t target = head + skip + bytes - kRingBytes + kRingBytes / 8;
+            g_report.full_ns += wait_for_tail(std::min(target, head));
+            g_tail_seen = g_tail.at.load(std::memory_order_acquire);
+        }
+    }
+    if (!skip)
+        return offset;
+    const Header filler{skip, 0, nullptr, nullptr};
+    std::memcpy(g_ring_host + offset, &filler, sizeof filler);
+    head += skip;
+    return 0;
+}
+
+void publish(uint64_t head, uint32_t bytes) {
+    g_head.at.store(head);
+    if (g_worker_sleeps.load()) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_work.notify_one();
+    }
+    ++g_report.queued;
+    g_report.bytes += bytes;
+}
+
 void run_queue(X86 *c) {
     t_worker = true;
     os_thread_spread(0);
     const uint32_t esp = c->r[R_ESP];
     uint64_t tail = g_tail.at.load();
+    bool held = false;
+    const auto release = [&] {
+        if (held)
+            sched_render_release();
+        held = false;
+    };
     while (!sched_exit_begun()) {
         if (g_head.at.load(std::memory_order_acquire) == tail) {
+            release();
             wait_for_work(tail);
             continue;
         }
@@ -145,18 +191,28 @@ void run_queue(X86 *c) {
         Header header;
         std::memcpy(&header, g_ring_host + offset, sizeof header);
         if (header.fn) {
-            sched_share_baton();
-            sched_attach();
-            sched_render_enter();
+            if (header.bytes & kGraphicsOnly) {
+                if (sched_render_wanted())
+                    release();
+                if (!held)
+                    sched_render_hold();
+                held = true;
+            } else {
+                release();
+                sched_share_baton();
+                sched_attach();
+                sched_render_enter();
+            }
             c->r[R_ESP] = g_ring + offset + kHeaderBytes;
             c->eip = 0;
             header.fn(c);
             if (c->r[R_EAX] != header.eax)
                 note_failure(header, c->r[R_EAX]);
         }
-        tail += header.bytes;
+        tail += header.bytes & ~kGraphicsOnly;
         finish(tail);
     }
+    release();
     g_active.store(false);
     c->r[R_ESP] = esp;
     set_eax(c, 0);
@@ -228,26 +284,10 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
 
     if (plan.frame_end)
         g_report.frame_ns += wait_for_tail(g_frame_end);
-    uint64_t head = g_head.at.load(std::memory_order_relaxed);
-    uint32_t offset = uint32_t(head % kRingBytes);
-    const uint32_t rest = kRingBytes - offset;
-    const uint32_t skip = bytes + kHeaderBytes > rest ? rest : 0;
-    if (head + skip + bytes - g_tail_seen > kRingBytes) {
-        g_tail_seen = g_tail.at.load(std::memory_order_acquire);
-        if (head + skip + bytes - g_tail_seen > kRingBytes) {
-            const uint64_t target = head + skip + bytes - kRingBytes + kRingBytes / 8;
-            g_report.full_ns += wait_for_tail(std::min(target, head));
-            g_tail_seen = g_tail.at.load(std::memory_order_acquire);
-        }
-    }
-    if (skip) {
-        const Header filler{skip, 0, nullptr, nullptr};
-        std::memcpy(g_ring_host + offset, &filler, sizeof filler);
-        head += skip;
-        offset = 0;
-    }
+    uint64_t head = 0;
+    const uint32_t offset = reserve(bytes, head);
 
-    const Header header{bytes, plan.eax, fn, what};
+    const Header header{bytes | (plan.graphics_only ? kGraphicsOnly : 0), plan.eax, fn, what};
     uint8_t *record = g_ring_host + offset;
     std::memcpy(record, &header, sizeof header);
     const uint32_t esp = c->r[R_ESP];
@@ -265,23 +305,33 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
     }
 
     head += bytes;
-    g_head.at.store(head);
-    if (g_worker_sleeps.load()) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_work.notify_one();
-    }
+    publish(head, bytes);
     if (plan.frame_end)
         g_frame_end = head;
     if (plan.position)
         *plan.position = head;
-    ++g_report.queued;
-    g_report.bytes += bytes;
 
     const uint32_t ret_addr = rd32(esp);
     set_eax(c, plan.eax);
     c->r[R_ESP] = esp + pop;
     c->eip = ret_addr;
     sched_import_leave();
+}
+
+void import_queue_push_own(void (*fn)(X86 *), const uint32_t *args, uint32_t argc,
+                           const char *what) {
+    const uint32_t bytes = kHeaderBytes + round_up(4 + argc * 4);
+    uint64_t head = 0;
+    uint8_t *record = g_ring_host + reserve(bytes, head);
+    const Header header{bytes | kGraphicsOnly, 0, fn, what};
+    std::memcpy(record, &header, sizeof header);
+    std::memset(record + kHeaderBytes, 0, 4);
+    std::memcpy(record + kHeaderBytes + 4, args, argc * 4);
+    publish(head + bytes, bytes);
+}
+
+void import_queue_set_flush(void (*flush)()) {
+    g_flush = flush;
 }
 
 void import_queue_wait(uint64_t position) {
@@ -291,6 +341,8 @@ void import_queue_wait(uint64_t position) {
 void import_queue_drain(const char *what) {
     if (!g_active.load(std::memory_order_relaxed) || t_worker || sched_exit_begun())
         return;
+    if (g_flush && sched_current_is_main())
+        g_flush();
     const uint64_t waited = wait_for_tail(g_head.at.load());
     if (sched_current_is_main()) {
         g_report.drain_ns += waited;

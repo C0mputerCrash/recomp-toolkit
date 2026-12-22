@@ -684,6 +684,7 @@ bool texture_shape_valid(const NativeResourceDescriptor &descriptor,
 NativeDeviceState::NativeDeviceState() {
     state_.geometry_revision = next_geometry_revision();
     state_.sampling_revision = next_sampling_revision();
+    state_.sampler_revision = state_.sampling_revision;
     state_.stream_binding_revision = state_.geometry_revision;
     state_.vertex_layout_revision = state_.geometry_revision;
     state_.texture_binding_revision = state_.sampling_revision;
@@ -1108,6 +1109,7 @@ bool NativeDeviceState::set_sampler_state(std::uint32_t sampler, std::uint32_t s
         state_.sampler_states[stage][state] = value;
         state_.sampler_state_valid[stage].set(state);
         state_.sampling_revision = next_sampling_revision();
+        state_.sampler_revision = state_.sampling_revision;
         changed();
     }
     return true;
@@ -1563,6 +1565,7 @@ bool NativeDeviceState::create_vertex_declaration(const NativeVertexElement *ele
         std::vector<NativeVertexElement> declaration(elements, elements + count);
         const auto id = next_declaration_++;
         declarations_.emplace(id, std::move(declaration));
+        ++declaration_revision_;
         handle = id;
         return true;
     } catch (const std::bad_alloc &) {
@@ -1587,6 +1590,7 @@ bool NativeDeviceState::register_vertex_declaration(std::uint32_t handle,
     try {
         std::vector<NativeVertexElement> declaration(elements, elements + count);
         declarations_.insert_or_assign(handle, std::move(declaration));
+        ++declaration_revision_;
         if (state_.declaration == handle) {
             state_.geometry_revision = next_geometry_revision();
             state_.vertex_layout_revision = state_.geometry_revision;
@@ -1601,6 +1605,7 @@ bool NativeDeviceState::register_vertex_declaration(std::uint32_t handle,
 bool NativeDeviceState::destroy_vertex_declaration(std::uint32_t handle) {
     if (handle == 0 || declarations_.erase(handle) == 0)
         return false;
+    ++declaration_revision_;
     if (state_.declaration == handle) {
         state_.declaration = 0;
         state_.fvf = 0;
@@ -2012,6 +2017,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.constant_changes = {};
     state_.transform_revision = next_transform_revision();
     state_.sampling_revision = next_sampling_revision();
+    state_.sampler_revision = state_.sampling_revision;
     state_.geometry_revision = next_geometry_revision();
     state_.texture_binding_revision = state_.sampling_revision;
     state_.stream_binding_revision = state_.geometry_revision;
@@ -2154,12 +2160,17 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     state_.constant_revision[1] += ps_constants;
 
     if (!settled([](const auto &r) { return r.sampling; })) {
-        bool sampling = update(state_.sampler_states, src.sampler_states);
-        sampling |= update(state_.sampler_state_valid, src.sampler_state_valid);
+        bool samplers = false;
+        if (!settled([](const auto &r) { return r.samplers; })) {
+            samplers = update(state_.sampler_states, src.sampler_states);
+            samplers |= update(state_.sampler_state_valid, src.sampler_state_valid);
+        }
         const bool textures = update(state_.textures, src.textures);
-        sampling |= textures;
+        const bool sampling = samplers || textures;
         if (sampling)
             state_.sampling_revision = next_sampling_revision();
+        if (samplers)
+            state_.sampler_revision = state_.sampling_revision;
         if (textures)
             state_.texture_binding_revision = state_.sampling_revision;
         differs |= sampling;
@@ -2592,6 +2603,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
         }
         vertex_layout |= stream_binding;
         geometry |= vertex_layout;
+        const bool samplers = sampling;
         sampling |= texture_binding;
         if (geometry)
             next.geometry_revision = next_geometry_revision();
@@ -2601,6 +2613,8 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             next.vertex_layout_revision = next.geometry_revision;
         if (sampling)
             next.sampling_revision = next_sampling_revision();
+        if (samplers)
+            next.sampler_revision = next.sampling_revision;
         if (texture_binding)
             next.texture_binding_revision = next.sampling_revision;
         if (raster)

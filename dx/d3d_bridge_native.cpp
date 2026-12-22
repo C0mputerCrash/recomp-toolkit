@@ -3894,6 +3894,8 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);
+        if (same_shaders && src.synced_bound_shaders[pixel] == handle)
+            continue;
         auto &known = src.synced_shaders[pixel];
         if (handle != 0 && known.find(handle) == known.end()) {
             const auto &map = pixel ? src.ps_code : src.vs_code;
@@ -3906,9 +3908,15 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
             synced = copied && synced;
         }
         synced = dst.state().bind_shader(pixel, handle) && synced;
+        src.synced_bound_shaders[pixel] = handle;
     }
     const uint32_t decl = src.native.state().get_declaration();
-    if (decl != 0) {
+    const uint32_t fvf = src.native.state().get_fvf();
+    const bool same_declaration =
+        same_destination && src.synced_declaration == decl && src.synced_fvf == fvf &&
+        src.synced_declarations == src.native.state().declaration_revision() &&
+        src.synced_destination_declarations == dst.state().declaration_revision();
+    if (decl != 0 && !same_declaration) {
         const auto &declarations = src.native.state().declarations();
         const auto it = declarations.find(decl);
         synced =
@@ -3916,7 +3924,12 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
             dst.state().register_vertex_declaration(decl, it->second.data(), it->second.size()) &&
             synced;
     }
-    synced = dst.state().set_fvf_declaration(decl, src.native.state().get_fvf()) && synced;
+    if (!same_declaration)
+        synced = dst.state().set_fvf_declaration(decl, fvf) && synced;
+    src.synced_declaration = decl;
+    src.synced_fvf = fvf;
+    src.synced_declarations = src.native.state().declaration_revision();
+    src.synced_destination_declarations = dst.state().declaration_revision();
     src.synced_destination = synced ? &dst : nullptr;
     src.synced_source_revision = source_revision;
     src.synced_destination_revision = dst.state().snapshot().revision;

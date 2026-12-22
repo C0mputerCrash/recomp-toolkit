@@ -21,6 +21,7 @@ struct ImportPlan {
     uint32_t copies = 0;
     uint32_t eax = 0;
     bool frame_end = false;
+    bool graphics_only = false; // needs nothing the baton protects
     uint64_t after = 0;
     uint64_t *position = nullptr; // receives the place of a queued call
 
@@ -33,6 +34,7 @@ struct ImportPlanner {
     ImportRun (*plan)(X86 *c, ImportPlan &plan) = nullptr; // null: always now
     void (*ran)(const uint32_t *args, uint32_t eax) = nullptr;
     bool starts_queue = false;
+    bool graphics_only = false;
 };
 
 constexpr uint32_t IMPORT_PLAN_ARGS = 8;
@@ -48,6 +50,11 @@ void import_queue_start(X86 *c);
 void import_queue_stop(); // for good; the queue has to be drained
 void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
                        const ImportPlan &plan, const char *what);
+// Queues a graphics-only call of the graphics layer's own with the given stack arguments.
+void import_queue_push_own(void (*fn)(X86 *), const uint32_t *args, uint32_t argc,
+                           const char *what);
+// `flush` runs on the main thread before it waits for the whole queue.
+void import_queue_set_flush(void (*flush)());
 // Returns once every call queued so far has run. `what` is counted for the report.
 void import_queue_drain(const char *what);
 void import_queue_wait(uint64_t position);

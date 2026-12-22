@@ -476,6 +476,22 @@ bool sched_exit_begun();
 // Lets other guest threads run while the caller waits for the display or GPU.
 // sched_render_enter holds back their graphics calls until the wait is over.
 void sched_render_enter();
+// The same for a whole batch of graphics calls. The caller runs them without the
+// baton and ends the batch soon after another thread wants to make one.
+void sched_render_hold();
+bool sched_render_wanted();
+void sched_render_release();
+// Takes the baton for a step that needs it in host code running without.
+class SchedBaton {
+  public:
+    SchedBaton();
+    ~SchedBaton();
+    SchedBaton(const SchedBaton &) = delete;
+    SchedBaton &operator=(const SchedBaton &) = delete;
+
+  private:
+    bool active_;
+};
 class SchedRenderWait {
   public:
     // `when_wanted` keeps the baton unless another thread asks for it at the start.

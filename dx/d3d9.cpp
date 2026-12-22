@@ -3319,9 +3319,14 @@ static uint32_t efx_resolve_handle(ComObj *fx, uint32_t guest_handle, uint32_t k
     if (!guest_handle)
         return 0;
     D3dxEffectHost *host = efx_host(fx);
+    auto &recent = host->recent_handles[(guest_handle >> 4 ^ guest_handle >> 9) & 63];
+    if (recent.first == guest_handle)
+        return recent.second;
     auto it = host->handle_reverse.find(guest_handle);
-    if (it != host->handle_reverse.end())
+    if (it != host->handle_reverse.end()) {
+        recent = {guest_handle, it->second};
         return it->second;
+    }
     std::string text = gm_str(guest_handle, 16384);
     if (text.empty())
         return 0;
@@ -3344,6 +3349,7 @@ static void efx_free_handles(D3dxEffectHost *host) {
         heap_free(entry.second);
     host->handle_tokens.clear();
     host->handle_reverse.clear();
+    host->recent_handles.fill({});
 }
 
 static void efx_reconcile_refs(std::set<uint32_t> &current, const std::set<uint32_t> &desired) {
@@ -5795,6 +5801,46 @@ void Dev_SetStreamSource(X86 *c) {
     if (d3d_bridge_ok(status))
         d3d9_bind_slot(dev, 16 + stream, vb ? vb->id : 0);
     com_ret(c, bridge_result(c, status));
+}
+
+void d3d9_set_geometry(X86 *c) {
+    ComObj *dev = this_device9(c);
+    if (!dev || !dev->d3d9_device) {
+        set_eax(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    const uint32_t streams = arg(c, 1), frequencies = arg(c, 2);
+    uint32_t next = 3, result = D3D_OK9;
+    const auto buffer = [&](uint32_t address, ComKind kind, uint32_t &id) {
+        const ComObj *object = com_this(address);
+        id = object ? object->id : 0;
+        return !address || (object && object->kind == kind && object->dev_d3d == dev->id);
+    };
+    for (uint32_t stream = 0; stream < 16; ++stream) {
+        if (!(streams & 1u << stream))
+            continue;
+        const uint32_t address = arg(c, next), offset = arg(c, next + 1), stride = arg(c, next + 2);
+        next += 3;
+        uint32_t id = 0;
+        if (buffer(address, K_D3D9VB, id) &&
+            d3d_bridge_ok(dev->d3d9_device->set_stream_source(stream, id, offset, stride)))
+            d3d9_bind_slot(dev, 16 + stream, id);
+        else
+            result = D3DERR_INVALIDCALL;
+    }
+    if (streams & 1u << 16) {
+        uint32_t id = 0;
+        if (buffer(arg(c, next++), K_D3D9IB, id) &&
+            d3d_bridge_ok(dev->d3d9_device->set_indices(id)))
+            d3d9_bind_slot(dev, 32, id);
+        else
+            result = D3DERR_INVALIDCALL;
+    }
+    for (uint32_t stream = 0; stream < 16; ++stream)
+        if ((frequencies & 1u << stream) &&
+            !d3d_bridge_ok(dev->d3d9_device->set_stream_freq(stream, arg(c, next++))))
+            result = D3DERR_INVALIDCALL;
+    set_eax(c, result);
 }
 
 void Dev_SetIndices(X86 *c) {

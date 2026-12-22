@@ -2780,6 +2780,7 @@ struct GuestThread {
     // Parallel mode: `detached` runs guest code without the baton, `parked`
     // holds it while asleep, so another thread may take it.
     bool detached = false;
+    bool render_blocked = false; // waits in sched_render_enter
     bool parked = false;
     uint64_t offered_ns = 0; // first unanswered handoff to this thread
     SchedulerCondition cv;
@@ -4277,14 +4278,23 @@ uint64_t sched_attach_slow() {
 }
 
 namespace {
-// Guarded by g_sched_m.
-size_t g_render_waiter = (size_t)-1;
-unsigned g_render_blocked = 0;
+// Written under g_sched_m. A thread becomes the render waiter with the baton.
+std::atomic<size_t> g_render_waiter{(size_t)-1};
+std::atomic<unsigned> g_render_blocked{0};
+
+void render_release_locked() {
+    g_render_waiter.store((size_t)-1);
+    if (!g_render_blocked.load())
+        return;
+    for (GuestThread *t : threads())
+        if (t->render_blocked)
+            sched_notify_thread_locked(t->index);
+}
 } // namespace
 
 SchedRenderWait::SchedRenderWait(bool when_wanted)
     : active_(g_sched_parallel && t_is_guest && !t_atomic && !t_detached &&
-              g_render_waiter == (size_t)-1) {
+              g_render_waiter.load(std::memory_order_relaxed) == (size_t)-1) {
     if (!active_)
         return;
     // Taking the baton back costs more than a short wait gains, so it stays
@@ -4294,7 +4304,7 @@ SchedRenderWait::SchedRenderWait(bool when_wanted)
         active_ = false;
         return;
     }
-    g_render_waiter = t_self;
+    g_render_waiter.store(t_self);
     sched_detach(false);
 }
 
@@ -4303,10 +4313,47 @@ SchedRenderWait::~SchedRenderWait() {
         return;
     sched_attach();
     g_sched_m.lock();
-    g_render_waiter = (size_t)-1;
-    if (g_render_blocked)
-        sched_notify_all_locked();
+    render_release_locked();
     g_sched_m.unlock();
+}
+
+void sched_render_hold() {
+    // Threads held back by the last batch go first, and they need the baton.
+    if (g_render_blocked.load() && !t_detached)
+        sched_detach(false);
+    for (unsigned round = 0; g_render_blocked.load() && !g_exit_requested; ++round) {
+        if (round < 256)
+            for (unsigned n = 0; n < 64; ++n)
+                sched_cpu_relax();
+        else
+            os_sleep_us(50);
+    }
+    sched_attach();
+    sched_render_enter();
+    g_sched_m.lock();
+    g_render_waiter.store(t_self);
+    g_sched_m.unlock();
+    sched_detach(false);
+}
+
+bool sched_render_wanted() {
+    return g_render_blocked.load(std::memory_order_relaxed) != 0;
+}
+
+void sched_render_release() {
+    g_sched_m.lock();
+    render_release_locked();
+    g_sched_m.unlock();
+}
+
+SchedBaton::SchedBaton() : active_(g_sched_parallel && t_is_guest && t_detached) {
+    if (active_)
+        sched_attach();
+}
+
+SchedBaton::~SchedBaton() {
+    if (active_)
+        sched_detach(false);
 }
 
 SchedHostWait::SchedHostWait(bool wanted)
@@ -4321,16 +4368,29 @@ SchedHostWait::~SchedHostWait() {
 }
 
 void sched_render_enter() {
-    while (g_render_waiter != (size_t)-1 && g_render_waiter != t_self) {
+    const auto free = [] {
+        const size_t waiter = g_render_waiter.load();
+        return waiter == (size_t)-1 || waiter == t_self;
+    };
+    if (free())
+        return;
+    g_render_blocked.fetch_add(1);
+    do {
         sched_detach(false);
-        g_sched_m.lock();
-        ++g_render_blocked;
-        while (g_render_waiter != (size_t)-1)
-            sched_wait_locked(t_self, 0.0, HOST_IDLE_BATON_SLICE);
-        --g_render_blocked;
-        g_sched_m.unlock();
+        for (unsigned round = 0; round < 64 && !free(); ++round)
+            for (unsigned n = 0; n < 64; ++n)
+                sched_cpu_relax();
+        if (!free()) {
+            g_sched_m.lock();
+            cur_thread()->render_blocked = true;
+            while (!free())
+                sched_wait_locked(t_self, 0.0, HOST_IDLE_BATON_SLICE);
+            cur_thread()->render_blocked = false;
+            g_sched_m.unlock();
+        }
         sched_attach();
-    }
+    } while (!free());
+    g_render_blocked.fetch_sub(1);
 }
 
 static bool g_main_always_detaches = false;

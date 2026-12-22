@@ -277,22 +277,22 @@ struct NativeDeviceSnapshot {
     std::array<std::uint32_t, 16> vertex_bool_constants{};
     std::array<std::uint32_t, 16> pixel_bool_constants{};
     std::uint64_t revision = 0, transform_revision = 0, raster_revision = 0, fixed_revision = 0,
-                  sampling_revision = 0, geometry_revision = 0, texture_binding_revision = 0,
-                  stream_binding_revision = 0, vertex_layout_revision = 0,
-                  target_binding_revision = 0;
+                  sampling_revision = 0, sampler_revision = 0, geometry_revision = 0,
+                  texture_binding_revision = 0, stream_binding_revision = 0,
+                  vertex_layout_revision = 0, target_binding_revision = 0;
     std::array<std::uint64_t, 2> constant_revision{};
     std::array<std::array<NativeConstantChange, 128>, 2> constant_changes{};
 };
 
 // Category revisions of one side right after a successful synchronization.
 struct NativeSyncRevisions {
-    std::uint64_t raster = 0, fixed = 0, transform = 0, sampling = 0;
+    std::uint64_t raster = 0, fixed = 0, transform = 0, sampling = 0, samplers = 0;
     std::array<std::uint64_t, 2> constants{};
 
     explicit NativeSyncRevisions(const NativeDeviceSnapshot &snapshot)
         : raster(snapshot.raster_revision), fixed(snapshot.fixed_revision),
           transform(snapshot.transform_revision), sampling(snapshot.sampling_revision),
-          constants(snapshot.constant_revision) {}
+          samplers(snapshot.sampler_revision), constants(snapshot.constant_revision) {}
 };
 
 struct NativeStateBlock {
@@ -371,6 +371,9 @@ class NativeDeviceState {
     std::uint64_t shader_revision() const {
         return shader_revision_;
     }
+    std::uint64_t declaration_revision() const {
+        return declaration_revision_;
+    }
     bool set_float_constants(bool pixel, std::uint32_t start, const float *values,
                              std::size_t register_count);
     bool set_int_constants(bool pixel, std::uint32_t start, const std::int32_t *values,
@@ -417,7 +420,7 @@ class NativeDeviceState {
     std::uint32_t target_width_ = 0, target_height_ = 0;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> pixel_shaders_;
-    std::uint64_t shader_revision_ = 0;
+    std::uint64_t shader_revision_ = 0, declaration_revision_ = 0;
     std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> declarations_;
     std::optional<NativeStateBlock> recording_block_;
     std::uint32_t next_declaration_ = 1;

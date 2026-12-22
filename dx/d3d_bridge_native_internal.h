@@ -82,6 +82,10 @@ struct D3d9Device {
     mutable std::optional<d3d9_gl::NativeSyncRevisions> synced_categories, synced_own_categories;
     // Shaders the destination holds, as long as neither side's table changes.
     mutable std::array<std::unordered_set<uint32_t>, 2> synced_shaders;
+    // What the destination had bound after the last sync.
+    mutable std::array<uint32_t, 2> synced_bound_shaders{};
+    mutable uint32_t synced_declaration = 0, synced_fvf = 0;
+    mutable uint64_t synced_declarations = 0, synced_destination_declarations = 0;
     bool created = false;
     bool in_scene = false;
     uint32_t adapter = 0;
