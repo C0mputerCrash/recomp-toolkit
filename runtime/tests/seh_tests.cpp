@@ -650,7 +650,7 @@ static void frame_pool_reuse() {
     X86 c;
     loader_init_context(&c);
     const char *value = recomp_env("SEH_FRAME_POOL");
-    const bool enabled = value && !strcmp(value, "1");
+    const bool enabled = !value || strcmp(value, "0");
     const uint32_t original = c.r[R_ESP];
     uint32_t previous = 0xffffffff;
     for (unsigned i = 0; i < 80; ++i) {

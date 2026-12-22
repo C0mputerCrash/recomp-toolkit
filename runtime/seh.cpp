@@ -7,6 +7,7 @@
 #include "../platform/os.h"
 // kernel32.cpp: a guest exception unwinding past an atomic stretch ends it.
 void sched_atomic_unwind_to_esp(uint32_t esp);
+#include <atomic>
 #include <cstdlib>
 #include <cstdio>
 #include <map>
@@ -53,12 +54,11 @@ void release_dispatch(SehDispatch *d) {
     delete d;
 }
 
-// Opt-in until the game-backed exception and loading tests establish parity.
 // Cached frames have no live checkpoint. Never move or copy a live jmp_buf.
 bool frame_pool_enabled() {
     static const bool enabled = [] {
         const char *value = recomp_env("SEH_FRAME_POOL");
-        return value && std::strcmp(value, "1") == 0;
+        return !value || std::strcmp(value, "0") != 0;
     }();
     return enabled;
 }
@@ -68,10 +68,12 @@ struct SehState {
     SehFrame *pool[pool_limit]{};
     size_t pool_size = 0;
 
+    // The caller sets every other field; env stays uninitialised until setjmp.
     SehFrame *acquire_frame() {
-        if (pool_size)
-            return new (pool[--pool_size]) SehFrame{};
-        return new SehFrame{};
+        SehFrame *f = pool_size ? new (pool[--pool_size]) SehFrame : new SehFrame;
+        f->orphan = f->active_landing = f->retired = f->finished = false;
+        f->landing_depth = 0;
+        return f;
     }
     void release_frame(SehFrame *f) {
         if (frame_pool_enabled() && pool_size < pool_limit)
@@ -96,15 +98,36 @@ struct SehState {
         char phase[32] = {}, detail[512] = {};
     };
     std::map<X86 *, Diagnostic> diagnostics;
-    ~SehState() {
-        clear_pool();
-        for (SehFrame *f : frames)
-            delete f;
-        for (SehDispatch *d : dispatches)
-            release_dispatch(d);
-    }
+    ~SehState();
 };
-thread_local SehState tls_state;
+// SehState needs a guarded thread_local, which costs a check on every access.
+thread_local SehState *tls_pointer = nullptr;
+// Threads with a pending unwind target. Computed jumps test it first.
+std::atomic<uint32_t> pending_threads{0};
+
+void set_pending(SehState &state, uint32_t target, X86 *c) {
+    if (!state.g_seh_pending_target != !target)
+        pending_threads.fetch_add(target ? 1u : ~0u, std::memory_order_relaxed);
+    state.g_seh_pending_target = target;
+    state.pending_cpu = target ? c : nullptr;
+}
+
+SehState::~SehState() {
+    set_pending(*this, 0, nullptr);
+    tls_pointer = nullptr;
+    clear_pool();
+    for (SehFrame *f : frames)
+        delete f;
+    for (SehDispatch *d : dispatches)
+        release_dispatch(d);
+}
+thread_local SehState tls_storage;
+
+SehState &seh_state() {
+    if (RECOMP_UNLIKELY(!tls_pointer))
+        tls_pointer = &tls_storage;
+    return *tls_pointer;
+}
 #ifdef POPM_TESTING
 thread_local RecompSehUnhandledHook unhandled_hook = nullptr;
 #endif
@@ -112,7 +135,7 @@ thread_local RecompSehUnhandledHook unhandled_hook = nullptr;
 // Verbose traces retain guest addresses only; they distinguish an omitted
 // establishment from a checkpoint retired while its registration remains live.
 void trace_frames(X86 *c, const char *phase) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     LOGV("SEH %s: pending=%08x EIP=%08x ESP=%08x live=%zu", phase, state.g_seh_pending_target,
          c->eip, c->r[R_ESP], state.frames.size());
     if (log_level() < 2)
@@ -176,7 +199,7 @@ void fill_context(X86 *c, uint32_t context, uint32_t eip) {
 }
 
 SehDispatch *new_dispatch(X86 *c, uint32_t supplied_record = 0, uint32_t fault_eip = 0) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     if (supplied_record && !gm_valid(supplied_record, RECORD_BYTES))
         invalid_chain(c, 0, supplied_record, "invalid exception record");
     uint32_t storage = heap_alloc(RECORD_BYTES + CONTEXT_BYTES, true);
@@ -190,7 +213,7 @@ SehDispatch *new_dispatch(X86 *c, uint32_t supplied_record = 0, uint32_t fault_e
 }
 
 void finish_dispatch(SehDispatch *d) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     if (state.dispatches.empty() || state.dispatches.back() != d)
         invalid_chain(d->cpu, 0, d->record, "dispatch ownership mismatch");
     state.dispatches.pop_back();
@@ -281,7 +304,7 @@ void recomp_context_fill(X86 *src, uint32_t context, uint32_t eip) {
 // Inspection only: do not repair or dereference an invalid link. Retain the
 // last valid boundary so one message bounds the first corrupting guest code.
 void recomp_seh_validate_chain_body(X86 *c, const char *phase, const char *detail) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     auto &last = state.diagnostics[c];
     if (last.failed)
         return;
@@ -325,7 +348,7 @@ void recomp_seh_validate_chain_body(X86 *c, const char *phase, const char *detai
 }
 
 jmp_buf *recomp_seh_frame_enter(X86 *c) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     recomp_seh_validate_chain(c, "enter", "");
     uint32_t reg = chain_head(c);
     validate_registration(c, reg, 0);
@@ -333,12 +356,16 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
     // top: no older record of this thread at or below REG can still be live.
     // Such records are left behind when a split function's epilogue restored
     // FS:[0] without a matching leave, and each one would slow every leave.
+    // Ordinary records of one CPU therefore descend towards the newest, so the
+    // first one above REG ends the search.
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *old = state.frames[i];
-        if (old->cpu == c && old->registration <= reg && !old->active_landing && !old->retired) {
-            state.frames.erase(state.frames.begin() + i);
-            state.release_frame(old);
-        }
+        if (old->cpu != c || old->active_landing || old->retired)
+            continue;
+        if (old->registration > reg)
+            break;
+        state.frames.erase(state.frames.begin() + i);
+        state.release_frame(old);
     }
     SehFrame *f = state.acquire_frame();
     f->cpu = c;
@@ -357,12 +384,12 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
 }
 
 uint64_t recomp_seh_frame_mark(X86 *) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     return state.generation;
 }
 
 void recomp_seh_frame_orphan(X86 *c, uint64_t mark) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     for (SehFrame *f : state.frames)
         if (f->cpu == c && f->generation > mark && !f->retired &&
             f->callback_depth == recomp_callback_depth() && f->registration >= c->r[R_ESP]) {
@@ -373,7 +400,7 @@ void recomp_seh_frame_orphan(X86 *c, uint64_t mark) {
 }
 
 jmp_buf *recomp_seh_frame_adopt(X86 *c) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *f = state.frames[i];
         if (f->cpu != c || !f->orphan || f->callback_depth != recomp_callback_depth())
@@ -391,18 +418,23 @@ jmp_buf *recomp_seh_frame_adopt(X86 *c) {
 }
 
 void recomp_seh_frame_leave(X86 *c) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     recomp_seh_validate_chain(c, "leave", "");
     // FS:[0] has already been restored by the guest epilogue. It may do
     // this before popping local storage, while ESP is still below the removed
     // record. In the ascending x86 chain, records below the restored head
     // are unlinked even when the stack has not yet passed them.
-    const uint32_t head = chain_head(c);
+    const uint32_t head = chain_head(c), esp = c->r[R_ESP];
+    const uint32_t limit = head > esp ? head : esp;
+    const uint32_t depth = recomp_callback_depth();
     bool removed = false;
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *f = state.frames[i];
-        if (f->cpu == c && (f->registration < c->r[R_ESP] || f->registration < head) &&
-            (f->callback_depth == recomp_callback_depth() || f->active_landing)) {
+        if (f->cpu != c)
+            continue;
+        if (f->registration >= limit && !f->active_landing && !f->retired)
+            break; // see enter: older ordinary records lie higher still
+        if (f->registration < limit && (f->callback_depth == depth || f->active_landing)) {
             LOGV("SEH leave: registration=%08x established=%08x EIP=%08x ESP=%08x", f->registration,
                  f->establishing_eip, c->eip, c->r[R_ESP]);
             if (f->active_landing)
@@ -419,14 +451,15 @@ void recomp_seh_frame_leave(X86 *c) {
 }
 
 uint32_t recomp_seh_pending_target(void) {
-    SehState &state = tls_state;
-    return state.g_seh_pending_target;
+    if (!RECOMP_UNLIKELY(pending_threads.load(std::memory_order_relaxed)))
+        return 0;
+    return seh_state().g_seh_pending_target;
 }
 
 // Called only for computed jumps, before even an existing dispatch-table hit.
 // The dispatcher keeps its own ESP; the pending registration identifies env.
 void recomp_seh_intercept(X86 *c, uint32_t target) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     recomp_seh_validate_chain(c, "intercept", "");
     trace_frames(c, "intercept");
     uint32_t reg = state.g_seh_pending_target;
@@ -438,8 +471,7 @@ void recomp_seh_intercept(X86 *c, uint32_t target) {
         }
     if (!landing || landing->orphan || state.pending_cpu != c)
         invalid_chain(c, reg, target, "unwind target has no live checkpoint");
-    state.g_seh_pending_target = 0;
-    state.pending_cpu = nullptr;
+    set_pending(state, 0, nullptr);
     landing->active_landing = true;
     landing->landing_depth = recomp_callback_depth();
     c->eip = target;
@@ -468,7 +500,7 @@ void recomp_seh_intercept(X86 *c, uint32_t target) {
 }
 
 void recomp_seh_land(X86 *c) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     trace_frames(c, "landing");
     SehFrame *landing = state.landing;
     if (!landing || landing->cpu != c || !landing->finished)
@@ -491,7 +523,7 @@ void recomp_seh_land(X86 *c) {
 }
 
 void recomp_seh_callback_leave(X86 *c, uint32_t depth) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *f = state.frames[i];
         if (f->cpu != c)
@@ -511,7 +543,7 @@ void recomp_seh_callback_leave(X86 *c, uint32_t depth) {
 }
 
 void recomp_seh_reset(X86 *c) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     if (c)
         state.diagnostics.erase(c);
     else
@@ -532,10 +564,8 @@ void recomp_seh_reset(X86 *c) {
         }
     if (!c)
         state.clear_pool();
-    if (!c || state.pending_cpu == c) {
-        state.g_seh_pending_target = 0;
-        state.pending_cpu = nullptr;
-    }
+    if (!c || state.pending_cpu == c)
+        set_pending(state, 0, nullptr);
 }
 
 int recomp_seh_raise(X86 *c, uint32_t code, uint32_t flags, uint32_t nargs, uint32_t args) {
@@ -551,7 +581,7 @@ int recomp_seh_raise_fault(X86 *c, uint32_t code, uint32_t fault_eip) {
 // the dispatcher and lands on the saved host checkpoint.
 void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t record,
                        uint32_t retval) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     recomp_seh_validate_chain(c, "unwind", "");
     trace_frames(c, "unwind begin");
     SehDispatch *d = new_dispatch(c, record);
@@ -575,8 +605,7 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
     if (target)
         validate_registration(c, target, target);
     wr32(c->fs_base, end);
-    state.g_seh_pending_target = target;
-    state.pending_cpu = target ? c : nullptr;
+    set_pending(state, target, c);
     c->r[R_EAX] = retval;
     LOGV("RtlUnwind: registration=%08x target_ip=%08x retval=%08x", target, target_ip, retval);
     trace_frames(c, "unwind ready");
@@ -585,13 +614,13 @@ void recomp_seh_unwind(X86 *c, uint32_t target, uint32_t target_ip, uint32_t rec
 
 #ifdef POPM_TESTING
 uint32_t recomp_seh_test_pool_count(void) {
-    return static_cast<uint32_t>(tls_state.pool_size);
+    return static_cast<uint32_t>(seh_state().pool_size);
 }
 void recomp_seh_test_unhandled_hook(RecompSehUnhandledHook hook) {
     unhandled_hook = hook;
 }
 uint32_t recomp_seh_test_frame_count(X86 *c) {
-    SehState &state = tls_state;
+    SehState &state = seh_state();
     uint32_t n = 0;
     for (SehFrame *f : state.frames)
         if (f->cpu == c)

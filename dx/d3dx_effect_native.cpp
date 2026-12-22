@@ -718,8 +718,9 @@ bool eval_op(uint32_t op, const std::array<double, kMaxInputs> &a, double &out, 
 
 bool evaluate(const Preshader &ps, const std::vector<std::array<float, 4>> &inputs,
               std::vector<float> &flat, FxError &err) {
-    std::vector<std::array<double, 4>> temp(ps.registers(kTableTemp), {0.0, 0.0, 0.0, 0.0});
-    std::vector<std::array<double, 4>> output(ps.registers(kTableOConst), {0.0, 0.0, 0.0, 0.0});
+    static thread_local std::vector<std::array<double, 4>> temp, output;
+    temp.assign(ps.registers(kTableTemp), {0.0, 0.0, 0.0, 0.0});
+    output.assign(ps.registers(kTableOConst), {0.0, 0.0, 0.0, 0.0});
     for (const auto &ins : ps.ins) {
         if (ins.op == 0x500u) {
             double sum = 0.0;
@@ -2747,12 +2748,11 @@ bool evaluate_preshader(const D3dxEffect &effect, CompiledPreshader &compiled,
     const uint64_t stamp = next_version();
     if (!ctab_inputs_with(effect, compiled, err))
         return false;
-    std::vector<float> vals;
-    if (!preshader::evaluate(compiled.program, compiled.inputs, vals, err))
+    compiled.has_cached = false;
+    if (!preshader::evaluate(compiled.program, compiled.inputs, compiled.cached_values, err))
         return false;
     compiled.cached_effect_id = effect.id;
     compiled.cached_stamp = stamp;
-    compiled.cached_values = std::move(vals);
     compiled.has_cached = true;
     values_out = &compiled.cached_values;
     return true;
@@ -4062,9 +4062,15 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
     if ((data.size() % 4u) != 0)
         return invalid_call("ID3DXEffect::SetValue");
     const size_t word_count = data.size() / 4u;
-    std::vector<uint32_t> words(word_count);
+    uint32_t inline_words[128];
+    std::vector<uint32_t> large_words;
+    uint32_t *words = inline_words;
+    if (word_count > std::size(inline_words)) {
+        large_words.resize(word_count);
+        words = large_words.data();
+    }
     if (word_count > 0)
-        std::memcpy(words.data(), data.data(), word_count * 4u);
+        std::memcpy(words, data.data(), word_count * 4u);
 
     size_t dst_len = 0;
     uint8_t *dst = target_numeric_mut(effect, target, dst_len);
@@ -4075,7 +4081,7 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
         if (word_count * 4u > target.ty->bytes)
             return invalid_call("ID3DXEffect::SetValue");
         if (word_count > 0)
-            std::memcpy(dst, words.data(), word_count * 4u);
+            std::memcpy(dst, words, word_count * 4u);
         effect_touch(effect, target.root);
         return ok_status();
     }
@@ -4097,7 +4103,7 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
     case kSetMatrixTranspose:
         if (elements != 1u)
             return invalid_call("ID3DXEffect::SetValue");
-        write_matrix(dst, dst_len, rows, cols, words.data(), matrix_transpose(setter), kFxtFloat,
+        write_matrix(dst, dst_len, rows, cols, words, matrix_transpose(setter), kFxtFloat,
                      target.ty->type_);
         break;
     case kSetMatrixArray:
@@ -4109,7 +4115,7 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
             const size_t base = el * rows * cols;
             if (base + rows * cols > dst_len / 4u)
                 break;
-            write_matrix(dst + base * 4u, rows * cols * 4u, rows, cols, words.data() + el * 16u,
+            write_matrix(dst + base * 4u, rows * cols * 4u, rows, cols, words + el * 16u,
                          matrix_transpose(setter), kFxtFloat, target.ty->type_);
         }
         break;
@@ -4125,7 +4131,7 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
                 if (base + lane >= dst_len / 4u)
                     break;
                 const size_t wi = el * 4u + lane;
-                const uint32_t src_w = wi < words.size() ? words[wi] : 0u;
+                const uint32_t src_w = wi < word_count ? words[wi] : 0u;
                 const uint32_t w = convert_word(input, src_w, target.ty->type_);
                 std::memcpy(dst + (base + lane) * 4u, &w, 4u);
             }
