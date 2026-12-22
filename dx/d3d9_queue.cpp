@@ -30,6 +30,16 @@ struct Effect {
     std::unordered_map<uint32_t, uint32_t> passes; // by technique
 };
 
+using SurfaceDesc = std::array<uint8_t, 32>;
+
+struct Surface {
+    bool described = false;
+    bool returned = false; // GetRenderTarget answered with this very address
+    SurfaceDesc desc{};
+    uint32_t references = 0; // what its last Release answered
+    uint32_t borrowed = 0;   // queued GetRenderTarget calls not released yet
+};
+
 // Sixteen streams and the index buffer.
 using Buffers = std::array<uint32_t, 17>;
 
@@ -38,6 +48,8 @@ struct Known {
     Viewport viewport{};
     uint32_t target = 0; // whose size the next GetViewport reports
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> target_sizes;
+    uint32_t bound_target = 0; // render target 0
+    std::unordered_map<uint32_t, Surface> surfaces;
     std::unordered_map<uint32_t, Effect> effects;
     std::unordered_set<uint64_t> handles;
     bool device_ready = false;
@@ -53,6 +65,8 @@ void forget_targets() {
     g_known.viewport_valid = false;
     g_known.target = 0;
     g_known.target_sizes.clear();
+    g_known.bound_target = 0;
+    g_known.surfaces.clear();
 }
 
 void forget_all() {
@@ -146,12 +160,71 @@ ImportRun set_target(X86 *c, ImportPlan &) {
     if (arg(c, 1))
         return ImportRun::later;
     const uint32_t target = arg(c, 2);
+    g_known.bound_target = target;
     const auto size = g_known.target_sizes.find(target);
     g_known.viewport_valid = size != g_known.target_sizes.end();
     g_known.target = target;
     if (g_known.viewport_valid)
         g_known.viewport = {0, 0, size->second.first, size->second.second, 0.0f, 1.0f};
     return ImportRun::later;
+}
+
+// The queued call takes the reference and writes to the copied pointer.
+ImportRun get_target(X86 *c, ImportPlan &plan) {
+    check_foreign();
+    const auto known = g_known.surfaces.find(g_known.bound_target);
+    if (arg(c, 1) || !g_known.bound_target || known == g_known.surfaces.end() ||
+        !known->second.returned || !known->second.references || !copy(c, plan, 2, sizeof(uint32_t)))
+        return ImportRun::now;
+    ++known->second.borrowed;
+    wr32(arg(c, 2), g_known.bound_target);
+    return ImportRun::later;
+}
+
+void got_target(const uint32_t *args, uint32_t eax) {
+    if (eax || args[1] || !args[2])
+        return;
+    const uint32_t surface = rd32(args[2]);
+    if (!g_known.bound_target)
+        g_known.bound_target = surface;
+    if (surface && g_known.bound_target == surface)
+        g_known.surfaces[surface].returned = true;
+}
+
+ImportRun release_surface(X86 *c, ImportPlan &plan) {
+    check_foreign();
+    const auto known = g_known.surfaces.find(arg(c, 0));
+    if (known == g_known.surfaces.end() || !known->second.borrowed)
+        return ImportRun::now;
+    --known->second.borrowed;
+    plan.eax = known->second.references;
+    return ImportRun::later;
+}
+
+void surface_released(const uint32_t *args, uint32_t eax) {
+    if (eax)
+        g_known.surfaces[args[0]].references = eax;
+    else
+        forget_targets();
+}
+
+ImportRun get_desc(X86 *c, ImportPlan &) {
+    check_foreign();
+    const uint32_t to = arg(c, 1);
+    const auto known = g_known.surfaces.find(arg(c, 0));
+    if (known == g_known.surfaces.end() || !known->second.described || !to ||
+        !gm_fits(to, sizeof(SurfaceDesc)))
+        return ImportRun::now;
+    std::memcpy(gm_ptr(to), known->second.desc.data(), sizeof(SurfaceDesc));
+    return ImportRun::done;
+}
+
+void got_desc(const uint32_t *args, uint32_t eax) {
+    if (eax || !args[1])
+        return;
+    Surface &surface = g_known.surfaces[args[0]];
+    std::memcpy(surface.desc.data(), gm_ptr(args[1]), sizeof(SurfaceDesc));
+    surface.described = true;
 }
 
 ImportRun get_viewport(X86 *c, ImportPlan &) {
@@ -324,6 +397,9 @@ const Rule kRules[] = {
     {"IDirect3DDevice9::SetViewport", {set_viewport}},
     {"IDirect3DDevice9::GetViewport", {get_viewport, got_viewport}},
     {"IDirect3DDevice9::SetRenderTarget", {set_target}},
+    {"IDirect3DDevice9::GetRenderTarget", {get_target, got_target}},
+    {"IDirect3DSurface9::GetDesc", {get_desc, got_desc}},
+    {"IDirect3DSurface9::Release", {release_surface, surface_released}},
     {"IDirect3DDevice9::TestCooperativeLevel", {test_device, device_tested}},
     {"IDirect3DDevice9::BeginScene", {later}},
     {"IDirect3DDevice9::EndScene", {later}},
