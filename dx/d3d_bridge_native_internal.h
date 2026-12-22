@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -79,6 +80,8 @@ struct D3d9Device {
     mutable uint64_t synced_source_revision = 0, synced_destination_revision = 0;
     mutable uint64_t synced_shader_revision = 0, synced_destination_shader_revision = 0;
     mutable std::optional<d3d9_gl::NativeSyncRevisions> synced_categories, synced_own_categories;
+    // Shaders the destination holds, as long as neither side's table changes.
+    mutable std::array<std::unordered_set<uint32_t>, 2> synced_shaders;
     bool created = false;
     bool in_scene = false;
     uint32_t adapter = 0;

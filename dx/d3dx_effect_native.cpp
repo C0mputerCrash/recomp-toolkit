@@ -934,10 +934,24 @@ struct EfxParam {
     std::shared_ptr<std::atomic<uint64_t>> pool_version;
 };
 
+// Device calls of a state list. States with a fixed value are resolved once, the
+// others name the state to evaluate.
+struct EfxStep {
+    enum class Kind : uint8_t { Evaluate, Render, Stage, Sampler };
+    Kind kind = Kind::Evaluate;
+    uint32_t index = 0, state = 0, value = 0;
+};
+struct EfxPlan {
+    bool ready = false;
+    std::vector<EfxStep> all;
+    std::vector<uint32_t> varying; // states whose value can change after BeginPass
+};
+
 struct EfxPass {
     std::vector<uint8_t> name;
     std::shared_ptr<std::vector<EfxState>> states;
     std::vector<uint32_t> annotations;
+    mutable EfxPlan plan;
 };
 
 struct EfxTechnique {
@@ -976,6 +990,7 @@ struct EfxObject {
     mutable bool dependencies_known = false;
     mutable std::vector<size_t> constant_dependencies;
     mutable std::vector<size_t> sampler_dependencies;
+    mutable std::vector<EfxPlan> sampler_plans;
 };
 
 struct ParamShape {
@@ -3024,6 +3039,41 @@ bool state_dirty(const D3dxEffect &effect, const EfxState &state, std::optional<
     return false;
 }
 
+const EfxPlan &state_plan(const D3dxEffect &effect, const std::vector<EfxState> &states,
+                          EfxPlan &plan) {
+    if (plan.ready)
+        return plan;
+    plan.all.reserve(states.size());
+    for (size_t n = 0; n < states.size(); ++n) {
+        const auto &state = states[n];
+        EfxStep step{EfxStep::Kind::Evaluate, uint32_t(n)};
+        const bool shader = state.op == kFxsVertexShader || state.op == kFxsPixelShader ||
+                            state.op == kFxsSetSampler;
+        if (!shader && !state.preshader && !state.referenced && !state.selector &&
+            state.value.kind == EfxValue::Kind::Numeric && state.value.numeric.size() >= 4u) {
+            std::memcpy(&step.value, state.value.numeric.data(), 4u);
+            if (state.op <= 102u) {
+                step.kind = EfxStep::Kind::Render;
+                step.state = kRenderStates[state.op];
+            } else if (state.op >= 103u && state.op <= 120u) {
+                step.kind = EfxStep::Kind::Stage;
+                step.index = state.index;
+                step.state = kStageStates[state.op - 103u];
+            } else if (state.op >= kFxsSamplerFirst && state.op <= kFxsSamplerLast) {
+                step.kind = EfxStep::Kind::Sampler;
+                step.index = state.index;
+                step.state = state.op - kFxsSamplerFirst + 1u;
+            }
+        }
+        plan.all.push_back(step);
+        const auto *deps = shader ? nullptr : state_deps(effect, state);
+        if (!deps || !deps->empty())
+            plan.varying.push_back(uint32_t(n));
+    }
+    plan.ready = true;
+    return plan;
+}
+
 bool numeric_value(const D3dxEffect &effect, const EfxState &state, uint32_t &out, FxError &err) {
     if (state.preshader.has_value()) {
         const std::vector<float> *vals = nullptr;
@@ -3266,6 +3316,7 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
         object.layouts = build_ctab_layouts(effect, *ctab, object.ctab_params);
     }
 
+    bool samplers_settled = false;
     if (changed.has_value() && ctx.since.has_value() && object.dependencies_known) {
         const auto newer = [&](size_t idx, uint64_t since) {
             return effect_param_version(effect, idx) > since;
@@ -3280,7 +3331,10 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
             object.const_version = ctx.now;
             return true;
         }
+        samplers_settled = !samplers_dirty;
     }
+    if (object.sampler_plans.size() != ctab->size())
+        object.sampler_plans.resize(ctab->size());
 
     auto stale = [&](size_t idx) {
         return !changed.has_value() || effect_param_version(effect, idx) > *changed;
@@ -3301,6 +3355,8 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
                     return false;
             }
         } else if (c.register_set == kD3dxrsSampler) {
+            if (samplers_settled)
+                continue;
             if (c.register_count != 1u) {
                 err = unsupported("BeginPass", "shader sampler arrays are unsupported");
                 return false;
@@ -3314,9 +3370,20 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
             uint32_t stage = 0;
             if (!shader_sampler_stage(pixel, c.register_index, stage, err))
                 return false;
-            for (const auto &st : *states)
-                if (!apply_sampler_state(effect, sink, st, stage, since, err))
+            const auto &plan = state_plan(effect, *states, object.sampler_plans[i]);
+            if (since.has_value()) {
+                for (const uint32_t n : plan.varying)
+                    if (!apply_sampler_state(effect, sink, (*states)[n], stage, since, err))
+                        return false;
+                continue;
+            }
+            for (size_t n = 0; n < plan.all.size(); ++n) {
+                const auto &step = plan.all[n];
+                if (!(step.kind == EfxStep::Kind::Sampler
+                          ? sink.sampler_state(stage, step.state, step.value, err)
+                          : apply_sampler_state(effect, sink, (*states)[n], stage, since, err)))
                     return false;
+            }
         } else if (c.register_set == kD3dxrsBool || c.register_set == kD3dxrsInt4) {
             err = unsupported("BeginPass",
                               "boolean and integer shader constants are not implemented");
@@ -3551,6 +3618,41 @@ bool apply_state(const D3dxEffect &effect, StateSink &sink, const EfxState &stat
     err = unsupported("BeginPass",
                       "effect state operation " + std::to_string(state.op) + " is unsupported");
     return false;
+}
+
+bool apply_states(const D3dxEffect &effect, StateSink &sink, const EfxPass &pass, ApplyCtx ctx,
+                  FxError &err) {
+    if (!pass.states)
+        return true;
+    const auto &states = *pass.states;
+    const auto &plan = state_plan(effect, states, pass.plan);
+    if (ctx.since.has_value()) {
+        for (const uint32_t n : plan.varying)
+            if (!apply_state(effect, sink, states[n], ctx, err))
+                return false;
+        return true;
+    }
+    for (size_t n = 0; n < plan.all.size(); ++n) {
+        const auto &step = plan.all[n];
+        bool applied = false;
+        switch (step.kind) {
+        case EfxStep::Kind::Render:
+            applied = sink.render_state(step.state, step.value, err);
+            break;
+        case EfxStep::Kind::Stage:
+            applied = sink.texture_stage_state(step.index, step.state, step.value, err);
+            break;
+        case EfxStep::Kind::Sampler:
+            applied = sink.sampler_state(step.index, step.state, step.value, err);
+            break;
+        case EfxStep::Kind::Evaluate:
+            applied = apply_state(effect, sink, states[n], ctx, err);
+            break;
+        }
+        if (!applied)
+            return false;
+    }
+    return true;
 }
 
 bool sampler_state_keys(EffectKeys &keys, uint32_t stage, const std::vector<EfxState> &states,
@@ -3830,13 +3932,13 @@ D3dxEffectRunResult run_error(Status status) {
 }
 
 bool bindings_equal(const D3d9Bindings &a, const D3d9Bindings &b) {
-    return a.textures == b.textures && a.streams == b.streams && a.indices == b.indices &&
-           a.vertex_shader == b.vertex_shader && a.pixel_shader == b.pixel_shader &&
-           a.declaration == b.declaration;
+    return a.textures == b.textures && a.vertex_textures == b.vertex_textures &&
+           a.streams == b.streams && a.indices == b.indices && a.vertex_shader == b.vertex_shader &&
+           a.pixel_shader == b.pixel_shader && a.declaration == b.declaration;
 }
 
-D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device,
-                                 const std::vector<EfxState> &states, uint32_t index, bool commit) {
+D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device, const EfxPass &pass,
+                                 uint32_t index, bool commit) {
     const char *label = commit ? "ID3DXEffect::CommitChanges" : "ID3DXEffect::BeginPass";
     rust::Vec<D3dxEffectCommand> commands = std::move(effect.spare_commands);
     rust::Vec<float> values = std::move(effect.spare_values);
@@ -3847,10 +3949,8 @@ D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device,
     if (effect.manager_mode) {
         values.clear();
         StateSink sink{true, nullptr, &commands, &values};
-        for (const auto &st : states) {
-            if (!apply_state(effect, sink, st, ctx, err))
-                return run_error(failed(label, err));
-        }
+        if (!apply_states(effect, sink, pass, ctx, err))
+            return run_error(failed(label, err));
         effect.pass_version = ctx.now;
         effect.batch = {commit ? EffectBatchKind::Commit : EffectBatchKind::BeginPass, index};
         D3dxEffectRunResult out{};
@@ -3865,11 +3965,9 @@ D3dxEffectRunResult prepare_pass(D3dxEffect &effect, D3d9Device &device,
     const bool recording = device.native.state().recording_state_block();
     const auto before = d3d9_current_bindings(device);
     StateSink sink{false, &device, nullptr, &values};
-    for (const auto &st : states) {
-        if (!apply_state(effect, sink, st, ctx, err)) {
-            effect.spare_values = std::move(values);
-            return run_error(failed(label, err));
-        }
+    if (!apply_states(effect, sink, pass, ctx, err)) {
+        effect.spare_values = std::move(values);
+        return run_error(failed(label, err));
     }
     effect.spare_values = std::move(values);
     effect.pass_version = ctx.now;
@@ -4690,9 +4788,7 @@ D3dxEffectRunResult d3dx_effect_begin_pass(D3dxEffect &effect, D3d9Device &devic
     const auto &tech = effect.techniques[effect.technique];
     if (index >= tech.passes.size())
         return run_error(invalid_call("ID3DXEffect::BeginPass"));
-    const auto states = tech.passes[index].states;
-    static const std::vector<EfxState> empty_states;
-    return prepare_pass(effect, device, states ? *states : empty_states, index, false);
+    return prepare_pass(effect, device, tech.passes[index], index, false);
 }
 
 D3dxEffectRunResult d3dx_effect_commit(D3dxEffect &effect, D3d9Device &device) {
@@ -4704,9 +4800,8 @@ D3dxEffectRunResult d3dx_effect_commit(D3dxEffect &effect, D3d9Device &device) {
     if (effect.technique >= effect.techniques.size() ||
         index >= effect.techniques[effect.technique].passes.size())
         return run_error(invalid_call("ID3DXEffect::CommitChanges"));
-    const auto states = effect.techniques[effect.technique].passes[index].states;
-    static const std::vector<EfxState> empty_states;
-    return prepare_pass(effect, device, states ? *states : empty_states, index, true);
+    return prepare_pass(effect, device, effect.techniques[effect.technique].passes[index], index,
+                        true);
 }
 
 void d3dx_effect_recycle(D3dxEffect &effect, rust::Vec<D3dxEffectCommand> commands,

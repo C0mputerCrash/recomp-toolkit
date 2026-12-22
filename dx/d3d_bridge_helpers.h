@@ -146,6 +146,7 @@ struct D3d9HostDevice {
     bool native_uniform_state_valid = true;
     bool native_shader_state_valid = true;
     bool native_geometry_state_valid = true;
+    bool native_sync_pending = false;
     bool native_target_state_valid = true;
     bool native_present_available = true;
     bool gl_renderer = false;
@@ -1390,6 +1391,7 @@ struct D3d9HostDevice {
     template <class Lookup>
     recomp::d3d::Status clear(Lookup lookup, uint32_t flags, uint32_t color, float z,
                               uint32_t stencil, rust::Slice<const recomp::d3d::D3d9Rect> rects) {
+        flush_native_state();
 #if defined(RECOMP_D3D9_DEKO3D)
         if (deko_renderer) {
             std::vector<d3d9_deko::Rect> converted;
@@ -2782,6 +2784,7 @@ struct D3d9HostDevice {
 #endif
     template <class Lookup>
     recomp::d3d::Status draw_gl_bound(Lookup lookup, const d3d9_gl::BoundDrawRequest &request) {
+        flush_native_state();
 #if defined(RECOMP_D3D9_DEKO3D)
         if (deko_renderer) {
             std::string error;
@@ -2807,6 +2810,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status draw_gl_inline(Lookup lookup, const d3d9_gl::InlineDrawRequest &request,
                                        rust::Slice<const uint8_t> vertices,
                                        rust::Slice<const uint8_t> indices) {
+        flush_native_state();
 #if defined(RECOMP_D3D9_DEKO3D)
         if (deko_renderer) {
             std::string error;
@@ -2996,6 +3000,7 @@ struct D3d9HostDevice {
     recomp::d3d::D3d9ResetResult reset(const recomp::d3d::D3d9ResetRequest &request) {
         auto result = recomp::d3d::d3d9_reset(*value, request);
         if (result.status.code == recomp::d3d::StatusCode::Ok) {
+            native_sync_pending = false;
             native_device.clear_state_blocks();
             native_device.state() = d3d9_gl::NativeDeviceState{};
             native_device.resources().erase(d3d9_gl::native_implicit_depth_descriptor_id);
@@ -3448,6 +3453,7 @@ struct D3d9HostDevice {
     }
 
     recomp::d3d::ValueResult create_state_block(uint32_t type) {
+        flush_native_state();
         auto result = recomp::d3d::d3d9_create_state_block(*value, type);
         if (result.status.code == recomp::d3d::StatusCode::Ok &&
             !native_device.create_state_block(result.value, type)) {
@@ -3457,6 +3463,7 @@ struct D3d9HostDevice {
         return result;
     }
     recomp::d3d::Status begin_state_block() {
+        flush_native_state();
         auto result = recomp::d3d::d3d9_begin_state_block(*value);
         if (result.code == recomp::d3d::StatusCode::Ok && !native_device.begin_state_block()) {
             native_uniform_state_valid = false;
@@ -3465,6 +3472,7 @@ struct D3d9HostDevice {
         return result;
     }
     recomp::d3d::ValueResult end_state_block() {
+        flush_native_state();
         auto result = recomp::d3d::d3d9_end_state_block(*value);
         if (result.status.code == recomp::d3d::StatusCode::Ok &&
             !native_device.end_state_block(result.value)) {
@@ -3474,6 +3482,7 @@ struct D3d9HostDevice {
         return result;
     }
     recomp::d3d::Status capture_state_block(uint32_t handle) {
+        flush_native_state();
         auto result = recomp::d3d::d3d9_capture_state_block(*value, handle);
         if (result.code == recomp::d3d::StatusCode::Ok &&
             !native_device.capture_state_block(handle)) {
@@ -3483,6 +3492,7 @@ struct D3d9HostDevice {
         return result;
     }
     recomp::d3d::Status apply_state_block(uint32_t handle) {
+        flush_native_state();
         auto result = recomp::d3d::d3d9_apply_state_block(*value, handle);
         if (result.code == recomp::d3d::StatusCode::Ok) {
             if (!native_device.apply_state_block(handle)) {
@@ -3509,16 +3519,32 @@ struct D3d9HostDevice {
         return recomp::d3d::d3d9_current_bindings(*value);
     }
 
+    // Effect passes rewrite the state several times between two draws and mostly
+    // undo it again, so the copy is brought up to date when something reads it.
     void sync_native_state_from_bridge() {
 #if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
-        recomp::d3d::d3d9_native_sync_state(*value, native_device);
-        native_uniform_state_valid = true;
-        native_shader_state_valid = true;
-        native_geometry_state_valid = true;
+        static const bool deferred = [] {
+            const char *value = os_getenv("RECOMP_D3D9_DEFERRED_SYNC");
+            return !value || value[0] != '0';
+        }();
+        native_sync_pending = true;
+        if (!deferred || native_device.state().recording_state_block())
+            flush_native_state();
 #else
         native_uniform_state_valid = sync_native_uniform_state_from_bridge();
         native_shader_state_valid = sync_native_shader_state_from_bridge();
         native_geometry_state_valid = sync_native_geometry_state_from_bridge();
+#endif
+    }
+    void flush_native_state() {
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+        if (!native_sync_pending)
+            return;
+        native_sync_pending = false;
+        recomp::d3d::d3d9_native_sync_state(*value, native_device);
+        native_uniform_state_valid = true;
+        native_shader_state_valid = true;
+        native_geometry_state_valid = true;
 #endif
     }
 

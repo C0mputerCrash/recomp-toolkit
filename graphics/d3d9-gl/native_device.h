@@ -281,7 +281,7 @@ struct NativeDeviceSnapshot {
                   stream_binding_revision = 0, vertex_layout_revision = 0,
                   target_binding_revision = 0;
     std::array<std::uint64_t, 2> constant_revision{};
-    std::array<std::array<NativeConstantChange, 32>, 2> constant_changes{};
+    std::array<std::array<NativeConstantChange, 128>, 2> constant_changes{};
 };
 
 // Category revisions of one side right after a successful synchronization.

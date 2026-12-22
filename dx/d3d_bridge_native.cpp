@@ -3811,20 +3811,25 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     const bool same_shaders =
         same_destination && src.synced_shader_revision == shader_revision &&
         src.synced_destination_shader_revision == dst.state().shader_revision();
-    const std::array<uint32_t, 2> old_shaders{dst.state().get_shader(false),
-                                              dst.state().get_shader(true)};
+    if (!same_shaders)
+        for (auto &known : src.synced_shaders)
+            known.clear();
     dst.state().sync_snapshot(
         snapshot, same_destination && src.synced_categories ? &*src.synced_categories : nullptr,
         same_destination && src.synced_own_categories ? &*src.synced_own_categories : nullptr);
     bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);
-        if (handle != 0 && (!same_shaders || old_shaders[pixel] != handle)) {
+        auto &known = src.synced_shaders[pixel];
+        if (handle != 0 && known.find(handle) == known.end()) {
             const auto &map = pixel ? src.ps_code : src.vs_code;
             const auto it = map.find(handle);
-            synced = it != map.end() &&
-                     dst.state().set_shader(pixel, handle, it->second.data(), it->second.size()) &&
-                     synced;
+            const bool copied =
+                it != map.end() &&
+                dst.state().set_shader(pixel, handle, it->second.data(), it->second.size());
+            if (copied)
+                known.insert(handle);
+            synced = copied && synced;
         }
         synced = dst.state().bind_shader(pixel, handle) && synced;
     }

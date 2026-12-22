@@ -361,6 +361,7 @@ static bool d3d9_gl_program_validation_enabled() {
 static void d3d9_validate_gl_program(ComObj *dev) {
     if (!d3d9_gl_program_validation_enabled() || !dev || !dev->d3d9_device)
         return;
+    dev->d3d9_device->flush_native_state();
     try {
         const auto result = dev->d3d9_device->validate_gl_program();
         // CPU-only live sampler eligibility on the first 64 programmable
@@ -5912,6 +5913,7 @@ static void d3d9_validate_gl_geometry(ComObj *dev, const d3d9_gl::BoundDrawReque
     }
     const bool emit_trace = action == d3d9_gl::GeometryDiagnosticAction::trace;
 
+    dev->d3d9_device->flush_native_state();
     try {
         const auto &device = *dev->d3d9_device;
         d3d9_gl::DrawState raster;
@@ -6098,8 +6100,10 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
     const d3d9_gl::BoundDrawRequest request{arg(c, 1),          prim_count, true,     arg(c, 5),
                                             (int32_t)arg(c, 2), arg(c, 3),  arg(c, 4)};
 #if defined(_WIN32)
-    if (DrawBatchStudy::enabled())
+    if (DrawBatchStudy::enabled()) {
+        dev->d3d9_device->flush_native_state();
         g_draw_batch_study.draw(dev->d3d9_device->native_device.state().snapshot(), request);
+    }
 #endif
     d3d9_validate_gl_geometry(dev, request);
 #if defined(_WIN32)
