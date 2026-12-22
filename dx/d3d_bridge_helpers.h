@@ -12,6 +12,7 @@
 #include "../graphics/d3d9-gl/live_raster.h"
 #include "../graphics/d3d9-gl/live_sampler_bindings.h"
 #include "../graphics/d3d9-gl/query_device.h"
+#include "draw_cost_probe.h"
 #include "../graphics/d3d9-gl/uniform_buffers.h"
 #include "../graphics/d3d9-gl/programmable_session.h"
 #include "../graphics/d3d9-gl/gl_program_binary_disk_cache.h"
@@ -1983,6 +1984,7 @@ struct D3d9HostDevice {
     };
 #undef D9_PROBE_CALL
     GlDrawProbeApi gl_draw_probe_api;
+    DrawCostProbe draw_cost_probe;
     struct GlDrawProbe {
         bool active = false, query_open = false, depth_valid = false;
         float depth_min = 0.f, depth_max = 0.f, depth_center = 0.f;
@@ -2558,6 +2560,8 @@ struct D3d9HostDevice {
             std::string state_error;
             bool state_unsupported = false;
             GlDrawProbe probe;
+            bool cost_open = false;
+            DrawCostProbe::Row cost;
             const auto prepare_state = [&](d3d9_gl::RenderTarget &target, uint32_t program,
                                            const auto &vertex, const auto &pixel) {
                 trace.program = program;
@@ -2684,6 +2688,52 @@ struct D3d9HostDevice {
                     return false;
                 }
                 gl_draw_probe_begin(target, probe);
+                if (!probe.active && draw_cost_probe.begin(gl_present_trace_frame)) {
+                    const auto &s = native_state.snapshot();
+                    cost.vs = draw_cost_probe.shader(vc, false);
+                    cost.ps = draw_cost_probe.shader(pc, true);
+                    cost.target = active_target.view ? s.render_targets[0].resource : 0;
+                    cost.width = target.width();
+                    cost.height = target.height();
+                    cost.format = target.color_format();
+                    cost.depth_format = target.depth_format();
+                    for (const auto &binding : s.render_targets)
+                        cost.colors += binding.view != 0;
+                    cost.alpha_func = draw.alpha_test ? draw.alpha_func - 0x0200u + 1u : 0u;
+                    cost.fog = s.render_states[28];
+                    cost.srgb = s.render_states[194];
+                    cost.point_sprite = request.type == 1 && s.render_states[156];
+                    cost.major = (pc.empty() ? 0u : pc[0] >> 8) & 255u;
+                    cost.sampled = samplers.sampled;
+                    cost.null_mask = samplers.unbound;
+                    for (uint32_t unit = 0; unit < d3d9_gl::live_sampler_units; ++unit) {
+                        if (!(samplers.bound & (1u << unit)))
+                            continue;
+                        const auto *resource = lookup(samplers.stages[unit].id);
+                        const auto info = resource->texture_descriptor();
+                        if (info.status.code != Code::Ok)
+                            continue;
+                        const auto format = info.descriptor.format;
+                        const bool depth = format == 70 || (format >= 71 && format <= 84) ||
+                                           format == 0x5a544e49u || format == 0x34324644u ||
+                                           format == 0x36314644u;
+                        cost.shadow |= unsigned(depth) << unit;
+                        cost.cube |= unsigned(info.descriptor.resource_type == 5) << unit;
+                        cost.volume |= unsigned(info.descriptor.resource_type == 4) << unit;
+                    }
+                    cost.blend = draw.blend;
+                    cost.depth_test = trace.gl_depth_enabled;
+                    cost.depth_write = trace.gl_depth_write;
+                    cost.depth_func = draw.depth_func;
+                    for (unsigned n = 0; n < 4; ++n)
+                        cost.color_mask |= unsigned(bool(draw.color_mask[n])) << n;
+                    cost.primitives = request.primitive_count;
+                    cost_open = draw_cost_probe.open([this](auto &field, const char *name) {
+                        field = reinterpret_cast<std::remove_reference_t<decltype(field)>>(
+                            gl_context->proc_address(name));
+                        return field != nullptr;
+                    });
+                }
                 return true;
             };
             const auto geometry_lookup = [&](uint32_t id, d3d9_gl::BufferSnapshotKind) {
@@ -2693,6 +2743,8 @@ struct D3d9HostDevice {
             const auto result =
                 submit(geometry_lookup, request, vertex_variant, pixel_variant, prepare_state);
             gl_draw_probe_end(probe);
+            if (cost_open)
+                draw_cost_probe.close(gl_present_trace_frame, cost);
             trace.session = unsigned(result.status);
             trace.geometry = unsigned(result.geometry.status);
             trace.may_have_submitted = result.may_have_submitted;
@@ -3768,6 +3820,8 @@ struct D3dxEffectHost {
     std::set<uint32_t> published_shaders;
     std::map<uint32_t, uint32_t> handle_tokens;
     std::unordered_map<uint32_t, uint32_t> handle_reverse;
+    // Recently used entries of handle_reverse.
+    std::array<std::pair<uint32_t, uint32_t>, 64> recent_handles{};
     std::map<std::string, uint32_t> strings;
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> pass_shaders;
     uint32_t dispatch_scratch = 0;
