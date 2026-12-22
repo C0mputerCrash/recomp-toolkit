@@ -440,7 +440,8 @@ void BinkOpen(X86 *c) {
     }
     if (!prepare_streams(*p))
         return;
-    if (skip_bink_enabled() || skip_startup_bink()) {
+    // A single frame is a picture, not a movie to sit through.
+    if (p->count > 1 && (skip_bink_enabled() || skip_startup_bink())) {
         // The game tests LastFrameNum == Frames to leave its movie loop.
         // Merely shortening the stream still permits the player to seek back
         // to frame one. Report completion immediately and never decode it.
@@ -598,6 +599,8 @@ void BinkDoFrame(X86 *c) {
         write_frame_count(rec, *p);
         return;
     }
+    if (p->count == 1 && p->have_frame)
+        return;
     if (decode_frame(*p, rec))
         return;
     // Let a guest leave its playback loop after a fatal decoder error.
@@ -633,7 +636,7 @@ void BinkNextFrame(X86 *c) {
             p->displayed = p->current;
             if (p->current < p->count) {
                 ++p->current;
-            } else if (bink_seek_frame(*p, 1)) {
+            } else if (p->count == 1 ? p->have_frame : bink_seek_frame(*p, 1)) {
                 p->current = 1;
                 p->t0 = p->paused ? p->paused_at : host_millis();
             }
@@ -798,8 +801,9 @@ void BinkWait(X86 *c) {
     uint32_t wait = 0;
     if (p && !p->skipped && !p->failed && !host_close_requested()) {
         // The ABI's millisecond expression truncates, rather than rounding.
-        int64_t due =
-            av_rescale_rnd((int64_t)(p->current - 1) * 1000, p->fps.den, p->fps.num, AV_ROUND_DOWN);
+        // A picture on display stays for its one frame before it comes round.
+        int64_t frames = p->count == 1 && p->displayed ? 1 : (int64_t)p->current - 1;
+        int64_t due = av_rescale_rnd(frames * 1000, p->fps.den, p->fps.num, AV_ROUND_DOWN);
         wait = p->paused || (uint32_t)(host_millis() - p->t0) < (uint64_t)due;
     }
     set_eax(c, wait);
