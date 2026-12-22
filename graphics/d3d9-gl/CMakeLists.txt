@@ -14,7 +14,7 @@ add_library(recomp_d3d9_gl STATIC frame_device.cpp gl_program_cache.cpp gl_shade
                                    d3d9_program_cache.cpp
                                    render_target.cpp render_target_cache.cpp sdl_gl_context.cpp)
 target_include_directories(recomp_d3d9_gl PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_features(recomp_d3d9_gl PUBLIC cxx_std_17)
+target_compile_features(recomp_d3d9_gl PUBLIC cxx_std_20)
 add_library(recomp_d3d9_gl_native_only INTERFACE)
 target_link_libraries(recomp_d3d9_gl_native_only INTERFACE recomp_d3d9_gl)
 if(RECOMP_D3D9_GL_NATIVE_ONLY)

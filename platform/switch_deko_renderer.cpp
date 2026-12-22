@@ -80,7 +80,7 @@ bool vertex_buffer_window(std::size_t bytes, std::uint32_t offset, std::uint32_t
 
 #ifdef RECOMP_D3D9_DEKO3D_JIT
 constexpr std::size_t jit_code_limit = 32 * 1024 * 1024;
-constexpr std::size_t jit_shader_limit = 256;
+constexpr std::size_t jit_shader_limit = 1024;
 #endif
 // Fixed vertex constants end with eight 4-row texture transforms. Fixed pixel
 // constants end with eight pairs of bump-mapping vectors.
@@ -698,22 +698,26 @@ struct Renderer::Impl {
         DkShader shader{};
         std::size_t allocation_size = 0;
         std::uint64_t last_used = 0, polled_frame = 0;
-        bool failed = false, pending = false;
+        bool failed = false, pending = false, reported = false;
         ~JitGpu() {
             if (memory)
                 dkMemBlockDestroy(memory);
         }
     };
     std::unique_ptr<ShaderJit> jit;
-    std::map<std::tuple<const ShaderProgram *, bool, bool>, std::unique_ptr<JitGpu>> jit_gpu;
+    std::map<std::tuple<const ShaderProgram *, bool, bool, std::uint32_t>, std::unique_ptr<JitGpu>>
+        jit_gpu;
     struct LastJit {
         const ShaderProgram *program = nullptr;
         JitGpu *gpu = nullptr;
+        std::uint32_t state = 0;
     };
-    std::array<LastJit, 5> last_jit{};
+    std::array<LastJit, 6> last_jit{};
+    bool state_shaders = true;
+    unsigned state_misses_logged = 0;
     struct PixelVariant {
         JitGpu *gpu = nullptr;
-        bool texture_2d = false, simple = false;
+        bool texture_2d = false, simple = false, state = false;
     };
     using PixelVariantCache = ShaderVariantCache<PixelVariant>;
     PixelVariantCache pixel_variants{};
@@ -872,6 +876,7 @@ struct Renderer::Impl {
         std::uint64_t checked_write_epoch = 0;
         unsigned mask = 0;
         bool samplers_2d = false;
+        std::uint64_t sampler_kinds = 0; // three bits per slot
         std::array<Image *, 16> images{};
         TextureSamplingKey sampling_key;
     };
@@ -1210,6 +1215,7 @@ struct Renderer::Impl {
     std::array<std::uint64_t, 4> metric_vertex{}, metric_pixel{};
     std::uint64_t metric_pixel_2d = 0;
     std::uint64_t metric_pixel_simple = 0;
+    std::uint64_t metric_pixel_state = 0;
     std::uint32_t width = 0, height = 0, backbuffer_format = 0;
     int slot = -1;
 
@@ -1782,8 +1788,8 @@ struct Renderer::Impl {
                                           timing_pass_count * 16);
                 const auto &color = resolved_targets.color_images[0];
                 timing_passes[timing_pass_count++] = {
-                    resolved_targets.width, resolved_targets.height, color ? color->format : 0,
-                    count, frame_draws};
+                    resolved_targets.width, resolved_targets.height,
+                    std::uint32_t(color ? color->format : DkImageFormat_None), count, frame_draws};
             }
             bound_targets = current;
             targets_valid = true;
@@ -2863,6 +2869,10 @@ struct Renderer::Impl {
         cached_uploads = !cached_flag || cached_flag[0] != '0';
         const char *arena_cache_flag = os_getenv("RECOMP_DEKO3D_ARENA_CONSTANT_CACHE");
         use_arena_constant_cache = !arena_cache_flag || arena_cache_flag[0] != '0';
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+        const char *state_flag = os_getenv("RECOMP_DEKO3D_STATE_SHADERS");
+        state_shaders = !state_flag || state_flag[0] != '0';
+#endif
         const char *stage_flag = os_getenv("RECOMP_DEKO3D_STAGE_TIMING");
         stage_timing = metrics && stage_flag && stage_flag[0] == '1';
         const char *capture_flag = os_getenv("RECOMP_DEKO3D_CAPTURE");
@@ -3706,17 +3716,20 @@ struct Renderer::Impl {
 
     const DkShader *jit_shader(const ShaderProgram &program, bool pixel,
                                const ShaderProgram *protect = nullptr, bool samplers_2d = false,
-                               bool simple_output = false) {
+                               bool simple_output = false, const PixelState *state = nullptr) {
         if (!jit)
             return nullptr;
         auto &last =
-            last_jit[pixel ? (simple_output ? (samplers_2d ? 4 : 3) : (samplers_2d ? 2 : 1)) : 0];
-        if (last.program != &program) {
-            const auto key = std::make_tuple(&program, samplers_2d, simple_output);
+            last_jit[state   ? 5
+                     : pixel ? (simple_output ? (samplers_2d ? 4 : 3) : (samplers_2d ? 2 : 1))
+                             : 0];
+        const auto state_key = state ? pixel_state_key(*state) | 0x80000000u : 0u;
+        if (last.program != &program || last.state != state_key) {
+            const auto key = std::make_tuple(&program, samplers_2d, simple_output, state_key);
             auto found = jit_gpu.find(key);
             if (found == jit_gpu.end())
                 found = jit_gpu.emplace(key, std::make_unique<JitGpu>()).first;
-            last = {&program, found->second.get()};
+            last = {&program, found->second.get(), state_key};
         }
         auto &gpu = *last.gpu;
         if (gpu.failed)
@@ -3729,7 +3742,7 @@ struct Renderer::Impl {
             return nullptr;
         std::vector<std::uint8_t> bytes;
         std::string error;
-        auto status = jit->request(program, pixel, bytes, error, samplers_2d, simple_output);
+        auto status = jit->request(program, pixel, bytes, error, samplers_2d, simple_output, state);
         gpu.polled_frame = jit_frame;
         gpu.pending = status == ShaderJit::Status::pending;
         if (gpu.pending)
@@ -3773,6 +3786,39 @@ struct Renderer::Impl {
             return nullptr;
         }
         return &gpu.shader;
+    }
+#endif
+
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+    // Shader compiled for exactly this alpha test, target count and set of
+    // texture kinds. Returns null when the generic variants must be used.
+    JitGpu *state_shader(const d3d9_gl::NativeDeviceState &native, const ShaderProgram &program,
+                         const ShaderProgram *protect, std::uint64_t kinds, PixelState state) {
+        const auto samplers = pixel_samplers(program);
+        for (unsigned remaining = program.ir.sampled_slots; remaining; remaining &= remaining - 1) {
+            const auto n = std::countr_zero(remaining);
+            const auto kind = unsigned(kinds >> (3 * n)) & 7u;
+            const auto declared = (samplers.cube >> n) & 1u     ? 1u
+                                  : (samplers.volume >> n) & 1u ? 2u
+                                                                : 0u;
+            if (kind == 3 && !declared)
+                state.shadow_slots |= std::uint16_t(1u << n);
+            else if (kind != declared)
+                return nullptr;
+        }
+        if (jit_shader(program, true, protect, false, false, &state))
+            return last_jit[5].gpu;
+        const auto found = jit_gpu.find(
+            std::make_tuple(&program, false, false, pixel_state_key(state) | 0x80000000u));
+        if (found != jit_gpu.end() && !found->second->reported && state_misses_logged < 128) {
+            found->second->reported = true;
+            ++state_misses_logged;
+            std::fprintf(stderr,
+                         "[deko3d-variant] missing ps=%016llx alpha=%u outputs=%u shadow=%x\n",
+                         (unsigned long long)trace_hash_bytecode(native.shader_bytecode_view(true)),
+                         state.alpha_func, state.outputs, state.shadow_slots);
+        }
+        return nullptr;
     }
 #endif
 
@@ -4195,6 +4241,11 @@ struct Renderer::Impl {
         prepared.sampling_key.capture(snapshot, pixel, mask);
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         prepared.samplers_2d = pixel && pixel_samplers_are_2d(mask, c.flags);
+        if (pixel)
+            for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+                const auto n = std::countr_zero(remaining);
+                prepared.sampler_kinds |= std::uint64_t(c.flags[n] & 7u) << (3 * n);
+            }
 #endif
         for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
             const auto n = std::countr_zero(remaining);
@@ -4970,6 +5021,7 @@ struct Renderer::Impl {
         const DkShader *jit_vs = nullptr, *jit_ps = nullptr;
         bool pixel_2d = false;
         bool pixel_simple = false;
+        bool pixel_state = false;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         if (!fixed_vs && !fast_vs)
             jit_vs = jit_shader(*vp, false);
@@ -4977,8 +5029,27 @@ struct Renderer::Impl {
             const bool use_2d = pp->ir.sampled_slots && prepared_textures[1].samplers_2d;
             const bool simple_output =
                 !raster.draw.alpha_test && !s.render_states[28] && !s.render_states[194];
-            const PixelVariantCache::Key key{pp, jit_vs ? vp : nullptr, jit_frame, use_2d,
-                                             simple_output};
+            PixelState wanted;
+            wanted.alpha_func = raster.draw.alpha_test
+                                    ? std::uint8_t(raster.draw.alpha_func - 0x0200u + 1u)
+                                    : std::uint8_t(0);
+            if (wanted.alpha_func == 8 || (wanted.alpha_func == 7 && !raster.draw.alpha_ref))
+                wanted.alpha_func = 0;
+            wanted.outputs = std::uint8_t(ptrs.size());
+            while (wanted.outputs && !ptrs[wanted.outputs - 1])
+                --wanted.outputs;
+            const bool use_state = state_shaders && !s.render_states[28] && !s.render_states[194] &&
+                                   !(request.type == 1 && s.render_states[156]) &&
+                                   !(wanted.alpha_func && raster.draw.alpha_ref >= 255);
+            const auto kinds = pp->ir.sampled_slots ? prepared_textures[1].sampler_kinds : 0;
+            const PixelVariantCache::Key key{
+                pp,
+                jit_vs ? vp : nullptr,
+                jit_frame,
+                use_2d,
+                simple_output,
+                use_state ? kinds | std::uint64_t(pixel_state_key(wanted) >> 16) << 48 | 1ull << 63
+                          : 0};
             auto selected = pixel_variants.find(key);
             if (!selected) {
                 PixelVariant variant{};
@@ -4991,7 +5062,12 @@ struct Renderer::Impl {
                     }
                     return shader != nullptr;
                 };
-                if (!(simple_output && use_2d && select(true, true)) &&
+                if (use_state) {
+                    if (auto *gpu =
+                            state_shader(native.state(), *pp, jit_vs ? vp : nullptr, kinds, wanted))
+                        variant = {gpu, false, false, true};
+                }
+                if (!variant.gpu && !(simple_output && use_2d && select(true, true)) &&
                     !(simple_output && select(false, true)) && !(use_2d && select(true, false)))
                     select(false, false);
                 // Failed and pending variants are retried on the next frame.
@@ -5003,6 +5079,7 @@ struct Renderer::Impl {
                 jit_ps = &selected->gpu->shader;
                 pixel_2d = selected->texture_2d;
                 pixel_simple = selected->simple;
+                pixel_state = selected->state;
             }
         }
 #endif
@@ -5236,6 +5313,7 @@ struct Renderer::Impl {
             ++metric_pixel[ps_mode];
             metric_pixel_2d += pixel_2d;
             metric_pixel_simple += pixel_simple;
+            metric_pixel_state += pixel_state;
         }
         if (bisect_mode) {
             const std::uint64_t vs_hash =
@@ -6057,7 +6135,8 @@ bool Renderer::present(std::string &error) {
                 "sparse_uniform_written/reserved=%llu/%llu "
                 "push_draws/ranges/bytes=%llu/%llu/%llu cpu_clean_bytes=%llu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
-                "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu ps_2d=%llu ps_simple=%llu\n",
+                "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu ps_2d=%llu ps_simple=%llu "
+                "ps_state=%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
                 i.timing_ns ? double(i.timing_ns) / 1e6 : -1.0, (unsigned long long)i.metric_draws,
                 (unsigned long long)i.metric_bytes, (unsigned long long)i.metric_waits,
@@ -6099,7 +6178,8 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
                 (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
                 (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3],
-                (unsigned long long)i.metric_pixel_2d, (unsigned long long)i.metric_pixel_simple);
+                (unsigned long long)i.metric_pixel_2d, (unsigned long long)i.metric_pixel_simple,
+                (unsigned long long)i.metric_pixel_state);
             if (i.stage_timing && i.metric_draw_samples) {
                 const auto us = [&](Impl::DrawStage stage) {
                     return double(i.metric_draw_stage_ns[stage]) / (1000. * i.metric_draw_samples);
@@ -6149,6 +6229,7 @@ bool Renderer::present(std::string &error) {
             i.metric_pixel = {};
             i.metric_pixel_2d = 0;
             i.metric_pixel_simple = 0;
+            i.metric_pixel_state = 0;
             if (i.timing_ns && i.timing_pass_count) {
                 std::string line;
                 char part[96];

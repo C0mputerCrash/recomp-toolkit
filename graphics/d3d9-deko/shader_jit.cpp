@@ -56,7 +56,7 @@ struct ShaderJit::Impl {
     };
     std::mutex mutex;
     std::condition_variable wake;
-    std::map<std::tuple<const ShaderProgram *, bool, bool>, Entry> entries;
+    std::map<std::tuple<const ShaderProgram *, bool, bool, std::uint32_t>, Entry> entries;
     std::deque<Entry *> jobs;
     pthread_t thread{};
     std::size_t accepted = 0;
@@ -117,16 +117,19 @@ ShaderJit::~ShaderJit() = default;
 
 ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
                                      std::vector<std::uint8_t> &dksh, std::string &error,
-                                     bool samplers_2d, bool simple_output) {
-    if ((samplers_2d || simple_output) && !pixel)
+                                     bool samplers_2d, bool simple_output,
+                                     const PixelState *state) {
+    if ((samplers_2d || simple_output || state) && !pixel)
         return Status::unsupported;
     auto &i = *impl_;
     std::lock_guard<std::mutex> lock(i.mutex);
-    const auto key = std::make_tuple(&program, samplers_2d, simple_output);
+    const auto key = std::make_tuple(&program, samplers_2d, simple_output,
+                                     state ? pixel_state_key(*state) | 0x80000000u : 0u);
     auto found = i.entries.find(key);
     if (found == i.entries.end()) {
-        auto source =
-            specialize(program, pixel, jit_sources::common, jit_sources::vsh, jit_sources::fsh);
+        auto source = state ? specialize_pixel_state(program, *state)
+                            : specialize(program, pixel, jit_sources::common, jit_sources::vsh,
+                                         jit_sources::fsh);
         if (source.empty() || (samplers_2d && !specialize_pixel_sampler_2d(source)) ||
             (simple_output && !specialize_pixel_simple_output(source))) {
             i.entries[key].status = Status::unsupported;
@@ -147,7 +150,7 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
         dump_source(resources, source, pixel);
         // Specialized variants are shipped as offline-compiled cache entries.
         // Fall back to the generic shader when the cache lacks this variant.
-        if (samplers_2d || simple_output) {
+        if (samplers_2d || simple_output || state) {
             i.entries[key].status = Status::unsupported;
             return Status::unsupported;
         }

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "shader_program.h"
+#include "shader_specialize.h"
 
 #include <memory>
 
@@ -16,7 +16,8 @@ class ShaderJit {
     ShaderJit &operator=(const ShaderJit &) = delete;
 
     Status request(const ShaderProgram &program, bool pixel, std::vector<std::uint8_t> &dksh,
-                   std::string &error, bool samplers_2d = false, bool simple_output = false);
+                   std::string &error, bool samplers_2d = false, bool simple_output = false,
+                   const PixelState *state = nullptr);
     std::uint64_t cache_hits();
     std::uint64_t cache_misses();
 
