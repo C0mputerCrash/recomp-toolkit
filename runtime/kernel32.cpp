@@ -3387,11 +3387,11 @@ void dump_scheduler_locked(const char *what, size_t me) {
     fprintf(stderr, "[sched] %s (thread %zu); baton %zu; %zu threads:\n", what, me, g_baton,
             threads().size());
     for (GuestThread *t : threads())
-        fprintf(stderr, "[sched]   %zu: handle %08x id %u%s%s%s%s suspend=%d wait=%s n=%u%s\n",
+        fprintf(stderr, "[sched]   %zu: handle %08x id %u%s%s%s%s%s suspend=%d wait=%s n=%u%s\n",
                 t->index, t->handle, t->id, t->is_main ? " main" : "",
                 t->spawned ? " spawned" : " not-spawned", t->finished ? " finished" : "",
-                t->blocked ? " blocked" : "", t->suspend_count, wait_kind_name(t->wait_kind),
-                t->wait_n, t->has_deadline ? " timed" : " untimed");
+                t->blocked ? " blocked" : "", t->detached ? " running" : "", t->suspend_count,
+                wait_kind_name(t->wait_kind), t->wait_n, t->has_deadline ? " timed" : " untimed");
     uint32_t n = g_handoff_count < 16 ? g_handoff_count : 16;
     fprintf(stderr, "[sched] last %u hand-offs, oldest first:\n", n);
     for (uint32_t k = 0; k < n; ++k) {
@@ -3790,7 +3790,11 @@ void sched_run_others_locked(size_t me, const char *why) {
         double deadline = sched_earliest_deadline_locked();
         if (deadline == 0.0) {
             static bool told = false;
-            if (!told) {
+            // A detached thread is running guest code and can still signal.
+            const bool running =
+                std::any_of(threads().begin(), threads().end(),
+                            [](const GuestThread *t) { return t->detached && !t->finished; });
+            if (!told && !running) {
                 told = true;
                 dump_scheduler_locked("every guest thread is blocked with no deadline "
                                       "and nothing left to signal them",
