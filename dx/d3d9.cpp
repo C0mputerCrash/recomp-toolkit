@@ -213,15 +213,17 @@ static void yield_after_light_frame() {
     }();
     static uint64_t last = 0;
     const uint32_t draws = g_frame_draws.exchange(0, std::memory_order_relaxed);
-    if (budget_ns && draws <= 64 && last && dx_bink_still_open()) {
+    const bool light = draws <= 16 || (draws <= 64 && dx_bink_still_open());
+    if (budget_ns && light && last) {
         while (os_monotonic_ns() - last < budget_ns && host_guest_yield()) {
         }
     }
     last = os_monotonic_ns();
 }
-void sched_metrics_present();
+void sched_metrics_present(uint32_t draws);
+static uint32_t g_draws = 0;
 static void note_d3d9_present(int w, int h) {
-    sched_metrics_present();
+    sched_metrics_present(g_draws);
 #if defined(_WIN32)
     if (DrawBatchStudy::enabled())
         g_draw_batch_study.present();
@@ -5800,8 +5802,6 @@ void Dev_SetTexture(X86 *c) {
         d3d9_bind_slot(dev, binding_slot, tex ? tex->id : 0);
     com_ret(c, bridge_result(c, status));
 }
-
-static uint32_t g_draws = 0;
 
 static const char *prim_name(uint32_t type) {
     switch (type) {

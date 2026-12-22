@@ -3797,7 +3797,8 @@ double sched_slice_seconds() {
 
 } // namespace
 
-void sched_metrics_present() {
+void sched_metrics_present(uint32_t draws) {
+    static uint32_t reported_draws = 0;
     if (!sched_metrics_enabled() || !t_is_guest || t_self != 0)
         return;
     std::unique_lock<std::mutex> lock(g_sched_m);
@@ -3822,9 +3823,11 @@ void sched_metrics_present() {
     const double scale = 1e6 * report.frames;
     fprintf(stderr,
             "[sched-metrics] frames=%llu wall_ms=%.3f main_baton_ms=%.3f "
-            "main_blocked_ms=%.3f waits=%llu\n",
+            "main_blocked_ms=%.3f waits=%llu draws=%.1f\n",
             (unsigned long long)report.frames, elapsed / scale, report.baton_ns / scale,
-            report.blocked_ns / scale, (unsigned long long)report.calls);
+            report.blocked_ns / scale, (unsigned long long)report.calls,
+            double(draws - reported_draws) / report.frames);
+    reported_draws = draws;
     for (size_t n = 0; n < report.held_ns.size(); ++n)
         if (report.held_ns[n] / scale >= 0.05)
             fprintf(stderr,

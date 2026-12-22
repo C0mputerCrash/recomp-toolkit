@@ -234,6 +234,13 @@ struct NativeTargetBinding {
     bool volume = false;
 };
 
+// Links one transform write to the revision it replaced, so a synchronization
+// can follow the chain back instead of comparing every matrix.
+struct NativeTransformChange {
+    std::uint64_t revision = 0, previous = 0;
+    std::uint32_t state = 0;
+};
+
 struct NativeDeviceSnapshot {
     std::array<std::uint32_t, 256> render_states{};
     std::bitset<256> render_state_valid{};
@@ -253,6 +260,8 @@ struct NativeDeviceSnapshot {
     std::map<std::uint32_t, bool> light_enabled;
     std::map<std::uint32_t, std::array<float, 4>> clip_planes;
     std::map<std::uint32_t, std::array<float, 16>> transforms;
+    std::array<NativeTransformChange, 16> transform_changes{};
+    std::uint32_t transform_change_count = 0;
     std::uint32_t indices = 0, fvf = 0, vertex_shader = 0, pixel_shader = 0, declaration = 0;
     std::array<float, 512 * 4> vertex_float_constants{};
     std::array<float, 224 * 4> pixel_float_constants{};
@@ -267,7 +276,7 @@ struct NativeDeviceSnapshot {
     std::array<std::uint64_t, 2> constant_revision{};
 };
 
-// Revisions from the last successful synchronization of the same source.
+// Category revisions of one side right after a successful synchronization.
 struct NativeSyncRevisions {
     std::uint64_t raster = 0, fixed = 0, transform = 0, sampling = 0;
     std::array<std::uint64_t, 2> constants{};
@@ -371,7 +380,8 @@ class NativeDeviceState {
     }
     void restore_snapshot(const NativeDeviceSnapshot &snapshot);
     void sync_snapshot(const NativeDeviceSnapshot &snapshot,
-                       const NativeSyncRevisions *previous = nullptr);
+                       const NativeSyncRevisions *previous = nullptr,
+                       const NativeSyncRevisions *previous_own = nullptr);
     bool create_state_block(std::uint32_t type, NativeStateBlock &block) const;
     bool begin_state_block();
     bool end_state_block(NativeStateBlock &block);

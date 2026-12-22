@@ -1,6 +1,7 @@
 #include "x86.h"
 #include "profile.h"
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -30,21 +31,38 @@ void recomp_dispatch_init(RecompDispatchEntry *entries, const RecompDispatchTabl
     }
 }
 
+// Indirect calls reach a small set of targets over and over, and a sorted table
+// needs one cache miss per search step. Each slot packs a target with its table
+// index; a hit is still checked against the table, so modules share the cache.
+static const RecompDispatchEntry *sorted_lookup(const RecompDispatchTable *table, uint32_t target) {
+    static std::atomic<uint64_t> recent[8192];
+    const uint32_t count = table->count;
+    const RecompDispatchEntry *entries = table->entries;
+    if (!count || target < entries[0].address || target > entries[count - 1].address)
+        return nullptr;
+    std::atomic<uint64_t> &slot = recent[(target * 0x9e3779b1u) >> 19];
+    const uint64_t packed = slot.load(std::memory_order_relaxed);
+    const uint32_t index = (uint32_t)packed;
+    if ((uint32_t)(packed >> 32) == target && index < count && entries[index].address == target)
+        return entries[index].fn ? &entries[index] : nullptr;
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (entries[mid].address < target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == count || entries[lo].address != target || !entries[lo].fn)
+        return nullptr;
+    slot.store((uint64_t)target << 32 | lo, std::memory_order_relaxed);
+    return &entries[lo];
+}
+
 const RecompDispatchEntry *recomp_dispatch_lookup(const RecompDispatchTable *table,
                                                   uint32_t target) {
-    if (!table->span) {
-        uint32_t lo = 0, hi = table->count;
-        while (lo < hi) {
-            uint32_t mid = lo + (hi - lo) / 2;
-            if (table->entries[mid].address < target)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        return lo < table->count && table->entries[lo].address == target && table->entries[lo].fn
-                   ? &table->entries[lo]
-                   : nullptr;
-    }
+    if (!table->span)
+        return sorted_lookup(table, target);
     uint32_t offset = target - table->base;
     if (offset >= table->span)
         return nullptr;

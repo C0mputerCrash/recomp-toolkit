@@ -3484,9 +3484,7 @@ struct D3d9HostDevice {
                 native_uniform_state_valid = false;
                 native_geometry_state_valid = false;
             }
-            native_uniform_state_valid = sync_native_uniform_state_from_bridge();
-            native_shader_state_valid = sync_native_shader_state_from_bridge();
-            native_geometry_state_valid = sync_native_geometry_state_from_bridge();
+            sync_native_state_from_bridge();
         }
         return result;
     }

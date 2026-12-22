@@ -118,7 +118,10 @@ std::string vfs_resolve(const VfsPath &path, int op) {
         if (op != VFS_READ && op != VFS_LIST)
             return {};
     }
-    std::string found = resolve_root(path, op == VFS_WRITE || op == VFS_RENAME_DST);
+    // The installed resolver already searched the game root through its listings.
+    std::string found = OS_PRIVATE_FILE_TREE && g_resolve
+                            ? std::string()
+                            : resolve_root(path, op == VFS_WRITE || op == VFS_RENAME_DST);
     if (found.empty() && op == VFS_READ && g_missing_read) {
         std::string host;
         if (g_missing_read(rel, host) && !host.empty())

@@ -82,6 +82,37 @@ std::uint64_t next_transform_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return revision.fetch_add(1, std::memory_order_relaxed) + 1;
 }
+
+void note_transform_change(NativeDeviceSnapshot &snapshot, std::uint32_t state) {
+    const std::uint64_t previous = snapshot.transform_revision;
+    snapshot.transform_revision = next_transform_revision();
+    auto &changes = snapshot.transform_changes;
+    changes[snapshot.transform_change_count++ % changes.size()] = {snapshot.transform_revision,
+                                                                   previous, state};
+}
+
+template <std::size_t Size>
+bool transform_changes_since(const NativeDeviceSnapshot &snapshot, std::uint64_t since,
+                             std::array<std::uint32_t, Size> &states, std::size_t &count) {
+    std::uint64_t revision = snapshot.transform_revision;
+    count = 0;
+    if (revision == since)
+        return true;
+    for (; count < Size; ++count) {
+        const auto &change =
+            snapshot.transform_changes[(snapshot.transform_change_count - 1 - count) % Size];
+        if (change.revision != revision)
+            return false;
+        states[count] = change.state;
+        revision = change.previous;
+        if (revision == since) {
+            ++count;
+            return true;
+        }
+    }
+    return false;
+}
+
 std::uint64_t next_raster_revision() {
     static std::atomic<std::uint64_t> revision{0};
     return revision.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1208,7 +1239,7 @@ bool NativeDeviceState::set_transform(std::uint32_t state, const float *matrix, 
     const auto it = state_.transforms.find(state);
     if (it == state_.transforms.end() || it->second != value) {
         state_.transforms[state] = value;
-        state_.transform_revision = next_transform_revision();
+        note_transform_change(state_, state);
         changed();
     }
     return true;
@@ -1936,7 +1967,15 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
 }
 
 void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
-                                      const NativeSyncRevisions *previous) {
+                                      const NativeSyncRevisions *previous,
+                                      const NativeSyncRevisions *previous_own) {
+    // A category is settled while neither side wrote it since the last call.
+    const NativeSyncRevisions own(state_), theirs(src);
+    const bool known = previous && previous_own;
+    const auto settled = [&](auto category) {
+        return known && category(*previous) == category(theirs) &&
+               category(*previous_own) == category(own);
+    };
     auto update = [](auto &dst, const auto &value) {
         if (dst == value)
             return false;
@@ -1951,7 +1990,7 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     };
     bool differs = false;
     bool raster = false;
-    if (!previous || previous->raster != src.raster_revision) {
+    if (!settled([](const auto &r) { return r.raster; })) {
         raster = update(state_.render_states, src.render_states);
         raster |= update(state_.render_state_valid, src.render_state_valid);
     }
@@ -1980,7 +2019,7 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
         state_.raster_revision = next_raster_revision();
 
     bool fixed = false;
-    if (!previous || previous->fixed != src.fixed_revision) {
+    if (!settled([](const auto &r) { return r.fixed; })) {
         fixed = update(state_.texture_stage_states, src.texture_stage_states);
         fixed |= update(state_.texture_stage_state_valid, src.texture_stage_state_valid);
         fixed |= update_bytes(state_.material, src.material);
@@ -2006,18 +2045,38 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     }
     if (fixed)
         state_.fixed_revision = next_fixed_revision();
-    const bool transforms = (!previous || previous->transform != src.transform_revision) &&
-                            update(state_.transforms, src.transforms);
+    bool transforms = false;
+    if (!settled([](const auto &r) { return r.transform; })) {
+        std::array<std::uint32_t, std::tuple_size_v<decltype(src.transform_changes)>>
+            changed_states;
+        bool listed = known;
+        for (const bool source : {false, true}) {
+            std::size_t count = 0;
+            listed = listed &&
+                     transform_changes_since(source ? src : state_,
+                                             source ? previous->transform : previous_own->transform,
+                                             changed_states, count);
+            for (std::size_t n = 0; listed && n < count; ++n) {
+                const auto value = src.transforms.find(changed_states[n]);
+                if (value == src.transforms.end())
+                    listed = false;
+                else
+                    transforms |= update(state_.transforms[changed_states[n]], value->second);
+            }
+        }
+        if (!listed)
+            transforms |= update(state_.transforms, src.transforms);
+    }
     if (transforms)
         state_.transform_revision = next_transform_revision();
 
     bool vs_constants = false, ps_constants = false;
-    if (!previous || previous->constants[0] != src.constant_revision[0]) {
+    if (!settled([](const auto &r) { return r.constants[0]; })) {
         vs_constants = update_bytes(state_.vertex_float_constants, src.vertex_float_constants);
         vs_constants |= update(state_.vertex_int_constants, src.vertex_int_constants);
         vs_constants |= update(state_.vertex_bool_constants, src.vertex_bool_constants);
     }
-    if (!previous || previous->constants[1] != src.constant_revision[1]) {
+    if (!settled([](const auto &r) { return r.constants[1]; })) {
         ps_constants = update_bytes(state_.pixel_float_constants, src.pixel_float_constants);
         ps_constants |= update(state_.pixel_int_constants, src.pixel_int_constants);
         ps_constants |= update(state_.pixel_bool_constants, src.pixel_bool_constants);
@@ -2025,7 +2084,7 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
     state_.constant_revision[0] += vs_constants;
     state_.constant_revision[1] += ps_constants;
 
-    if (!previous || previous->sampling != src.sampling_revision) {
+    if (!settled([](const auto &r) { return r.sampling; })) {
         bool sampling = update(state_.sampler_states, src.sampler_states);
         sampling |= update(state_.sampler_state_valid, src.sampler_state_valid);
         const bool textures = update(state_.textures, src.textures);
@@ -2370,7 +2429,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             auto current = next.transforms.find(index);
             if (current == next.transforms.end() || current->second != value) {
                 next.transforms[index] = value;
-                next.transform_revision = next_transform_revision();
+                note_transform_change(next, index);
                 differs = true;
             }
         }

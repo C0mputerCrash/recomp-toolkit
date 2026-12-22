@@ -150,12 +150,14 @@ bool list_name_index(const std::string &dir,
                      std::vector<std::pair<std::string, std::string>> *out) {
     out->clear();
     std::lock_guard<std::mutex> lock(dir_index_mutex());
-    OsStat st;
-    if (os_stat(dir.c_str(), &st) != 0 || !st.is_dir)
-        return false;
-    std::unordered_map<std::string, DirIndex>::iterator it;
-    if (!dir_refresh(dir, st, &it))
-        return false;
+    OsStat st{};
+    std::unordered_map<std::string, DirIndex>::iterator it = dir_index().find(dir);
+    if (!OS_PRIVATE_FILE_TREE || it == dir_index().end()) {
+        if (os_stat(dir.c_str(), &st) != 0 || !st.is_dir)
+            return false;
+        if (!dir_refresh(dir, st, &it))
+            return false;
+    }
     out->assign(it->second.entries.begin(), it->second.entries.end());
     return true;
 }
@@ -168,6 +170,27 @@ void invalidate_name_index() {
     dir_index().clear();
 }
 
+#if OS_PRIVATE_FILE_TREE
+// Read-only resolution from the listings alone. A path that is not a directory
+// fails to list, which is the answer a stat would have given.
+bool resolve_indexed(const std::string &root, const std::vector<std::string> &comps,
+                     std::string *out) {
+    std::lock_guard<std::mutex> lock(dir_index_mutex());
+    std::string host = root;
+    for (const std::string &name : comps) {
+        auto dir = dir_index().find(host);
+        if (dir == dir_index().end() && !dir_refresh(host, OsStat{}, &dir))
+            return false;
+        const auto hit = dir->second.by_lower.find(lower(name));
+        if (hit == dir->second.by_lower.end())
+            return false;
+        host += "/" + hit->second;
+    }
+    *out = std::move(host);
+    return true;
+}
+#endif
+
 // Mutating walks reject symlinks beneath the configured root: a profile link
 // must never turn a guest write or delete into a mutation of a lower tier.
 bool resolve_in(const std::string &root, const std::string &rel, bool create, bool mutation,
@@ -177,6 +200,11 @@ bool resolve_in(const std::string &root, const std::string &rel, bool create, bo
     std::vector<std::string> comps;
     if (!split(rel, &comps))
         return false;
+#if OS_PRIVATE_FILE_TREE
+    if (!create && !mutation && !comps.empty() &&
+        std::find(comps.begin(), comps.end(), "..") == comps.end())
+        return resolve_indexed(root, comps, out);
+#endif
     std::string host = root;
     OsStat st;
     if (os_stat(host.c_str(), &st) != 0 || !st.is_dir)

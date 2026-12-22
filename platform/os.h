@@ -60,6 +60,15 @@ const char *os_platform_name(void);
 // ---------------------------------------------------------------------------
 // Paths. UTF-8 everywhere; the Win32 implementation converts.
 // ---------------------------------------------------------------------------
+// Nothing else writes the game tree while a console title runs, and every stat
+// is a storage request there, so listings hold until the process itself writes.
+#ifndef OS_PRIVATE_FILE_TREE
+#ifdef __SWITCH__
+#define OS_PRIVATE_FILE_TREE 1
+#else
+#define OS_PRIVATE_FILE_TREE 0
+#endif
+#endif
 typedef struct OsStat {
     uint64_t size;
     int64_t atime, mtime, ctime; // seconds since the epoch

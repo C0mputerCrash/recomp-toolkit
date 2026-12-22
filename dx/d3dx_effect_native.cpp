@@ -1142,6 +1142,7 @@ struct CachedKeys {
     bool ok = false;
     EffectKeys keys;
     FxError error;
+    std::unique_ptr<d3d9_gl::NativeStateBlock> block;
 };
 
 struct BytesHash {
@@ -1182,7 +1183,8 @@ struct D3dxEffect {
     bool started = false;
     uint32_t begin_flags = 0;
     uint32_t creation_flags = 0;
-    std::optional<d3d9_gl::NativeStateBlock> saved;
+    // Points into saved_keys, whose blocks keep their masks between Begin calls.
+    d3d9_gl::NativeStateBlock *saved = nullptr;
     bool lost = false;
     bool manager_mode = false;
     EffectBatch batch{};
@@ -4038,7 +4040,7 @@ rust::Vec<uint32_t> d3dx_effect_pool_texture_refs(const D3dxEffectPool &pool) {
 D3d9BindingsResult d3dx_effect_saved_bindings(const D3dxEffect &effect) {
     D3d9BindingsResult out{};
     out.status = ok_status();
-    if (effect.saved.has_value())
+    if (effect.saved)
         out.live = bindings_from_state_block(*effect.saved);
     return out;
 }
@@ -4642,11 +4644,18 @@ ValueResult d3dx_effect_begin(D3dxEffect &effect, D3d9Device &device, uint32_t f
         }
         if (!it->second.ok)
             return {failed("ID3DXEffect::Begin", it->second.error), 0u};
-        auto &snap = effect.saved.emplace();
-        if (!capture_effect_snapshot(device, it->second.keys, snap, err)) {
-            effect.saved.reset();
-            return {failed("ID3DXEffect::Begin", err), 0u};
+        auto &block = it->second.block;
+        if (block) {
+            if (!device.native.state().capture_state_block(*block))
+                return {failed("ID3DXEffect::Begin", invalid_arg("effect state capture failed")),
+                        0u};
+        } else {
+            auto created = std::make_unique<d3d9_gl::NativeStateBlock>();
+            if (!capture_effect_snapshot(device, it->second.keys, *created, err))
+                return {failed("ID3DXEffect::Begin", err), 0u};
+            block = std::move(created);
         }
+        effect.saved = block.get();
     }
     effect.begin_flags = flags;
     effect.started = true;
@@ -4711,7 +4720,7 @@ Status d3dx_effect_set_state_manager(D3dxEffect &effect, bool active) {
     effect.manager_mode = active;
     effect.batch = {EffectBatchKind::ManagerChange, 0u};
     if (active)
-        effect.saved.reset();
+        effect.saved = nullptr;
     return ok_status();
 }
 
@@ -4727,9 +4736,9 @@ Status d3dx_effect_end(D3dxEffect &effect, D3d9Device &device) {
         return invalid_call("ID3DXEffect::End");
     if (!effect.started)
         return ok_status();
-    if (!effect.manager_mode && (effect.begin_flags & 1u) == 0 && effect.saved.has_value())
+    if (!effect.manager_mode && (effect.begin_flags & 1u) == 0 && effect.saved)
         device.native.state().apply_state_block(*effect.saved);
-    effect.saved.reset();
+    effect.saved = nullptr;
     effect.started = false;
     effect.pass = -1;
     return ok_status();
@@ -4738,7 +4747,7 @@ Status d3dx_effect_end(D3dxEffect &effect, D3d9Device &device) {
 Status d3dx_effect_on_lost(D3dxEffect &effect, D3d9Device &device) {
     if (effect.batch.active())
         return invalid_call("ID3DXEffect::OnLostDevice");
-    effect.saved.reset();
+    effect.saved = nullptr;
     effect.started = false;
     effect.pass = -1;
     effect.lost = true;
@@ -4749,7 +4758,7 @@ Status d3dx_effect_on_lost(D3dxEffect &effect, D3d9Device &device) {
 Status d3dx_effect_on_reset(D3dxEffect &effect, D3d9Device &) {
     if (effect.batch.active())
         return invalid_call("ID3DXEffect::OnResetDevice");
-    effect.saved.reset();
+    effect.saved = nullptr;
     effect.started = false;
     effect.pass = -1;
     effect.lost = false;
@@ -4757,7 +4766,7 @@ Status d3dx_effect_on_reset(D3dxEffect &effect, D3d9Device &) {
 }
 
 void d3dx_effect_shutdown(D3dxEffect &effect, D3d9Device &) {
-    effect.saved.reset();
+    effect.saved = nullptr;
     effect.started = false;
     effect.pass = -1;
     effect.batch = {};

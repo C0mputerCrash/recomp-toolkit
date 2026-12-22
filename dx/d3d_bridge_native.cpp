@@ -3803,15 +3803,19 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     const auto source_revision = snapshot.revision;
     const bool same_destination =
         src.synced_destination == &dst &&
-        src.synced_destination_revision == dst.state().snapshot().revision;
-    if (same_destination && src.synced_source_revision == source_revision)
+        src.synced_destination_revision <= dst.state().snapshot().revision;
+    if (same_destination && src.synced_source_revision == source_revision &&
+        src.synced_destination_revision == dst.state().snapshot().revision)
         return;
     const auto shader_revision = src.native.state().shader_revision();
-    const bool same_shaders = same_destination && src.synced_shader_revision == shader_revision;
+    const bool same_shaders =
+        same_destination && src.synced_shader_revision == shader_revision &&
+        src.synced_destination_shader_revision == dst.state().shader_revision();
     const std::array<uint32_t, 2> old_shaders{dst.state().get_shader(false),
                                               dst.state().get_shader(true)};
     dst.state().sync_snapshot(
-        snapshot, same_destination && src.synced_categories ? &*src.synced_categories : nullptr);
+        snapshot, same_destination && src.synced_categories ? &*src.synced_categories : nullptr,
+        same_destination && src.synced_own_categories ? &*src.synced_own_categories : nullptr);
     bool synced = true;
     for (const bool pixel : {false, true}) {
         const uint32_t handle = src.native.state().get_shader(pixel);
@@ -3838,7 +3842,9 @@ void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &ds
     src.synced_source_revision = source_revision;
     src.synced_destination_revision = dst.state().snapshot().revision;
     src.synced_shader_revision = shader_revision;
+    src.synced_destination_shader_revision = dst.state().shader_revision();
     src.synced_categories.emplace(snapshot);
+    src.synced_own_categories.emplace(dst.state().snapshot());
 }
 
 } // namespace recomp::d3d
