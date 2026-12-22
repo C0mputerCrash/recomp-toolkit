@@ -3361,8 +3361,21 @@ static void efx_update_texture_refs(ComObj *fx, bool shared, uint32_t old_id, ui
     auto counts = recomp::d3d::d3dx_effect_texture_ref_counts(*host->value, old_id, new_id);
     if (!efx_texture_ref_allowed(new_id, host->device_id, true))
         counts.second = 0;
-    efx_reconcile_texture_ref(host->texture_refs, old_id, counts.first);
-    efx_reconcile_texture_ref(host->texture_refs, new_id, counts.second);
+    // The usual change swaps one texture for another. Reuse the set node.
+    auto &refs = host->texture_refs;
+    if (old_id && new_id && !counts.first && counts.second && !refs.count(new_id)) {
+        if (auto node = refs.extract(old_id)) {
+            node.value() = new_id;
+            refs.insert(std::move(node));
+            if (ComObj *o = com_get(new_id))
+                com_addref(o);
+            if (ComObj *o = com_get(old_id))
+                com_release(o);
+            return;
+        }
+    }
+    efx_reconcile_texture_ref(refs, old_id, counts.first);
+    efx_reconcile_texture_ref(refs, new_id, counts.second);
 }
 
 static void efx_refresh_textures(ComObj *fx) {

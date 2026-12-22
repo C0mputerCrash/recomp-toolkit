@@ -241,6 +241,13 @@ struct NativeTransformChange {
     std::uint32_t state = 0;
 };
 
+// The float registers one constant revision wrote. A revision without a record
+// may have changed anything.
+struct NativeConstantChange {
+    std::uint64_t revision = 0;
+    std::uint16_t first = 0, end = 0;
+};
+
 struct NativeDeviceSnapshot {
     std::array<std::uint32_t, 256> render_states{};
     std::bitset<256> render_state_valid{};
@@ -274,6 +281,7 @@ struct NativeDeviceSnapshot {
                   stream_binding_revision = 0, vertex_layout_revision = 0,
                   target_binding_revision = 0;
     std::array<std::uint64_t, 2> constant_revision{};
+    std::array<std::array<NativeConstantChange, 32>, 2> constant_changes{};
 };
 
 // Category revisions of one side right after a successful synchronization.

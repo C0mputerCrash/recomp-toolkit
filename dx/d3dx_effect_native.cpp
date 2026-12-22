@@ -1168,6 +1168,14 @@ struct D3dxEffectPool {
           state(std::make_shared<PoolMutexState>()) {}
 };
 
+// The names one shader or preshader blob reads. The blobs live as long as the
+// effect and never change, so their address identifies them.
+struct CtabNames {
+    bool valid = false, preshader_valid = false;
+    std::vector<CtabConstInfo> constants;
+    std::optional<std::pair<const uint8_t *, size_t>> preshader;
+};
+
 struct D3dxEffect {
     uint32_t id = g_next_effect.fetch_add(1u, std::memory_order_relaxed);
     uint64_t source_hash = 0;
@@ -1198,6 +1206,7 @@ struct D3dxEffect {
     std::map<std::pair<uint32_t, bool>, CachedKeys> saved_keys;
     mutable bool texture_params_init = false;
     mutable std::vector<size_t> texture_params;
+    mutable std::unordered_map<const uint8_t *, CtabNames> ctab_names;
 
     ~D3dxEffect() {
         if (pool) {
@@ -2528,11 +2537,17 @@ bool sampler_uses_name(const D3dxEffect &effect, size_t index, const std::vector
 
 bool ctab_uses_name(const D3dxEffect &effect, const uint8_t *code, size_t len,
                     const std::vector<uint8_t> &name) {
-    std::vector<CtabConstInfo> constants;
-    FxError err{};
-    if (!parse_ctab(code, len, constants, err))
+    const auto [it, inserted] = effect.ctab_names.try_emplace(code);
+    CtabNames &names = it->second;
+    if (inserted) {
+        FxError err{};
+        names.valid = parse_ctab(code, len, names.constants, err);
+        names.preshader_valid =
+            names.valid && preshader::shader_preshader(code, len, names.preshader, err);
+    }
+    if (!names.valid)
         return true;
-    for (const auto &c : constants) {
+    for (const auto &c : names.constants) {
         if (c.name == name)
             return true;
         if (c.register_set == kD3dxrsSampler) {
@@ -2541,11 +2556,10 @@ bool ctab_uses_name(const D3dxEffect &effect, const uint8_t *code, size_t len,
                 return true;
         }
     }
-    std::optional<std::pair<const uint8_t *, size_t>> ps;
-    if (!preshader::shader_preshader(code, len, ps, err))
+    if (!names.preshader_valid)
         return true;
-    if (ps.has_value())
-        return ctab_uses_name(effect, ps->first, ps->second, name);
+    if (names.preshader.has_value())
+        return ctab_uses_name(effect, names.preshader->first, names.preshader->second, name);
     return false;
 }
 

@@ -37,7 +37,8 @@ template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &
 
 template <std::size_t Stride, bool Compare, std::size_t N, typename T, std::size_t Size>
 bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> &source,
-                          std::array<T, Size> &destination) {
+                          std::array<T, Size> &destination, std::size_t *changed_first = nullptr,
+                          std::size_t *changed_end = nullptr) {
     static_assert(Size == N * Stride);
     bool changed = false;
     auto copy = [&](std::size_t first, std::size_t end) {
@@ -48,6 +49,10 @@ bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> 
                 return;
         }
         std::memcpy(destination.data() + offset, source.data() + offset, bytes);
+        if (changed_first) {
+            *changed_first = changed ? std::min(*changed_first, first) : first;
+            *changed_end = changed ? std::max(*changed_end, end) : end;
+        }
         changed = true;
     };
     if (mask.all()) {
@@ -111,6 +116,45 @@ bool transform_changes_since(const NativeDeviceSnapshot &snapshot, std::uint64_t
         }
     }
     return false;
+}
+
+// Records what the current constant revision wrote.
+void note_constant_change(NativeDeviceSnapshot &snapshot, bool pixel, std::size_t first,
+                          std::size_t end) {
+    auto &changes = snapshot.constant_changes[pixel];
+    const auto revision = snapshot.constant_revision[pixel];
+    changes[revision % changes.size()] = {revision, static_cast<std::uint16_t>(first),
+                                          static_cast<std::uint16_t>(end)};
+}
+
+bool constant_changes_known(const NativeDeviceSnapshot &snapshot, bool pixel, std::uint64_t since) {
+    const auto &changes = snapshot.constant_changes[pixel];
+    const auto revision = snapshot.constant_revision[pixel];
+    if (since > revision || revision - since > changes.size())
+        return false;
+    for (auto at = since; at != revision; ++at)
+        if (changes[(at + 1) % changes.size()].revision != at + 1)
+            return false;
+    return true;
+}
+
+// Copies the float registers either side wrote since they last agreed.
+template <std::size_t Size>
+bool copy_constant_changes(const NativeDeviceSnapshot &log, bool pixel, std::uint64_t since,
+                           const std::array<float, Size> &source,
+                           std::array<float, Size> &destination) {
+    bool changed = false;
+    const auto &changes = log.constant_changes[pixel];
+    for (auto at = since; at != log.constant_revision[pixel]; ++at) {
+        const auto &change = changes[(at + 1) % changes.size()];
+        const auto offset = std::size_t{change.first} * 4;
+        const auto bytes = std::size_t(change.end - change.first) * 4 * sizeof(float);
+        if (!std::memcmp(destination.data() + offset, source.data() + offset, bytes))
+            continue;
+        std::memcpy(destination.data() + offset, source.data() + offset, bytes);
+        changed = true;
+    }
+    return changed;
 }
 
 std::uint64_t next_raster_revision() {
@@ -1836,6 +1880,7 @@ bool NativeDeviceState::set_float_constants(bool pixel, std::uint32_t start, con
                 mask->set(index);
         } else {
             ++state_.constant_revision[pixel];
+            note_constant_change(state_, pixel, start, start + register_count);
             changed();
         }
         return true;
@@ -1958,6 +2003,7 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.target_binding_revision = state_.raster_revision;
     state_.fixed_revision = next_fixed_revision();
     state_.constant_revision = next_constants;
+    state_.constant_changes = {};
     state_.transform_revision = next_transform_revision();
     state_.sampling_revision = next_sampling_revision();
     state_.geometry_revision = next_geometry_revision();
@@ -2071,12 +2117,29 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
         state_.transform_revision = next_transform_revision();
 
     bool vs_constants = false, ps_constants = false;
-    if (!settled([](const auto &r) { return r.constants[0]; })) {
+    const auto constants_known = [&](bool pixel) {
+        return known && constant_changes_known(src, pixel, previous->constants[pixel]) &&
+               constant_changes_known(state_, pixel, previous_own->constants[pixel]);
+    };
+    const auto sync_changes = [&](bool pixel, const auto &source, auto &destination) {
+        const bool own_changed = copy_constant_changes(
+            state_, pixel, previous_own->constants[pixel], source, destination);
+        return copy_constant_changes(src, pixel, previous->constants[pixel], source, destination) ||
+               own_changed;
+    };
+    if (settled([](const auto &r) { return r.constants[0]; })) {
+    } else if (constants_known(false)) {
+        vs_constants =
+            sync_changes(false, src.vertex_float_constants, state_.vertex_float_constants);
+    } else {
         vs_constants = update_bytes(state_.vertex_float_constants, src.vertex_float_constants);
         vs_constants |= update(state_.vertex_int_constants, src.vertex_int_constants);
         vs_constants |= update(state_.vertex_bool_constants, src.vertex_bool_constants);
     }
-    if (!settled([](const auto &r) { return r.constants[1]; })) {
+    if (settled([](const auto &r) { return r.constants[1]; })) {
+    } else if (constants_known(true)) {
+        ps_constants = sync_changes(true, src.pixel_float_constants, state_.pixel_float_constants);
+    } else {
         ps_constants = update_bytes(state_.pixel_float_constants, src.pixel_float_constants);
         ps_constants |= update(state_.pixel_int_constants, src.pixel_int_constants);
         ps_constants |= update(state_.pixel_bool_constants, src.pixel_bool_constants);
@@ -2366,84 +2429,92 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
         }
 
         auto &next = state_;
-        bool differs = false;
-        auto assign = [&differs](auto &destination, const auto &value) {
+        // One flag per revision, so that restoring a shader constant does not make
+        // every other category look rewritten.
+        bool other = false, raster = false, sampling = false, texture_binding = false,
+             fixed = false, geometry = false, vertex_layout = false, stream_binding = false;
+        std::array<bool, 2> constants{};
+        auto assign = [](bool &differs, auto &destination, const auto &value) {
             if (destination != value) {
                 destination = value;
                 differs = true;
             }
         };
         visit_set_bits(block.values.render_state_valid, [&](std::size_t state) {
-            differs |= !next.render_state_valid.test(state);
-            assign(next.render_states[state], block.values.render_states[state]);
+            raster |= !next.render_state_valid.test(state);
+            assign(raster, next.render_states[state], block.values.render_states[state]);
             next.render_state_valid.set(state);
         });
         for (std::size_t stage = 0; stage < block.values.sampler_state_valid.size(); ++stage)
             visit_set_bits(block.values.sampler_state_valid[stage], [&](std::size_t state) {
-                differs |= !next.sampler_state_valid[stage].test(state);
-                assign(next.sampler_states[stage][state],
+                sampling |= !next.sampler_state_valid[stage].test(state);
+                assign(sampling, next.sampler_states[stage][state],
                        block.values.sampler_states[stage][state]);
                 next.sampler_state_valid[stage].set(state);
             });
         for (std::size_t stage = 0; stage < block.values.texture_stage_state_valid.size(); ++stage)
             visit_set_bits(block.values.texture_stage_state_valid[stage], [&](std::size_t state) {
-                differs |= !next.texture_stage_state_valid[stage].test(state);
-                assign(next.texture_stage_states[stage][state],
+                fixed |= !next.texture_stage_state_valid[stage].test(state);
+                assign(fixed, next.texture_stage_states[stage][state],
                        block.values.texture_stage_states[stage][state]);
                 next.texture_stage_state_valid[stage].set(state);
             });
         for (std::uint32_t stage = 0; stage < block.textures.size(); ++stage)
             if (block.textures.test(stage))
-                assign(next.textures[stage], block.values.textures[stage]);
+                assign(texture_binding, next.textures[stage], block.values.textures[stage]);
         for (std::uint32_t stream = 0; stream < block.streams.size(); ++stream)
             if (block.streams.test(stream)) {
-                assign(next.streams[stream].resource, block.values.streams[stream].resource);
-                assign(next.streams[stream].offset, block.values.streams[stream].offset);
-                assign(next.streams[stream].stride, block.values.streams[stream].stride);
+                assign(stream_binding, next.streams[stream].resource,
+                       block.values.streams[stream].resource);
+                assign(vertex_layout, next.streams[stream].offset,
+                       block.values.streams[stream].offset);
+                assign(vertex_layout, next.streams[stream].stride,
+                       block.values.streams[stream].stride);
             }
         for (std::uint32_t stream = 0; stream < block.stream_frequencies.size(); ++stream)
             if (block.stream_frequencies.test(stream))
-                assign(next.streams[stream].frequency, block.values.streams[stream].frequency);
+                assign(vertex_layout, next.streams[stream].frequency,
+                       block.values.streams[stream].frequency);
         if (block.viewport) {
             const auto &viewport = block.values.viewport;
             if (next.viewport.x != viewport.x || next.viewport.y != viewport.y ||
                 next.viewport.width != viewport.width || next.viewport.height != viewport.height ||
                 next.viewport.min_z != viewport.min_z || next.viewport.max_z != viewport.max_z) {
                 next.viewport = viewport;
-                differs = true;
+                raster = true;
             }
-            assign(next.viewport_explicit, block.values.viewport_explicit);
+            assign(raster, next.viewport_explicit, block.values.viewport_explicit);
         }
         if (block.scissor) {
             const auto &scissor = block.values.scissor;
             if (next.scissor.left != scissor.left || next.scissor.top != scissor.top ||
                 next.scissor.right != scissor.right || next.scissor.bottom != scissor.bottom) {
                 next.scissor = scissor;
-                differs = true;
+                raster = true;
             }
-            assign(next.scissor_explicit, block.values.scissor_explicit);
+            assign(raster, next.scissor_explicit, block.values.scissor_explicit);
         }
         if (block.material)
-            assign(next.material, block.values.material);
+            assign(fixed, next.material, block.values.material);
         for (const auto &[index, value] : block.values.transforms) {
             auto current = next.transforms.find(index);
             if (current == next.transforms.end() || current->second != value) {
                 next.transforms[index] = value;
                 note_transform_change(next, index);
-                differs = true;
+                other = true;
             }
         }
         if (block.all_lights || !block.values.lights.empty() ||
             !block.values.light_enabled.empty()) {
             if (next.lights.size() != next_lights.size() ||
                 next.light_enabled != next_light_enabled) {
-                differs = true;
+                fixed = true;
             } else {
                 for (const auto &[index, value] : next_lights) {
                     const auto cur = next.lights.find(index);
                     if (cur == next.lights.end() || cur->second.type != value.type ||
                         cur->second.values != value.values) {
-                        differs = true;
+                        fixed = true;
                         break;
                     }
                 }
@@ -2455,20 +2526,20 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             const auto current = next.clip_planes.find(index);
             if (current == next.clip_planes.end() || current->second != value) {
                 next.clip_planes[index] = value;
-                differs = true;
+                fixed = true;
             }
         }
         if (block.indices)
-            assign(next.indices, block.values.indices);
+            assign(geometry, next.indices, block.values.indices);
         if (block.fvf)
-            assign(next.fvf, block.values.fvf);
+            assign(vertex_layout, next.fvf, block.values.fvf);
         if (block.declaration) {
             const std::uint32_t decl =
                 (block.values.declaration == 0 ||
                  declarations_.find(block.values.declaration) != declarations_.end())
                     ? block.values.declaration
                     : 0u;
-            assign(next.declaration, decl);
+            assign(vertex_layout, next.declaration, decl);
         }
         if (block.vertex_shader) {
             const std::uint32_t vs =
@@ -2476,7 +2547,7 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                  vertex_shaders_.find(block.values.vertex_shader) != vertex_shaders_.end())
                     ? block.values.vertex_shader
                     : 0u;
-            assign(next.vertex_shader, vs);
+            assign(other, next.vertex_shader, vs);
         }
         if (block.pixel_shader) {
             const std::uint32_t ps =
@@ -2484,57 +2555,54 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                  pixel_shaders_.find(block.values.pixel_shader) != pixel_shaders_.end())
                     ? block.values.pixel_shader
                     : 0u;
-            assign(next.pixel_shader, ps);
+            assign(other, next.pixel_shader, ps);
         }
-        differs |= copy_register_ranges<4, true>(block.vertex_float_constants,
-                                                 block.values.vertex_float_constants,
-                                                 next.vertex_float_constants);
-        differs |= copy_register_ranges<4, true>(block.pixel_float_constants,
-                                                 block.values.pixel_float_constants,
-                                                 next.pixel_float_constants);
-        differs |= copy_register_ranges<4, true>(block.vertex_int_constants,
-                                                 block.values.vertex_int_constants,
-                                                 next.vertex_int_constants);
-        differs |= copy_register_ranges<4, true>(
+        std::array<std::size_t, 2> first{}, end{};
+        std::array<bool, 2> floats{}, others{};
+        floats[0] = copy_register_ranges<4, true>(block.vertex_float_constants,
+                                                  block.values.vertex_float_constants,
+                                                  next.vertex_float_constants, &first[0], &end[0]);
+        floats[1] = copy_register_ranges<4, true>(block.pixel_float_constants,
+                                                  block.values.pixel_float_constants,
+                                                  next.pixel_float_constants, &first[1], &end[1]);
+        others[0] = copy_register_ranges<4, true>(block.vertex_int_constants,
+                                                  block.values.vertex_int_constants,
+                                                  next.vertex_int_constants);
+        others[1] = copy_register_ranges<4, true>(
             block.pixel_int_constants, block.values.pixel_int_constants, next.pixel_int_constants);
-        differs |= copy_register_ranges<1, true>(block.vertex_bool_constants,
-                                                 block.values.vertex_bool_constants,
-                                                 next.vertex_bool_constants);
-        differs |= copy_register_ranges<1, true>(block.pixel_bool_constants,
-                                                 block.values.pixel_bool_constants,
-                                                 next.pixel_bool_constants);
-        if (differs) {
-            if (block.streams.any() || block.stream_frequencies.any() || block.indices ||
-                block.declaration || block.fvf)
-                next.geometry_revision = next_geometry_revision();
-            if (block.streams.any())
-                next.stream_binding_revision = next.geometry_revision;
-            if (block.streams.any() || block.stream_frequencies.any() || block.declaration ||
-                block.fvf)
-                next.vertex_layout_revision = next.geometry_revision;
-            if (block.textures.any() ||
-                std::any_of(block.values.sampler_state_valid.begin(),
-                            block.values.sampler_state_valid.end(),
-                            [](const auto &states) { return states.any(); }))
-                next.sampling_revision = next_sampling_revision();
-            if (block.textures.any())
-                next.texture_binding_revision = next.sampling_revision;
-            if (block.values.render_state_valid.any() || block.viewport || block.scissor)
-                next.raster_revision = next_raster_revision();
-            if (block.material || block.all_lights || !block.values.lights.empty() ||
-                !block.values.clip_planes.empty() || !block.values.light_enabled.empty() ||
-                std::any_of(block.values.texture_stage_state_valid.begin(),
-                            block.values.texture_stage_state_valid.end(),
-                            [](const auto &states) { return states.any(); }))
-                next.fixed_revision = next_fixed_revision();
-            if (block.vertex_float_constants.any() || block.vertex_int_constants.any() ||
-                block.vertex_bool_constants.any())
-                ++next.constant_revision[0];
-            if (block.pixel_float_constants.any() || block.pixel_int_constants.any() ||
-                block.pixel_bool_constants.any())
-                ++next.constant_revision[1];
-            ++next.revision;
+        others[0] |= copy_register_ranges<1, true>(block.vertex_bool_constants,
+                                                   block.values.vertex_bool_constants,
+                                                   next.vertex_bool_constants);
+        others[1] |= copy_register_ranges<1, true>(block.pixel_bool_constants,
+                                                   block.values.pixel_bool_constants,
+                                                   next.pixel_bool_constants);
+        for (const bool pixel : {false, true}) {
+            constants[pixel] = floats[pixel] || others[pixel];
+            if (!constants[pixel])
+                continue;
+            ++next.constant_revision[pixel];
+            if (!others[pixel])
+                note_constant_change(next, pixel, first[pixel], end[pixel]);
         }
+        vertex_layout |= stream_binding;
+        geometry |= vertex_layout;
+        sampling |= texture_binding;
+        if (geometry)
+            next.geometry_revision = next_geometry_revision();
+        if (stream_binding)
+            next.stream_binding_revision = next.geometry_revision;
+        if (vertex_layout)
+            next.vertex_layout_revision = next.geometry_revision;
+        if (sampling)
+            next.sampling_revision = next_sampling_revision();
+        if (texture_binding)
+            next.texture_binding_revision = next.sampling_revision;
+        if (raster)
+            next.raster_revision = next_raster_revision();
+        if (fixed)
+            next.fixed_revision = next_fixed_revision();
+        if (other || raster || sampling || fixed || geometry || constants[0] || constants[1])
+            ++next.revision;
         return true;
     } catch (const std::bad_alloc &) {
         return false;
