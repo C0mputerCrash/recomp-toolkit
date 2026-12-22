@@ -31,6 +31,10 @@ void os_thread_exit(void); // ends the calling thread; never returns
 // Asks the scheduler to keep the calling thread on the fastest cores: the
 // guest's threads draw every frame. A no-op where there is no such control.
 void os_thread_prefer_performance(void);
+// Spreads threads over the cores by index. A no-op where the system balances.
+void os_thread_spread(unsigned index);
+// Lets another thread of the same priority run.
+void os_thread_yield(void);
 OsThreadId os_thread_self(void);
 uint32_t os_profile_thread_id(void);
 OsThreadId os_thread_id_of(const OsThread *t);

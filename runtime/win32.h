@@ -460,6 +460,39 @@ bool host_guest_yield();
 // already parked in a scheduler wait; that state is restored after the dialog.
 // True means the baton was released and the matching end call is required.
 bool sched_host_modal_begin();
+// Parallel mode: imports take the baton, translated code runs without it.
+extern bool g_sched_parallel;
+bool sched_detached();
+bool sched_current_is_main();
+uint64_t sched_attach_slow(); // nanoseconds spent waiting
+void sched_import_leave();
+// Lets other guest threads run while the caller waits for the display or GPU.
+// sched_render_enter holds back their graphics calls until the wait is over.
+void sched_render_enter();
+class SchedRenderWait {
+  public:
+    SchedRenderWait();
+    ~SchedRenderWait();
+    SchedRenderWait(const SchedRenderWait &) = delete;
+    SchedRenderWait &operator=(const SchedRenderWait &) = delete;
+
+  private:
+    bool active_;
+};
+// The same for a long read or similar host call that needs no shared state.
+class SchedHostWait {
+  public:
+    explicit SchedHostWait(bool wanted);
+    ~SchedHostWait();
+    SchedHostWait(const SchedHostWait &) = delete;
+    SchedHostWait &operator=(const SchedHostWait &) = delete;
+
+  private:
+    bool active_;
+};
+static inline uint64_t sched_attach() {
+    return g_sched_parallel && sched_detached() ? sched_attach_slow() : 0;
+}
 void sched_host_modal_end(bool began);
 
 // Signals a guest event object from a host thread - an AppKit event handler,

@@ -43,6 +43,8 @@
 #include <string>
 #include <vector>
 
+bool g_sched_parallel = false;
+
 // ---------------------------------------------------------------------------
 // Win32 constants
 // ---------------------------------------------------------------------------
@@ -70,7 +72,7 @@ namespace {
 // ---------------------------------------------------------------------------
 // Process-wide state
 // ---------------------------------------------------------------------------
-uint32_t g_last_error = 0;
+thread_local uint32_t g_last_error = 0;
 jmp_buf g_exit_jmp;
 bool g_exit_jmp_valid = false;
 bool g_exited = false;
@@ -1024,6 +1026,8 @@ void k_ReadFile(X86 *c) {
     int64_t n;
     {
         FRAME_METRIC_SCOPE(Io);
+        // An overlapped read seeks first, and that pair must stay together.
+        SchedHostWait release(!ov && want >= 16384);
         n = os_fd_read(o->fd, g_mem + buf, want);
     }
     if (recomp_env("TRACE_FILES"))
@@ -2350,48 +2354,56 @@ void k_QueryPerformanceFrequency(X86 *c) {
 
 void k_QueryPerformanceCounter(X86 *c) {
     host_note_cadence("QueryPerformanceCounter");
-    static uint64_t last;
+    static std::atomic<uint64_t> last{0};
     uint32_t p = arg(c, 0);
     if (p) {
         uint64_t ms = (uint64_t)host_millis() * 1000ull;
-        uint64_t ticks = last < ms ? ms : std::min<uint64_t>(last + 1, ms + 999ull);
-        last = ticks;
+        uint64_t prior = last.load(std::memory_order_relaxed), ticks;
+        do
+            ticks = prior < ms
+                        ? ms
+                        : std::min<uint64_t>(prior + 1, std::max<uint64_t>(prior, ms + 999ull));
+        while (!last.compare_exchange_weak(prior, ticks, std::memory_order_relaxed));
         wr32(p, (uint32_t)ticks);
         wr32(p + 4, (uint32_t)(ticks >> 32));
     }
     set_eax(c, 1);
 }
 
+// Replaces the word at `p` with next(old) and returns the old value. Atomic
+// against translated code in parallel mode.
+template <typename Next> uint32_t interlocked_update(uint32_t p, Next next) {
+    if (g_sched_parallel && !(p & 3) && gm_valid(p, 4)) {
+        std::atomic_ref<uint32_t> word(*reinterpret_cast<uint32_t *>(g_mem + p));
+        uint32_t old = word.load();
+        while (!word.compare_exchange_weak(old, next(old))) {
+        }
+        return old;
+    }
+    const uint32_t old = rd32(p), value = next(old);
+    if (value != old)
+        wr32(p, value);
+    return old;
+}
+
 void k_InterlockedIncrement(X86 *c) {
-    uint32_t p = arg(c, 0);
-    uint32_t v = rd32(p) + 1;
-    wr32(p, v);
-    set_eax(c, v);
+    set_eax(c, interlocked_update(arg(c, 0), [](uint32_t v) { return v + 1; }) + 1);
 }
 void k_InterlockedDecrement(X86 *c) {
-    uint32_t p = arg(c, 0);
-    uint32_t v = rd32(p) - 1;
-    wr32(p, v);
-    set_eax(c, v);
+    set_eax(c, interlocked_update(arg(c, 0), [](uint32_t v) { return v - 1; }) - 1);
 }
 void k_InterlockedExchange(X86 *c) {
-    uint32_t p = arg(c, 0), v = arg(c, 1);
-    uint32_t old = rd32(p);
-    wr32(p, v);
-    set_eax(c, old);
+    const uint32_t value = arg(c, 1);
+    set_eax(c, interlocked_update(arg(c, 0), [value](uint32_t) { return value; }));
 }
 void k_InterlockedCompareExchange(X86 *c) {
-    uint32_t p = arg(c, 0), exchange = arg(c, 1), comparand = arg(c, 2);
-    uint32_t old = rd32(p);
-    if (old == comparand)
-        wr32(p, exchange);
-    set_eax(c, old);
+    const uint32_t exchange = arg(c, 1), comparand = arg(c, 2);
+    set_eax(c, interlocked_update(arg(c, 0),
+                                  [=](uint32_t v) { return v == comparand ? exchange : v; }));
 }
 void k_InterlockedExchangeAdd(X86 *c) {
-    uint32_t p = arg(c, 0);
-    uint32_t old = rd32(p);
-    wr32(p, old + arg(c, 1));
-    set_eax(c, old);
+    const uint32_t add = arg(c, 1);
+    set_eax(c, interlocked_update(arg(c, 0), [add](uint32_t v) { return v + add; }));
 }
 
 // CRITICAL_SECTION is 24 bytes. The fields the guest can read are kept where
@@ -2417,16 +2429,19 @@ void k_InitializeCriticalSectionAndSpinCount(X86 *c) {
     set_eax(c, 1);
 }
 void k_EnterCriticalSection(X86 *c) {
-    imports_call_leaves_surfaces();
+    if (!g_sched_parallel)
+        imports_call_leaves_surfaces();
     sched_enter_critsec(arg(c, 0));
     set_eax(c, 0);
 }
 void k_TryEnterCriticalSection(X86 *c) {
-    imports_call_leaves_surfaces();
+    if (!g_sched_parallel)
+        imports_call_leaves_surfaces();
     set_eax(c, sched_try_critsec(arg(c, 0)) ? 1 : 0);
 }
 void k_LeaveCriticalSection(X86 *c) {
-    imports_call_leaves_surfaces();
+    if (!g_sched_parallel)
+        imports_call_leaves_surfaces();
     sched_leave_critsec(arg(c, 0));
     set_eax(c, 0);
 }
@@ -2657,6 +2672,15 @@ const uint32_t WAIT_TIMEOUT_ = 0x102;
 // itself, so exactly one waiter can ever be released by one signal.
 enum WaitKind : uint8_t { W_NONE, W_OBJECTS, W_CRITSEC };
 
+#ifdef __SWITCH__
+using SchedulerCondition = SwitchSchedulerCondition;
+#else
+using SchedulerCondition = std::condition_variable_any;
+#endif
+
+struct GuestThread;
+std::vector<GuestThread *> &threads();
+
 struct GuestApc {
     uint32_t proc = 0;
     uint32_t param = 0;
@@ -2702,6 +2726,12 @@ struct GuestThread {
     std::vector<GuestApc> apcs;
     bool alertable = false;
     double slice_started = 0.0;
+    // Parallel mode: `detached` runs guest code without the baton, `parked`
+    // holds it while asleep, so another thread may take it.
+    bool detached = false;
+    bool parked = false;
+    uint64_t offered_ns = 0; // first unanswered handoff to this thread
+    SchedulerCondition cv;
 #ifdef __SWITCH__
     uintptr_t host_stack_anchor = 0;
     unsigned host_stack_peak = 0;
@@ -2718,17 +2748,64 @@ double sched_now() {
 }
 
 std::vector<GuestThread *> &threads() {
-    static std::vector<GuestThread *> v;
-    return v;
+    // Detached threads read their own entry without a lock, so it must not move.
+    static auto *v = [] {
+        auto *list = new std::vector<GuestThread *>;
+        list->reserve(4096);
+        return list;
+    }();
+    return *v;
 }
 
 std::mutex g_sched_m;
-#ifdef __SWITCH__
-SwitchSchedulerCondition g_sched_cv;
-#else
-std::condition_variable_any g_sched_cv;
-#endif
+SchedulerCondition g_sched_cv;
 size_t g_baton = 0; // index of the thread allowed to run
+
+// Parallel mode (RECOMP_SCHED_PARALLEL=1). The baton then protects host code
+// only: a guest thread takes it for each import and runs translated code
+// without it. Workers give it up after every import. The main thread keeps it
+// until another thread asks or a wait may have become satisfiable.
+std::atomic<uint32_t> g_attach_waiters{0};
+std::atomic<bool> g_sched_dirty{false};
+size_t g_parked_driver = (size_t)-1;
+// Set while the thread the baton was handed to has not woken up yet. A running
+// thread may use the baton meanwhile, for a bounded time.
+bool g_baton_offered = false;
+constexpr uint64_t kOfferLimitNs = 200000;
+__thread bool t_detached = false;
+struct ParallelMetrics {
+    std::array<std::atomic<uint64_t>, 64> attaches{}, waits{}, wait_ns{};
+};
+ParallelMetrics parallel_metrics;
+
+void sched_notify_all_locked() {
+    g_sched_dirty.store(true, std::memory_order_relaxed);
+    g_sched_cv.notify_all();
+    if (g_sched_parallel)
+        for (GuestThread *t : threads())
+            t->cv.notify_all();
+}
+
+void sched_notify_thread_locked(size_t index) {
+    if (g_sched_parallel && index < threads().size())
+        threads()[index]->cv.notify_all();
+    g_sched_cv.notify_all();
+}
+
+void sched_offer_locked(size_t next) {
+    g_baton = next;
+    if (!g_sched_parallel || next >= threads().size())
+        return;
+    g_baton_offered = true;
+    if (!threads()[next]->offered_ns)
+        threads()[next]->offered_ns = os_monotonic_ns();
+}
+
+void sched_accept_locked(size_t me) {
+    g_baton = me;
+    g_baton_offered = false;
+    threads()[me]->offered_ns = 0;
+}
 // Read by the host from the very thread that sets it, so a plain bool is the
 // whole of it: no other thread looks.
 bool g_in_idle_slice = false;
@@ -3060,7 +3137,7 @@ bool sched_in_idle_slice() {
 // it so it re-evaluates. Signalling costs nothing when nobody is parked.
 void sched_input_arrived() {
     g_sched_m.lock();
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -3084,6 +3161,16 @@ void sched_run_checkpoint() {
 }
 
 namespace {
+
+inline void sched_cpu_relax() {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("yield");
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_ia32_pause();
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
 
 // A TLS index is process wide, so allocating or freeing one has to clear that
 // slot in every thread's array, not just the running thread's.
@@ -3168,6 +3255,38 @@ struct MainWaitScope {
     }
 };
 
+// Caller holds g_sched_m. Sleeps until this thread is notified, without
+// servicing the host.
+void sched_wait_signal_locked(size_t me, double wait) {
+    SchedulerCondition &cv = g_sched_parallel ? threads()[me]->cv : g_sched_cv;
+#ifdef __SWITCH__
+    // Keep the main guest off the native condition-variable wait that appears
+    // in recurring Switch instruction-abort reports. Workers retain the
+    // existing blocking path. Set RECOMP_SCHED_MAIN_POLL=0 for comparison.
+    static const bool main_poll = [] {
+        const char *value = recomp_env("SCHED_MAIN_POLL");
+        return !value || strcmp(value, "0") != 0;
+    }();
+    if (threads()[me]->is_main && main_poll) {
+        static bool use_event = [] {
+            const char *value = recomp_env("SCHED_MAIN_EVENT");
+            return !value || strcmp(value, "0") != 0;
+        }();
+        const auto duration = std::chrono::duration<double>(wait);
+        if (use_event) {
+            if (!cv.wait_event_for(g_sched_m, duration)) {
+                use_event = false;
+                fprintf(stderr, "[sched] main event wait failed; using timed polling\n");
+            }
+        } else {
+            cv.wait_poll_for(g_sched_m, duration);
+        }
+        return;
+    }
+#endif
+    cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
+}
+
 // Caller holds g_sched_m. Waits until `until` (an absolute monotonic time, or
 // 0 for "no deadline, wake when something changes"). The lock is released
 // across a host slice, so the host may call back into the runtime - signalling
@@ -3206,7 +3325,7 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         // anything the guest would see - input delivery, and mod callbacks
         // above all - until it holds the baton itself.
         g_in_idle_slice = true;
-        // AppKit's event wait cannot hear g_sched_cv. Sleeping there for each
+        // AppKit's event wait cannot hear a notification. Sleeping there for each
         // handoff makes short mouse/keyboard workers cost a full 2 ms slice,
         // many times per rendered frame while the pointer moves. Poll events
         // first, then wait on the notification the returning worker signals.
@@ -3226,32 +3345,7 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         return;
     if (wait > 1.0)
         wait = 1.0;
-#ifdef __SWITCH__
-    // Keep the main guest off the native condition-variable wait that appears
-    // in recurring Switch instruction-abort reports. Workers retain the
-    // existing blocking path. Set RECOMP_SCHED_MAIN_POLL=0 for comparison.
-    static const bool main_poll = [] {
-        const char *value = recomp_env("SCHED_MAIN_POLL");
-        return !value || strcmp(value, "0") != 0;
-    }();
-    if (threads()[me]->is_main && main_poll) {
-        static bool use_event = [] {
-            const char *value = recomp_env("SCHED_MAIN_EVENT");
-            return !value || strcmp(value, "0") != 0;
-        }();
-        const auto duration = std::chrono::duration<double>(wait);
-        if (use_event) {
-            if (!g_sched_cv.wait_event_for(g_sched_m, duration)) {
-                use_event = false;
-                fprintf(stderr, "[sched] main event wait failed; using timed polling\n");
-            }
-        } else {
-            g_sched_cv.wait_poll_for(g_sched_m, duration);
-        }
-        return;
-    }
-#endif
-    g_sched_cv.wait_for(g_sched_m, std::chrono::duration<double>(wait));
+    sched_wait_signal_locked(me, wait);
 }
 
 // ---------------------------------------------------------------------------
@@ -3308,7 +3402,7 @@ void dump_scheduler_locked(const char *what, size_t me) {
 }
 
 bool thread_runnable(const GuestThread *t) {
-    if (t->finished || t->host_modal)
+    if (t->finished || t->host_modal || t->detached)
         return false;
     if (!t->is_main && !t->spawned)
         return false;
@@ -3571,7 +3665,7 @@ size_t sched_next_runnable_locked(size_t from) {
 size_t sched_wait_driver_locked() {
     for (size_t i = 0; i < threads().size(); ++i) {
         const GuestThread *t = threads()[i];
-        if (!t->finished && !t->host_modal && (t->is_main || t->spawned))
+        if (!t->finished && !t->host_modal && !t->detached && (t->is_main || t->spawned))
             return i;
     }
     return NO_THREAD;
@@ -3590,6 +3684,16 @@ double sched_earliest_deadline_locked() {
     return best;
 }
 
+// Sleeps with the baton in hand. In parallel mode a thread returning from
+// guest code may take it meanwhile.
+void sched_park_locked(size_t me, double until) {
+    GuestThread *t = threads()[me];
+    t->parked = true;
+    g_parked_driver = me;
+    sched_wait_locked(me, until, HOST_IDLE_MAX_SLICE);
+    t->parked = false;
+}
+
 // Caller holds g_sched_m and the baton.  Runs everything else until `me` is
 // runnable again, then returns with the baton.  When nothing at all is
 // runnable this sleeps until the earliest deadline rather than spinning, and
@@ -3601,7 +3705,7 @@ void sched_run_others_locked(size_t me, const char *why) {
             sched_wait_locked(me, 0.0, HOST_IDLE_BATON_SLICE);
             continue;
         }
-        g_baton = me;
+        sched_accept_locked(me);
         // A worker can ask the process to exit while this thread is parked in
         // a wait nothing is ever going to satisfy. The exit outranks the wait:
         // the main thread owns the landing pad, so it has to come back and
@@ -3642,14 +3746,14 @@ void sched_run_others_locked(size_t me, const char *why) {
 
         size_t next = sched_next_runnable_locked(me);
         if (next != NO_THREAD) {
-            g_baton = next;
+            sched_offer_locked(next);
             record_handoff_locked(me, next, why);
-            g_sched_cv.notify_all();
+            sched_notify_thread_locked(next);
             // Wait for the baton, then loop: holding it is not the same as
             // being runnable, and a thread that ends hands the baton on
             // without knowing who is eligible. The run thread services the
             // host between slices rather than parking here.
-            while (g_baton != me)
+            while (g_baton != me && !(g_sched_parallel && g_baton == NO_THREAD))
                 sched_wait_locked(me, 0.0, HOST_IDLE_BATON_SLICE);
             continue;
         }
@@ -3694,13 +3798,13 @@ void sched_run_others_locked(size_t me, const char *why) {
             }
             // Wait rather than invent a wake-up. The host's run deadline ends
             // the process; a fabricated WAIT_TIMEOUT would be a lie.
-            sched_wait_locked(me, 0.0, HOST_IDLE_MAX_SLICE);
+            sched_park_locked(me, 0.0);
             continue;
         }
         // Sleep exactly as far as the earliest deadline, no further and no
         // rounding: a guest that asks for Sleep(1) has to wake in about a
         // millisecond, not on the next tick of some coarser poll.
-        sched_wait_locked(me, deadline, HOST_IDLE_MAX_SLICE);
+        sched_park_locked(me, deadline);
     }
 }
 
@@ -3714,7 +3818,7 @@ void sched_handoff_on_exit_locked(size_t me, const char *why) {
         next = sched_wait_driver_locked();
     g_baton = next;
     record_handoff_locked(me, next, why);
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
 }
 
 // Blocks the calling thread until its wait completes or its deadline passes.
@@ -3762,11 +3866,17 @@ bool guest_yield() {
     size_t next = sched_next_runnable_locked(me->index);
     bool moved = next != NO_THREAD && next != me->index;
     if (moved) {
-        g_baton = next;
+        sched_offer_locked(next);
         record_handoff_locked(me->index, next, "yield");
-        g_sched_cv.notify_all();
-        while (g_baton != me->index)
+        sched_notify_thread_locked(next);
+        while (g_baton != me->index) {
+            if (g_baton == NO_THREAD) {
+                g_baton = me->index;
+                break;
+            }
             sched_wait_locked(me->index, 0.0, HOST_IDLE_BATON_SLICE);
+        }
+        sched_accept_locked(me->index);
     }
     me->slice_started = sched_now();
     g_sched_m.unlock();
@@ -3810,6 +3920,25 @@ void sched_metrics_present(uint32_t draws) {
         return;
     }
     ++m.frames;
+    if (g_sched_parallel) {
+        static uint64_t since = now, frames = 0;
+        if (++frames, now - since >= 10000000000ull) {
+            for (size_t n = 0; n < 64 && n < threads().size(); ++n) {
+                const double a = parallel_metrics.attaches[n].exchange(0);
+                const double w = parallel_metrics.waits[n].exchange(0);
+                const double ms = parallel_metrics.wait_ns[n].exchange(0) / 1e6;
+                if (a)
+                    fprintf(stderr,
+                            "[sched-parallel] frames=%llu frame_ms=%.1f thread=%zu start=%08x "
+                            "attaches=%.1f waits=%.1f wait_ms=%.3f\n",
+                            (unsigned long long)frames, (now - since) / 1e6 / frames, n,
+                            threads()[n]->start, a / frames, w / frames, ms / frames);
+            }
+            imports_report_waits(frames);
+            since = now;
+            frames = 0;
+        }
+    }
     const uint64_t elapsed = now - m.report_start;
     if (m.frames < 120 && elapsed < 10000000000ull)
         return;
@@ -3899,7 +4028,7 @@ void guest_event_signal_from_host(uint32_t handle) {
     g_sched_m.lock();
     g_host_signals.push_back(handle);
     g_host_signals_pending.store(true, std::memory_order_release);
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -3930,7 +4059,7 @@ bool sched_host_modal_begin() {
         g_baton = next;
         record_handoff_locked(me->index, next, "host modal wait");
     }
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
     return true;
 }
@@ -3943,7 +4072,7 @@ void sched_host_modal_end(bool began) {
     me->host_modal = false;
     const bool was_blocked = me->blocked;
     me->blocked = false;
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     while (g_baton != me->index) {
         if (g_baton >= threads().size() || threads()[g_baton]->finished) {
             g_baton = me->index;
@@ -3951,6 +4080,7 @@ void sched_host_modal_end(bool began) {
         }
         g_sched_cv.wait_for(g_sched_m, std::chrono::milliseconds(2));
     }
+    sched_accept_locked(me->index);
     me->blocked = was_blocked;
     me->slice_started = sched_now();
     g_sched_m.unlock();
@@ -3974,6 +4104,185 @@ void sched_atomic_unwind_to_esp(uint32_t esp) {
     // A stretch entered below `esp` belongs to a frame being unwound.
     while (t_atomic && t_atomic <= SCHED_ATOMIC_MAX && t_atomic_esp[t_atomic - 1] < esp)
         --t_atomic;
+}
+
+namespace {
+
+bool sched_baton_takeable_locked(size_t me) {
+    if (g_baton == me || g_baton >= threads().size())
+        return true;
+    const GuestThread *holder = threads()[g_baton];
+    return holder->finished || holder->parked ||
+           (g_baton_offered && os_monotonic_ns() - holder->offered_ns < kOfferLimitNs);
+}
+
+// Gives up the baton and keeps running guest code. With `only_if_wanted` it
+// stays unless another thread can use it.
+void sched_detach(bool only_if_wanted) {
+    GuestThread *me = cur_thread();
+    g_sched_m.lock();
+    if (g_baton != me->index) {
+        g_sched_m.unlock();
+        return;
+    }
+    g_sched_dirty.store(false, std::memory_order_relaxed);
+    sched_expire_locked();
+    const size_t next = sched_next_runnable_locked(me->index);
+    const bool other = next != NO_THREAD && next != me->index;
+    if (only_if_wanted && !other) {
+        me->slice_started = sched_now();
+        g_sched_m.unlock();
+        return;
+    }
+    me->detached = true;
+    t_detached = true;
+    if (other) {
+        sched_offer_locked(next);
+        record_handoff_locked(me->index, next, "guest code");
+        sched_notify_thread_locked(next);
+    } else if (g_parked_driver < threads().size() && threads()[g_parked_driver]->parked) {
+        g_baton = g_parked_driver;
+    } else {
+        g_baton = NO_THREAD;
+        // Someone blocked has to watch the deadlines.
+        for (GuestThread *t : threads())
+            if (t->blocked && !t->finished) {
+                sched_notify_thread_locked(t->index);
+                break;
+            }
+    }
+    g_sched_m.unlock();
+}
+
+} // namespace
+
+bool sched_current_is_main() {
+    return t_self == 0;
+}
+
+bool sched_detached() {
+    return t_detached;
+}
+
+uint64_t sched_attach_slow() {
+    uint64_t waited = 0;
+    g_sched_m.lock();
+    GuestThread *me = threads()[t_self];
+    me->detached = false;
+    t_detached = false;
+    const size_t index = me->index;
+    auto ready = [&] {
+        return (g_exit_requested || thread_runnable(me)) && sched_baton_takeable_locked(index);
+    };
+    if (index < parallel_metrics.attaches.size())
+        parallel_metrics.attaches[index].fetch_add(1, std::memory_order_relaxed);
+    if (!ready()) {
+        const uint64_t start = os_monotonic_ns();
+        g_attach_waiters.fetch_add(1, std::memory_order_relaxed);
+        for (unsigned round = 0; round < 16 && !ready(); ++round) {
+            g_sched_m.unlock();
+            for (unsigned n = 0; n < 64; ++n)
+                sched_cpu_relax();
+            g_sched_m.lock();
+        }
+        while (!ready())
+            sched_wait_signal_locked(index, 0.001);
+        g_attach_waiters.fetch_sub(1, std::memory_order_relaxed);
+        waited = os_monotonic_ns() - start;
+        if (index < parallel_metrics.waits.size()) {
+            parallel_metrics.waits[index].fetch_add(1, std::memory_order_relaxed);
+            parallel_metrics.wait_ns[index].fetch_add(waited, std::memory_order_relaxed);
+        }
+    }
+    sched_accept_locked(index);
+    g_sched_m.unlock();
+    if (g_exit_requested)
+        thread_finish_exit_process();
+    return waited;
+}
+
+namespace {
+size_t g_render_waiter = (size_t)-1;
+}
+
+SchedRenderWait::SchedRenderWait()
+    : active_(g_sched_parallel && t_is_guest && !t_atomic && !t_detached &&
+              g_render_waiter == (size_t)-1) {
+    if (!active_)
+        return;
+    g_render_waiter = t_self;
+    sched_detach(false);
+}
+
+SchedRenderWait::~SchedRenderWait() {
+    if (!active_)
+        return;
+    sched_attach();
+    g_sched_m.lock();
+    g_render_waiter = (size_t)-1;
+    sched_notify_all_locked();
+    g_sched_m.unlock();
+}
+
+SchedHostWait::SchedHostWait(bool wanted)
+    : active_(wanted && g_sched_parallel && t_is_guest && !t_atomic && !t_detached) {
+    if (active_)
+        sched_detach(false);
+}
+
+SchedHostWait::~SchedHostWait() {
+    if (active_)
+        sched_attach();
+}
+
+void sched_render_enter() {
+    while (g_render_waiter != (size_t)-1 && g_render_waiter != t_self) {
+        sched_detach(false);
+        g_sched_m.lock();
+        while (g_render_waiter != (size_t)-1)
+            sched_wait_locked(t_self, 0.0, HOST_IDLE_BATON_SLICE);
+        g_sched_m.unlock();
+        sched_attach();
+    }
+}
+
+void sched_import_leave() {
+    if (t_atomic || t_detached || !t_is_guest)
+        return;
+    if (t_self != 0) {
+        if (threads().size() > 1)
+            sched_detach(false);
+        return;
+    }
+    if (g_attach_waiters.load(std::memory_order_relaxed) ||
+        g_sched_dirty.load(std::memory_order_relaxed))
+        sched_detach(true);
+}
+
+static void sched_parallel_checkpoint() {
+    if (t_detached && g_exit_requested)
+        sched_attach();
+    if (t_detached) {
+        // Switch cores do not preempt threads of equal priority.
+        static thread_local uint32_t rounds = 0;
+        static thread_local double yielded = 0.0;
+        if (++rounds % 16 == 0) {
+            const double now = sched_now();
+            if (now - yielded >= 0.002) {
+                yielded = now;
+                os_thread_yield();
+            }
+        }
+    }
+    if (t_detached || t_atomic || !t_is_guest)
+        return;
+    const double now = sched_now();
+    if (t_self != 0)
+        sched_detach(false);
+    else if (g_attach_waiters.load(std::memory_order_relaxed) ||
+             g_sched_dirty.load(std::memory_order_relaxed) ||
+             now - threads()[0]->slice_started >= 0.002)
+        sched_detach(true);
 }
 
 void sched_checkpoint() {
@@ -4000,6 +4309,11 @@ void sched_checkpoint() {
 // boundaries; sched_checkpoint still enforces the time slice and atomic spans.
 // Import-free loops that make no translated calls are not covered by this seam.
 extern "C" void recomp_execution_checkpoint_due(X86 *c) {
+    if (g_sched_parallel) {
+        c->checkpoint_countdown = 255;
+        sched_parallel_checkpoint();
+        return;
+    }
     c->checkpoint_countdown = 1023;
     sched_checkpoint();
 }
@@ -4011,7 +4325,7 @@ namespace {
 // whole timeout.
 void sched_wake_all() {
     g_sched_m.lock();
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -4026,7 +4340,7 @@ void sched_pulse_event(HObj *o) {
                                               t->poll_all, &t->poll_result);
     }
     o->signalled = false;
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -4058,6 +4372,17 @@ bool has_pending_apcs(GuestThread *t) {
 }
 
 void sched_sleep_ms(uint32_t ms) {
+    if (g_sched_parallel && t_detached) {
+        // A worker holds nothing here, so the host can do the waiting.
+        if (!ms)
+            os_thread_yield();
+        const uint64_t until = os_monotonic_ns() + uint64_t(ms) * 1000000u;
+        for (uint64_t now; ms && !g_exit_requested && (now = os_monotonic_ns()) < until;)
+            os_sleep_us(std::min<uint64_t>((until - now) / 1000u + 1, 20000u));
+        if (g_exit_requested)
+            sched_attach();
+        return;
+    }
     sched_run_checkpoint();
     GuestThread *me = cur_thread();
     if (ms == 0) {
@@ -4208,6 +4533,13 @@ void sched_enter_critsec(uint32_t cs) {
         g_sched_m.unlock();
         return;
     }
+    if (g_sched_parallel && t_detached) {
+        // Blocking needs the baton; the section may be free once it is here.
+        g_sched_m.unlock();
+        sched_attach();
+        sched_enter_critsec(cs);
+        return;
+    }
     me->blocked = true;
     me->wait_kind = W_CRITSEC;
     me->wait_cs = cs;
@@ -4254,7 +4586,7 @@ void sched_leave_critsec(uint32_t cs) {
         // g_sched_m (the common case is an uncontended section nobody waits on).
         for (GuestThread *t : threads())
             if (t->blocked && t->wait_kind == W_CRITSEC && t->wait_cs == cs) {
-                g_sched_cv.notify_all();
+                sched_notify_all_locked();
                 contended = true;
                 break;
             }
@@ -4262,7 +4594,7 @@ void sched_leave_critsec(uint32_t cs) {
     g_sched_m.unlock();
     // The yield hands the section to its waiter; without it the releaser can
     // loop back and retake it before any checkpoint, starving the waiter.
-    if (contended)
+    if (contended && !g_sched_parallel)
         guest_yield();
 }
 
@@ -4310,6 +4642,8 @@ void *thread_host_main(void *arg) {
     // scheduling class; only the baton holder runs, so this adds no load.
     os_thread_prefer_performance();
     GuestThread *t = (GuestThread *)arg;
+    if (g_sched_parallel)
+        os_thread_spread(unsigned(t->index));
 #ifdef __SWITCH__
     char stack_anchor;
     t->host_stack_anchor = reinterpret_cast<uintptr_t>(&stack_anchor);
@@ -4322,6 +4656,8 @@ void *thread_host_main(void *arg) {
     g_sched_m.lock();
     while (g_baton != t->index && !g_exit_requested)
         g_sched_cv.wait(g_sched_m);
+    if (g_baton == t->index)
+        sched_accept_locked(t->index);
     bool exiting = g_exit_requested;
     if (!exiting)
         t->slice_started = sched_now();
@@ -4345,9 +4681,11 @@ void *thread_host_main(void *arg) {
     }
 
     uint32_t result = 0;
-    if (setjmp(t->exit_jmp) == 0)
+    if (setjmp(t->exit_jmp) == 0) {
+        if (g_sched_parallel)
+            sched_detach(false);
         result = guest_call(&t->ctx, t->start, t->param);
-    else
+    } else
         result = t->exit_code;
 
     // Before anything is published: this thread still holds the baton here.
@@ -4414,7 +4752,7 @@ void publish_process_exit(uint32_t code) {
     g_sched_m.lock();
     g_exit_requested = true;
     g_exit_requested_code = code;
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -4426,7 +4764,7 @@ bool request_process_exit(uint32_t code) {
     g_exit_requested_code = code;
     // Wake anything parked: the main thread may be inside an indefinite wait,
     // and it is the only thread that can perform the exit.
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
     thread_finish_exit_process();
     return true;
@@ -4576,7 +4914,7 @@ void k_QueueUserAPC(X86 *c) {
     }
     g_sched_m.lock();
     target->apcs.push_back(GuestApc{proc, param});
-    g_sched_cv.notify_all();
+    sched_notify_all_locked();
     g_sched_m.unlock();
     set_eax(c, 1);
 }
@@ -4668,7 +5006,7 @@ void k_ResumeThread(X86 *c) {
             --t->suspend_count;
         o->thread_suspended = t->suspend_count > 0;
         if (!t->suspend_count)
-            g_sched_cv.notify_all();
+            sched_notify_all_locked();
         g_sched_m.unlock();
         set_eax(c, (uint32_t)was);
         return;
@@ -5594,6 +5932,8 @@ bool sched_drive_until_stopped(double timeout_seconds) {
     // Back on the roster, and runnable: a finished thread is never handed the
     // baton, so it could not take part.
     t->finished = false;
+    t->detached = false;
+    t_detached = false;
     t->blocked = false;
     t->has_deadline = false;
     t->wait_kind = W_NONE;
@@ -5610,6 +5950,8 @@ bool sched_drive_until_stopped(double timeout_seconds) {
         sched_wait_locked(me, 0.0, HOST_IDLE_BATON_SLICE);
     }
 
+    if (g_baton == me)
+        sched_accept_locked(me);
     bool stopped = false;
     while (g_baton == me) {
         if (sched_guest_threads_stopped_locked()) {
@@ -5690,7 +6032,7 @@ void sched_drive_release(void) {
             } else {
                 g_baton = NO_THREAD;
             }
-            g_sched_cv.notify_all();
+            sched_notify_all_locked();
         }
     }
     g_sched_m.unlock();

@@ -166,6 +166,30 @@ RECOMP_HOT_INLINE void recomp_wrf64_(uint8_t *arena, uint32_t a, double v) {
     RECOMP_BITCOPY(arena + a, &v, 8);
 #endif
 }
+#if RECOMP_STORE_HOOKS || defined(_MSC_VER) && !defined(__clang__)
+#define RECOMP_CAS_(BITS) \\
+    RECOMP_HOT_INLINE int recomp_cas##BITS##_(uint8_t *arena, uint32_t a, uint##BITS##_t old, uint##BITS##_t v) { \\
+        (void)old; \\
+        recomp_wr##BITS##_(arena, a, v); \\
+        return 1; \\
+    }
+RECOMP_HOT_INLINE void recomp_fence_(void) {}
+#else
+RECOMP_HOT_INLINE void recomp_fence_(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+// Exclusives fault on unaligned addresses; such an operand is not a shared one.
+#define RECOMP_CAS_(BITS) \\
+    RECOMP_HOT_INLINE int recomp_cas##BITS##_(uint8_t *arena, uint32_t a, uint##BITS##_t old, uint##BITS##_t v) { \\
+        if (RECOMP_UNLIKELY(a & (BITS / 8 - 1))) { \\
+            recomp_wr##BITS##_(arena, a, v); \\
+            return 1; \\
+        } \\
+        return __atomic_compare_exchange_n((uint##BITS##_t *)(void *)(arena + a), &old, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \\
+    }
+#endif
+RECOMP_CAS_(8)
+RECOMP_CAS_(16)
+RECOMP_CAS_(32)
+RECOMP_CAS_(64)
 ";
 
 pub const FLOAT_HELPERS: &str = "\

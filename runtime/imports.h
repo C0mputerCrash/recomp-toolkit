@@ -122,6 +122,8 @@ uint32_t imports_data_count();
 // DirectDraw surface (imports_call_leaves_surfaces).
 uint64_t imports_call_count();
 void imports_call_leaves_surfaces();
+// Parallel mode: prints which imports waited longest for the baton, then resets.
+void imports_report_waits(uint64_t frames);
 
 // Trampoline for an already-known import, or 0. Does not allocate.
 uint32_t imports_trampoline_for(const char *dll, const char *name);

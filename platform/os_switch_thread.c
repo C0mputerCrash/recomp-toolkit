@@ -127,6 +127,15 @@ void os_thread_exit(void) {
 
 void os_thread_prefer_performance(void) {}
 
+void os_thread_yield(void) {
+    svcSleepThread(YieldType_WithCoreMigration);
+}
+
+void os_thread_spread(unsigned index) {
+    // Core 0 keeps the main thread.
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1 + (int)(index & 1u), 0x7);
+}
+
 OsThreadId os_thread_self(void) {
     return (OsThreadId)(uintptr_t)pthread_self();
 }

@@ -197,6 +197,10 @@ void os_thread_detach(OsThread *t) {
 void os_thread_prefer_performance(void) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 }
+void os_thread_spread(unsigned) {}
+void os_thread_yield(void) {
+    SwitchToThread();
+}
 void os_thread_exit(void) {
     _endthreadex(0);
 }

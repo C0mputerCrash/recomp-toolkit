@@ -2040,6 +2040,7 @@ void dib_to_device(X86 *c, bool stretch) {
         c->r[R_ESP] -= 4;
         wr32(c->r[R_ESP], 0);
         imports_dispatch(c, imports_resolve("GDI32.dll", "StretchBlt"));
+        sched_attach();
         bool ok = c->r[R_EAX] != 0;
         c->r[R_ESP] = before;
         set_eax(c, ok ? uint32_t(std::abs(int64_t(int32_t(values[9])))) : 0);

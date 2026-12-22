@@ -199,6 +199,21 @@ struct Emitter<'a> {
     slow_ops: BTreeSet<(Addr, String)>,
 }
 
+/// A locked instruction, or an exchange with memory, which locks implicitly.
+fn is_atomic(insn: &Insn) -> bool {
+    insn.mnemonic.eq_ignore_ascii_case("XCHG")
+        || insn
+            .raw
+            .iter()
+            .take_while(|byte| {
+                matches!(
+                    byte,
+                    0xf0 | 0xf2 | 0xf3 | 0x66 | 0x67 | 0x64 | 0x65 | 0x2e | 0x36 | 0x3e | 0x26
+                )
+            })
+            .any(|byte| *byte == 0xf0)
+}
+
 #[derive(Clone, Copy)]
 struct KeepGroup {
     field: usize,
@@ -2231,8 +2246,54 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// The load that opens the compare-and-swap loop closed by `store`, for a
+    /// locked read-modify-write or an exchange with memory.
+    fn atomic_load(&self, store: ValueId) -> Option<ValueId> {
+        let addr = self.s.value_addr[store as usize];
+        let insn = self.insn_at(addr)?;
+        if !is_atomic(insn) {
+            return None;
+        }
+        let args = self.s.args(store);
+        let (address, stored) = (*args.get(1)?, *args.get(2)?);
+        let ops = &self.s.blocks[self.block_of(store)].ops;
+        let end = ops.iter().position(|value| *value == store)?;
+        ops[..end]
+            .iter()
+            .rev()
+            .copied()
+            .take_while(|value| self.s.value_addr[*value as usize] == addr)
+            .find(|value| {
+                self.s.value(*value).op == Op::P(OpCode::Load)
+                    && self.plan.live.contains(value)
+                    && self.materialized[*value as usize]
+                    && self.s.args(*value).get(1) == Some(&address)
+                    && self.s.value(*value).size == self.s.value(stored).size
+            })
+    }
+
+    fn opens_atomic(&self, load: ValueId) -> bool {
+        let addr = self.s.value_addr[load as usize];
+        let ops = &self.s.blocks[self.block_of(load)].ops;
+        let Some(start) = ops.iter().position(|value| *value == load) else {
+            return false;
+        };
+        ops[start + 1..]
+            .iter()
+            .copied()
+            .take_while(|value| self.s.value_addr[*value as usize] == addr)
+            .any(|value| {
+                self.s.value(value).op == Op::P(OpCode::Store)
+                    && self.plan.live.contains(&value)
+                    && self.atomic_load(value) == Some(load)
+            })
+    }
+
     fn load(&mut self, value: ValueId) -> Result<()> {
         self.publish(value)?;
+        if self.opens_atomic(value) {
+            self.out.push_str("for (;;) {\n");
+        }
         let size = self.s.value(value).size;
         let args = self.s.args(value);
         let address = self.expr(
@@ -2276,6 +2337,24 @@ impl<'a> Emitter<'a> {
                 return Err(self.error(self.s.value_addr[value as usize], "unsupported store size"))
             }
         };
+        if let Some(load) = self.atomic_load(value) {
+            let expected = self.expr(load)?;
+            let ty = ctype(size);
+            let _ = writeln!(
+                self.out,
+                "if (recomp_cas{}_(arena_, (uint32_t)({address}), ({ty})({expected}), ({ty})({stored}))) break;\n}}",
+                u32::from(size) * 8
+            );
+            return Ok(());
+        }
+        // The old value is unused: a lock release, which must order prior writes.
+        if self
+            .insn_at(self.s.value_addr[value as usize])
+            .is_some_and(is_atomic)
+        {
+            self.out
+                .push_str("recomp_fence_();\n");
+        }
         let helper = format!("recomp_{write}_");
         let _ = writeln!(
             self.out,

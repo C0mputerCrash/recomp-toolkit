@@ -6033,10 +6033,13 @@ void Dev_DrawPrimitive(X86 *c) {
             return nullptr;
         return resource->d3d9_resource.get();
     };
-    recomp::d3d::Status status =
-        dev->d3d9_device->gl_renderer_enabled()
-            ? dev->d3d9_device->draw_gl_bound(lookup, request)
-            : dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
+    recomp::d3d::Status status;
+    {
+        SchedRenderWait release;
+        status = dev->d3d9_device->gl_renderer_enabled()
+                     ? dev->d3d9_device->draw_gl_bound(lookup, request)
+                     : dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
+    }
     if (status.code == recomp::d3d::StatusCode::Ok)
         d3d9_refresh_bindings(dev);
     dev->d3d9_device->note_draw_status(status.code == recomp::d3d::StatusCode::Ok);
@@ -6078,11 +6081,15 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
             return nullptr;
         return resource->d3d9_resource.get();
     };
-    recomp::d3d::Status status =
-        dev->d3d9_device->gl_renderer_enabled()
-            ? dev->d3d9_device->draw_gl_bound(lookup, request)
-            : dev->d3d9_device->draw_indexed_primitive(arg(c, 1), (int32_t)arg(c, 2), arg(c, 3),
-                                                       arg(c, 4), arg(c, 5), prim_count);
+    recomp::d3d::Status status;
+    {
+        SchedRenderWait release;
+        status =
+            dev->d3d9_device->gl_renderer_enabled()
+                ? dev->d3d9_device->draw_gl_bound(lookup, request)
+                : dev->d3d9_device->draw_indexed_primitive(arg(c, 1), (int32_t)arg(c, 2), arg(c, 3),
+                                                           arg(c, 4), arg(c, 5), prim_count);
+    }
     dev->d3d9_device->note_draw_status(status.code == recomp::d3d::StatusCode::Ok);
     com_ret(c, bridge_result(c, status));
 }

@@ -6,6 +6,7 @@
 #include "d3d_bridge.h"
 #endif
 #include "../platform/os.h"
+#include "../runtime/win32.h"
 #include "../graphics/d3d9-gl/frame_device.h"
 #include "../graphics/d3d9-gl/gl_context.h"
 #include "../graphics/d3d9-gl/live_raster.h"
@@ -924,7 +925,11 @@ struct D3d9HostDevice {
             const auto blit = gl_session && selected
                                   ? gl_session->present_blit(uint32_t(dst_w), uint32_t(dst_h))
                                   : selected;
-            if (!gl_session || !blit || !gl_context->swap_buffers(error)) {
+            const auto swap = [&] {
+                SchedRenderWait wait;
+                return gl_context->swap_buffers(error);
+            };
+            if (!gl_session || !blit || !swap()) {
                 std::string release_error;
                 gl_context->release_current(release_error);
                 const std::string detail =

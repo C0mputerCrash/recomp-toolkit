@@ -48,6 +48,10 @@ ImportTracing g_import_tracing;
 
 constexpr uint8_t kDispatchAtomic = 1;
 constexpr uint8_t kDispatchSlow = 2;
+constexpr uint8_t kDispatchFree = 4;        // needs no baton in parallel mode
+constexpr uint8_t kDispatchRender = 8;      // may not overlap a presenting renderer
+constexpr uint8_t kDispatchWorkerFree = 16; // like kDispatchFree, except on the main thread
+constexpr uint8_t kDispatchKinds = 1 | 4 | 8 | 16;
 
 struct TrampDispatch {
     void (*fn)(X86 *) = nullptr;
@@ -60,7 +64,7 @@ struct TrampDispatch {
         fn = handler;
         argc = args;
         pop = args >= ARGC_UNKNOWN ? 4 : 4 + 4u * args;
-        flags = (flags & kDispatchAtomic) |
+        flags = (flags & kDispatchKinds) |
                 ((!fn || fn == imports_unsupported || args == ARGC_UNKNOWN) ? kDispatchSlow : 0);
     }
 };
@@ -86,11 +90,74 @@ bool atomic_import(const std::string &key) {
     return key == "user32.dll!CreateWindowExA" || key == "user32.dll!CreateWindowExW";
 }
 
+bool render_import(const std::string &key) {
+    // The renderer reads the COM table, so whatever creates objects counts too.
+    for (const char *dll : {"d3d", "ddraw", "dsound", "dinput", "dxgi", "ole32"})
+        if (key.compare(0, strlen(dll), dll) == 0)
+            return true;
+    return false;
+}
+
+// Shims that touch only per-thread state, guest atomics or g_sched_m.
+bool baton_free_import(const std::string &key) {
+    static const char *const names[] = {
+        "EnterCriticalSection",
+        "LeaveCriticalSection",
+        "TryEnterCriticalSection",
+        "InterlockedIncrement",
+        "InterlockedDecrement",
+        "InterlockedExchange",
+        "InterlockedCompareExchange",
+        "InterlockedExchangeAdd",
+        "TlsGetValue",
+        "TlsSetValue",
+        "GetCurrentThreadId",
+        "GetLastError",
+        "SetLastError",
+    };
+    static const std::string prefix = "kernel32.dll!";
+    if (key.compare(0, prefix.size(), prefix) != 0)
+        return false;
+    for (const char *name : names)
+        if (key.compare(prefix.size(), std::string::npos, name) == 0)
+            return true;
+    return false;
+}
+
+// The main thread's clock reads and sleeps also service the host.
+bool worker_free_import(const std::string &key) {
+    return key == "kernel32.dll!GetTickCount" || key == "kernel32.dll!QueryPerformanceCounter" ||
+           key == "kernel32.dll!Sleep";
+}
+
+// D3DX vector, matrix, quaternion and plane functions: guest memory only.
+bool math_import(const std::string &key) {
+    const size_t name = key.find("!D3DX");
+    if (key.compare(0, 5, "d3dx9") != 0 || name == std::string::npos)
+        return false;
+    for (const char *kind : {"Vec2", "Vec3", "Vec4", "Matrix", "Quaternion", "Plane"})
+        if (key.compare(name + 5, strlen(kind), kind) == 0)
+            return true;
+    return false;
+}
+
+uint8_t import_kind(const std::string &key) {
+    if (atomic_import(key))
+        return kDispatchAtomic;
+    if (baton_free_import(key) || math_import(key))
+        return kDispatchFree;
+    if (worker_free_import(key))
+        return kDispatchWorkerFree;
+    return render_import(key) ? kDispatchRender : 0;
+}
+
 // Deliberately leaked: an atexit hook (RECOMP_IMPORT_STATS) reads these after
 // static destructors would otherwise have run.
 std::vector<Tramp> &tramps() {
     static auto *v = [] {
         g_import_tracing.filter = recomp_env("TRACE_IMPORTS");
+        if (g_import_tracing.filter && !*g_import_tracing.filter)
+            g_import_tracing.filter = nullptr;
         g_import_tracing.flags =
             (g_import_tracing.filter ? kTraceFiltered : 0) | (log_level() >= 2 ? kTraceVerbose : 0);
         return new std::vector<Tramp>();
@@ -230,7 +297,7 @@ uint32_t imports_alloc_trampoline(const char *dll, const char *name, void (*fn)(
         return 0;
     }
     t.dispatch = &g_dispatch[idx];
-    t.dispatch->flags = atomic_import(k) ? kDispatchAtomic : 0;
+    t.dispatch->flags = import_kind(k);
     t.dispatch->set(fn, argc_stdcall);
     tramps().push_back(t);
     g_tramp_count = idx + 1;
@@ -487,7 +554,7 @@ void host_arm_slot(uint32_t slot, uint32_t idx) {
     }
     const bool direct = d.fn == m.fn && !(d.flags & (kDispatchSlow | kDispatchAtomic)) &&
                         !recomp_observe_on && !recomp_frame_watch && !g_import_tracing.flags &&
-                        !g_call_observer && !g_return_observer;
+                        !g_sched_parallel && !g_call_observer && !g_return_observer;
     recomp_host_slots[slot].calls = &d.calls;
     recomp_host_slots[slot].tramp = direct ? TRAMP_BASE + TRAMP_STRIDE * idx : 1u;
 }
@@ -740,7 +807,89 @@ void imports_call_leaves_surfaces() {
     return true;
 }
 
+namespace {
+struct ImportWait {
+    uint64_t ns[2] = {}; // main thread, workers
+    uint64_t count = 0;
+};
+ImportWait g_import_waits[TRAMP_MAX];
+} // namespace
+
+void imports_report_waits(uint64_t frames) {
+    std::vector<uint32_t> order;
+    for (uint32_t i = 0; i < g_tramp_count; ++i)
+        if (g_import_waits[i].count)
+            order.push_back(i);
+    const auto total = [](uint32_t i) { return g_import_waits[i].ns[0] + g_import_waits[i].ns[1]; };
+    std::sort(order.begin(), order.end(),
+              [&](uint32_t a, uint32_t b) { return total(a) > total(b); });
+    for (size_t n = 0; n < order.size() && n < 12; ++n) {
+        const ImportWait &w = g_import_waits[order[n]];
+        fprintf(stderr, "[sched-parallel] import=%s waits=%.1f main_ms=%.3f worker_ms=%.3f\n",
+                tramps()[order[n]].desc.c_str(), double(w.count) / frames, w.ns[0] / 1e6 / frames,
+                w.ns[1] / 1e6 / frames);
+    }
+    std::fill(std::begin(g_import_waits), std::end(g_import_waits), ImportWait{});
+}
+
+static inline bool baton_free(uint8_t flags) {
+    if (flags & kDispatchSlow)
+        return false;
+    return (flags & kDispatchFree) ||
+           ((flags & kDispatchWorkerFree) && sched_detached() && !sched_current_is_main());
+}
+
+// Parallel mode: the shim runs with the baton, the translated caller without.
+[[gnu::noinline]] static bool imports_dispatch_parallel(X86 *c, uint32_t target) {
+    if (!imports_is_trampoline(target))
+        return false;
+    const uint32_t idx = (target - TRAMP_BASE) / TRAMP_STRIDE;
+    if (idx < g_tramp_count && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
+        baton_free(g_dispatch[idx].flags)) {
+        const TrampDispatch d = g_dispatch[idx];
+        const uint32_t ret_addr = rd32(c->r[R_ESP]);
+        c->eip = ret_addr;
+        d.fn(c);
+        c->r[R_ESP] += d.pop;
+        c->eip = ret_addr;
+        sched_import_leave();
+        return true;
+    }
+    if (const uint64_t waited = sched_attach(); waited && idx < g_tramp_count) {
+        // Under the baton from here on.
+        ImportWait &wait = g_import_waits[idx];
+        wait.ns[sched_current_is_main() ? 0 : 1] += waited;
+        ++wait.count;
+    }
+    if (RECOMP_UNLIKELY(idx >= g_tramp_count)) {
+        LOGW("imports: call to unallocated trampoline %08x (ESP=%08x, return=%08x)", target,
+             c->r[R_ESP], rd32(c->r[R_ESP]));
+        fflush(stderr);
+        abort();
+    }
+    const TrampDispatch d = g_dispatch[idx];
+    if (d.flags & kDispatchRender)
+        sched_render_enter();
+    const uint8_t tracing = g_import_tracing.flags;
+    if (RECOMP_UNLIKELY(tracing || g_call_observer || g_return_observer ||
+                        (d.flags & kDispatchSlow))) {
+        imports_dispatch_slow(c, idx, d.fn, d.argc, tracing);
+    } else {
+        ++g_dispatch[idx].calls;
+        ++recomp_import_calls;
+        const uint32_t ret_addr = rd32(c->r[R_ESP]);
+        c->eip = ret_addr;
+        d.fn(c);
+        c->r[R_ESP] += d.pop;
+        c->eip = ret_addr;
+    }
+    sched_import_leave();
+    return true;
+}
+
 bool imports_dispatch(X86 *c, uint32_t target) {
+    if (g_sched_parallel)
+        return imports_dispatch_parallel(c, target);
     if (RECOMP_UNLIKELY(g_call_observer || g_return_observer))
         x86_cc_settle(c);
     if (!imports_is_trampoline(target))
@@ -920,6 +1069,7 @@ uint32_t guest_call(X86 *c, uint32_t fn, const uint32_t *args, int nargs) {
         wr32(esp, GUEST_RETURN_SENTINEL);
         c->r[R_ESP] = esp;
         imports_dispatch(c, fn);
+        sched_attach();
         c->r[R_ESP] = saved_esp;
         c->eip = saved_eip;
         return c->r[R_EAX];
@@ -942,6 +1092,7 @@ uint32_t guest_call(X86 *c, uint32_t fn, const uint32_t *args, int nargs) {
     local.stack.push_back(call);
     if (!RECOMP_SETJMP(call->env))
         recomp_run(c, fn);
+    sched_attach();
     recomp_seh_callback_leave(c, static_cast<uint32_t>(local.stack.size()));
     uint32_t eax = c->r[R_EAX];
     c->r[R_ESP] = call->saved_esp;
@@ -959,6 +1110,8 @@ void imports_init() {
     if (done)
         return;
     done = true;
+    const char *parallel = recomp_env("SCHED_PARALLEL");
+    g_sched_parallel = parallel && strcmp(parallel, "1") == 0;
     imports_register(g_kernel32_shims, g_kernel32_shim_count);
     kernel32_wide_register();
     oleaut32_register();

@@ -5,6 +5,7 @@
 #include "loader.h"
 
 #include "../platform/os.h"
+#include <mutex>
 #include <algorithm>
 #include <deque>
 #include <map>
@@ -169,6 +170,8 @@ static const size_t kLogOnceKeys = 4096;
 bool log_once(const char *key, const char *fmt, ...) {
     static std::set<std::string> seen;
     static bool capped = false;
+    static std::mutex guard;
+    std::lock_guard<std::mutex> lock(guard);
     if (seen.size() >= kLogOnceKeys) {
         if (!capped) {
             capped = true;

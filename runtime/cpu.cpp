@@ -61,11 +61,11 @@ struct SetjmpRecord {
 // Keyed by the guest jmp_buf address. Heap allocated so a record outlives the
 // frame that created it.
 std::map<uint32_t, SetjmpRecord *> &setjmps() {
-    static std::map<uint32_t, SetjmpRecord *> m;
-    return m;
+    static thread_local auto *m = new std::map<uint32_t, SetjmpRecord *>;
+    return *m;
 }
 // Read after a longjmp, so it must not be a local of the returning frame.
-X86 *g_setjmp_ctx = nullptr;
+thread_local X86 *g_setjmp_ctx = nullptr;
 } // namespace
 
 namespace {

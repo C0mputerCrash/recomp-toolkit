@@ -1351,7 +1351,10 @@ struct Renderer::Impl {
 
     template <class Wait> void measure_wait(Wait wait) {
         const auto start = metrics ? os_monotonic_ns() : 0;
-        wait();
+        {
+            SchedRenderWait release;
+            wait();
+        }
         if (start)
             metric_wait_ns += os_monotonic_ns() - start;
     }
@@ -2537,6 +2540,7 @@ struct Renderer::Impl {
         if (direct_slot < 0) {
             const auto start = metrics ? os_monotonic_ns() : 0;
             GpuCall call(*this, "acquire-image");
+            SchedRenderWait release;
             const int slot = dkQueueAcquireImage(queue, swapchain);
             if (start)
                 metric_acquire_ns += os_monotonic_ns() - start;
@@ -5831,6 +5835,7 @@ bool Renderer::present(std::string &error) {
         const auto acquire_start = i.metrics ? os_monotonic_ns() : 0;
         {
             Impl::GpuCall call(i, "acquire-image");
+            SchedRenderWait release;
             slot = dkQueueAcquireImage(i.queue, i.swapchain);
         }
         if (acquire_start)
@@ -5883,6 +5888,7 @@ bool Renderer::present(std::string &error) {
     i.bisect_chunk_draws = 0;
     {
         Impl::GpuCall call(i, "present-image");
+        SchedRenderWait release;
         dkQueuePresentImage(i.queue, i.swapchain, slot);
     }
     if (i.direct_present) {

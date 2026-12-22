@@ -137,6 +137,10 @@ void os_thread_prefer_performance(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 }
+void os_thread_spread(unsigned) {}
+void os_thread_yield(void) {
+    sched_yield();
+}
 void os_thread_exit(void) {
     pthread_exit(nullptr);
 }

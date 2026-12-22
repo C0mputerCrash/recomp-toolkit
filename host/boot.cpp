@@ -248,6 +248,9 @@ void boot_tick() {
 }
 
 uint32_t boot_time_source() {
+    // A worker outside the baton may read the clock but not run the host.
+    if (sched_detached() && !host_time_source_is_pinned())
+        return raw_millis();
     boot_clock_poll();
     uint32_t t = host_time_source_is_pinned() ? host_pinned_clock_value() : raw_millis();
     if (!g_in_tick && t != g_last_tick_ms) {
