@@ -1357,7 +1357,10 @@ bool read_stream_via_callbacks(X86 *c, uint32_t guest_name, std::vector<uint8_t>
         return false;
     const int32_t size = (int32_t)guest_call(c, seek, fhandle, 0, 2);
     bool success = false;
-    if (size > 0 && size <= (64 << 20) && guest_call(c, seek, fhandle, 0, 0) == 0) {
+    if (size > 0 && size <= (64 << 20)) {
+        // The answer is the caller's own notion of a position: one that serves
+        // files out of an archive returns the place in the archive.
+        guest_call(c, seek, fhandle, 0, 0);
         bytes.resize((size_t)size);
         const uint32_t chunk_cap = (uint32_t)std::min<int32_t>(size, 256 * 1024);
         uint32_t buf = heap_alloc(chunk_cap, false);
