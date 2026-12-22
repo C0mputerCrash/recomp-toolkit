@@ -1735,6 +1735,17 @@ void k_GetStartupInfoA(X86 *c) {
     startup_info(c);
 }
 
+// Titles size their worker pools by this. One processor is the default, since
+// guest threads only run at the same time with the parallel scheduler.
+uint32_t guest_processors() {
+    static const uint32_t count = [] {
+        const char *value = os_getenv("RECOMP_GUEST_PROCESSORS");
+        const long wanted = value ? strtol(value, nullptr, 10) : 1;
+        return uint32_t(std::clamp(wanted, 1l, 8l));
+    }();
+    return count;
+}
+
 void k_GetSystemInfo(X86 *c) {
     uint32_t p = arg(c, 0);
     if (!p) {
@@ -1742,15 +1753,15 @@ void k_GetSystemInfo(X86 *c) {
         return;
     }
     memset(g_mem + p, 0, 36);
-    wr32(p + 0, 0);             // wProcessorArchitecture = INTEL, wReserved
-    wr32(p + 4, 4096);          // dwPageSize
-    wr32(p + 8, IMAGE_BASE);    // lpMinimumApplicationAddress
-    wr32(p + 12, HEAP_LIMIT);   // lpMaximumApplicationAddress
-    wr32(p + 16, 1);            // dwActiveProcessorMask
-    wr32(p + 20, 1);            // dwNumberOfProcessors
-    wr32(p + 24, 586);          // dwProcessorType = PROCESSOR_INTEL_PENTIUM
-    wr32(p + 28, 65536);        // dwAllocationGranularity
-    wr32(p + 32, (5 << 8) | 6); // wProcessorLevel / wProcessorRevision
+    wr32(p + 0, 0);                               // wProcessorArchitecture = INTEL, wReserved
+    wr32(p + 4, 4096);                            // dwPageSize
+    wr32(p + 8, IMAGE_BASE);                      // lpMinimumApplicationAddress
+    wr32(p + 12, HEAP_LIMIT);                     // lpMaximumApplicationAddress
+    wr32(p + 16, (1u << guest_processors()) - 1); // dwActiveProcessorMask
+    wr32(p + 20, guest_processors());             // dwNumberOfProcessors
+    wr32(p + 24, 586);                            // dwProcessorType = PROCESSOR_INTEL_PENTIUM
+    wr32(p + 28, 65536);                          // dwAllocationGranularity
+    wr32(p + 32, (5 << 8) | 6);                   // wProcessorLevel / wProcessorRevision
     set_eax(c, 0);
 }
 
@@ -6945,11 +6956,12 @@ void k_GetPriorityClass(X86 *c) {
 
 void k_GetProcessAffinityMask(X86 *c) {
     uint32_t proc = arg(c, 1), sys = arg(c, 2);
+    const uint32_t mask = (1u << guest_processors()) - 1;
     if (proc)
-        wr32(proc, 1);
+        wr32(proc, mask);
     if (sys)
-        wr32(sys, 1);
-    set_eax(c, 1); // one logical processor: the guest is single threaded here
+        wr32(sys, mask);
+    set_eax(c, 1);
 }
 
 void k_GetSystemTimeAsFileTime(X86 *c) {
