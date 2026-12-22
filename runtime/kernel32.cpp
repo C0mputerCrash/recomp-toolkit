@@ -2672,6 +2672,46 @@ const uint32_t WAIT_TIMEOUT_ = 0x102;
 // itself, so exactly one waiter can ever be released by one signal.
 enum WaitKind : uint8_t { W_NONE, W_OBJECTS, W_CRITSEC };
 
+inline void sched_cpu_relax() {
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ volatile("yield");
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_ia32_pause();
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+// Held for well under a microsecond and never while asleep. A kernel mutex would
+// put a contending thread to sleep and hand it the lock before it is awake.
+class SchedMutex {
+    std::atomic<bool> held_{false};
+
+  public:
+    bool try_lock() {
+        return !held_.load(std::memory_order_relaxed) &&
+               !held_.exchange(true, std::memory_order_acquire);
+    }
+    void lock() {
+        for (unsigned spins = 0; !try_lock();) {
+            if (++spins < 2000) {
+                sched_cpu_relax();
+            } else {
+                // The holder may share this core.
+                spins = 1000;
+#ifdef __SWITCH__
+                os_sleep_us(20);
+#else
+                os_thread_yield();
+#endif
+            }
+        }
+    }
+    void unlock() {
+        held_.store(false, std::memory_order_release);
+    }
+};
+
 #ifdef __SWITCH__
 using SchedulerCondition = SwitchSchedulerCondition;
 #else
@@ -2757,7 +2797,7 @@ std::vector<GuestThread *> &threads() {
     return *v;
 }
 
-std::mutex g_sched_m;
+SchedMutex g_sched_m;
 SchedulerCondition g_sched_cv;
 size_t g_baton = 0; // index of the thread allowed to run
 
@@ -2773,12 +2813,21 @@ size_t g_parked_driver = (size_t)-1;
 bool g_baton_offered = false;
 constexpr uint64_t kOfferLimitNs = 200000;
 __thread bool t_detached = false;
+__thread size_t t_self = 0; // this host thread's index in threads()
+// Set only while a thread runs guest code, so that a host thread, whose t_self
+// is 0 as well, is never taken for the main guest thread.
+__thread bool t_is_guest = false;
 struct ParallelMetrics {
     std::array<std::atomic<uint64_t>, 64> attaches{}, waits{}, wait_ns{};
 };
 ParallelMetrics parallel_metrics;
 
+// Counts notifications, so one that arrives while the main thread services the
+// host is not slept through. Guarded by g_sched_m.
+uint64_t g_sched_notifications = 0;
+
 void sched_notify_all_locked() {
+    ++g_sched_notifications;
     g_sched_dirty.store(true, std::memory_order_relaxed);
     g_sched_cv.notify_all();
     if (g_sched_parallel)
@@ -2787,9 +2836,30 @@ void sched_notify_all_locked() {
 }
 
 void sched_notify_thread_locked(size_t index) {
+    ++g_sched_notifications;
     if (g_sched_parallel && index < threads().size())
         threads()[index]->cv.notify_all();
     g_sched_cv.notify_all();
+}
+
+// Something a blocked thread waits for may have changed. A guest thread holding
+// the baton reconsiders the waits when it leaves its import; from anywhere else
+// the waiters have to look for themselves.
+void sched_reconsider_locked(GuestThread *waiter) {
+    if (!g_sched_parallel) {
+        sched_notify_all_locked();
+        return;
+    }
+    g_sched_dirty.store(true, std::memory_order_relaxed);
+    if (t_is_guest && !t_detached && g_baton == t_self)
+        return;
+    if (!waiter) {
+        sched_notify_all_locked();
+        return;
+    }
+    waiter->cv.notify_all();
+    if (g_parked_driver < threads().size() && threads()[g_parked_driver]->parked)
+        threads()[g_parked_driver]->cv.notify_all();
 }
 
 void sched_offer_locked(size_t next) {
@@ -2814,13 +2884,6 @@ void (*g_input_drain)() = nullptr;
 bool g_exit_requested = false; // a guest thread called ExitProcess
 uint32_t g_exit_requested_code = 0;
 uint32_t g_next_thread_id = 2; // 1 is the main thread
-__thread size_t t_self = 0;    // this host thread's index in threads()
-// Guest-thread identity is REGISTERED, never inferred. t_self is a
-// __thread size_t defaulting to 0, so an unregistered host thread asking
-// "am I a guest thread?" would answer by claiming to be threads()[0]. This
-// flag is set only where a thread begins running guest code and cleared when
-// it stops, so a host thread can never mistake itself for one.
-__thread bool t_is_guest = false;
 // The running thread's register file and id, as plain thread-locals. A signal
 // handler needs these and must not touch cur_thread(), which allocates on
 // first use and indexes a vector; neither is async-signal-safe. Null means the
@@ -3045,7 +3108,7 @@ void sched_dump_live_workers(FILE *out) {
     };
     std::vector<WorkerSnapshot> live;
     {
-        std::unique_lock<std::mutex> lock(g_sched_m, std::try_to_lock);
+        std::unique_lock<SchedMutex> lock(g_sched_m, std::try_to_lock);
         if (!lock.owns_lock()) {
             fprintf(out, "shutdown: worker snapshot unavailable (scheduler locked)\n");
             fflush(out);
@@ -3161,16 +3224,6 @@ void sched_run_checkpoint() {
 }
 
 namespace {
-
-inline void sched_cpu_relax() {
-#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-    __asm__ volatile("yield");
-#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    __builtin_ia32_pause();
-#else
-    std::atomic_signal_fence(std::memory_order_seq_cst);
-#endif
-}
 
 // A TLS index is process wide, so allocating or freeing one has to clear that
 // slot in every thread's array, not just the running thread's.
@@ -3319,6 +3372,7 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         if (until && until - now < slice)
             slice = until - now;
         int (*waiter)(double) = g_idle_waiter;
+        const uint64_t epoch = g_sched_notifications;
         g_sched_m.unlock();
         // The lock is down and another guest thread may take the baton and run
         // guest code for the whole slice. Say so, so the host can hold back
@@ -3329,11 +3383,16 @@ void sched_wait_locked(size_t me, double until, double max_slice) {
         // handoff makes short mouse/keyboard workers cost a full 2 ms slice,
         // many times per rendered frame while the pointer moves. Poll events
         // first, then wait on the notification the returning worker signals.
-        waiter(awaiting_baton ? 0.0 : slice);
+        // In parallel mode a worker can end this wait at any moment, so the host
+        // is only polled and the notification does the waking.
+        const bool poll_only = awaiting_baton || g_sched_parallel;
+        waiter(poll_only ? 0.0 : slice);
         g_in_idle_slice = false;
         g_sched_m.lock();
-        if (!awaiting_baton || g_baton == me)
+        if (!poll_only || (g_baton == me) == awaiting_baton ||
+            (g_sched_parallel && epoch != g_sched_notifications))
             return;
+        max_slice = std::min(max_slice, 0.004);
     }
 
     // The host has been serviced, or none is installed. Sleep interruptibly,
@@ -3915,7 +3974,7 @@ void sched_metrics_present(uint32_t draws) {
     static uint32_t reported_draws = 0;
     if (!sched_metrics_enabled() || !t_is_guest || t_self != 0)
         return;
-    std::unique_lock<std::mutex> lock(g_sched_m);
+    std::unique_lock<SchedMutex> lock(g_sched_m);
     auto &m = main_wait_metrics;
     const uint64_t now = os_monotonic_ns();
     if (!m.report_start) {
@@ -4206,14 +4265,23 @@ uint64_t sched_attach_slow() {
 }
 
 namespace {
+// Guarded by g_sched_m.
 size_t g_render_waiter = (size_t)-1;
-}
+unsigned g_render_blocked = 0;
+} // namespace
 
-SchedRenderWait::SchedRenderWait()
+SchedRenderWait::SchedRenderWait(bool when_wanted)
     : active_(g_sched_parallel && t_is_guest && !t_atomic && !t_detached &&
               g_render_waiter == (size_t)-1) {
     if (!active_)
         return;
+    // Taking the baton back costs more than a short wait gains, so it stays
+    // here unless another thread has a use for it.
+    if (when_wanted && !g_attach_waiters.load(std::memory_order_relaxed) &&
+        !g_sched_dirty.load(std::memory_order_relaxed)) {
+        active_ = false;
+        return;
+    }
     g_render_waiter = t_self;
     sched_detach(false);
 }
@@ -4224,7 +4292,8 @@ SchedRenderWait::~SchedRenderWait() {
     sched_attach();
     g_sched_m.lock();
     g_render_waiter = (size_t)-1;
-    sched_notify_all_locked();
+    if (g_render_blocked)
+        sched_notify_all_locked();
     g_sched_m.unlock();
 }
 
@@ -4243,8 +4312,10 @@ void sched_render_enter() {
     while (g_render_waiter != (size_t)-1 && g_render_waiter != t_self) {
         sched_detach(false);
         g_sched_m.lock();
+        ++g_render_blocked;
         while (g_render_waiter != (size_t)-1)
             sched_wait_locked(t_self, 0.0, HOST_IDLE_BATON_SLICE);
+        --g_render_blocked;
         g_sched_m.unlock();
         sched_attach();
     }
@@ -4329,7 +4400,7 @@ namespace {
 // whole timeout.
 void sched_wake_all() {
     g_sched_m.lock();
-    sched_notify_all_locked();
+    sched_reconsider_locked(nullptr);
     g_sched_m.unlock();
 }
 
@@ -4590,7 +4661,7 @@ void sched_leave_critsec(uint32_t cs) {
         // g_sched_m (the common case is an uncontended section nobody waits on).
         for (GuestThread *t : threads())
             if (t->blocked && t->wait_kind == W_CRITSEC && t->wait_cs == cs) {
-                sched_notify_all_locked();
+                sched_reconsider_locked(t);
                 contended = true;
                 break;
             }

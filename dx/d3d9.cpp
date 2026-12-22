@@ -6048,7 +6048,7 @@ void Dev_DrawPrimitive(X86 *c) {
     };
     recomp::d3d::Status status;
     {
-        SchedRenderWait release;
+        SchedRenderWait release(true);
         status = dev->d3d9_device->gl_renderer_enabled()
                      ? dev->d3d9_device->draw_gl_bound(lookup, request)
                      : dev->d3d9_device->draw_primitive(arg(c, 1), arg(c, 2), prim_count);
@@ -6096,7 +6096,7 @@ void Dev_DrawIndexedPrimitive(X86 *c) {
     };
     recomp::d3d::Status status;
     {
-        SchedRenderWait release;
+        SchedRenderWait release(true);
         status =
             dev->d3d9_device->gl_renderer_enabled()
                 ? dev->d3d9_device->draw_gl_bound(lookup, request)

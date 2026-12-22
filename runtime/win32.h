@@ -471,7 +471,8 @@ void sched_import_leave();
 void sched_render_enter();
 class SchedRenderWait {
   public:
-    SchedRenderWait();
+    // `when_wanted` keeps the baton unless another thread asks for it at the start.
+    explicit SchedRenderWait(bool when_wanted = false);
     ~SchedRenderWait();
     SchedRenderWait(const SchedRenderWait &) = delete;
     SchedRenderWait &operator=(const SchedRenderWait &) = delete;

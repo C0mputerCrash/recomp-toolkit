@@ -85,8 +85,7 @@ class EffectCompileDiskCache {
     }
 
     std::optional<EffectCompileResult> find_at(const EffectCompileKey &key, const std::string &path,
-                                               bool *valid = nullptr,
-                                               bool diagnose = false) const {
+                                               bool *valid = nullptr, bool diagnose = false) const {
         const auto miss = [&](const char *reason) -> std::optional<EffectCompileResult> {
             if (diagnose)
                 std::fprintf(stderr, "[d3dx-fxo-slot] path=%s reason=%s\n", path.c_str(), reason);
@@ -263,12 +262,12 @@ class NativeFxoPack {
         data_.clear();
         OsStat st{};
         if (identity.empty() || identity.size() > 256 || os_lstat(path.c_str(), &st) ||
-            !st.is_regular || st.is_symlink || st.size < 16 || st.size > (32u << 20))
+            !st.is_regular || st.is_symlink || st.size < 16 || st.size > (64u << 20))
             return false;
         const int fd = os_fd_open(path.c_str(), OS_O_RDONLY);
         if (fd < 0)
             return false;
-        bool ok = !os_fd_stat(fd, &st) && st.is_regular && st.size >= 16 && st.size <= (32u << 20);
+        bool ok = !os_fd_stat(fd, &st) && st.is_regular && st.size >= 16 && st.size <= (64u << 20);
         if (ok) {
             data_.resize(size_t(st.size));
             size_t pos = 0;
@@ -293,7 +292,7 @@ class NativeFxoPack {
         if (!ok || std::memcmp(data_.data(), "RKFXPK01", 8) || u32(data_.data() + 12))
             return reject();
         const uint32_t count = u32(data_.data() + 8);
-        if (count > 512)
+        if (count > 1024)
             return reject();
         size_t pos = 16;
         for (uint32_t i = 0; i < count; ++i) {
@@ -305,8 +304,8 @@ class NativeFxoPack {
                 return reject();
             const uint8_t *p = data_.data() + pos;
             if (std::memcmp(p, "RKFXO001", 8) || u32(p + 12) != 1 ||
-                hash(p, size - 8) != (uint64_t(u32(p + size - 8)) |
-                                       uint64_t(u32(p + size - 4)) << 32))
+                hash(p, size - 8) !=
+                    (uint64_t(u32(p + size - 8)) | uint64_t(u32(p + size - 4)) << 32))
                 return reject();
             const uint32_t flags = u32(p + 8), ids = u32(p + 16), src = u32(p + 20);
             const uint32_t bytes = u32(p + 24), diag = u32(p + 28);
@@ -333,12 +332,15 @@ class NativeFxoPack {
         for (auto it = range.first; it != range.second; ++it) {
             const auto &r = it->second;
             if (r.flags == flags && r.source == source)
-                return EffectCompileResult{{r.bytes.begin(), r.bytes.end()}, std::string(r.diagnostics)};
+                return EffectCompileResult{{r.bytes.begin(), r.bytes.end()},
+                                           std::string(r.diagnostics)};
         }
         return std::nullopt;
     }
 
-    size_t size() const { return records_.size(); }
+    size_t size() const {
+        return records_.size();
+    }
 };
 
 // Replay directories are read-only for the duration of a run. Keep verified
@@ -352,9 +354,8 @@ class NativeFxoReplayCache {
     uint64_t hits_ = 0, reads_ = 0, pack_hits_ = 0;
 
   public:
-    explicit NativeFxoReplayCache(const EffectCompileDiskCache &disk,
-                                  size_t max_bytes = 8u << 20, size_t max_entries = 128,
-                                  bool enable_pack = true)
+    explicit NativeFxoReplayCache(const EffectCompileDiskCache &disk, size_t max_bytes = 8u << 20,
+                                  size_t max_entries = 128, bool enable_pack = true)
         : disk_(disk), memory_(max_bytes, max_entries) {
         if (enable_pack)
             pack_.open(disk.pack_path(), disk.identity());

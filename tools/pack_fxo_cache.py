@@ -38,11 +38,11 @@ def pack(directory, identity):
             raise ValueError(f"{path}: duplicate key")
         keys.add(key)
         records.append(struct.pack("<I", len(data)) + data)
-    if not records or len(records) > 512:
-        raise ValueError("expected 1 to 512 records")
+    if not records or len(records) > 1024:
+        raise ValueError("expected 1 to 1024 records")
     result = struct.pack("<8sII", b"RKFXPK01", len(records), 0) + b"".join(records)
-    if len(result) > 32 << 20:
-        raise ValueError("pack exceeds 32 MiB")
+    if len(result) > 64 << 20:
+        raise ValueError("pack exceeds 64 MiB")
     return result, len(records)
 
 

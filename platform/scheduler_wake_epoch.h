@@ -15,8 +15,8 @@ class SchedulerWakeEpoch {
         epoch_.fetch_add(1, std::memory_order_release);
     }
 
-    template <class Now, class Sleep>
-    void wait(std::mutex &scheduler, std::uint64_t duration, Now now, Sleep sleep) {
+    template <class Lock, class Now, class Sleep>
+    void wait(Lock &scheduler, std::uint64_t duration, Now now, Sleep sleep) {
         const auto observed = epoch_.load(std::memory_order_acquire);
         const auto start = now();
         scheduler.unlock();
