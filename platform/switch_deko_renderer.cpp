@@ -735,6 +735,15 @@ struct Renderer::Impl {
     DkFence timing_fence{};
     bool timing_recording = false, timing_waiting = false, timing_failed = false;
     std::uint64_t timing_ns = 0;
+    // One report per target change of the sampled frame: value and timestamp.
+    static constexpr unsigned timing_pass_limit = 62;
+    struct TimingPass {
+        std::uint32_t width = 0, height = 0, format = 0, colors = 0, first_draw = 0;
+    };
+    std::array<TimingPass, timing_pass_limit> timing_passes{};
+    std::array<std::uint64_t, timing_pass_limit> timing_pass_ns{}, timing_pass_fragments{};
+    unsigned timing_pass_count = 0;
+    std::uint32_t timing_draws = 0;
     std::array<DkMemBlock, 2> command_blocks{}, data_blocks{};
     std::array<std::vector<DkMemBlock>, 2> command_overflow;
     std::array<DkFence, 2> fences{};
@@ -1767,6 +1776,15 @@ struct Renderer::Impl {
             dkCmdBufBindRenderTargets(commands, views.data(), count, depth);
             if (metrics)
                 ++metric_target_binds;
+            if (timing_recording && timing_pass_count < timing_pass_limit) {
+                dkCmdBufReportCounter(commands, DkCounter_FragmentShaderInvocations,
+                                      dkMemBlockGetGpuAddr(timing_memory) + 32 +
+                                          timing_pass_count * 16);
+                const auto &color = resolved_targets.color_images[0];
+                timing_passes[timing_pass_count++] = {
+                    resolved_targets.width, resolved_targets.height, color ? color->format : 0,
+                    count, frame_draws};
+            }
             bound_targets = current;
             targets_valid = true;
         }
@@ -2922,7 +2940,7 @@ struct Renderer::Impl {
             return false;
         }
         if (metrics)
-            timing_memory = block(device, 32,
+            timing_memory = block(device, 32 + (timing_pass_limit + 1) * 16,
                                   DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached |
                                       DkMemBlockFlags_ZeroFillInit);
         DkQueueMaker qm;
@@ -5913,6 +5931,12 @@ bool Renderer::present(std::string &error) {
             const auto begin = reports[1], end = reports[3];
             if (end > begin)
                 i.timing_ns = dkTimestampToNs(end - begin);
+            const auto *passes = reports + 4;
+            for (unsigned n = 0; n < i.timing_pass_count; ++n) {
+                const auto from = passes[n * 2 + 1], to = passes[n * 2 + 3];
+                i.timing_pass_ns[n] = to > from ? dkTimestampToNs(to - from) : 0;
+                i.timing_pass_fragments[n] = passes[n * 2 + 2] - passes[n * 2];
+            }
             i.timing_waiting = false;
         } else if (result != DkResult_Timeout) {
             i.timing_waiting = false;
@@ -5946,6 +5970,10 @@ bool Renderer::present(std::string &error) {
     if (finish_timing) {
         dkCmdBufReportCounter(i.commands, DkCounter_Timestamp,
                               dkMemBlockGetGpuAddr(i.timing_memory) + 16);
+        dkCmdBufReportCounter(i.commands, DkCounter_FragmentShaderInvocations,
+                              dkMemBlockGetGpuAddr(i.timing_memory) + 32 +
+                                  i.timing_pass_count * 16);
+        i.timing_draws = i.frame_draws;
         i.timing_recording = false;
     }
     if (!i.direct_present) {
@@ -6121,8 +6149,25 @@ bool Renderer::present(std::string &error) {
             i.metric_pixel = {};
             i.metric_pixel_2d = 0;
             i.metric_pixel_simple = 0;
+            if (i.timing_ns && i.timing_pass_count) {
+                std::string line;
+                char part[96];
+                for (unsigned n = 0; n < i.timing_pass_count; ++n) {
+                    const auto &pass = i.timing_passes[n];
+                    const auto next = n + 1 < i.timing_pass_count
+                                          ? i.timing_passes[n + 1].first_draw
+                                          : i.timing_draws;
+                    std::snprintf(part, sizeof(part), " %ux%u/f%u/c%u/d%u=%.2fms/%.2fM", pass.width,
+                                  pass.height, pass.format, pass.colors, next - pass.first_draw,
+                                  double(i.timing_pass_ns[n]) / 1e6,
+                                  double(i.timing_pass_fragments[n]) / 1e6);
+                    line += part;
+                }
+                std::fprintf(stderr, "[deko3d-passes]%s\n", line.c_str());
+            }
             i.timing_ns = 0;
             if (i.timing_memory && !i.timing_waiting && !i.timing_failed) {
+                i.timing_pass_count = 0;
                 dkCmdBufReportCounter(i.commands, DkCounter_Timestamp,
                                       dkMemBlockGetGpuAddr(i.timing_memory));
                 i.pending = true;
