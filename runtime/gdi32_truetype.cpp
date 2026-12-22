@@ -1,7 +1,8 @@
 // TrueType faces from AddFontMemResourceEx, measured and rasterized with
 // stb_truetype. The data is the program's own - a font resource in its
 // executable - and is copied, since the caller may free its buffer. The kit's
-// bundled Open Sans stands in for Windows' own interface faces.
+// bundled Open Sans stands in for Windows' own interface faces and Liberation
+// Serif for Times New Roman.
 #include "gdi32_truetype.h"
 #include "game_config.h"
 #include "win32.h"
@@ -38,6 +39,10 @@ extern const unsigned char bundled_sans_regular[];
 extern const size_t bundled_sans_regular_size;
 extern const unsigned char bundled_sans_semibold[];
 extern const size_t bundled_sans_semibold_size;
+extern const unsigned char bundled_serif_regular[];
+extern const size_t bundled_serif_regular_size;
+extern const unsigned char bundled_serif_bold[];
+extern const size_t bundled_serif_bold_size;
 struct TrueTypeFace {
     std::shared_ptr<std::vector<uint8_t>> data;
     const uint8_t *bytes = nullptr;
@@ -173,16 +178,26 @@ std::unique_ptr<TrueTypeFace> bundled_face(const unsigned char *data, size_t siz
 const TrueTypeFace *truetype_windows_substitute(const std::string &family, int32_t weight) {
     // The sans-serif interface faces a Windows 7 installation has, and the
     // names that resolve to them: the dialog aliases, the raster MS Sans
-    // Serif, and Helvetica through FontSubstitutes. Serif, fixed-pitch and
-    // the system raster fonts (System, Fixedsys, Terminal) are not here -
-    // the 8x16 cells are the closer stand-in for those.
+    // Serif, and Helvetica through FontSubstitutes. Fixed-pitch and the
+    // system raster fonts (System, Fixedsys, Terminal) are not here - the
+    // 8x16 cells are the closer stand-in for those.
     static const char *const windows_sans[] = {
         "segoe ui",      "tahoma",       "microsoft sans serif",
         "ms sans serif", "ms shell dlg", "ms shell dlg 2",
         "arial",         "verdana",      "calibri",
         "trebuchet ms",  "helvetica",
     };
+    static const char *const windows_serif[] = {"times new roman", "times", "tms rmn", "ms serif",
+                                                "georgia"};
     const std::string key = lower_ascii(family);
+    if (std::find(std::begin(windows_serif), std::end(windows_serif), key) !=
+        std::end(windows_serif)) {
+        static const std::unique_ptr<TrueTypeFace> regular =
+            bundled_face(bundled_serif_regular, bundled_serif_regular_size);
+        static const std::unique_ptr<TrueTypeFace> bold =
+            bundled_face(bundled_serif_bold, bundled_serif_bold_size);
+        return weight >= 600 && bold ? bold.get() : regular.get();
+    }
     if (std::find(std::begin(windows_sans), std::end(windows_sans), key) == std::end(windows_sans))
         return nullptr;
     return truetype_default_face(weight);

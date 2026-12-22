@@ -40,6 +40,13 @@ third_party/fonts/opensans/LICENSE and README.md for its source. Open Sans is a
 trademark of Google and may be registered in certain jurisdictions. The runtime
 embeds it to draw the interface faces Windows provides and the kit does not.
 
+Liberation Serif 2.1.5 (third_party/fonts/liberation-serif/
+LiberationSerif-Regular.ttf and LiberationSerif-Bold.ttf), Digitized data
+copyright (c) 2010 Google Corporation, copyright (c) 2012 Red Hat, Inc., is
+included unmodified under the SIL Open Font License, Version 1.1; see
+third_party/fonts/liberation-serif/LICENSE and README.md. Liberation is a
+trademark of Red Hat, Inc. The runtime embeds it to draw Times New Roman.
+
 GeneralUser GS 2.0.3 (third_party/soundfonts/generaluser-gs/GeneralUser-GS.sf2)
 by S. Christian Collins is included unmodified under its own licence, which
 permits its use in software projects; see third_party/soundfonts/generaluser-gs/

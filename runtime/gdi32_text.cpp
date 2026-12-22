@@ -208,8 +208,8 @@ Pen pen_of(uint32_t hdc) {
         if (pen.face)
             log_once(("gdi-font:" + family).c_str(),
                      "gdi: \"%s\" is a Windows font the program did not register; drawing it "
-                     "with the bundled Open Sans",
-                     family.c_str());
+                     "with the bundled %s",
+                     family.c_str(), truetype_full_name(pen.face).c_str());
     }
     if (!pen.face)
         return pen;

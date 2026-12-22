@@ -1,8 +1,9 @@
 // TrueType fonts a program registers from memory (AddFontMemResourceEx),
-// rasterized with stb_truetype. The kit carries one family of its own, Open
-// Sans, which stands in for the sans-serif faces every Windows installation
-// has (truetype_windows_substitute). Any other face the program did not supply
-// is not found, and its text keeps the 8x16 bitmap cells.
+// rasterized with stb_truetype. The kit carries two families of its own: Open
+// Sans stands in for the sans-serif faces every Windows installation has and
+// Liberation Serif for its Times faces (truetype_windows_substitute). Any
+// other face the program did not supply is not found, and its text keeps the
+// 8x16 bitmap cells.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -40,8 +41,8 @@ uint32_t truetype_add_memory(const uint8_t *data, size_t size);
 const TrueTypeFace *truetype_find(const std::string &family, int32_t weight = 400,
                                   bool italic = false);
 // The bundled face that stands in for this Windows face, or null when the name
-// is not one of Windows' sans-serif interface faces. A weight of 600 or more
-// takes the semibold. Only for a family truetype_find does not know: what a
+// is not one of Windows' sans-serif interface or Times faces. A weight of 600
+// or more takes the bolder file. Only for a family truetype_find does not know: what a
 // program registers itself always wins.
 const TrueTypeFace *truetype_windows_substitute(const std::string &family, int32_t weight);
 // Bundled face used for the default GDI font, whose cell metrics remain fixed.

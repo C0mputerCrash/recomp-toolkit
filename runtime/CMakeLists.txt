@@ -9,17 +9,20 @@ set(RECOMP_RUNTIME_SOURCES
   observe.cpp installation_manifest.cpp ../host/controls/json.cpp)
 
 # The faces the runtime's GDI draws Windows' own UI fonts with
-# (third_party/fonts/opensans/README.md), embedded as byte arrays.
+# (third_party/fonts/*/README.md), embedded as byte arrays.
 set(RECOMP_BUNDLED_FONTS_DIR ${RECOMP_ROOT}/third_party/fonts/opensans)
+set(RECOMP_BUNDLED_SERIF_DIR ${RECOMP_ROOT}/third_party/fonts/liberation-serif)
 set(RECOMP_BUNDLED_FONTS_CPP ${CMAKE_CURRENT_BINARY_DIR}/generated/bundled_fonts.cpp)
 add_custom_command(
   OUTPUT ${RECOMP_BUNDLED_FONTS_CPP}
   COMMAND ${CMAKE_COMMAND} -DOUT=${RECOMP_BUNDLED_FONTS_CPP} -DNAMESPACE=gdi
-          "-DENTRIES=bundled_sans_regular=${RECOMP_BUNDLED_FONTS_DIR}/OpenSans-Regular.ttf|bundled_sans_semibold=${RECOMP_BUNDLED_FONTS_DIR}/OpenSans-Semibold.ttf"
+          "-DENTRIES=bundled_sans_regular=${RECOMP_BUNDLED_FONTS_DIR}/OpenSans-Regular.ttf|bundled_sans_semibold=${RECOMP_BUNDLED_FONTS_DIR}/OpenSans-Semibold.ttf|bundled_serif_regular=${RECOMP_BUNDLED_SERIF_DIR}/LiberationSerif-Regular.ttf|bundled_serif_bold=${RECOMP_BUNDLED_SERIF_DIR}/LiberationSerif-Bold.ttf"
           -P ${RECOMP_ROOT}/cmake/EmbedFiles.cmake
   DEPENDS ${RECOMP_ROOT}/cmake/EmbedFiles.cmake
           ${RECOMP_BUNDLED_FONTS_DIR}/OpenSans-Regular.ttf
           ${RECOMP_BUNDLED_FONTS_DIR}/OpenSans-Semibold.ttf
+          ${RECOMP_BUNDLED_SERIF_DIR}/LiberationSerif-Regular.ttf
+          ${RECOMP_BUNDLED_SERIF_DIR}/LiberationSerif-Bold.ttf
   COMMENT "Embedding the bundled fonts"
   VERBATIM)
 list(APPEND RECOMP_RUNTIME_SOURCES ${RECOMP_BUNDLED_FONTS_CPP})
