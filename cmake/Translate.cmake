@@ -57,6 +57,10 @@ function(recomp_generated_source_options)
     "$<$<C_COMPILER_ID:Clang,AppleClang>:-Xclang;-disable-lifetime-markers>"
     "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<C_COMPILER_ID:Clang,AppleClang>>:-gline-tables-only>"
     "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<C_COMPILER_ID:GNU>>:-g1>")
+  if(RECOMP_SWITCH)
+    set_property(SOURCE ${ARGN} APPEND PROPERTY COMPILE_OPTIONS
+      -include "${RECOMP_ROOT}/runtime/generated_visibility.h")
+  endif()
 endfunction()
 
 # Submit isolated giants first so their compile can overlap the small chunks.

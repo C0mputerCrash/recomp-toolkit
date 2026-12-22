@@ -673,6 +673,18 @@ def load(game_dir, build_root=None, platform=None):
             isinstance(r, list) and len(r) == 2 and all(type(v) is int and 0 <= v <= 0xffffffff for v in r)
             and r[0] < r[1] for r in exclude):
         raise ValueError("%s: [translate] discover_exclude must be a list of [start, end) address pairs" % source)
+    if type(translate.setdefault("referenced_entries", False)) is not bool:
+        raise ValueError("%s: [translate] referenced_entries must be a boolean" % source)
+    full_entries = translate.setdefault("full_entry_functions", [])
+    if not isinstance(full_entries, list) or not all(type(v) is int and 0 <= v <= 0xffffffff for v in full_entries):
+        raise ValueError("%s: [translate] full_entry_functions must be a list of 32-bit addresses" % source)
+    if type(translate.setdefault("dead_call_flags", False)) is not bool:
+        raise ValueError("%s: [translate] dead_call_flags must be a boolean" % source)
+    flag_returns = translate.setdefault("flag_return_sites", [])
+    if not isinstance(flag_returns, list) or not all(type(v) is int and 0 <= v <= 0xffffffff for v in flag_returns):
+        raise ValueError("%s: [translate] flag_return_sites must be a list of 32-bit addresses" % source)
+    if type(translate.setdefault("caller_checked_returns", False)) is not bool:
+        raise ValueError("%s: [translate] caller_checked_returns must be a boolean" % source)
     alts = translate.setdefault("alternate_entries", [])
     if not isinstance(alts, list) or not all(type(v) is int for v in alts):
         raise ValueError("%s: [translate] alternate_entries must be a list of addresses" % source)

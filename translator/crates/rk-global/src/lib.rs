@@ -34,6 +34,7 @@ pub struct ContractCallFacts<'a> {
     effects: &'a BTreeMap<Addr, ConfiguredEffect>,
     borrows: Option<&'a borrows::Analysis>,
     returns: Option<&'a stack::Analysis>,
+    dead_call_flags: Option<&'a BTreeSet<Addr>>,
 }
 
 pub(crate) fn effect_contract(effect: &ConfiguredEffect) -> Option<Contract> {
@@ -98,6 +99,10 @@ impl CallFacts for ContractCallFacts<'_> {
         };
         contract.map_or(CallEffect::CONSERVATIVE, call_effect)
     }
+    fn flags_cross(&self, site: Addr) -> bool {
+        self.dead_call_flags
+            .is_none_or(|observed| observed.contains(&site))
+    }
 }
 
 impl From<&X87ModeFacts> for rk_x87::ModeInput {
@@ -155,6 +160,7 @@ pub struct GlobalFacts {
     pub contracts: BTreeMap<Addr, Contract>,
     pub indirect_contracts: BTreeMap<Addr, Contract>,
     pub site_effects: BTreeMap<Addr, ConfiguredEffect>,
+    dead_call_flags: Option<BTreeSet<Addr>>,
     stack_cleanup: Vec<StackCleanup>,
     pub direct: DirectAnalysis,
     pub x87: X87ModeFacts,
@@ -219,6 +225,7 @@ impl GlobalFacts {
                 effects: input.site_effects,
                 borrows: None,
                 returns: Some(&returns),
+                dead_call_flags: input.settings.dead_call_flags.as_ref(),
             },
             stack: &stack,
             memory: None,
@@ -286,6 +293,7 @@ impl GlobalFacts {
             contracts: contracts.contracts,
             indirect_contracts: contracts.indirect,
             site_effects: input.site_effects.clone(),
+            dead_call_flags: input.settings.dead_call_flags.clone(),
             stack_cleanup: input.settings.stack_cleanup.clone(),
             direct,
             x87: modes.facts,
@@ -300,6 +308,7 @@ impl GlobalFacts {
             effects: &self.site_effects,
             borrows: Some(&self.borrows),
             returns: Some(&self.returns),
+            dead_call_flags: self.dead_call_flags.as_ref(),
         }
     }
 

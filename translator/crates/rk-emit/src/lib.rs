@@ -63,6 +63,8 @@ pub struct EmitContext<'a> {
     pub ir: &'a FunctionIr,
     pub effect_returns: &'a BTreeSet<Addr>,
     pub proven_returns: &'a BTreeSet<Addr>,
+    /// Translated callers and runtime entries finish unusual returns, not the RET.
+    pub caller_checked_returns: bool,
     pub known_modes: &'a BTreeSet<Addr>,
     pub direct_targets: &'a BTreeSet<Addr>,
     pub direct_arguments: &'a BTreeMap<Addr, DirectArguments>,
@@ -2100,9 +2102,14 @@ impl<'a> Emitter<'a> {
         if self.ctx.effect_returns.contains(&target) {
             let site = self.guest_addr(self.s.value_addr[value as usize]);
             let expected = self.guest_addr(expected);
+            let finish = if self.ctx.caller_checked_returns {
+                format!("recomp_return_slow_(c); if (c->eip != {expected}) ")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 self.out,
-                "if (RECOMP_UNLIKELY(c->eip != {expected})) {{ recomp_return_resume(c, {site}, {expected}, c->eip); return; }}"
+                "if (RECOMP_UNLIKELY(c->eip != {expected})) {{ {finish}recomp_return_resume(c, {site}, {expected}, c->eip); return; }}"
             );
         } else {
             let expected = self.guest_addr(expected);
@@ -2161,6 +2168,20 @@ impl<'a> Emitter<'a> {
                 method.pop, method.symbol
             );
         } else {
+            let returned = self.plan.return_addr.get(&value).copied();
+            if let (true, true, Some(returned)) =
+                (self.ctx.caller_checked_returns, host.is_none(), returned)
+            {
+                let returned = self.guest_addr(returned);
+                let _ = writeln!(
+                    self.out,
+                    "recomp_icall_checked(c, (uint32_t)({target}), {at}, {returned});"
+                );
+                if self.plan.settle_sites.contains(&value) {
+                    self.out.push_str("x86_cc_settle(c);\n");
+                }
+                return Ok(());
+            }
             let helper = if self.ctx.guest_calls.contains(&addr) {
                 "recomp_icall_guest"
             } else if host.is_some() {
@@ -2169,6 +2190,9 @@ impl<'a> Emitter<'a> {
                 "recomp_icall"
             };
             let _ = writeln!(self.out, "{helper}(c, (uint32_t)({target}), {at});");
+            if self.ctx.caller_checked_returns && host.is_none() {
+                self.out.push_str("recomp_return_slow_(c);\n");
+            }
         }
         if self.plan.settle_sites.contains(&value) {
             self.out.push_str("x86_cc_settle(c);\n");
@@ -2434,13 +2458,21 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.out, "case {target_addr}:");
                     self.edge(Some(current), target)?;
                 }
-                self.out
-                    .push_str("default:\nrecomp_return_fast_(c);\nreturn;\n}\n");
+                self.out.push_str("default:\n");
+                self.finish_return();
+                self.out.push_str("}\n");
                 return Ok(());
             }
         }
-        self.out.push_str("recomp_return_fast_(c);\nreturn;\n");
+        self.finish_return();
         Ok(())
+    }
+
+    fn finish_return(&mut self) {
+        if !self.ctx.caller_checked_returns {
+            self.out.push_str("recomp_return_fast_(c);\n");
+        }
+        self.out.push_str("return;\n");
     }
 
     fn publish_direct_return(&mut self, value: ValueId) -> Result<()> {

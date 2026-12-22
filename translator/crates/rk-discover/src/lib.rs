@@ -255,7 +255,10 @@ pub fn discover(
     }
     let mut recovery = recovery.expect("discovery runs at least once");
     recovery.function_rejections = rejections;
-    let (functions, entries) = recovery.filter(functions, entries)?;
+    let (functions, mut entries) = recovery.filter(functions, entries)?;
+    if settings.referenced_entries {
+        recovery.keep_referenced(&functions, &mut entries, &settings.full_entry_functions);
+    }
     let mut report = recovery.report();
     report.converged = converged;
     let instruction_lengths = recovery
@@ -1513,6 +1516,63 @@ impl<'a> Recovery<'a> {
                 .or_insert((owner, InteriorKind::Branch));
         }
         Ok((functions, entries))
+    }
+
+    /// Drops interior entries nothing in the image can name: no constant, data value, call or
+    /// transfer from another function. Relocations list the constants when the image has them.
+    /// Owners with an unresolved indirect jump, and those in `full`, keep all of them.
+    fn keep_referenced(&self, functions: &Functions, entries: &mut Entries, full: &[Addr]) {
+        let owner_of = |at: Addr| {
+            if functions.contains_key(&at) {
+                Some(at)
+            } else {
+                entries.get(&at).map(|&(owner, _)| owner)
+            }
+        };
+        let mut keep = self.known_entries.clone();
+        keep.extend(self.ghidra_entries.keys());
+        let mut open: BTreeSet<Addr> = full.iter().copied().collect();
+        let relocated = !self.image.relocations.is_empty();
+        keep.extend(self.image.relocations.iter().map(|slot| slot.target));
+        let mut code = vec![false; self.image.data.len()];
+        let mut constants = |bytes: &[u8]| {
+            for window in bytes.windows(4) {
+                let value = u32::from_le_bytes(window.try_into().unwrap());
+                if entries.contains_key(&Addr::from(value)) {
+                    keep.insert(Addr::from(value));
+                }
+            }
+        };
+        for (&at, ins) in &self.instructions {
+            let size = usize::from(ins.size);
+            let start = (at - self.image.base) as usize;
+            code[start..start + size].fill(true);
+            let Some(bytes) = self.image.bytes(at, size) else {
+                continue;
+            };
+            if !relocated && ins.direct.is_none() {
+                constants(bytes);
+            }
+        }
+        let mut offset = 0;
+        for run in code.chunk_by(|a, b| a == b) {
+            if !relocated && !run[0] {
+                constants(&self.image.data[offset..offset + run.len()]);
+            }
+            offset += run.len();
+        }
+        for (&at, ins) in &self.instructions {
+            let owner = owner_of(at);
+            if let Some((target, call)) = ins.direct {
+                if call || owner_of(target) != owner {
+                    keep.insert(target);
+                }
+            }
+            if ins.flow == Kind::IndirectJump && !self.switches.contains_key(&at) {
+                open.extend(owner);
+            }
+        }
+        entries.retain(|at, (owner, _)| keep.contains(at) || open.contains(owner));
     }
 
     fn mapped_span_at(&self, at: Addr) -> Option<(Addr, Addr, Addr)> {

@@ -8,10 +8,8 @@ static inline void recomp_return_fast_(X86 *c) {
         return;
     }
     if (c->dynamic_return_count &&
-        c->dynamic_returns[c->dynamic_return_count - 1] == c->eip) {
-        --c->dynamic_return_count;
+        c->dynamic_returns[c->dynamic_return_count - 1] == c->eip)
         return;
-    }
     if (RECOMP_UNLIKELY(!recomp_is_call_return(c->eip)))
         recomp_return_slow_(c);
 }

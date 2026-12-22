@@ -47,6 +47,10 @@ pub trait CallFacts: Sync {
     fn summary(&self, _site: Addr, _target: Option<Addr>) -> CallSummary<'_> {
         CallSummary::default()
     }
+    /// Whether arithmetic flags can be observed across the call or return at `site`.
+    fn flags_cross(&self, _site: Addr) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default)]

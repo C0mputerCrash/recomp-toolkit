@@ -126,5 +126,6 @@ int recomp_region_call(X86 *c, const RecompRegion *regions, uint32_t count, uint
     if (!r)
         return 0;
     recomp_region_invoke(c, r, target);
+    recomp_return(c);
     return 1;
 }

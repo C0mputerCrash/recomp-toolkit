@@ -28,6 +28,9 @@ impl CallFacts for ReportFacts<'_> {
     fn call(&self, site: Addr, target: Option<Addr>) -> CallEffect {
         self.base.call(site, target)
     }
+    fn flags_cross(&self, site: Addr) -> bool {
+        self.base.flags_cross(site)
+    }
 
     fn summary(&self, site: Addr, target: Option<Addr>) -> CallSummary<'_> {
         let mut result = self.base.summary(site, target);

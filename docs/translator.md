@@ -168,6 +168,28 @@ A lightweight pre-promotion frame summary plans eligible slots independently of
 consumption; full continuation searches remain offline. Facts and reports include
 no claim that unread-at-caller-return or a tracking failure proves permanent death.
 
+`[translate] referenced_entries` (default false) limits the interior entries of bodies found
+by the sweep. Without it every decoded instruction is an entry, which costs little when the
+code map covers the image but defeats optimization when the map is empty. With it an entry
+stays only when a relocated address, a call or a transfer from another function names it; an
+image without relocations is scanned for constants instead. Functions with an indirect jump
+no switch table resolves keep all entries. `full_entry_functions` lists further functions that
+keep them, for bodies the report rejects without the extra entries. A target outside the set
+stops the run with its address.
+
+`[translate] dead_call_flags` (default false, main image only) stops publishing the six
+arithmetic flags at calls, import tails and returns, so bodies need not compute the flags of
+their last arithmetic instruction. Transfers between functions still carry them. RET sites in
+`flag_return_sites` keep publishing, for helpers that return a result in the flags. Set both
+only from `tools/check_call_flags.py IMAGE GENERATED`, which follows the original code from
+every entry and return point, prints the required sites and fails on any other reader.
+
+`[translate] caller_checked_returns` (default false) moves the check for unusual RET targets
+from every RET to the call sites. Direct callers of unproved functions already compare EIP
+with the continuation, indirect calls use `recomp_icall_checked`, and the runtime finishes
+returns in `recomp_call`, module, region and dispatch-miss entries. A RET into another entry
+then runs it from the caller's frame, so PUSH/RET dispatch does not deepen the host stack.
+
 There is no emission cache or `--regen-function`. `build.py` fingerprints each
 image from the input JSON, the translator binary, the code-map files and
 executable, the fact, evidence and native-header files, and these environment

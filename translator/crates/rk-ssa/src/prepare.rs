@@ -205,6 +205,16 @@ pub fn publications(s: &Ssa, call_facts: &dyn CallFacts) -> BTreeMap<ValueId, Ve
             .into_iter()
             .filter(|key| !matches!(key, StateKey::Frame { .. }))
             .collect();
+        if matches!(
+            value.op,
+            Op::Call { .. } | Op::CallInd | Op::ImportTail { .. } | Op::Return
+        ) && !call_facts.flags_cross(s.value_addr[boundary.at as usize])
+        {
+            keys.retain(|key| {
+                !s.field(*key)
+                    .is_some_and(|field| rk_core::contract::Fields::FLAGS.contains(field))
+            });
+        }
         keys.extend(
             s.frame_publish
                 .get(&boundary.at)

@@ -88,6 +88,16 @@ pub struct Translate {
     pub entry_points: Vec<Addr>,
     pub discover: Option<bool>,
     pub discover_exclude: Vec<[Addr; 2]>,
+    #[serde(default)]
+    pub referenced_entries: bool,
+    #[serde(default)]
+    pub full_entry_functions: Vec<Addr>,
+    #[serde(default)]
+    pub dead_call_flags: bool,
+    #[serde(default)]
+    pub flag_return_sites: Vec<Addr>,
+    #[serde(default)]
+    pub caller_checked_returns: bool,
     pub native: Native,
 }
 
@@ -337,6 +347,10 @@ pub struct Settings {
     pub direct_arguments: BTreeMap<Addr, DirectArguments>,
     pub discover: bool,
     pub discover_exclude: Vec<(Addr, Addr)>,
+    pub referenced_entries: bool,
+    pub full_entry_functions: Vec<Addr>,
+    pub dead_call_flags: Option<BTreeSet<Addr>>,
+    pub caller_checked_returns: bool,
     pub dispatch: Option<Dispatch>,
     pub fault_state: FaultState,
     pub msvc_x87_convention: bool,
@@ -572,6 +586,15 @@ impl Settings {
                 .iter()
                 .map(|&[start, end]| (start, end))
                 .collect(),
+            referenced_entries: t.referenced_entries,
+            full_entry_functions: if main {
+                t.full_entry_functions.clone()
+            } else {
+                Vec::new()
+            },
+            dead_call_flags: (main && t.dead_call_flags)
+                .then(|| t.flag_return_sites.iter().copied().collect()),
+            caller_checked_returns: t.caller_checked_returns,
             fault_state: t.fault_state,
             msvc_x87_convention: t.msvc_x87_convention,
             x87_cw_clone: t.x87_cw_clone,

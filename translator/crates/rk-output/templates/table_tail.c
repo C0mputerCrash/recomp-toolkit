@@ -105,6 +105,7 @@ static void recomp_call_inner(X86 *c, uint32_t target)
             recomp_base_ptrs[i](c);
 #endif
         if (recomp_profile_enabled) recomp_profile_pop();
+        recomp_return(c);
         return;
     }
     if (recomp_module_call(c, target)) {

@@ -191,6 +191,7 @@ struct BodyContext<'a> {
     facts: rk_global::ContractCallFacts<'a>,
     effect_returns: &'a BTreeSet<Addr>,
     proven_returns: BTreeSet<Addr>,
+    caller_checked_returns: bool,
     known_modes: &'a BTreeSet<Addr>,
     x87_modes: &'a rk_x87::ModeInput,
     x87_options: rk_x87::Options,
@@ -243,6 +244,7 @@ impl<'a> BodyContext<'a> {
             ir,
             effect_returns: self.effect_returns,
             proven_returns: &self.proven_returns,
+            caller_checked_returns: self.caller_checked_returns,
             known_modes: self.known_modes,
             direct_targets: self.direct_targets,
             direct_arguments: &self.direct_arguments,
@@ -558,6 +560,7 @@ fn build_bodies(
         facts: global.call_facts(),
         effect_returns: &effect_returns,
         proven_returns,
+        caller_checked_returns: settings.caller_checked_returns,
         known_modes: &global.direct.known_modes,
         x87_modes: &x87_modes,
         x87_options: rk_x87::Options {

@@ -847,12 +847,11 @@ RECOMP_HOT_INLINE void recomp_dynamic_return_pop(X86 *c, unsigned depth) {
     if (c->dynamic_return_count > depth)
         c->dynamic_return_count = depth;
 }
+/* The pusher restores the depth, so accepting a return stays repeatable. */
 RECOMP_HOT_INLINE int recomp_dynamic_return_accept(X86 *c, uint32_t target) {
     for (unsigned i = c->dynamic_return_count; i; --i) {
-        if (c->dynamic_returns[i - 1] != target)
-            continue;
-        c->dynamic_return_count = i - 1;
-        return 1;
+        if (c->dynamic_returns[i - 1] == target)
+            return 1;
     }
     return 0;
 }
@@ -1089,6 +1088,12 @@ static inline void recomp_return(X86 *c) {
         recomp_unexpected_return(c, c->eip, 0, c->eip);
 }
 
+/* Finish a RET whose body left the check to its caller. */
+RECOMP_HOT_INLINE void recomp_returned(X86 *c, uint32_t expected) {
+    if (RECOMP_UNLIKELY(c->eip != expected))
+        recomp_return(c);
+}
+
 static inline void recomp_return_resume(X86 *c, uint32_t site, uint32_t expected, uint32_t target) {
     if (target == expected)
         return;
@@ -1298,6 +1303,32 @@ static inline void recomp_icall_method(X86 *c, uint32_t target, uint32_t site, u
 
 RECOMP_HOT_INLINE void recomp_icall_guest(X86 *c, uint32_t target, uint32_t site) {
     recomp_icall(c, target, site);
+}
+
+/* Indirect call for translations built with [translate] caller_checked_returns. */
+RECOMP_HOT_INLINE void recomp_icall_checked(X86 *c, uint32_t target, uint32_t site, uint32_t ret) {
+#ifndef RECOMP_CHECK_CALL_FACTS
+#ifdef RECOMP_DISPATCH_ENTRIES
+    const RecompDispatchEntry *entries = RECOMP_DISPATCH_ENTRIES;
+    uint32_t base = RECOMP_DISPATCH_BASE, shift = RECOMP_DISPATCH_SHIFT;
+    uint64_t span = RECOMP_DISPATCH_SPAN;
+#else
+    const RecompDispatchEntry *entries = recomp_dispatch.entries;
+    uint32_t base = recomp_dispatch.base, shift = recomp_dispatch.shift;
+    uint64_t span = recomp_dispatch.span;
+#endif
+    uint32_t offset = target - base;
+    if (offset < span && !recomp_observe_on) {
+        const RecompDispatchEntry *entry = entries + (offset >> shift);
+        if (entry->address == target) {
+            entry->fn(c);
+            recomp_returned(c, ret);
+            return;
+        }
+    }
+#endif
+    (void)ret;
+    recomp_icall_miss(c, target, site);
 }
 
 /* Clear the dead descriptor payload so a full-struct comparison does not see

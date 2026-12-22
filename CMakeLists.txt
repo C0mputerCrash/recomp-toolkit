@@ -39,6 +39,10 @@ if(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
   set(RECOMP_D3D8_WGPU OFF CACHE BOOL "Enable Rust GPU rendering in native shims" FORCE)
   set(CMAKE_CXX_LINK_LIBRARY_USING_WHOLE_ARCHIVE "-Wl,--whole-archive" "<LINK_ITEM>" "-Wl,--no-whole-archive")
   set(CMAKE_CXX_LINK_LIBRARY_USING_WHOLE_ARCHIVE_SUPPORTED TRUE)
+  # Everything links into one executable. PIC code would reach every global through
+  # the GOT and keep the compiler from inlining functions it considers replaceable.
+  set(CMAKE_C_COMPILE_OPTIONS_PIC -fPIE)
+  set(CMAKE_CXX_COMPILE_OPTIONS_PIC -fPIE)
   set(CMAKE_C_ARCHIVE_CREATE "printf '%s\\n' <OBJECTS> | xargs -n 100 <CMAKE_AR> qc <TARGET>")
   set(CMAKE_C_ARCHIVE_APPEND "printf '%s\\n' <OBJECTS> | xargs -n 100 <CMAKE_AR> q <TARGET>")
   set(CMAKE_C_ARCHIVE_FINISH "<CMAKE_RANLIB> <TARGET>")
