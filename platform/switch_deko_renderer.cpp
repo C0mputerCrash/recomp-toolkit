@@ -1091,7 +1091,16 @@ struct Renderer::Impl {
     bool fixed_pixel_constants_valid = false;
     std::array<std::uint32_t, 2> constant_offsets{}, state_offsets{};
     std::array<std::size_t, 2> uploaded_float_sizes{};
-    std::array<bool, 2> constants_valid{};
+    std::array<bool, 2> constants_valid{}, states_valid{};
+    // Shaders that index their constants read large arrays of which a draw
+    // changes little. Their registers live in one buffer that the command
+    // stream patches between draws; the copy here holds what it contains.
+    static constexpr std::uint32_t pushed_registers = 512;
+    DkMemBlock pushed_memory{};
+    std::array<float, pushed_registers * 4> pushed_floats{};
+    std::uint32_t pushed_count = 0, pushed_checked = 0;
+    std::uint64_t pushed_version = 0;
+    std::uint64_t metric_push_draws = 0, metric_push_ranges = 0, metric_push_bytes = 0;
     struct UniformBinding {
         DkGpuAddr address = 0;
         std::size_t size = 0;
@@ -1412,6 +1421,8 @@ struct Renderer::Impl {
             dkMemBlockDestroy(samplers);
         if (timing_memory)
             dkMemBlockDestroy(timing_memory);
+        if (pushed_memory)
+            dkMemBlockDestroy(pushed_memory);
         if (queue)
             dkQueueDestroy(queue);
         if (device)
@@ -1822,7 +1833,10 @@ struct Renderer::Impl {
     }
     void bind_uniform(unsigned key, DkStage stage, unsigned slot, std::uint32_t offset,
                       std::size_t size) {
-        const auto addr = address(offset);
+        bind_uniform_at(key, stage, slot, address(offset), size);
+    }
+    void bind_uniform_at(unsigned key, DkStage stage, unsigned slot, DkGpuAddr addr,
+                         std::size_t size) {
         auto &bound = bound_uniforms[key];
         if (bound.address != addr || bound.size != size) {
             dkCmdBufBindUniformBuffer(commands, stage, slot, addr, size);
@@ -1852,6 +1866,7 @@ struct Renderer::Impl {
         if (cpu_l2_dirty) {
             dkCmdBufBarrier(commands, DkBarrier_None, DkInvalidateFlags_L2Cache);
             cpu_l2_dirty = false;
+            pushed_count = 0;
         }
     }
     void capture_images(const DkImageView &swap) {
@@ -2107,7 +2122,8 @@ struct Renderer::Impl {
             entry.size = 0;
         for (auto &entry : sparse_constant_uploads)
             entry.program = nullptr;
-        constants_valid = {};
+        constants_valid = states_valid = {};
+        pushed_count = 0;
         default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
@@ -2195,7 +2211,8 @@ struct Renderer::Impl {
             entry.size = 0;
         for (auto &entry : sparse_constant_uploads)
             entry.program = nullptr;
-        constants_valid = {};
+        constants_valid = states_valid = {};
+        pushed_count = 0;
         default_attribute_valid = false;
         invalidate_bindings();
         raster_gpu_valid = false;
@@ -2477,15 +2494,81 @@ struct Renderer::Impl {
                program.float_registers.back() < count &&
                program.float_registers.size() <= count / 2;
     }
+    void push_range(const float *values, std::uint32_t first, std::uint32_t end) {
+        const auto offset = first * 16, size = (end - first) * 16;
+        dkCmdBufPushConstants(commands, dkMemBlockGetGpuAddr(pushed_memory), pushed_registers * 16,
+                              offset, size, values + first * 4);
+        std::memcpy(pushed_floats.data() + first * 4, values + first * 4, size);
+        if (metrics) {
+            ++metric_push_ranges;
+            metric_push_bytes += size;
+        }
+    }
+    void push_floats(const Constants &value, std::uint32_t count, std::uint64_t version) {
+        const auto *values = value.floats.data();
+        count = std::min(count, pushed_registers);
+        const auto known = std::min(count, pushed_count);
+        if (metrics)
+            ++metric_push_draws;
+        if (known && (pushed_version != version || pushed_checked < count)) {
+            auto differs = [&](std::uint32_t reg, std::uint32_t registers) {
+                std::uint64_t a[2], b[2], bits = 0;
+                for (std::uint32_t n = 0; n < registers; ++n) {
+                    std::memcpy(a, pushed_floats.data() + (reg + n) * 4, 16);
+                    std::memcpy(b, values + (reg + n) * 4, 16);
+                    bits |= (a[0] ^ b[0]) | (a[1] ^ b[1]);
+                }
+                return bits != 0;
+            };
+            // Every range costs seven command words, so small gaps are sent along.
+            constexpr std::uint32_t gap = 2;
+            std::uint32_t first = 0, end = 0;
+            for (std::uint32_t reg = 0; reg < known;) {
+                if (reg % 4 == 0 && known - reg >= 4 && !differs(reg, 4)) {
+                    reg += 4;
+                    continue;
+                }
+                if (differs(reg, 1)) {
+                    if (first != end && reg > end + gap) {
+                        push_range(values, first, end);
+                        first = reg;
+                    } else if (first == end) {
+                        first = reg;
+                    }
+                    end = reg + 1;
+                }
+                ++reg;
+            }
+            if (first != end)
+                push_range(values, first, end);
+        }
+        if (count > known) {
+            push_range(values, known, count);
+            pushed_count = count;
+        }
+        pushed_version = version;
+        pushed_checked = count;
+    }
+    bool upload_state(unsigned stage, const Constants &value, std::uint32_t &offset) {
+        constexpr auto full_float_size = sizeof(value.floats);
+        constexpr auto state_size = sizeof(Constants) - full_float_size;
+        auto *last_state =
+            reinterpret_cast<std::uint8_t *>(&last_constants[stage]) + full_float_size;
+        const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + full_float_size;
+        if (!states_valid[stage] || std::memcmp(last_state, state, state_size) != 0) {
+            if (!upload_cached_constants(state, state_size, state_offsets[stage]))
+                return false;
+            std::memcpy(last_state, state, state_size);
+        }
+        offset = state_offsets[stage];
+        states_valid[stage] = true;
+        return true;
+    }
     bool upload_constants(unsigned stage, const Constants &value, std::size_t float_size,
                           std::uint32_t &offset, std::uint32_t &state_offset,
                           std::uint64_t float_version = 0, std::uint64_t float_hash = 0,
                           const ShaderProgram *program = nullptr) {
-        constexpr auto full_float_size = sizeof(value.floats);
-        constexpr auto state_size = sizeof(Constants) - full_float_size;
         auto &last = last_constants[stage];
-        auto *last_state = reinterpret_cast<std::uint8_t *>(&last) + full_float_size;
-        const auto *state = reinterpret_cast<const std::uint8_t *>(&value) + full_float_size;
         const bool sparse = program && float_hash && sparse_constants(*program, float_size / 16);
         const auto *sparse_program = sparse ? program : nullptr;
         bool changed = !constants_valid[stage] || uploaded_float_sizes[stage] < float_size ||
@@ -2516,13 +2599,9 @@ struct Renderer::Impl {
             }
             uploaded_float_sizes[stage] = float_size;
         }
-        if (!constants_valid[stage] || std::memcmp(last_state, state, state_size) != 0) {
-            if (!upload_cached_constants(state, state_size, state_offsets[stage]))
-                return false;
-            std::memcpy(last_state, state, state_size);
-        }
+        if (!upload_state(stage, value, state_offset))
+            return false;
         offset = constant_offsets[stage];
-        state_offset = state_offsets[stage];
         constants_valid[stage] = true;
         uploaded_float_versions[stage] = float_version;
         uploaded_sparse_program[stage] = sparse_program;
@@ -2624,6 +2703,7 @@ struct Renderer::Impl {
                                     std::size_t(size));
                         dkCmdBufBarrier(commands, DkBarrier_None,
                                         DkInvalidateFlags_L2Cache | DkInvalidateFlags_Image);
+                        pushed_count = 0;
                     }
                     break;
                 }
@@ -2930,6 +3010,11 @@ struct Renderer::Impl {
         dkShaderInitialize(&blend_vertex_shader, &sm);
         dkShaderMakerDefaults(&sm, code, single_offset);
         dkShaderInitialize(&single_fragment, &sm);
+        const char *push_flag = os_getenv("RECOMP_DEKO3D_PUSH_CONSTANTS");
+        if (!push_flag || push_flag[0] != '0')
+            pushed_memory = block(device, pushed_registers * 16,
+                                  DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+        std::fprintf(stderr, "[deko3d] push_constants=%d\n", pushed_memory ? 1 : 0);
         DkCmdBufMaker cm;
         dkCmdBufMakerDefaults(&cm, device);
         cm.userData = this;
@@ -4718,12 +4803,11 @@ struct Renderer::Impl {
             return false;
         }
         timing.mark(DrawConstants);
-        // Relative addressing expands const_limit() to the full shader-visible range.
         // Fixed-function shaders use their own constant layout.
         const unsigned vs_float_count =
-            fixed_vs ? fixed_vertex_float_count : std::min(512u, vp->ir.const_limit());
+            fixed_vs ? fixed_vertex_float_count : std::min(512u, vp->float_limit);
         const unsigned ps_float_count =
-            fixed_ps ? fixed_pixel_float_count : std::min(512u, pp->ir.const_limit());
+            fixed_ps ? fixed_pixel_float_count : std::min(512u, pp->float_limit);
         bool vertex_rebuilt = false, pixel_rebuilt = false;
         auto &vc =
             prepare_constants(s, *vp, false, fixed_vs, raster, vs_float_count, vertex_rebuilt);
@@ -4918,10 +5002,13 @@ struct Renderer::Impl {
         std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0, vstate = 0, pstate = 0;
         const auto vs_float_size = std::size_t(vs_float_count) * 4 * sizeof(float);
         const auto ps_float_size = std::size_t(ps_float_count) * 4 * sizeof(float);
+        const bool push_vertex = pushed_memory && !fixed_vs && vp->ir.relative_constants;
         if ((!fixed_vs && !fast_vs && !jit_vs && !upload_shader(*vp, vcode)) ||
             (!fixed_ps && !fast_ps && !jit_ps && !upload_shader(*pp, pcode)) ||
-            !upload_constants(0, vc, vs_float_size, vu, vstate, draw_constants[0].float_version,
-                              draw_constants[0].float_hash, fixed_vs ? nullptr : vp) ||
+            !(push_vertex ? upload_state(0, vc, vstate)
+                          : upload_constants(
+                                0, vc, vs_float_size, vu, vstate, draw_constants[0].float_version,
+                                draw_constants[0].float_hash, fixed_vs ? nullptr : vp)) ||
             !upload_constants(1, pc, ps_float_size, pu, pstate, draw_constants[1].float_version,
                               draw_constants[1].float_hash, fixed_ps ? nullptr : pp)) {
             error = "deko3d shader upload arena exhausted";
@@ -5038,6 +5125,7 @@ struct Renderer::Impl {
                     ++metric_shader_flushes;
             }
             cpu_l2_dirty = false;
+            pushed_count = 0;
         }
         descriptors_dirty = shader_data_dirty = false;
         if (!descriptors_valid || bound_image_count != image_count) {
@@ -5084,7 +5172,13 @@ struct Renderer::Impl {
                                 2);
             bound_shaders = {shader_stages[0], shader_stages[1]};
         }
-        bind_uniform(0, DkStage_Vertex, 0, vu, vs_float_size);
+        if (push_vertex) {
+            push_floats(vc, vs_float_count, draw_constants[0].float_version);
+            bind_uniform_at(0, DkStage_Vertex, 0, dkMemBlockGetGpuAddr(pushed_memory),
+                            pushed_registers * 16);
+        } else {
+            bind_uniform(0, DkStage_Vertex, 0, vu, vs_float_size);
+        }
         bind_uniform(1, DkStage_Fragment, 0, pu, ps_float_size);
         bind_uniform(2, DkStage_Vertex, 1, vstate, sizeof(Constants) - sizeof(vc.floats));
         bind_uniform(3, DkStage_Fragment, 1, pstate, sizeof(Constants) - sizeof(pc.floats));
@@ -5932,7 +6026,8 @@ bool Renderer::present(std::string &error) {
                 "shaders=%zu images=%zu descriptors=%u samplers=%u resident_buffers=%zu "
                 "resident_bytes=%zu resident_hits/uploads/fallbacks=%llu/%llu/%llu "
                 "window_hits/uploads/bytes/draws=%llu/%llu/%llu/%llu "
-                "sparse_uniform_written/reserved=%llu/%llu cpu_clean_bytes=%llu "
+                "sparse_uniform_written/reserved=%llu/%llu "
+                "push_draws/ranges/bytes=%llu/%llu/%llu cpu_clean_bytes=%llu "
                 "vs_fixed/fast/interp/jit=%llu/%llu/%llu/%llu "
                 "ps_fixed/fast/interp/jit=%llu/%llu/%llu/%llu ps_2d=%llu ps_simple=%llu\n",
                 (unsigned long long)i.metric_frames, double(elapsed) / (1e6 * i.metric_frames),
@@ -5970,12 +6065,13 @@ bool Renderer::present(std::string &error) {
                 (unsigned long long)i.metric_window_draws,
                 (unsigned long long)i.metric_sparse_bytes,
                 (unsigned long long)i.metric_sparse_reserved,
-                (unsigned long long)i.metric_clean_bytes, (unsigned long long)i.metric_vertex[0],
-                (unsigned long long)i.metric_vertex[1], (unsigned long long)i.metric_vertex[2],
-                (unsigned long long)i.metric_vertex[3], (unsigned long long)i.metric_pixel[0],
-                (unsigned long long)i.metric_pixel[1], (unsigned long long)i.metric_pixel[2],
-                (unsigned long long)i.metric_pixel[3], (unsigned long long)i.metric_pixel_2d,
-                (unsigned long long)i.metric_pixel_simple);
+                (unsigned long long)i.metric_push_draws, (unsigned long long)i.metric_push_ranges,
+                (unsigned long long)i.metric_push_bytes, (unsigned long long)i.metric_clean_bytes,
+                (unsigned long long)i.metric_vertex[0], (unsigned long long)i.metric_vertex[1],
+                (unsigned long long)i.metric_vertex[2], (unsigned long long)i.metric_vertex[3],
+                (unsigned long long)i.metric_pixel[0], (unsigned long long)i.metric_pixel[1],
+                (unsigned long long)i.metric_pixel[2], (unsigned long long)i.metric_pixel[3],
+                (unsigned long long)i.metric_pixel_2d, (unsigned long long)i.metric_pixel_simple);
             if (i.stage_timing && i.metric_draw_samples) {
                 const auto us = [&](Impl::DrawStage stage) {
                     return double(i.metric_draw_stage_ns[stage]) / (1000. * i.metric_draw_samples);
@@ -6006,6 +6102,7 @@ bool Renderer::present(std::string &error) {
             i.metric_shader_flushes = 0;
             i.metric_constant_hits = i.metric_constant_misses = 0;
             i.metric_sparse_bytes = i.metric_sparse_reserved = 0;
+            i.metric_push_draws = i.metric_push_ranges = i.metric_push_bytes = 0;
             i.metric_clean_bytes = 0;
             i.metric_texture_barriers = 0;
             i.metric_texture_hits = i.metric_texture_misses = 0;

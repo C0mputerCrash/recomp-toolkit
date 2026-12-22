@@ -163,6 +163,42 @@ ShaderProgram::FastVertex classify_vertex(const std::vector<Word> &words) {
     return position_mask == 15 ? fast : ShaderProgram::FastVertex{};
 }
 
+// An indexed read can only reach registers of a declared array, and the constant
+// table in front of the code lists those. Without a table every register counts.
+std::uint32_t reachable_floats(const std::uint32_t *words, const Program &p) {
+    if (!p.relative_constants)
+        return p.const_limit();
+    constexpr std::uint32_t table_tag = 0x42415443; // "CTAB"
+    std::uint32_t limit = 0;
+    for (std::size_t at = 1; at < p.word_count && (words[at] & 0xffff) == kComment;) {
+        const std::size_t length = (words[at] >> 16) & 0x7fff;
+        if (length >= p.word_count - at)
+            break;
+        if (length >= 8 && words[at + 1] == table_tag) {
+            const std::uint32_t *table = words + at + 2;
+            const std::size_t table_words = length - 1;
+            const std::size_t entries = table[3], first = table[4] / 4;
+            if (table[4] % 4 || first > table_words || entries > (table_words - first) / 5)
+                return p.const_limit();
+            for (std::size_t n = 0; n < entries; ++n) {
+                const std::uint32_t *entry = table + first + n * 5;
+                if ((entry[1] & 0xffff) == 2)
+                    limit = std::max(limit, (entry[1] >> 16) + (entry[2] & 0xffff));
+            }
+        }
+        at += length + 1;
+    }
+    if (!limit)
+        return p.const_limit();
+    for (const auto &inst : p.code)
+        for (std::uint32_t n = 0; n < inst.source_count; ++n)
+            if (inst.sources[n].type == kConst)
+                limit = std::max(limit, inst.sources[n].index + 4);
+    for (const auto &definition : p.float_definitions)
+        limit = std::max(limit, definition.first + 1);
+    return std::min(limit, p.const_limit());
+}
+
 } // namespace
 
 bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel,
@@ -171,6 +207,7 @@ bool compile_shader(const std::uint32_t *bytecode, std::size_t count, bool pixel
     if (!decode(bytecode, count, pixel, &result.ir, &error))
         return false;
     const auto &p = result.ir;
+    result.float_limit = reachable_floats(bytecode, p);
     if (!p.relative_constants) {
         std::array<bool, 512> used{};
         for (const auto &inst : p.code) {
