@@ -12,6 +12,17 @@ The startup log identifies the directory and effective settings.
   calls made by that function. Thread wall times can overlap, so the category
   totals need not equal the frame duration. Profile overhead must be measured
   on hardware.
+- `RECOMP_CPU_SAMPLES=1` in `switches.txt` writes native call stacks of all guest threads to
+  `cpu-samples.bin` every 10 ms (`RECOMP_CPU_SAMPLE_MS`). It covers generated
+  code, shims, renderer and waits and keeps the fast dispatch routes that
+  `cpu-profile.flag` disables, so use one or the other. Resolve the file with
+  `tools/switch_samples.py` and the symbol map of the same NRO.
+  `tools/switch_section_order.py` turns the same file into
+  `switch/section-order.ld` in the game directory. The Switch link picks it up
+  and places the sampled functions next to each other.
+- `RECOMP_PROFILE_SETTINGS=path|Tag=Value[;Tag=Value]` in `switches.txt` sets
+  elements of an XML settings file in the profile before the guest starts. The
+  previous file stays beside it as `.bak`.
 - `force-docked.flag` requests the docked output size and clock policy even
   in handheld mode. SDL and the display driver determine the actual drawable
   size, which is logged on mode changes.

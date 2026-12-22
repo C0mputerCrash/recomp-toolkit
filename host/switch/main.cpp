@@ -12,6 +12,7 @@
 #include "../../platform/os.h"
 #include "../../platform/frame_metrics.h"
 #include "../../platform/os_switch_paths.h"
+#include "../../platform/os_switch_sampler.h"
 #include "../../platform/switch_memory.h"
 #include "../../runtime/layout.h"
 #include "../../runtime/loader.h"
@@ -348,6 +349,77 @@ void apply_switch_defaults() {
              os_getenv("RECOMP_D3D9_BACKEND"));
 }
 
+// RECOMP_PROFILE_SETTINGS=path/in/profile.xml|Tag=Value[;Tag=Value] sets elements of a
+// settings file the guest keeps in its profile, before the guest reads it.
+void apply_profile_settings() {
+    const char *spec = os_getenv("RECOMP_PROFILE_SETTINGS");
+    if (!spec || !*spec)
+        return;
+    const std::string text = spec;
+    const size_t bar = text.find('|');
+    if (bar == std::string::npos || text.find("..") != std::string::npos) {
+        log_line("[switch] profile settings: expected path|Tag=Value, got %s", spec);
+        return;
+    }
+    const std::string path = g_app_dir + "/profile/" + text.substr(0, bar);
+    const std::string backup = path + ".bak";
+    if (!file_exists(path) && file_exists(backup))
+        std::rename(backup.c_str(), path.c_str());
+    std::string data;
+    if (FILE *in = std::fopen(path.c_str(), "rb")) {
+        char chunk[4096];
+        for (size_t n; (n = std::fread(chunk, 1, sizeof chunk, in)) > 0;)
+            data.append(chunk, n);
+        std::fclose(in);
+    }
+    if (data.empty()) {
+        log_line("[switch] profile settings: no %s yet", path.c_str());
+        return;
+    }
+    bool changed = false;
+    for (size_t at = bar + 1; at < text.size();) {
+        const size_t end = std::min(text.find(';', at), text.size());
+        const std::string item = text.substr(at, end - at);
+        at = end + 1;
+        const size_t equals = item.find('=');
+        if (equals == std::string::npos)
+            continue;
+        const std::string tag = item.substr(0, equals), value = item.substr(equals + 1);
+        const std::string open = "<" + tag + ">";
+        const size_t from = data.find(open);
+        const size_t to = from == std::string::npos ? from : data.find("</" + tag + ">", from);
+        if (to == std::string::npos) {
+            log_line("[switch] profile settings: no element %s", tag.c_str());
+            continue;
+        }
+        const size_t start = from + open.size();
+        const std::string old = data.substr(start, to - start);
+        log_line("[switch] profile settings: %s %s -> %s", tag.c_str(), old.c_str(), value.c_str());
+        if (old != value) {
+            data.replace(start, to - start, value);
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
+    const std::string temporary = path + ".new";
+    FILE *out = std::fopen(temporary.c_str(), "wb");
+    bool ok = out && std::fwrite(data.data(), 1, data.size(), out) == data.size();
+    if (out)
+        ok = std::fclose(out) == 0 && ok;
+    // rename() does not replace an existing file on the SD card.
+    if (ok) {
+        std::remove(backup.c_str());
+        ok = std::rename(path.c_str(), backup.c_str()) == 0;
+        if (ok && std::rename(temporary.c_str(), path.c_str()) != 0) {
+            std::rename(backup.c_str(), path.c_str());
+            ok = false;
+        }
+    }
+    if (!ok)
+        log_line("[switch] profile settings: cannot write %s", path.c_str());
+}
+
 void switch_swap_window(void *, void *window) {
     if (!switch_draw_startup_splash(window, false))
         switch_draw_cursor(window, g_cursor_x, g_cursor_y, g_guest_w, g_guest_h,
@@ -634,8 +706,21 @@ void pump_sdl_events() {
 #endif
 }
 
+// Input changes far less often than the guest's clock reads and baton waits ask for it.
+bool poll_due() {
+    static uint64_t next_ns = 0;
+    const uint64_t now_ns = os_monotonic_ns();
+    if (now_ns < next_ns)
+        return false;
+    next_ns = now_ns + 4000000;
+    return true;
+}
+
 void on_tick() {
     if (!boot_on_run_thread())
+        return;
+    // The guest's clock reads drive this up to once per millisecond.
+    if (!poll_due())
         return;
     switch_system_poll();
     if (switch_system_exit_requested())
@@ -686,12 +771,19 @@ void on_tick() {
 int on_idle_wait(double seconds) {
     if (!boot_on_run_thread())
         return 0;
+    // Zero means the scheduler waits for its baton next and wakes on the handoff itself.
+    // Sleeping here would delay every handoff by at least a millisecond.
+    if (seconds <= 0.0) {
+        if (poll_due())
+            pump_sdl_events();
+        return g_close_requested.load(std::memory_order_acquire) ? 1 : 0;
+    }
     const auto before = host_input_notify_count();
     pump_sdl_events();
     if (g_close_requested.load(std::memory_order_acquire) ||
         host_idle_wait_result(before, host_input_notify_count()))
         return 1;
-    const Uint32 ms = seconds > 0.0 ? Uint32(std::min(16.0, seconds * 1000.0)) : 1u;
+    const Uint32 ms = Uint32(std::min(16.0, seconds * 1000.0));
     if (ms > 0)
         SDL_Delay(ms);
     return g_close_requested.load(std::memory_order_acquire) ? 1 : 0;
@@ -887,6 +979,7 @@ static int switch_app_main(int argc, char **argv) {
     resolve_switch_paths(argc, argv);
     init_sd_logging();
     apply_switch_defaults();
+    apply_profile_settings();
     log_memory_info("startup");
 
     if (os_switch_configure_paths(g_exe_path.c_str(), g_app_dir.c_str()) != 0) {
@@ -907,6 +1000,14 @@ static int switch_app_main(int argc, char **argv) {
             os_setenv("RECOMP_DEKO3D_METRICS", "1");
 #endif
         log_line("[switch] render metrics enabled");
+    }
+    if (const char *on = os_getenv("RECOMP_CPU_SAMPLES"); on && !std::strcmp(on, "1")) {
+        const char *v = os_getenv("RECOMP_CPU_SAMPLE_MS");
+        const unsigned long period = v ? std::strtoul(v, nullptr, 10) : 0;
+        const std::string path = g_app_dir + "/cpu-samples.bin";
+        const bool ok = os_switch_sampler_start(
+            path.c_str(), period >= 1 && period <= 1000 ? uint32_t(period) : 10);
+        log_line("[switch] CPU stack samples: %s (started=%d)", path.c_str(), int(ok));
     }
     if (switch_system_profile_enabled()) {
         unsigned interval = 120;
@@ -1039,6 +1140,7 @@ static int switch_app_main(int argc, char **argv) {
     log_line("[switch] DirectInput notifier installed");
     log_line("[switch] calling boot_run");
     boot_run();
+    os_switch_sampler_stop();
     switch_system_shutdown();
     host_input_set_notify(nullptr);
     log_line("[switch] boot_run returned, input notifications=%u state reads=%u",

@@ -2217,7 +2217,12 @@ struct Renderer::Impl {
                 binding.image->last_used_ns = frame_ns;
         frame_ns = now;
         const bool pressure = switch_memory_pressure();
-        if (now - heap_checked_ns < 1000000000ull)
+        // Measuring walks the whole heap with the allocator locked, about 48 ms on hardware.
+        // Far from the limit, wait as long as a loss of 16 MiB per second would allow.
+        const std::uint64_t spare = heap_free > host_heap_low ? heap_free - host_heap_low : 0;
+        const std::uint64_t seconds =
+            pressure ? 1 : std::clamp<std::uint64_t>(spare / (16u * 1024 * 1024), 1, 30);
+        if (now - heap_checked_ns < seconds * 1000000000ull)
             return;
         heap_checked_ns = now;
         heap_free = switch_memory_free();

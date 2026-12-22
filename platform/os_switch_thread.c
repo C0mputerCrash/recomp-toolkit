@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include "os.h"
+#include "os_switch_sampler.h"
 #include "os_switch_thread.h"
 #include <switch.h>
 
@@ -26,7 +27,10 @@ static OsThread *detached_head;
 static void *thread_entry(void *arg) {
     OsThread *t = arg;
     atomic_store_explicit(&t->kernel_handle, threadGetCurHandle(), memory_order_release);
-    return t->fn(t->arg);
+    os_switch_sampler_enter();
+    void *result = t->fn(t->arg);
+    os_switch_sampler_leave();
+    return result;
 }
 
 int os_switch_reap_detached(size_t *pending) {
@@ -117,6 +121,7 @@ void os_thread_detach(OsThread *t) {
 }
 
 void os_thread_exit(void) {
+    os_switch_sampler_leave();
     pthread_exit(NULL);
 }
 

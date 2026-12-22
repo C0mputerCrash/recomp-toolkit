@@ -76,6 +76,12 @@ if(RECOMP_SWITCH AND TARGET recomp_gen)
     "-Wl,--wrap=padUpdate"
     "-Wl,--wrap=hidGetTouchScreenStates"
     "-Wl,--wrap=hidGetMouseStates")
+  # Hot code first, so it fills few pages. See tools/switch_section_order.py.
+  set(RECOMP_SECTION_ORDER "${RECOMP_GAME_DIR}/switch/section-order.ld")
+  if(EXISTS "${RECOMP_SECTION_ORDER}")
+    target_link_options(recomp_app PRIVATE "-Wl,--section-ordering-file=${RECOMP_SECTION_ORDER}")
+    set_property(TARGET recomp_app APPEND PROPERTY LINK_DEPENDS "${RECOMP_SECTION_ORDER}")
+  endif()
   set_target_properties(recomp_app PROPERTIES OUTPUT_NAME ${RECOMP_APP_NAME})
   recomp_add_builtin_mods(recomp_app)
 

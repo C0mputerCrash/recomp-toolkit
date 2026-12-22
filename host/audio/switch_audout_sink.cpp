@@ -59,7 +59,10 @@ class SwitchAudoutSink final : public AudioSink {
         for (auto &buffer : buffers_) {
             if (!submit(buffer)) { stop(); return false; }
         }
-        rc = threadCreate(&thread_, &SwitchAudoutSink::worker, this, nullptr, 0x20000, 0x2c, -2);
+        // The guest runs on the default core. Mix on another one instead of preempting it.
+        rc = threadCreate(&thread_, &SwitchAudoutSink::worker, this, nullptr, 0x20000, 0x2c, 1);
+        if (R_FAILED(rc))
+            rc = threadCreate(&thread_, &SwitchAudoutSink::worker, this, nullptr, 0x20000, 0x2c, -2);
         if (R_FAILED(rc)) { stop(); return false; }
         created_ = true;
         active_.store(true);

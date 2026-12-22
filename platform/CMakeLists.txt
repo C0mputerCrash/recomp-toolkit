@@ -2,7 +2,7 @@ if(WIN32)
   set(RECOMP_OS_SOURCE os_win32.cpp)
 elseif(NINTENDO_SWITCH OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
   set(RECOMP_OS_SOURCE os_switch.cpp os_switch_io.c os_switch_paths.c os_switch_thread.c
-    os_switch_host.c switch_arena.c switch_memory.cpp)
+    os_switch_sampler.c os_switch_host.c switch_arena.c switch_memory.cpp)
 else()
   set(RECOMP_OS_SOURCE os_posix.cpp)
 endif()
