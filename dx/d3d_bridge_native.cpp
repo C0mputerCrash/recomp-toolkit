@@ -1,5 +1,6 @@
 #include "d3d_bridge_native_internal.h"
 #include "guest_memory.h"
+#include "image_codec.h"
 #include "../platform/os.h"
 
 #include "../graphics/d3d9-gl/color_target_format.h"
@@ -1490,9 +1491,12 @@ constexpr uint32_t kD3dxDefault = 0xffffffffu;
 constexpr uint32_t kD3dxDefaultNonPow2 = 0xfffffffeu;
 constexpr uint32_t kD3dxFromFile = 0xfffffffdu;
 constexpr uint32_t kD3dxIffBmp = 0u;
+constexpr uint32_t kD3dxIffJpg = 1u;
 constexpr uint32_t kD3dxIffTga = 2u;
 constexpr uint32_t kD3dxIffPng = 3u;
 constexpr uint32_t kD3dxIffDds = 4u;
+constexpr uint32_t kD3dxIffDib = 6u;
+constexpr int kD3dxJpegQuality = 90;
 
 uint32_t read_le32(const uint8_t *p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -1903,6 +1907,18 @@ bool decode_any_image(rust::Slice<const uint8_t> bytes, DecodedImage &out, std::
         return decode_png_image(d, n, out, err);
     if (n >= 2u && d[0] == 'B' && d[1] == 'M')
         return decode_bmp_image(d, n, out, err);
+    if (n >= 3u && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff) {
+        uint32_t w = 0, h = 0;
+        std::vector<uint8_t> bgra;
+        if (!image_codec::decode_jpeg(d, n, w, h, bgra)) {
+            err = "invalid JPEG";
+            return false;
+        }
+        out.kind = D3d9TextureKind::Texture2D;
+        out.info = {w, h, 1u, 1u, kFmtX8R8G8B8, 3u, kD3dxIffJpg};
+        out.faces = {{std::move(bgra)}};
+        return true;
+    }
     return decode_tga_image(d, n, out, err);
 }
 
@@ -2700,11 +2716,69 @@ Status d3d9_store_render_target_data(D3d9Resource &resource, uint32_t face, uint
     ++dst->generation;
     return ok_status();
 }
-D3dxBytesResult d3d9_d3dx_save_surface(D3d9Device &, D3d9Resource &, uint32_t, uint32_t,
-                                       const D3d9Rect &, bool, uint32_t) {
-    return {
-        err_status(StatusCode::Unsupported, "D3DX save surface unsupported in native-only build"),
-        {}};
+static D3dxBytesResult encode_surface(uint32_t surface_format, uint32_t width, uint32_t height,
+                                      const uint8_t *bytes, size_t size, const D3d9Rect &rect,
+                                      bool has_rect, uint32_t file_format) {
+    if (file_format != kD3dxIffBmp && file_format != kD3dxIffJpg && file_format != kD3dxIffPng &&
+        file_format != kD3dxIffDib)
+        return {err_status(StatusCode::InvalidArgument,
+                           "D3DX save format " + std::to_string(file_format) + " unavailable"),
+                {}};
+    std::vector<uint8_t> pixels;
+    if (!decode_to_argb(surface_format, width, height, bytes, size, pixels))
+        return {err_status(StatusCode::Backend, "D3DX save cannot read surface format " +
+                                                    std::to_string(surface_format)),
+                {}};
+    if (has_rect) {
+        if (rect.left < 0 || rect.top < 0 || rect.right <= rect.left || rect.bottom <= rect.top ||
+            uint32_t(rect.right) > width || uint32_t(rect.bottom) > height)
+            return {err_status(StatusCode::InvalidArgument, "invalid source surface rect"), {}};
+        const uint32_t w = uint32_t(rect.right - rect.left);
+        const uint32_t h = uint32_t(rect.bottom - rect.top);
+        std::vector<uint8_t> part(size_t(w) * h * 4u);
+        for (uint32_t y = 0; y < h; ++y)
+            std::memcpy(part.data() + size_t(y) * w * 4u,
+                        pixels.data() +
+                            (size_t(uint32_t(rect.top) + y) * width + uint32_t(rect.left)) * 4u,
+                        size_t(w) * 4u);
+        pixels = std::move(part);
+        width = w;
+        height = h;
+    }
+    const bool alpha = surface_format == kFmtA8R8G8B8 || surface_format == kFmtA8B8G8R8 ||
+                       surface_format == kFmtA1R5G5B5 || surface_format == kFmtA4R4G4B4;
+    std::vector<uint8_t> file;
+    const bool encoded =
+        file_format == kD3dxIffJpg
+            ? image_codec::encode_jpeg(pixels, width, height, kD3dxJpegQuality, file)
+        : file_format == kD3dxIffPng ? image_codec::encode_png(pixels, width, height, alpha, file)
+                                     : image_codec::encode_bmp(pixels, width, height, alpha,
+                                                               file_format == kD3dxIffBmp, file);
+    if (!encoded)
+        return {err_status(StatusCode::Backend, "D3DX save encoding failed"), {}};
+    D3dxBytesResult result{ok_status(), {}};
+    result.bytes.reserve(file.size());
+    for (const uint8_t byte : file)
+        result.bytes.push_back(byte);
+    return result;
+}
+
+D3dxBytesResult d3d9_d3dx_save_surface(D3d9Device &, D3d9Resource &resource, uint32_t face,
+                                       uint32_t level, const D3d9Rect &rect, bool has_rect,
+                                       uint32_t format) {
+    const auto *lvl = resource.find_level(face, level);
+    if (!lvl)
+        return {err_status(StatusCode::InvalidArgument, "invalid source surface"), {}};
+    const uint32_t surface_format =
+        resource.resource_type == 1u ? resource.surface_desc.format : resource.texture_desc.format;
+    return encode_surface(surface_format, lvl->width, lvl->height, lvl->bytes.data(),
+                          lvl->bytes.size(), rect, has_rect, format);
+}
+
+D3dxBytesResult d3d9_d3dx_save_pixels(const D3dxSurfaceData &pixels, const D3d9Rect &rect,
+                                      bool has_rect, uint32_t format) {
+    return encode_surface(pixels.format, pixels.width, pixels.height, pixels.argb.data(),
+                          pixels.argb.size(), rect, has_rect, format);
 }
 D3dxBytesResult d3d9_d3dx_save_texture(D3d9Device &, D3d9Resource &, uint32_t) {
     return {

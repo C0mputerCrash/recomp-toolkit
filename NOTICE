@@ -29,6 +29,10 @@ stb_truetype (third_party/stb/stb_truetype.h, v1.26, upstream commit
 the MIT License or as public domain; see third_party/stb/LICENSE. It rasterizes
 fonts a game registers from its own resources, and the Open Sans faces below.
 
+stb_image (third_party/stb/stb_image.h, v2.25) by Sean Barrett is available
+under the same terms; see third_party/stb/LICENSE. It decodes JPEG pictures a
+game loads.
+
 Open Sans 1.101 (third_party/fonts/opensans/OpenSans-Regular.ttf and
 OpenSans-Semibold.ttf), Digitized data copyright 2010-2011 Google Corporation,
 is included unmodified under the Apache License, Version 2.0; see

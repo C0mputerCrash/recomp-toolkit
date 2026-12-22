@@ -1196,6 +1196,52 @@ struct D3d9HostDevice {
 #endif
     }
 
+    // Reads the pixels the GPU holds; a null source is the back buffer.
+    recomp::d3d::Status read_color_target(const d3d9_gl::D3d9ColorView *source,
+                                          recomp::d3d::D3dxSurfaceData &pixels) {
+        using Code = recomp::d3d::StatusCode;
+#if defined(RECOMP_D3D9_GL_CONTEXT_AVAILABLE)
+        std::lock_guard<std::mutex> lock(gl_device_mutex);
+        std::string error;
+#if defined(RECOMP_D3D9_DEKO3D)
+        if (deko_renderer)
+            return gl_failure(deko_renderer->read_color(native_device.resources(), source,
+                                                        pixels.width, pixels.height, pixels.format,
+                                                        pixels.argb, error)
+                                  ? Code::Ok
+                                  : Code::Backend,
+                              error);
+#endif
+        if (!gl_context || !gl_frame_device || !gl_session || !gl_render_target_cache)
+            return gl_failure(Code::Backend, "D3D9 GL readback device unavailable");
+        if (!gl_context->make_current(error))
+            return gl_failure(Code::Backend, "D3D9 GL readback context: " + error);
+        d3d9_gl::RenderTarget *target = gl_frame_device->render_target();
+        if (source) {
+            const auto resolved = gl_render_target_cache->resolve(*source, {});
+            target =
+                resolved.status == d3d9_gl::RenderTargetCacheStatus::ok ? resolved.target : nullptr;
+        }
+        bool ok = false;
+        if (target) {
+            pixels.width = target->width();
+            pixels.height = target->height();
+            pixels.format = 32;
+            ok = gl_frame_device
+                     ->readback_framebuffer(target->framebuffer(), pixels.width, pixels.height,
+                                            pixels.argb)
+                     .status == d3d9_gl::FrameDeviceStatus::ok;
+        }
+        ok &= bool(gl_session->select_target(nullptr));
+        ok &= gl_context->release_current(error);
+        return gl_failure(ok ? Code::Ok : Code::Backend, ok ? "" : "D3D9 GL readback failed");
+#else
+        (void)source;
+        (void)pixels;
+        return gl_failure(Code::Backend, "D3D9 GL readback unavailable on this platform");
+#endif
+    }
+
 #if defined(_WIN32)
     std::string validate_gl_shader(bool pixel, rust::Slice<const uint32_t> code) {
         std::lock_guard lock(gl_shader_diagnostics_mutex);

@@ -1196,6 +1196,8 @@ D3dxBytesResult d3d9_d3dx_save_surface(D3d9Device &device, D3d9Resource &resourc
                                        std::uint32_t face, std::uint32_t level,
                                        const D3d9Rect &rect, bool rect_present,
                                        std::uint32_t format);
+D3dxBytesResult d3d9_d3dx_save_pixels(const D3dxSurfaceData &pixels, const D3d9Rect &rect,
+                                      bool rect_present, std::uint32_t format);
 D3dxBytesResult d3d9_d3dx_save_texture(D3d9Device &device, D3d9Resource &resource,
                                        std::uint32_t format);
 rust::Box<D3dxConstantTable> new_d3dx_constant_table();

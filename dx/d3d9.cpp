@@ -2682,6 +2682,23 @@ static bool d3dx_encode_surface(X86 *c, recomp::d3d::D3dxBytesResult &result) {
         com_ret(c, D3DERR_INVALIDCALL);
         return false;
     }
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    if (dev->d3d9_device->gl_renderer_enabled()) {
+        const bool backbuffer = src->d3d9_implicit && !src->d3d9_target_depth;
+        d3d9_gl::D3d9ColorView view;
+        std::string error;
+        if (backbuffer || (d3d9_gl_color_view(src, view, error) && (view.usage & 1u))) {
+            recomp::d3d::D3dxSurfaceData pixels;
+            result.status =
+                dev->d3d9_device->read_color_target(backbuffer ? nullptr : &view, pixels);
+            if (result.status.code == recomp::d3d::StatusCode::Ok)
+                result = recomp::d3d::d3d9_d3dx_save_pixels(pixels, rect, present, format);
+            if (result.status.code != recomp::d3d::StatusCode::Ok)
+                com_ret(c, bridge_result(c, result.status));
+            return result.status.code == recomp::d3d::StatusCode::Ok;
+        }
+    }
+#endif
     result = dev->d3d9_device->d3dx_save_surface(*owner->d3d9_resource, face, level, rect, present,
                                                  format);
     if (result.status.code != recomp::d3d::StatusCode::Ok) {
