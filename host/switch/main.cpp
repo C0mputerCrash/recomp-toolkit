@@ -378,7 +378,12 @@ void apply_profile_settings() {
     }
     bool changed = false;
     for (size_t at = bar + 1; at < text.size();) {
-        const size_t end = std::min(text.find(';', at), text.size());
+        size_t end = std::min(text.find(';', at), text.size());
+        for (size_t next; end < text.size(); end = next) {
+            next = std::min(text.find(';', end + 1), text.size());
+            if (next == end + 1 || text.find('=', end) < next)
+                break;
+        }
         const std::string item = text.substr(at, end - at);
         at = end + 1;
         const size_t equals = item.find('=');
