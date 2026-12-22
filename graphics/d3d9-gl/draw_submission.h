@@ -30,7 +30,8 @@ struct SubmittedDraw {
 };
 
 inline SubmittedDraw &last_submitted_draw() {
-    static thread_local SubmittedDraw draw;
+    // Draws are serialized, but not always issued by the same thread.
+    static SubmittedDraw draw;
     return draw;
 }
 

@@ -37,7 +37,7 @@ void open_mutex_named(X86 *c, const std::string &name);
 void kernel32_wide_reset();
 
 uint32_t kernel32_create_guest_thread(X86 *c, uint32_t start, uint32_t param, uint32_t flags,
-                                      uint32_t ptid);
+                                      uint32_t ptid, size_t host_stack = 0);
 
 bool kernel32_guest_environment_lookup(const std::string &name, std::string &value);
 

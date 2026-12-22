@@ -466,6 +466,13 @@ bool sched_detached();
 bool sched_current_is_main();
 uint64_t sched_attach_slow(); // nanoseconds spent waiting
 void sched_import_leave();
+// Offers the baton to a thread that waits for it.
+void sched_share_baton();
+// From now on the main thread, too, gives up the baton after every import.
+void sched_main_always_detaches();
+bool sched_in_atomic();
+// True from the first request to end the process on.
+bool sched_exit_begun();
 // Lets other guest threads run while the caller waits for the display or GPU.
 // sched_render_enter holds back their graphics calls until the wait is over.
 void sched_render_enter();

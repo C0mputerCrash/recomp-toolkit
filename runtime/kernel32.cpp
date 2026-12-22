@@ -2883,6 +2883,7 @@ bool (*g_input_pending)() = nullptr;
 void (*g_input_drain)() = nullptr;
 bool g_exit_requested = false; // a guest thread called ExitProcess
 uint32_t g_exit_requested_code = 0;
+std::atomic<bool> g_exit_begun{false};
 uint32_t g_next_thread_id = 2; // 1 is the main thread
 // The running thread's register file and id, as plain thread-locals. A signal
 // handler needs these and must not touch cur_thread(), which allocates on
@@ -4321,14 +4322,34 @@ void sched_render_enter() {
     }
 }
 
+static bool g_main_always_detaches = false;
+
+void sched_main_always_detaches() {
+    g_main_always_detaches = true;
+}
+
+bool sched_in_atomic() {
+    return t_atomic != 0;
+}
+
+bool sched_exit_begun() {
+    return g_exit_begun.load(std::memory_order_relaxed);
+}
+
 void sched_import_leave() {
     if (t_atomic || t_detached || !t_is_guest)
         return;
-    if (t_self != 0) {
+    if (t_self != 0 || g_main_always_detaches) {
         if (threads().size() > 1)
             sched_detach(false);
         return;
     }
+    sched_share_baton();
+}
+
+void sched_share_baton() {
+    if (t_atomic || t_detached || !t_is_guest)
+        return;
     if (g_attach_waiters.load(std::memory_order_relaxed) ||
         g_sched_dirty.load(std::memory_order_relaxed))
         sched_detach(true);
@@ -4825,6 +4846,7 @@ void thread_finish_exit_process() {
 // through the landing pad.
 void publish_process_exit(uint32_t code) {
     g_sched_m.lock();
+    g_exit_begun.store(true);
     g_exit_requested = true;
     g_exit_requested_code = code;
     sched_notify_all_locked();
@@ -4835,6 +4857,7 @@ bool request_process_exit(uint32_t code) {
     if (cur_thread()->is_main)
         return false;
     g_sched_m.lock();
+    g_exit_begun.store(true);
     g_exit_requested = true;
     g_exit_requested_code = code;
     // Wake anything parked: the main thread may be inside an indefinite wait,
@@ -4923,7 +4946,7 @@ void run_thread_body(X86 *c, uint32_t h) {
 // Starts a cooperative thread.  It does not run yet: CreateThread returns to
 // its caller first, exactly as on Windows, and the new thread gets the baton
 // the first time somebody yields.
-bool thread_spawn(uint32_t h) {
+bool thread_spawn(uint32_t h, size_t host_stack = 0) {
     cur_thread(); // main is threads()[0]
     GuestThread *t = new GuestThread();
     t->index = threads().size();
@@ -4945,7 +4968,8 @@ bool thread_spawn(uint32_t h) {
 #else
     constexpr size_t host_stack_bytes = 0;
 #endif
-    OsThread *host = os_thread_create(thread_host_main, t, host_stack_bytes);
+    OsThread *host =
+        os_thread_create(thread_host_main, t, host_stack ? host_stack : host_stack_bytes);
     if (!host) {
         threads().pop_back();
         if (loader_tls().index != 0xffffffffu)
@@ -5227,7 +5251,7 @@ void kernel32_exit_process(uint32_t code) {
 // Create the guest thread context and its cooperative host worker.
 // Each worker has its own stack/registers, but only the scheduler baton holder executes guest code.
 uint32_t kernel32_create_guest_thread(X86 *c, uint32_t start, uint32_t param, uint32_t flags,
-                                      uint32_t ptid) {
+                                      uint32_t ptid, size_t host_stack) {
     uint32_t h = handle_new(H_THREAD);
     handles()[h].thread_start = start;
     handles()[h].thread_param = param;
@@ -5253,7 +5277,7 @@ uint32_t kernel32_create_guest_thread(X86 *c, uint32_t start, uint32_t param, ui
         return h;
     }
 
-    if (!thread_spawn(h)) {
+    if (!thread_spawn(h, host_stack)) {
         LOGW("CreateThread(%08x): no context available, reporting failure", start);
         handles()[h].exit_code = 0;
         handles()[h].thread_ran = true;

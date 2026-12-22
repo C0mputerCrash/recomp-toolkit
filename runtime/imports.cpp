@@ -1,4 +1,5 @@
 #include "imports.h"
+#include "import_queue.h"
 #include "loader.h"
 #include "pe.h"
 #include "game_config.h"
@@ -51,7 +52,8 @@ constexpr uint8_t kDispatchSlow = 2;
 constexpr uint8_t kDispatchFree = 4;        // needs no baton in parallel mode
 constexpr uint8_t kDispatchRender = 8;      // may not overlap a presenting renderer
 constexpr uint8_t kDispatchWorkerFree = 16; // like kDispatchFree, except on the main thread
-constexpr uint8_t kDispatchKinds = 1 | 4 | 8 | 16;
+constexpr uint8_t kDispatchQueue = 32;      // ordered with the queued graphics calls
+constexpr uint8_t kDispatchKinds = 1 | 4 | 8 | 16 | 32;
 
 struct TrampDispatch {
     void (*fn)(X86 *) = nullptr;
@@ -130,6 +132,15 @@ bool worker_free_import(const std::string &key) {
            key == "kernel32.dll!Sleep";
 }
 
+// Guest memory only.
+bool rect_import(const std::string &key) {
+    for (const char *name : {"PtInRect", "OffsetRect", "IntersectRect", "UnionRect", "IsRectEmpty",
+                             "EqualRect", "CopyRect", "InflateRect", "SetRect", "SetRectEmpty"})
+        if (key == std::string("user32.dll!") + name)
+            return true;
+    return false;
+}
+
 // D3DX vector, matrix, quaternion and plane functions: guest memory only.
 bool math_import(const std::string &key) {
     const size_t name = key.find("!D3DX");
@@ -143,11 +154,15 @@ bool math_import(const std::string &key) {
 
 uint8_t import_kind(const std::string &key) {
     if (atomic_import(key))
-        return kDispatchAtomic;
-    if (baton_free_import(key) || math_import(key))
+        return kDispatchAtomic | kDispatchQueue;
+    if (key == "kernel32.dll!ExitProcess" || key == "kernel32.dll!TerminateProcess")
+        return kDispatchQueue;
+    if (baton_free_import(key) || math_import(key) || rect_import(key))
         return kDispatchFree;
     if (worker_free_import(key))
         return kDispatchWorkerFree;
+    if (key.compare(0, 3, "d3d") == 0)
+        return kDispatchRender | kDispatchQueue;
     return render_import(key) ? kDispatchRender : 0;
 }
 
@@ -816,6 +831,7 @@ ImportWait g_import_waits[TRAMP_MAX];
 } // namespace
 
 void imports_report_waits(uint64_t frames) {
+    import_queue_report(frames);
     std::vector<uint32_t> order;
     for (uint32_t i = 0; i < g_tramp_count; ++i)
         if (g_import_waits[i].count)
@@ -839,6 +855,60 @@ static inline bool baton_free(uint8_t flags) {
            ((flags & kDispatchWorkerFree) && sched_detached() && !sched_current_is_main());
 }
 
+struct QueueUse {
+    const ImportPlanner *planner = nullptr;
+    bool active = false;
+    uint32_t args[IMPORT_PLAN_ARGS];
+};
+
+const ImportPlanner *g_planners[TRAMP_MAX];
+
+// True when the call needs nothing further from the caller.
+bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
+    const TrampDispatch d = g_dispatch[idx];
+    if (import_queue_on_worker())
+        return false;
+    if (!sched_current_is_main()) {
+        import_queue_note_foreign();
+        import_queue_drain("other thread");
+        return false;
+    }
+    if (!g_planners[idx])
+        g_planners[idx] =
+            import_queue_planner(tramps()[idx].dll.c_str(), tramps()[idx].name.c_str());
+    const ImportPlanner *planner = g_planners[idx];
+    const uint32_t argc = d.argc >= ARGC_UNKNOWN ? 0 : std::min<uint32_t>(d.argc, IMPORT_PLAN_ARGS);
+    use.planner = planner;
+    memcpy(use.args, gm_ptr(c->r[R_ESP] + 4), argc * 4);
+    use.active = import_queue_active();
+    if (!use.active)
+        return false;
+    if (planner->plan && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
+        !(d.flags & kDispatchSlow) && !sched_in_atomic() && !sched_exit_begun()) {
+        ImportPlan plan;
+        const ImportRun run = planner->plan(c, plan);
+        if (run == ImportRun::later) {
+            ++recomp_import_calls;
+            import_queue_push(c, d.fn, d.argc, d.pop, plan, tramps()[idx].desc.c_str());
+            return true;
+        }
+        if (run == ImportRun::beside) {
+            import_queue_wait(plan.after);
+            return false;
+        }
+        if (run == ImportRun::done) {
+            const uint32_t ret_addr = rd32(c->r[R_ESP]);
+            set_eax(c, plan.eax);
+            c->r[R_ESP] += d.pop;
+            c->eip = ret_addr;
+            sched_import_leave();
+            return true;
+        }
+    }
+    import_queue_drain(tramps()[idx].desc.c_str());
+    return false;
+}
+
 // Parallel mode: the shim runs with the baton, the translated caller without.
 [[gnu::noinline]] static bool imports_dispatch_parallel(X86 *c, uint32_t target) {
     if (!imports_is_trampoline(target))
@@ -855,6 +925,10 @@ static inline bool baton_free(uint8_t flags) {
         sched_import_leave();
         return true;
     }
+    QueueUse queue;
+    if (idx < g_tramp_count && (g_dispatch[idx].flags & kDispatchQueue) && import_queue_enabled() &&
+        imports_queue_call(c, idx, queue))
+        return true;
     if (const uint64_t waited = sched_attach(); waited && idx < g_tramp_count) {
         // Under the baton from here on.
         ImportWait &wait = g_import_waits[idx];
@@ -882,6 +956,12 @@ static inline bool baton_free(uint8_t flags) {
         d.fn(c);
         c->r[R_ESP] += d.pop;
         c->eip = ret_addr;
+    }
+    if (queue.planner) {
+        if (queue.planner->ran && queue.active)
+            queue.planner->ran(queue.args, c->r[R_EAX]);
+        if (queue.planner->starts_queue && !import_queue_active())
+            import_queue_start(c);
     }
     sched_import_leave();
     return true;

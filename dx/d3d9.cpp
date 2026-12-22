@@ -16,7 +16,9 @@
 #include "d3dx9shader_shim.h"
 #include "d3dx9effect_shim.h"
 #include "d3dx9tex.h"
+#include "../runtime/import_queue.h"
 #include "../runtime/win32.h"
+#include "d3d9_queue.h"
 #include "../platform/os.h"
 #include "../runtime/display_seam.h"
 #include <unordered_map>
@@ -518,6 +520,7 @@ static void d3d9_sync_virtual_display(X86 *c, ComObj *dev, uint32_t hwnd) {
 }
 
 static bool fetch_presented(uint32_t owner, uint32_t *argb, int w, int h) {
+    import_queue_drain("GDI readback");
     ComObj *dev = com_get(owner);
     if (!dev || dev->kind != K_D3D9DEVICE || !dev->d3d9_device || w <= 0 || h <= 0) {
         log_once("d3d9.fetch.device", "d3d9: GDI refresh has no presentable D3D9 device");
@@ -769,6 +772,9 @@ static bool d3d9_sync_locked_buffers(X86 *c, ComObj *dev) {
         com_ret(c, D3DERR_INVALIDCALL);
         return false;
     }
+    // None of the bound buffers was locked when the draw was queued.
+    if (import_queue_on_worker())
+        return true;
     if (dev->d3d9_device->gl_renderer_enabled() && !g_writable_native_buffers.load())
         return true;
     auto callbacks = guest_memory_callbacks();
@@ -3227,6 +3233,17 @@ static ComObj *efx_this(X86 *c) {
 
 static D3dxEffectHost *efx_host(ComObj *o) {
     return o && o->d3dx_effect ? o->d3dx_effect.get() : nullptr;
+}
+
+bool d3d9_effect_knows_handle(uint32_t effect, uint32_t handle) {
+    ComObj *o = com_this(effect);
+    if (!o || o->kind != K_D3DXEFFECT || !o->d3dx_effect)
+        return false;
+    return o->d3dx_effect->handle_reverse.count(handle) != 0;
+}
+
+void d3d9_note_guest_frame() {
+    sched_metrics_present(g_draws);
 }
 
 static ComObj *efx_device(X86 *c) {
@@ -8326,4 +8343,5 @@ void d3d9_register() {
     com_set_destructor(K_D3D9QUERY, query_destroy);
     com_set_destructor(K_D3D9DEVICE, d3d9_device_destroy);
     imports_register(g_d3d9_exports, std::size(g_d3d9_exports));
+    d3d9_queue_register();
 }

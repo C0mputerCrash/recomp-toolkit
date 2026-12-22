@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -21,18 +22,34 @@ template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &
     for (std::size_t base = 0; base < N; base += 64) {
         auto word = ((bits >> base) & std::bitset<N>(UINT64_MAX)).to_ullong();
         while (word) {
-            auto scan = word;
-            std::size_t index = base;
-            for (unsigned step = 32; step; step >>= 1) {
-                if (!(scan & ((1ull << step) - 1))) {
-                    scan >>= step;
-                    index += step;
-                }
-            }
-            visit(index);
+            visit(base + std::size_t(std::countr_zero(word)));
             word &= word - 1;
         }
     }
+}
+
+// Calls visit(first, end) for every run of set bits.
+template <std::size_t N, typename Fn>
+void visit_set_ranges(const std::bitset<N> &bits, Fn &&visit) {
+    if (bits.none())
+        return;
+    std::size_t first = 0, end = 0;
+    for (std::size_t base = 0; base < N; base += 64) {
+        auto word = ((bits >> base) & std::bitset<N>(UINT64_MAX)).to_ullong();
+        while (word) {
+            const auto low = unsigned(std::countr_zero(word));
+            const auto run = unsigned(std::countr_one(word >> low));
+            if (base + low != end) {
+                if (first != end)
+                    visit(first, end);
+                first = base + low;
+            }
+            end = base + low + run;
+            word = low + run < 64 ? word & (~0ull << (low + run)) : 0;
+        }
+    }
+    if (first != end)
+        visit(first, end);
 }
 
 template <std::size_t Stride, bool Compare, std::size_t N, typename T, std::size_t Size>
@@ -59,18 +76,7 @@ bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> 
         copy(0, N);
         return changed;
     }
-    std::size_t first = N, end = N;
-    visit_set_bits(mask, [&](std::size_t index) {
-        if (first == N) {
-            first = index;
-        } else if (index != end) {
-            copy(first, end);
-            first = index;
-        }
-        end = index + 1;
-    });
-    if (first != N)
-        copy(first, end);
+    visit_set_ranges(mask, copy);
     return changed;
 }
 
