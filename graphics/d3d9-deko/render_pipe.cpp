@@ -395,8 +395,9 @@ void RenderPipe::lod_changed(std::uint32_t id, std::uint32_t value) {
 void RenderPipe::buffer_updated(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,
                                 std::size_t size,
                                 const std::shared_ptr<std::vector<std::uint8_t>> &storage) {
-    // Sharing the storage makes the next partial update copy all of it once.
-    if (size > kInlineBytes || (size == storage->size() && size >= kSharedBytes)) {
+    // Sharing the storage makes the next partial update copy all of it once, so
+    // only whole buffers are shared and parts are sent piece by piece.
+    if (size == storage->size() && size >= kSharedBytes) {
         std::uint8_t *at = begin(Kind::replace_buffer, 32);
         put(at, id);
         put(at, new std::shared_ptr<std::vector<std::uint8_t>>(storage));
@@ -404,12 +405,18 @@ void RenderPipe::buffer_updated(std::uint32_t id, std::size_t offset, const std:
         shared_bytes_.fetch_add(storage->size(), std::memory_order_relaxed);
         return;
     }
-    std::uint8_t *at = begin(Kind::update_buffer, 32 + size);
-    put(at, id);
-    put(at, offset);
-    put(at, size);
-    std::memcpy(at, bytes, size);
-    end(at + size);
+    while (size) {
+        const std::size_t piece = std::min(size, kInlineBytes);
+        std::uint8_t *at = begin(Kind::update_buffer, 32 + piece);
+        put(at, id);
+        put(at, offset);
+        put(at, piece);
+        std::memcpy(at, bytes, piece);
+        end(at + piece);
+        offset += piece;
+        bytes += piece;
+        size -= piece;
+    }
 }
 
 void RenderPipe::subresource_written(
