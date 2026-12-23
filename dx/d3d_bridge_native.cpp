@@ -35,6 +35,7 @@ constexpr uint32_t kD3dErrDeviceNotReset = 0x88760869u;
 constexpr uint32_t kEOutOfMemory = 0x8007000eu;
 constexpr uint32_t kEFail = 0x80004005u;
 
+constexpr uint32_t kPoolScratch = 3u;
 constexpr uint32_t kFmtUnknown = 0u;
 constexpr uint32_t kFmtR8G8B8 = 20u;
 constexpr uint32_t kFmtA8R8G8B8 = 21u;
@@ -2471,6 +2472,9 @@ D3dxCreateResult d3d9_d3dx_create_texture(const D3d9Device &, D3d9Resource &reso
     uint32_t target_fmt = request.format;
     if (target_fmt == 0u || target_fmt == kD3dxDefault || target_fmt == kD3dxFromFile)
         target_fmt = is_dds ? img.info.format : kFmtA8R8G8B8;
+    // No device samples 24 bit textures. D3DX picks the closest format that it can.
+    if (target_fmt == kFmtR8G8B8 && request.pool != kPoolScratch)
+        target_fmt = kFmtX8R8G8B8;
 
     const uint32_t avail_levels = std::max(1u, img.info.mip_levels - skip);
     const uint32_t max_levels = compute_mip_levels(base_w, base_h, base_d, 0u);
