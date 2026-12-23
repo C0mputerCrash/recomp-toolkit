@@ -503,6 +503,33 @@ void hold_zoom(int direction) {
     held = direction;
 }
 
+// The right stick holds the arrow keys, two of them on a diagonal. x points right, y down.
+void hold_arrows(double x, double y) {
+    struct Arrow {
+        uint16_t key;
+        double x, y;
+        bool held;
+    };
+    static Arrow arrows[] = {{0x7B /* kVK_LeftArrow */, -1, 0, false},
+                             {0x7C /* kVK_RightArrow */, 1, 0, false},
+                             {0x7D /* kVK_DownArrow */, 0, 1, false},
+                             {0x7E /* kVK_UpArrow */, 0, -1, false}};
+    const double length = std::hypot(x, y);
+    for (Arrow &arrow : arrows) {
+        const double along = x * arrow.x + y * arrow.y;
+        // A held key lets go later than it is pressed, so the edge does not flicker.
+        const bool hold =
+            length > (arrow.held ? 0.25 : 0.35) && along > length * (arrow.held ? 0.30 : 0.42);
+        if (hold == arrow.held)
+            continue;
+        arrow.held = hold;
+        const HostKeyMapping mapping = host_key_mapping(arrow.key);
+        host_input_key(arrow.key, hold);
+        host_post_key_message(hold ? WM_KEYDOWN_ : WM_KEYUP_, mapping.vk,
+                              host_key_lparam(mapping, hold, false, !hold));
+    }
+}
+
 void post_sdl_mouse_position(int x, int y) {
     auto *window = switch_window();
     int w = 0, h = 0;
@@ -567,6 +594,9 @@ void poll_deko_pad() {
     right = new_right;
     plus = new_plus;
     hold_zoom(int((buttons & HidNpadButton_ZR) != 0) - int((buttons & HidNpadButton_ZL) != 0));
+    const HidAnalogStickState stick =
+        connected ? padGetStickPos(&g_native_pad, 1) : HidAnalogStickState{};
+    hold_arrows(stick.x / 32767.0, -stick.y / 32767.0);
 }
 
 // SDL's Switch video driver creates an EGL surface for every SDL window.
@@ -730,6 +760,8 @@ void pump_sdl_events() {
         const double ay = norm_axis(g_controller, SDL_CONTROLLER_AXIS_LEFTY);
         hold_zoom(int(norm_axis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 0.5) -
                   int(norm_axis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 0.5));
+        hold_arrows(norm_axis(g_controller, SDL_CONTROLLER_AXIS_RIGHTX),
+                    norm_axis(g_controller, SDL_CONTROLLER_AXIS_RIGHTY));
         if (ax != 0.0 || ay != 0.0) {
             const double speed = 640.0;
             const double dx = ax * speed * dt;
