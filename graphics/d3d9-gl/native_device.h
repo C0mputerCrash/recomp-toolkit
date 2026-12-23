@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace d3d9_gl {
@@ -78,8 +79,28 @@ struct NativeResourceSnapshot {
     }
 };
 
+// Told about every change to a store, to keep a second one on another thread equal.
+class NativeResourceFollower {
+  public:
+    virtual void created(std::uint32_t id, const NativeResourceDescriptor &descriptor) = 0;
+    virtual void erased(std::uint32_t id) = 0;
+    virtual void lod_changed(std::uint32_t id, std::uint32_t value) = 0;
+    // `storage` holds the whole buffer after the update.
+    virtual void buffer_updated(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,
+                                std::size_t size,
+                                const std::shared_ptr<std::vector<std::uint8_t>> &storage) = 0;
+    virtual void
+    subresource_written(std::uint32_t id, const NativeSubresourceDescriptor &subresource,
+                        const std::shared_ptr<const std::vector<std::uint8_t>> &bytes) = 0;
+
+  protected:
+    ~NativeResourceFollower() = default;
+};
+
 class CpuShadowResources {
   public:
+    // Describes the present contents first. Null ends it.
+    void follow(NativeResourceFollower *follower);
     bool create(std::uint32_t id, const NativeResourceDescriptor &descriptor);
     bool erase(std::uint32_t id);
     bool contains(std::uint32_t id) const;
@@ -95,6 +116,8 @@ class CpuShadowResources {
     bool set_texture_lod(std::uint32_t id, std::uint32_t value, std::uint32_t &previous);
     bool update_buffer(std::uint32_t id, std::size_t offset, const std::uint8_t *bytes,
                        std::size_t size);
+    // Shares the storage until either side writes to it.
+    bool replace_buffer(std::uint32_t id, std::shared_ptr<std::vector<std::uint8_t>> storage);
     bool write_subresource(std::uint32_t id, const NativeSubresourceDescriptor &subresource,
                            const std::uint8_t *bytes, std::size_t size);
     // Shares immutable storage with the caller instead of copying it.
@@ -122,6 +145,7 @@ class CpuShadowResources {
     std::unordered_map<std::uint32_t, Resource> resources_;
     std::uint64_t texture_revision_ = 1;
     std::uint64_t buffer_revision_ = 0;
+    NativeResourceFollower *follower_ = nullptr;
 };
 
 // Small value views which adapt the native CPU shadow to the existing GL
@@ -411,11 +435,20 @@ class NativeDeviceState {
     std::uint64_t revision() const {
         return state_.revision;
     }
+    // Plays back what a NativeStateWriter wrote; returns the end of it.
+    const std::uint8_t *read_changes(const std::uint8_t *from);
 
   private:
+    friend class NativeStateWriter;
     void changed() {
         ++state_.revision;
     }
+    bool take_view(const NativeViewport &viewport, const NativeScissor &scissor,
+                   bool viewport_explicit, bool scissor_explicit);
+    bool take_geometry(const std::array<NativeStreamBinding, 16> &streams, std::uint32_t indices,
+                       std::uint32_t fvf, std::uint32_t declaration);
+    NativeViewport resolved_viewport(const NativeDeviceSnapshot &source) const;
+    NativeScissor resolved_scissor(const NativeDeviceSnapshot &source) const;
     NativeDeviceSnapshot state_{};
     std::uint32_t target_width_ = 0, target_height_ = 0;
     std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> vertex_shaders_;
@@ -424,6 +457,33 @@ class NativeDeviceState {
     std::unordered_map<std::uint32_t, std::vector<NativeVertexElement>> declarations_;
     std::optional<NativeStateBlock> recording_block_;
     std::uint32_t next_declaration_ = 1;
+};
+
+// Describes a state to a second one, which another thread may own, as the
+// changes since the last call. One reader has to play back every record in order.
+class NativeStateWriter {
+  public:
+    static constexpr std::size_t max_bytes = 48 * 1024;
+    // `targets` has the render targets and their size. `to` needs room for
+    // max_bytes; returns the end of the record.
+    std::uint8_t *write(const NativeDeviceState &state, const NativeDeviceState &targets,
+                        std::uint8_t *to);
+
+  private:
+    bool known_ = false;
+    std::uint64_t revision_ = 0, target_revision_ = 0;
+    std::uint64_t raster_ = 0, fixed_ = 0, transform_ = 0, samplers_ = 0, textures_ = 0,
+                  geometry_ = 0, targets_ = 0, shaders_ = 0, declarations_ = 0;
+    std::array<std::uint64_t, 2> constants_{};
+    std::array<std::uint32_t, 2> bound_shaders_{};
+    std::array<std::unordered_set<std::uint32_t>, 2> sent_shaders_;
+    std::uint32_t declaration_ = 0;
+    NativeViewport viewport_{};
+    NativeScissor scissor_{};
+    std::array<bool, 2> explicit_{};
+    std::map<std::uint32_t, NativeLight> lights_;
+    std::map<std::uint32_t, bool> light_enabled_;
+    std::map<std::uint32_t, std::array<float, 4>> clip_planes_;
 };
 
 struct NativeD3d9VertexElement {

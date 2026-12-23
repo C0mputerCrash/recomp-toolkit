@@ -199,7 +199,8 @@ if(RECOMP_D3D9_DEKO3D)
       "${deko_sources}/shaders/interpreter_vsh.glsl" "${deko_sources}/shaders/interpreter_fsh.glsl"
     VERBATIM)
   target_sources(recomp_dx PRIVATE "${RECOMP_ROOT}/platform/switch_deko_renderer.cpp"
-    "${deko_sources}/shader_program.cpp" "${deko_generated}/embedded.h")
+    "${deko_sources}/render_pipe.cpp" "${deko_sources}/shader_program.cpp"
+    "${deko_generated}/embedded.h")
   target_include_directories(recomp_dx PRIVATE "${deko_generated}")
   target_compile_definitions(recomp_dx PUBLIC RECOMP_D3D9_DEKO3D=1)
   if(RECOMP_D3D9_DEKO3D_VALIDATION)
@@ -220,7 +221,8 @@ if(RECOMP_D3D9_DEKO3D_NULL AND NOT RECOMP_D3D9_DEKO3D)
   configure_file("${RECOMP_DEKO3D_INCLUDE_DIR}/deko3d.h" "${CMAKE_CURRENT_BINARY_DIR}/deko-null/deko3d.h" COPYONLY)
   set(deko_sources "${RECOMP_ROOT}/graphics/d3d9-deko")
   target_sources(recomp_dx PRIVATE "${RECOMP_ROOT}/platform/switch_deko_renderer.cpp"
-    "${RECOMP_ROOT}/platform/deko-null/deko_null.cpp" "${deko_sources}/shader_program.cpp"
+    "${RECOMP_ROOT}/platform/deko-null/deko_null.cpp" "${deko_sources}/render_pipe.cpp"
+    "${deko_sources}/shader_program.cpp"
     "${deko_sources}/shader_jit.cpp" "${deko_sources}/shader_specialize.cpp")
   target_include_directories(recomp_dx PRIVATE "${RECOMP_D3D9_DEKO3D_NULL}"
     "${CMAKE_CURRENT_BINARY_DIR}/deko-null" "${RECOMP_ROOT}/platform/deko-null")

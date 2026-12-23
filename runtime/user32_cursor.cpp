@@ -6,13 +6,22 @@
 #include "resources.h"
 #include "../platform/os.h"
 #include <algorithm>
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <numeric>
 
 namespace {
 std::map<uint32_t, HostCursor> cursors;
-uint64_t cursor_revision = 1;
+// The renderer reads them on its own thread.
+std::mutex cursors_mutex;
+std::atomic<uint64_t> cursor_revision{1};
 uint32_t next_cursor = 0x000a0000;
+
+void set_cursor_data(uint32_t handle, HostCursor cursor) {
+    std::lock_guard<std::mutex> lock(cursors_mutex);
+    cursors[handle] = std::move(cursor);
+}
 
 bool decode_cursor(uint32_t p, uint32_t bytes, HostCursorFrame *frame) {
     if (bytes < 22 || rd16(p) || rd16(p + 2) != 2 || !rd16(p + 4) || rd16(p + 4) > (bytes - 6) / 16)
@@ -121,9 +130,11 @@ void win32_cursor_changed() {
 }
 
 bool host_cursor_snapshot(uint64_t *revision, HostCursor *cursor) {
-    if (*revision == cursor_revision)
+    const uint64_t current = cursor_revision.load();
+    if (*revision == current)
         return false;
-    *revision = cursor_revision;
+    *revision = current;
+    std::lock_guard<std::mutex> lock(cursors_mutex);
     auto it = cursors.find(user32::g_cursor);
     *cursor = it == cursors.end() ? HostCursor{} : it->second;
     cursor->handle = user32::g_cursor;
@@ -173,7 +184,7 @@ uint32_t win32_load_cursor_file(X86 *c, const std::string &name) {
         return 0;
     }
     uint32_t handle = next_cursor++;
-    cursors[handle] = std::move(cursor);
+    set_cursor_data(handle, std::move(cursor));
     return handle;
 }
 
@@ -213,7 +224,7 @@ uint32_t win32_load_cursor_resource(uint32_t module, uint32_t id) {
     cursor.sequence = {0};
     cursor.rates = {1};
     uint32_t handle = next_cursor++;
-    cursors[handle] = std::move(cursor);
+    set_cursor_data(handle, std::move(cursor));
     loaded[{module, id}] = handle;
     return handle;
 }
@@ -227,7 +238,7 @@ void win32_cursor_from_icon(uint32_t handle, uint32_t hot_x, uint32_t hot_y) {
         {image.width, image.height, int(hot_x), int(hot_y), std::move(image.pixels)});
     cursor.sequence = {0};
     cursor.rates = {1};
-    cursors[handle] = std::move(cursor);
+    set_cursor_data(handle, std::move(cursor));
 }
 
 bool win32_read_cursor(uint32_t handle, GdiImage *image, uint32_t *hot_x, uint32_t *hot_y) {
@@ -262,11 +273,14 @@ void win32_copy_cursor(uint32_t source, uint32_t destination, int width, int hei
         frame.height = h;
         frame.pixels = std::move(pixels);
     }
-    cursors[destination] = std::move(cursor);
+    set_cursor_data(destination, std::move(cursor));
 }
 
 void win32_delete_cursor(uint32_t handle) {
-    cursors.erase(handle);
+    {
+        std::lock_guard<std::mutex> lock(cursors_mutex);
+        cursors.erase(handle);
+    }
     gdi_delete_icon(handle);
     if (user32::g_cursor == handle) {
         user32::g_cursor = 0;

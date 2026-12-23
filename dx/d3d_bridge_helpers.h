@@ -21,7 +21,7 @@
 #include "../graphics/d3d9-gl/render_target_cache.h"
 #include "../graphics/d3d9-gl/native_device.h"
 #if defined(RECOMP_D3D9_DEKO3D)
-#include "../graphics/d3d9-deko/renderer.h"
+#include "../graphics/d3d9-deko/render_pipe.h"
 #endif
 #include "../graphics/d3d9-gl/guest_buffer_shadow.h"
 #include "../graphics/d3d9-gl/native_render_target.h"
@@ -148,11 +148,14 @@ struct D3d9HostDevice {
     bool native_shader_state_valid = true;
     bool native_geometry_state_valid = true;
     bool native_sync_pending = false;
+    // Whether native_device repeats the state in `value`. Without it only the
+    // render targets and the resources there are kept up.
+    bool native_mirror = true;
     bool native_target_state_valid = true;
     bool native_present_available = true;
     bool gl_renderer = false;
 #if defined(RECOMP_D3D9_DEKO3D)
-    std::unique_ptr<d3d9_deko::Renderer> deko_renderer;
+    std::unique_ptr<d3d9_deko::RenderPipe> deko_renderer;
     std::array<uint32_t, d3d9_gl::native_sampler_slot_count> synced_textures{};
     std::array<uint32_t, 16> synced_streams{};
     uint32_t synced_indices = 0;
@@ -167,8 +170,26 @@ struct D3d9HostDevice {
         native_device.state().set_target_size(width, height);
         native_device.state().set_depth_stencil(
             {depth ? d3d9_gl::native_implicit_depth_descriptor_id : 0u, 0, 0, 0, false});
-        deko_renderer = d3d9_deko::Renderer::create(width, height, color, depth, error);
+        if (deko_renderer)
+            return deko_renderer->restart(width, height, color, depth, error);
+        deko_renderer =
+            d3d9_deko::RenderPipe::create(native_device, width, height, color, depth, error);
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+        native_mirror = !deko_renderer || !deko_renderer->threaded();
+#endif
         return bool(deko_renderer);
+    }
+    const d3d9_gl::NativeDeviceState &deko_state() const {
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+        if (!native_mirror)
+            return recomp::d3d::d3d9_native_state(*value);
+#endif
+        return native_device.state();
+    }
+    bool deko_state_valid() const {
+        return native_target_state_valid &&
+               (!native_mirror || (native_uniform_state_valid && native_geometry_state_valid &&
+                                   native_shader_state_valid));
     }
     static d3d9_deko::Rect deko_rect(const recomp::d3d::D3d9Rect &r) {
         return {r.left, r.top, r.right, r.bottom};
@@ -1005,9 +1026,8 @@ struct D3d9HostDevice {
             d3d9_deko::Rect r{};
             if (rect)
                 r = deko_rect(*rect);
-            bool ok =
-                deko_renderer->color_fill(native_device.resources(), backbuffer ? nullptr : &view,
-                                          rect ? &r : nullptr, color, error);
+            bool ok = deko_renderer->color_fill(backbuffer ? nullptr : &view, rect ? &r : nullptr,
+                                                color, error);
             return gl_failure(ok ? Code::Ok : Code::Backend, error);
         }
 #endif
@@ -1096,8 +1116,8 @@ struct D3d9HostDevice {
             if (destination_rect)
                 dr = deko_rect(*destination_rect);
             bool ok = deko_renderer->stretch_rect(
-                native_device.resources(), source_backbuffer ? nullptr : &source_view,
-                source_rect ? &sr : nullptr, destination_backbuffer ? nullptr : &destination_view,
+                source_backbuffer ? nullptr : &source_view, source_rect ? &sr : nullptr,
+                destination_backbuffer ? nullptr : &destination_view,
                 destination_rect ? &dr : nullptr, filter, error);
             return gl_failure(ok ? Code::Ok : Code::Backend, error);
         }
@@ -1206,9 +1226,8 @@ struct D3d9HostDevice {
         std::string error;
 #if defined(RECOMP_D3D9_DEKO3D)
         if (deko_renderer)
-            return gl_failure(deko_renderer->read_color(native_device.resources(), source,
-                                                        pixels.width, pixels.height, pixels.format,
-                                                        pixels.argb, error)
+            return gl_failure(deko_renderer->read_color(source, pixels.width, pixels.height,
+                                                        pixels.format, pixels.argb, error)
                                   ? Code::Ok
                                   : Code::Backend,
                               error);
@@ -1445,7 +1464,7 @@ struct D3d9HostDevice {
             for (const auto &r : rects)
                 converted.push_back({r.left, r.top, r.right, r.bottom});
             std::string error;
-            const bool ok = deko_renderer->clear(native_device, flags, color, z, stencil,
+            const bool ok = deko_renderer->clear(deko_state(), flags, color, z, stencil,
                                                  converted.data(), converted.size(), error);
             return gl_failure(ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend,
                               error);
@@ -2798,7 +2817,7 @@ struct D3d9HostDevice {
 #if defined(RECOMP_D3D9_DEKO3D)
     template <class Lookup>
     void sync_deko_draw_resources(Lookup lookup, bool bound_geometry, bool indexed) {
-        const auto &state = native_device.state().snapshot();
+        const auto &state = deko_state().snapshot();
         const auto epoch = d3d9_native_shadow_epoch.load(std::memory_order_relaxed);
         const auto buffer_epoch = d3d9_native_buffer_shadow_epoch.load(std::memory_order_relaxed);
         const auto texture_epoch = d3d9_native_texture_shadow_epoch.load(std::memory_order_relaxed);
@@ -2887,9 +2906,7 @@ struct D3d9HostDevice {
         if (deko_renderer) {
             std::string error;
             sync_deko_draw_resources(lookup, true, request.indexed);
-            const bool ok = native_uniform_state_valid && native_geometry_state_valid &&
-                            native_shader_state_valid && native_target_state_valid &&
-                            deko_renderer->draw(native_device, request, error);
+            const bool ok = deko_state_valid() && deko_renderer->draw(deko_state(), request, error);
             return gl_failure(ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend,
                               ok              ? ""
                               : error.empty() ? "invalid native D3D9 state"
@@ -2914,9 +2931,8 @@ struct D3d9HostDevice {
             std::string error;
             sync_deko_draw_resources(lookup, false, false);
             const bool ok =
-                native_uniform_state_valid && native_geometry_state_valid &&
-                native_shader_state_valid && native_target_state_valid &&
-                deko_renderer->draw_inline(native_device, request, vertices.data(), vertices.size(),
+                deko_state_valid() &&
+                deko_renderer->draw_inline(deko_state(), request, vertices.data(), vertices.size(),
                                            indices.data(), indices.size(), error);
             return gl_failure(ok ? recomp::d3d::StatusCode::Ok : recomp::d3d::StatusCode::Backend,
                               ok              ? ""
@@ -3109,7 +3125,6 @@ struct D3d9HostDevice {
             native_target_state_valid = true;
 #if defined(RECOMP_D3D9_DEKO3D)
             if (deko_renderer) {
-                deko_renderer.reset();
                 std::string error;
                 const auto &p = result.present;
                 if (!enable_deko_renderer(
@@ -3227,7 +3242,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_render_state(uint32_t state, uint32_t v) {
         auto result = recomp::d3d::d3d9_set_render_state(*value, state, v);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_render_state(state, v))
             native_uniform_state_valid = false;
         return result;
@@ -3237,7 +3252,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_texture_stage_state(uint32_t stage, uint32_t state, uint32_t v) {
         auto result = recomp::d3d::d3d9_set_texture_stage_state(*value, stage, state, v);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_texture_stage_state(stage, state, v))
             native_uniform_state_valid = false;
         return result;
@@ -3247,7 +3262,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_sampler_state(uint32_t sampler, uint32_t state, uint32_t v) {
         auto result = recomp::d3d::d3d9_set_sampler_state(*value, sampler, state, v);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_sampler_state(sampler, state, v))
             native_uniform_state_valid = false;
         return result;
@@ -3257,7 +3272,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_transform(uint32_t state, rust::Slice<const float> values) {
         auto result = recomp::d3d::d3d9_set_transform(*value, state, values);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_transform(state, values.data(), values.size()))
             native_uniform_state_valid = false;
         return result;
@@ -3267,7 +3282,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status multiply_transform(uint32_t state, rust::Slice<const float> values) {
         auto result = recomp::d3d::d3d9_multiply_transform(*value, state, values);
-        if (result.code == recomp::d3d::StatusCode::Ok) {
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror) {
             const auto transformed = recomp::d3d::d3d9_get_transform(*value, state);
             if (transformed.status.code != recomp::d3d::StatusCode::Ok ||
                 transformed.values.size() != 16 ||
@@ -3279,7 +3294,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_viewport(const recomp::d3d::Viewport &viewport) {
         auto result = recomp::d3d::d3d9_set_viewport(*value, viewport);
-        if (result.code == recomp::d3d::StatusCode::Ok) {
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror) {
             const d3d9_gl::NativeViewport native{static_cast<int32_t>(viewport.x),
                                                  static_cast<int32_t>(viewport.y),
                                                  viewport.width,
@@ -3296,7 +3311,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_scissor(int32_t l, int32_t t, int32_t r, int32_t b) {
         auto result = recomp::d3d::d3d9_set_scissor(*value, l, t, r, b);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_scissor({l, t, r, b}))
             native_uniform_state_valid = false;
         return result;
@@ -3306,7 +3321,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_material(rust::Slice<const float> values) {
         auto result = recomp::d3d::d3d9_set_material(*value, values);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_material(values.data(), values.size()))
             native_uniform_state_valid = false;
         return result;
@@ -3316,7 +3331,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_light(uint32_t index, uint32_t type, rust::Slice<const float> values) {
         auto result = recomp::d3d::d3d9_set_light(*value, index, type, values);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_light(index, type, values.data(), values.size()))
             native_uniform_state_valid = false;
         return result;
@@ -3326,7 +3341,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_light_enable(uint32_t index, bool enable) {
         auto result = recomp::d3d::d3d9_set_light_enable(*value, index, enable);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_light_enable(index, enable))
             native_uniform_state_valid = false;
         return result;
@@ -3336,7 +3351,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_clip_plane(uint32_t index, rust::Slice<const float> values) {
         auto result = recomp::d3d::d3d9_set_clip_plane(*value, index, values);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_clip_plane(index, values.data(), values.size()))
             native_uniform_state_valid = false;
         return result;
@@ -3346,7 +3361,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_texture(uint32_t stage, uint32_t id) {
         auto result = recomp::d3d::d3d9_set_texture(*value, stage, id);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_texture(stage, id))
             native_uniform_state_valid = false;
         return result;
@@ -3357,7 +3372,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status set_stream_source(uint32_t stream, uint32_t buffer, uint32_t offset,
                                           uint32_t stride) {
         auto result = recomp::d3d::d3d9_set_stream_source(*value, stream, buffer, offset, stride);
-        if (result.code == recomp::d3d::StatusCode::Ok) {
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror) {
             d3d9_gl::NativeStreamBinding binding;
             if (!native_device.state().get_stream_source(stream, binding)) {
                 native_geometry_state_valid = false;
@@ -3376,7 +3391,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_stream_freq(uint32_t stream, uint32_t divider) {
         auto result = recomp::d3d::d3d9_set_stream_freq(*value, stream, divider);
-        if (result.code == recomp::d3d::StatusCode::Ok) {
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror) {
             if (!native_device.state().set_stream_frequency(stream, divider))
                 native_geometry_state_valid = false;
         }
@@ -3387,7 +3402,8 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_indices(uint32_t id) {
         auto result = recomp::d3d::d3d9_set_indices(*value, id);
-        if (result.code == recomp::d3d::StatusCode::Ok && !native_device.state().set_indices(id))
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
+            !native_device.state().set_indices(id))
             native_geometry_state_valid = false;
         return result;
     }
@@ -3454,7 +3470,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status set_vertex_declaration(uint32_t handle) {
         auto result = recomp::d3d::d3d9_set_vertex_declaration(*value, handle);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_fvf_declaration(handle, 0))
             native_geometry_state_valid = false;
         return result;
@@ -3536,7 +3552,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status set_shader_constants_b(bool pixel, uint32_t start,
                                                rust::Slice<const uint32_t> values) {
         auto result = recomp::d3d::d3d9_set_shader_constants_b(*value, pixel, start, values);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.state().set_bool_constants(pixel, start, values.data(), values.size()))
             native_uniform_state_valid = false;
         return result;
@@ -3553,7 +3569,7 @@ struct D3d9HostDevice {
     recomp::d3d::ValueResult create_state_block(uint32_t type) {
         flush_native_state();
         auto result = recomp::d3d::d3d9_create_state_block(*value, type);
-        if (result.status.code == recomp::d3d::StatusCode::Ok &&
+        if (result.status.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.create_state_block(result.value, type)) {
             native_uniform_state_valid = false;
             native_geometry_state_valid = false;
@@ -3563,7 +3579,8 @@ struct D3d9HostDevice {
     recomp::d3d::Status begin_state_block() {
         flush_native_state();
         auto result = recomp::d3d::d3d9_begin_state_block(*value);
-        if (result.code == recomp::d3d::StatusCode::Ok && !native_device.begin_state_block()) {
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
+            !native_device.begin_state_block()) {
             native_uniform_state_valid = false;
             native_geometry_state_valid = false;
         }
@@ -3572,7 +3589,7 @@ struct D3d9HostDevice {
     recomp::d3d::ValueResult end_state_block() {
         flush_native_state();
         auto result = recomp::d3d::d3d9_end_state_block(*value);
-        if (result.status.code == recomp::d3d::StatusCode::Ok &&
+        if (result.status.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.end_state_block(result.value)) {
             native_uniform_state_valid = false;
             native_geometry_state_valid = false;
@@ -3582,7 +3599,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status capture_state_block(uint32_t handle) {
         flush_native_state();
         auto result = recomp::d3d::d3d9_capture_state_block(*value, handle);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.capture_state_block(handle)) {
             native_uniform_state_valid = false;
             native_geometry_state_valid = false;
@@ -3592,7 +3609,7 @@ struct D3d9HostDevice {
     recomp::d3d::Status apply_state_block(uint32_t handle) {
         flush_native_state();
         auto result = recomp::d3d::d3d9_apply_state_block(*value, handle);
-        if (result.code == recomp::d3d::StatusCode::Ok) {
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror) {
             if (!native_device.apply_state_block(handle)) {
                 native_uniform_state_valid = false;
                 native_geometry_state_valid = false;
@@ -3603,7 +3620,7 @@ struct D3d9HostDevice {
     }
     recomp::d3d::Status destroy_state_block(uint32_t handle) {
         auto result = recomp::d3d::d3d9_destroy_state_block(*value, handle);
-        if (result.code == recomp::d3d::StatusCode::Ok &&
+        if (result.code == recomp::d3d::StatusCode::Ok && native_mirror &&
             !native_device.destroy_state_block(handle)) {
             native_uniform_state_valid = false;
             native_geometry_state_valid = false;
@@ -3639,6 +3656,8 @@ struct D3d9HostDevice {
         if (!native_sync_pending)
             return;
         native_sync_pending = false;
+        if (!native_mirror)
+            return;
         recomp::d3d::d3d9_native_sync_state(*value, native_device);
         native_uniform_state_valid = true;
         native_shader_state_valid = true;
@@ -4510,8 +4529,7 @@ D3d9HostDevice::deko_get_render_target_data(const d3d9_gl::D3d9ColorView *source
     recomp::d3d::D3dxSurfaceData pixels;
     uint32_t format = 0;
     std::string error;
-    if (!deko_renderer->read_color(native_device.resources(), source, pixels.width, pixels.height,
-                                   format, pixels.argb, error))
+    if (!deko_renderer->read_color(source, pixels.width, pixels.height, format, pixels.argb, error))
         return gl_failure(Code::Backend, error);
 #if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
     const auto result = recomp::d3d::d3d9_store_render_target_data(

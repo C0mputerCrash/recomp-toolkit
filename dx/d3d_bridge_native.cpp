@@ -3872,6 +3872,10 @@ AdapterInfoResult adapter_info() {
     return {ok_status(), {rust::String("Native OpenGL 4.3"), 0x10deu, 1u, 8192u, 16u, 16u, 16u}};
 }
 
+const d3d9_gl::NativeDeviceState &d3d9_native_state(const D3d9Device &device) {
+    return device.native.state();
+}
+
 void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &dst) {
     const auto &snapshot = src.native.state().snapshot();
     const auto source_revision = snapshot.revision;

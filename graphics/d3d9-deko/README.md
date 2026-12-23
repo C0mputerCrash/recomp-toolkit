@@ -64,6 +64,13 @@ texture reads and pending copies retain the stronger ordering. Place
 `deko-full-texture-barrier.flag` beside the NRO to compare with the previous
 ordering. The pipeline check uses the same barrier selection.
 
+With `RECOMP_RENDER_SPLIT=1` the renderer runs on a thread of its own. The
+thread that makes the D3D9 calls sends it the state that changed, buffer and
+texture contents, and the calls. Calls that return a result wait for it, and
+presenting allows one frame of delay. Failed calls appear only in the log.
+The `[render-split]` metrics give the renderer thread's CPU time and what the
+caller spent waiting for it.
+
 The metrics include `gpu_sample_ms`, a single sampled frame's GPU time between
 presentation blits. The sample is taken every 120 frames and read after a fence
 without waiting. A value of `-1` means no completed sample was available.

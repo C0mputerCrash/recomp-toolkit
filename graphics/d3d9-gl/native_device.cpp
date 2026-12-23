@@ -12,15 +12,30 @@
 #include <initializer_list>
 #include <limits>
 #include <new>
+#include <type_traits>
 
 namespace d3d9_gl {
 
 namespace {
+template <std::size_t N>
+std::array<std::uint64_t, (N + 63) / 64> words_of(const std::bitset<N> &bits) {
+    std::array<std::uint64_t, (N + 63) / 64> words{};
+    if constexpr (N <= 64) {
+        words[0] = bits.to_ullong();
+    } else if constexpr (std::endian::native == std::endian::little &&
+                         sizeof(bits) == sizeof(words)) {
+        std::memcpy(words.data(), &bits, sizeof(words));
+    } else {
+        for (std::size_t bit = 0; bit < N; ++bit)
+            words[bit / 64] |= std::uint64_t(bits.test(bit)) << (bit % 64);
+    }
+    return words;
+}
+
 template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &bits, Fn &&visit) {
-    if (bits.none())
-        return;
+    const auto words = words_of(bits);
     for (std::size_t base = 0; base < N; base += 64) {
-        auto word = ((bits >> base) & std::bitset<N>(UINT64_MAX)).to_ullong();
+        auto word = words[base / 64];
         while (word) {
             visit(base + std::size_t(std::countr_zero(word)));
             word &= word - 1;
@@ -31,11 +46,10 @@ template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &
 // Calls visit(first, end) for every run of set bits.
 template <std::size_t N, typename Fn>
 void visit_set_ranges(const std::bitset<N> &bits, Fn &&visit) {
-    if (bits.none())
-        return;
+    const auto words = words_of(bits);
     std::size_t first = 0, end = 0;
     for (std::size_t base = 0; base < N; base += 64) {
-        auto word = ((bits >> base) & std::bitset<N>(UINT64_MAX)).to_ullong();
+        auto word = words[base / 64];
         while (word) {
             const auto low = unsigned(std::countr_zero(word));
             const auto run = unsigned(std::countr_one(word >> low));
@@ -159,6 +173,108 @@ bool copy_constant_changes(const NativeDeviceSnapshot &log, bool pixel, std::uin
             continue;
         std::memcpy(destination.data() + offset, source.data() + offset, bytes);
         changed = true;
+    }
+    return changed;
+}
+
+bool same_view(const NativeViewport &a, const NativeViewport &b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+           a.min_z == b.min_z && a.max_z == b.max_z;
+}
+bool same_view(const NativeScissor &a, const NativeScissor &b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+bool same_lights(const std::map<std::uint32_t, NativeLight> &a,
+                 const std::map<std::uint32_t, NativeLight> &b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [](const auto &x, const auto &y) {
+               return x.first == y.first && x.second.type == y.second.type &&
+                      !std::memcmp(x.second.values.data(), y.second.values.data(),
+                                   sizeof(x.second.values));
+           });
+}
+
+template <typename T> void put(std::uint8_t *&at, const T &value) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    std::memcpy(at, &value, sizeof value);
+    at += sizeof value;
+}
+template <typename T> T take(const std::uint8_t *&at) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T value;
+    std::memcpy(&value, at, sizeof value);
+    at += sizeof value;
+    return value;
+}
+template <typename T> bool take_changed(const std::uint8_t *&at, T &value) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    const bool changed = std::memcmp(&value, at, sizeof value) != 0;
+    if (changed)
+        std::memcpy(&value, at, sizeof value);
+    at += sizeof value;
+    return changed;
+}
+
+enum StateChange : std::uint32_t {
+    change_raster = 1u << 0,
+    change_view = 1u << 1,
+    change_fixed = 1u << 2,
+    change_lights = 1u << 3,
+    change_transforms = 1u << 4,
+    change_samplers = 1u << 5,
+    change_textures = 1u << 6,
+    change_declaration = 1u << 7,
+    change_geometry = 1u << 8,
+    change_targets = 1u << 9,
+    change_shaders = 1u << 10,
+    // One bit each for the vertex and the pixel shader.
+    change_code = 1u << 12,
+    change_constants = 1u << 14,
+    change_all_constants = 1u << 16,
+};
+
+struct FixedMaps {
+    std::map<std::uint32_t, NativeLight> lights;
+    std::map<std::uint32_t, bool> light_enabled;
+    std::map<std::uint32_t, std::array<float, 4>> clip_planes;
+};
+
+template <std::size_t Size>
+void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source, bool pixel,
+                          std::uint64_t since, const std::array<float, Size> &values) {
+    std::bitset<Size / 4> written;
+    const auto &changes = source.constant_changes[pixel];
+    for (auto n = since; n != source.constant_revision[pixel]; ++n) {
+        const auto &change = changes[(n + 1) % changes.size()];
+        for (std::size_t index = change.first; index < change.end; ++index)
+            written.set(index);
+    }
+    std::uint8_t *count_at = at;
+    at += sizeof(std::uint32_t);
+    std::uint32_t count = 0;
+    visit_set_ranges(written, [&](std::size_t first, std::size_t end) {
+        put(at, std::uint16_t(first));
+        put(at, std::uint16_t(end));
+        const auto bytes = (end - first) * 4 * sizeof(float);
+        std::memcpy(at, values.data() + first * 4, bytes);
+        at += bytes;
+        ++count;
+    });
+    std::memcpy(count_at, &count, sizeof count);
+}
+
+template <std::size_t Size>
+bool take_constant_changes(const std::uint8_t *&at, std::array<float, Size> &values) {
+    bool changed = false;
+    for (auto count = take<std::uint32_t>(at); count; --count) {
+        const std::size_t first = take<std::uint16_t>(at), end = take<std::uint16_t>(at);
+        const auto bytes = (end - first) * 4 * sizeof(float);
+        if (std::memcmp(values.data() + first * 4, at, bytes)) {
+            std::memcpy(values.data() + first * 4, at, bytes);
+            changed = true;
+        }
+        at += bytes;
     }
     return changed;
 }
@@ -809,9 +925,27 @@ bool CpuShadowResources::create(std::uint32_t id, const NativeResourceDescriptor
             buffer_revision_ = next_buffer_revision();
         else
             ++texture_revision_;
+        if (follower_)
+            follower_->created(id, descriptor);
         return true;
     } catch (const std::bad_alloc &) {
         return false;
+    }
+}
+
+void CpuShadowResources::follow(NativeResourceFollower *follower) {
+    follower_ = follower;
+    if (!follower)
+        return;
+    for (const auto &[id, resource] : resources_) {
+        follower->created(id, resource.descriptor);
+        if (resource.lod)
+            follower->lod_changed(id, resource.lod);
+        if (resource.bytes)
+            follower->buffer_updated(id, 0, resource.bytes->data(), resource.bytes->size(),
+                                     resource.bytes);
+        for (const auto &entry : resource.subresources)
+            follower->subresource_written(id, entry.second.descriptor, entry.second.bytes);
     }
 }
 
@@ -824,6 +958,8 @@ bool CpuShadowResources::erase(std::uint32_t id) {
     else
         ++texture_revision_;
     resources_.erase(it);
+    if (follower_)
+        follower_->erased(id);
     return true;
 }
 
@@ -864,8 +1000,11 @@ bool CpuShadowResources::set_texture_lod(std::uint32_t id, std::uint32_t value,
     // D3DPOOL_MANAGED only. Other pools keep LOD zero.
     if (resource.descriptor.pool == 1)
         resource.lod = std::min(value, resource.descriptor.levels - 1);
-    if (resource.lod != previous)
+    if (resource.lod != previous) {
         ++texture_revision_;
+        if (follower_)
+            follower_->lod_changed(id, resource.lod);
+    }
     return true;
 }
 
@@ -883,6 +1022,8 @@ bool CpuShadowResources::update_buffer(std::uint32_t id, std::size_t offset,
         // Published snapshots remain immutable while held. With no readers,
         // update the owned storage directly instead of copying the whole buffer.
         if (storage.use_count() == 1) {
+            // The last other reader may have been on another thread.
+            std::atomic_thread_fence(std::memory_order_acquire);
             std::memmove(storage->data() + offset, bytes, size);
         } else if (offset == 0 && size == it->second.descriptor.byte_size) {
             storage = std::make_shared<std::vector<std::uint8_t>>(bytes, bytes + size);
@@ -893,10 +1034,27 @@ bool CpuShadowResources::update_buffer(std::uint32_t id, std::size_t offset,
         }
         ++it->second.generation;
         buffer_revision_ = next_buffer_revision();
+        if (follower_)
+            follower_->buffer_updated(id, offset, bytes, size, storage);
         return true;
     } catch (const std::bad_alloc &) {
         return false;
     }
+}
+
+bool CpuShadowResources::replace_buffer(std::uint32_t id,
+                                        std::shared_ptr<std::vector<std::uint8_t>> storage) {
+    const auto it = resources_.find(id);
+    if (it == resources_.end() || !is_buffer(it->second.descriptor.kind) || !storage ||
+        storage->size() != it->second.descriptor.byte_size)
+        return false;
+    it->second.bytes = std::move(storage);
+    ++it->second.generation;
+    buffer_revision_ = next_buffer_revision();
+    if (follower_)
+        follower_->buffer_updated(id, 0, it->second.bytes->data(), it->second.bytes->size(),
+                                  it->second.bytes);
+    return true;
 }
 
 bool CpuShadowResources::write_subresource(std::uint32_t id,
@@ -927,11 +1085,13 @@ bool CpuShadowResources::write_subresource(
         snapshot->size() != subresource.slice_pitch * subresource.depth)
         return false;
     try {
-        it->second.subresources[subresource_key(subresource.face, subresource.level,
-                                                it->second.descriptor.levels)] = {
-            subresource, std::move(snapshot)};
+        auto &entry = it->second.subresources[subresource_key(subresource.face, subresource.level,
+                                                              it->second.descriptor.levels)];
+        entry = {subresource, std::move(snapshot)};
         ++it->second.generation;
         ++texture_revision_;
+        if (follower_)
+            follower_->subresource_written(id, subresource, entry.bytes);
         return true;
     } catch (const std::bad_alloc &) {
         return false;
@@ -2024,6 +2184,59 @@ void NativeDeviceState::restore_snapshot(const NativeDeviceSnapshot &snapshot) {
     state_.vertex_layout_revision = state_.geometry_revision;
 }
 
+NativeViewport NativeDeviceState::resolved_viewport(const NativeDeviceSnapshot &source) const {
+    return source.viewport_explicit
+               ? source.viewport
+               : NativeViewport{0, 0, target_width_, target_height_, 0.0f, 1.0f};
+}
+
+NativeScissor NativeDeviceState::resolved_scissor(const NativeDeviceSnapshot &source) const {
+    return source.scissor_explicit ? source.scissor
+                                   : NativeScissor{0, 0, static_cast<std::int32_t>(target_width_),
+                                                   static_cast<std::int32_t>(target_height_)};
+}
+
+bool NativeDeviceState::take_view(const NativeViewport &viewport, const NativeScissor &scissor,
+                                  bool viewport_explicit, bool scissor_explicit) {
+    if (same_view(state_.viewport, viewport) && same_view(state_.scissor, scissor) &&
+        state_.viewport_explicit == viewport_explicit &&
+        state_.scissor_explicit == scissor_explicit)
+        return false;
+    state_.viewport = viewport;
+    state_.scissor = scissor;
+    state_.viewport_explicit = viewport_explicit;
+    state_.scissor_explicit = scissor_explicit;
+    return true;
+}
+
+bool NativeDeviceState::take_geometry(const std::array<NativeStreamBinding, 16> &streams,
+                                      std::uint32_t indices, std::uint32_t fvf,
+                                      std::uint32_t declaration) {
+    bool stream_resources = false, vertex_layout = false;
+    for (std::size_t i = 0; i < state_.streams.size(); ++i) {
+        const auto &a = state_.streams[i];
+        const auto &b = streams[i];
+        if (a.resource != b.resource || a.offset != b.offset || a.stride != b.stride ||
+            a.frequency != b.frequency) {
+            stream_resources |= a.resource != b.resource;
+            state_.streams[i] = b;
+            vertex_layout = true;
+        }
+    }
+    vertex_layout |= state_.fvf != fvf || state_.declaration != declaration;
+    if (!vertex_layout && state_.indices == indices)
+        return false;
+    state_.indices = indices;
+    state_.fvf = fvf;
+    state_.declaration = declaration;
+    state_.geometry_revision = next_geometry_revision();
+    if (stream_resources)
+        state_.stream_binding_revision = state_.geometry_revision;
+    if (vertex_layout)
+        state_.vertex_layout_revision = state_.geometry_revision;
+    return true;
+}
+
 void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
                                       const NativeSyncRevisions *previous,
                                       const NativeSyncRevisions *previous_own) {
@@ -2052,27 +2265,8 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
         raster = update(state_.render_states, src.render_states);
         raster |= update(state_.render_state_valid, src.render_state_valid);
     }
-    const NativeViewport v = src.viewport_explicit
-                                 ? src.viewport
-                                 : NativeViewport{0, 0, target_width_, target_height_, 0.0f, 1.0f};
-    const auto &old_v = state_.viewport;
-    if (old_v.x != v.x || old_v.y != v.y || old_v.width != v.width || old_v.height != v.height ||
-        old_v.min_z != v.min_z || old_v.max_z != v.max_z) {
-        state_.viewport = v;
-        raster = true;
-    }
-    const NativeScissor s = src.scissor_explicit
-                                ? src.scissor
-                                : NativeScissor{0, 0, static_cast<std::int32_t>(target_width_),
-                                                static_cast<std::int32_t>(target_height_)};
-    const auto &old_s = state_.scissor;
-    if (old_s.left != s.left || old_s.top != s.top || old_s.right != s.right ||
-        old_s.bottom != s.bottom) {
-        state_.scissor = s;
-        raster = true;
-    }
-    raster |= update(state_.viewport_explicit, src.viewport_explicit);
-    raster |= update(state_.scissor_explicit, src.scissor_explicit);
+    raster |= take_view(resolved_viewport(src), resolved_scissor(src), src.viewport_explicit,
+                        src.scissor_explicit);
     if (raster)
         state_.raster_revision = next_raster_revision();
 
@@ -2083,20 +2277,7 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
         fixed |= update_bytes(state_.material, src.material);
         fixed |= update(state_.light_enabled, src.light_enabled);
         fixed |= update(state_.clip_planes, src.clip_planes);
-        bool lights_equal = state_.lights.size() == src.lights.size();
-        if (lights_equal) {
-            auto a = state_.lights.begin();
-            auto b = src.lights.begin();
-            for (; a != state_.lights.end(); ++a, ++b) {
-                if (a->first != b->first || a->second.type != b->second.type ||
-                    std::memcmp(a->second.values.data(), b->second.values.data(),
-                                sizeof(a->second.values))) {
-                    lights_equal = false;
-                    break;
-                }
-            }
-        }
-        if (!lights_equal) {
+        if (!same_lights(state_.lights, src.lights)) {
             state_.lights = src.lights;
             fixed = true;
         }
@@ -2175,34 +2356,270 @@ void NativeDeviceState::sync_snapshot(const NativeDeviceSnapshot &src,
             state_.texture_binding_revision = state_.sampling_revision;
         differs |= sampling;
     }
-    bool geometry = false, vertex_layout = false, stream_resources = false;
-    for (std::size_t i = 0; i < state_.streams.size(); ++i) {
-        const auto &a = state_.streams[i];
-        const auto &b = src.streams[i];
-        if (a.resource != b.resource || a.offset != b.offset || a.stride != b.stride ||
-            a.frequency != b.frequency) {
-            stream_resources |= a.resource != b.resource;
-            state_.streams[i] = b;
-            differs = true;
-            geometry = true;
-            vertex_layout = true;
-        }
-    }
-    geometry |= update(state_.indices, src.indices);
-    vertex_layout |= update(state_.fvf, src.fvf);
-    vertex_layout |= update(state_.declaration, src.declaration);
-    geometry |= vertex_layout;
-    if (geometry)
-        state_.geometry_revision = next_geometry_revision();
-    if (stream_resources)
-        state_.stream_binding_revision = state_.geometry_revision;
-    if (vertex_layout)
-        state_.vertex_layout_revision = state_.geometry_revision;
-    differs |= geometry;
+    differs |= take_geometry(src.streams, src.indices, src.fvf, src.declaration);
     differs |= update(state_.vertex_shader, src.vertex_shader);
     differs |= update(state_.pixel_shader, src.pixel_shader);
     if (differs || raster || fixed || transforms || vs_constants || ps_constants)
         changed();
+}
+
+std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
+                                       const NativeDeviceState &targets, std::uint8_t *to) {
+    const auto &s = state.snapshot();
+    const auto &t = targets.snapshot();
+    std::uint32_t parts = 0;
+    std::uint8_t *at = to + sizeof parts;
+    if (known_ && revision_ == s.revision && target_revision_ == t.revision) {
+        std::memcpy(to, &parts, sizeof parts);
+        return at;
+    }
+    const auto differs = [&](std::uint64_t &sent, std::uint64_t revision) {
+        const bool changed = !known_ || sent != revision;
+        sent = revision;
+        return changed;
+    };
+    if (differs(raster_, s.raster_revision)) {
+        parts |= change_raster;
+        put(at, s.render_states);
+        put(at, s.render_state_valid);
+    }
+    const auto viewport = targets.resolved_viewport(s);
+    const auto scissor = targets.resolved_scissor(s);
+    const std::array<bool, 2> set{s.viewport_explicit, s.scissor_explicit};
+    if (!known_ || set != explicit_ || !same_view(viewport, viewport_) ||
+        !same_view(scissor, scissor_)) {
+        parts |= change_view;
+        put(at, viewport);
+        put(at, scissor);
+        put(at, set);
+        viewport_ = viewport;
+        scissor_ = scissor;
+        explicit_ = set;
+    }
+    if (differs(fixed_, s.fixed_revision)) {
+        parts |= change_fixed;
+        put(at, s.texture_stage_states);
+        put(at, s.texture_stage_state_valid);
+        put(at, s.material);
+        if (!same_lights(lights_, s.lights) || light_enabled_ != s.light_enabled ||
+            clip_planes_ != s.clip_planes) {
+            parts |= change_lights;
+            put(at, new FixedMaps{s.lights, s.light_enabled, s.clip_planes});
+            lights_ = s.lights;
+            light_enabled_ = s.light_enabled;
+            clip_planes_ = s.clip_planes;
+        }
+    }
+    const auto transform = transform_;
+    if (differs(transform_, s.transform_revision)) {
+        parts |= change_transforms;
+        std::array<std::uint32_t, std::tuple_size_v<decltype(s.transform_changes)>> states;
+        std::size_t count = 0;
+        if (known_ && transform_changes_since(s, transform, states, count)) {
+            put(at, std::uint32_t(count));
+            for (std::size_t n = 0; n < count; ++n) {
+                put(at, states[n]);
+                put(at, s.transforms.at(states[n]));
+            }
+        } else {
+            put(at, std::uint32_t(s.transforms.size()));
+            for (const auto &[index, matrix] : s.transforms) {
+                put(at, index);
+                put(at, matrix);
+            }
+        }
+    }
+    if (differs(samplers_, s.sampler_revision)) {
+        parts |= change_samplers;
+        put(at, s.sampler_states);
+        put(at, s.sampler_state_valid);
+    }
+    if (differs(textures_, s.texture_binding_revision)) {
+        parts |= change_textures;
+        put(at, s.textures);
+    }
+    const bool declared = differs(declarations_, state.declaration_revision());
+    if (s.declaration && (declared || declaration_ != s.declaration)) {
+        const auto found = state.declarations().find(s.declaration);
+        if (found != state.declarations().end() && found->second.size() <= 64) {
+            parts |= change_declaration;
+            put(at, s.declaration);
+            put(at, std::uint32_t(found->second.size()));
+            for (const auto &element : found->second)
+                put(at, element);
+        }
+    }
+    declaration_ = s.declaration;
+    if (differs(geometry_, s.geometry_revision)) {
+        parts |= change_geometry;
+        put(at, s.streams);
+        put(at, s.indices);
+        put(at, s.fvf);
+        put(at, s.declaration);
+    }
+    if (differs(targets_, t.target_binding_revision)) {
+        parts |= change_targets;
+        put(at, t.render_targets);
+        put(at, t.depth_stencil);
+    }
+    if (differs(shaders_, state.shader_revision()))
+        for (auto &sent : sent_shaders_)
+            sent.clear();
+    const std::array<std::uint32_t, 2> bound{s.vertex_shader, s.pixel_shader};
+    for (const bool pixel : {false, true}) {
+        if (!bound[pixel] || sent_shaders_[pixel].count(bound[pixel]))
+            continue;
+        const auto *code = state.shader_bytecode_view(pixel);
+        if (!code)
+            continue;
+        parts |= change_code << unsigned(pixel);
+        put(at, new std::vector<std::uint32_t>(*code));
+        sent_shaders_[pixel].insert(bound[pixel]);
+        bound_shaders_[pixel] = ~bound[pixel];
+    }
+    if (!known_ || bound != bound_shaders_) {
+        parts |= change_shaders;
+        put(at, bound);
+        bound_shaders_ = bound;
+    }
+    for (const bool pixel : {false, true}) {
+        const auto since = constants_[pixel];
+        if (!differs(constants_[pixel], s.constant_revision[pixel]))
+            continue;
+        if (known_ && constant_changes_known(s, pixel, since)) {
+            parts |= change_constants << unsigned(pixel);
+            if (pixel)
+                put_constant_changes(at, s, pixel, since, s.pixel_float_constants);
+            else
+                put_constant_changes(at, s, pixel, since, s.vertex_float_constants);
+            continue;
+        }
+        parts |= change_all_constants << unsigned(pixel);
+        if (pixel) {
+            put(at, s.pixel_float_constants);
+            put(at, s.pixel_int_constants);
+            put(at, s.pixel_bool_constants);
+        } else {
+            put(at, s.vertex_float_constants);
+            put(at, s.vertex_int_constants);
+            put(at, s.vertex_bool_constants);
+        }
+    }
+    known_ = true;
+    revision_ = s.revision;
+    target_revision_ = t.revision;
+    std::memcpy(to, &parts, sizeof parts);
+    return at;
+}
+
+const std::uint8_t *NativeDeviceState::read_changes(const std::uint8_t *from) {
+    const auto parts = take<std::uint32_t>(from);
+    if (!parts)
+        return from;
+    bool differs = false, raster = false;
+    if (parts & change_raster) {
+        raster = take_changed(from, state_.render_states);
+        raster |= take_changed(from, state_.render_state_valid);
+    }
+    if (parts & change_view) {
+        const auto viewport = take<NativeViewport>(from);
+        const auto scissor = take<NativeScissor>(from);
+        const auto set = take<std::array<bool, 2>>(from);
+        raster |= take_view(viewport, scissor, set[0], set[1]);
+    }
+    if (raster)
+        state_.raster_revision = next_raster_revision();
+    differs |= raster;
+    if (parts & change_fixed) {
+        bool fixed = take_changed(from, state_.texture_stage_states);
+        fixed |= take_changed(from, state_.texture_stage_state_valid);
+        fixed |= take_changed(from, state_.material);
+        if (parts & change_lights) {
+            const std::unique_ptr<FixedMaps> maps(take<FixedMaps *>(from));
+            state_.lights = std::move(maps->lights);
+            state_.light_enabled = std::move(maps->light_enabled);
+            state_.clip_planes = std::move(maps->clip_planes);
+            fixed = true;
+        }
+        if (fixed)
+            state_.fixed_revision = next_fixed_revision();
+        differs |= fixed;
+    }
+    if (parts & change_transforms) {
+        bool transforms = false;
+        for (auto count = take<std::uint32_t>(from); count; --count)
+            transforms |= take_changed(from, state_.transforms[take<std::uint32_t>(from)]);
+        if (transforms)
+            state_.transform_revision = next_transform_revision();
+        differs |= transforms;
+    }
+    bool samplers = false, textures = false;
+    if (parts & change_samplers) {
+        samplers = take_changed(from, state_.sampler_states);
+        samplers |= take_changed(from, state_.sampler_state_valid);
+    }
+    if (parts & change_textures)
+        textures = take_changed(from, state_.textures);
+    if (samplers || textures) {
+        state_.sampling_revision = next_sampling_revision();
+        if (samplers)
+            state_.sampler_revision = state_.sampling_revision;
+        if (textures)
+            state_.texture_binding_revision = state_.sampling_revision;
+        differs = true;
+    }
+    if (parts & change_declaration) {
+        const auto handle = take<std::uint32_t>(from);
+        std::array<NativeVertexElement, 64> elements;
+        const auto count = take<std::uint32_t>(from);
+        for (std::uint32_t n = 0; n < count; ++n)
+            elements[n] = take<NativeVertexElement>(from);
+        register_vertex_declaration(handle, elements.data(), count);
+    }
+    if (parts & change_geometry) {
+        const auto streams = take<std::array<NativeStreamBinding, 16>>(from);
+        const auto indices = take<std::uint32_t>(from), fvf = take<std::uint32_t>(from),
+                   declaration = take<std::uint32_t>(from);
+        differs |= take_geometry(streams, indices, fvf, declaration);
+    }
+    if (parts & change_targets) {
+        const auto colors = take<std::array<NativeTargetBinding, 4>>(from);
+        for (std::uint32_t slot = 0; slot < colors.size(); ++slot)
+            set_render_target(slot, colors[slot]);
+        set_depth_stencil(take<NativeTargetBinding>(from));
+    }
+    std::array<std::unique_ptr<std::vector<std::uint32_t>>, 2> code;
+    for (const bool pixel : {false, true})
+        if (parts & (change_code << unsigned(pixel)))
+            code[pixel].reset(take<std::vector<std::uint32_t> *>(from));
+    if (parts & change_shaders) {
+        const auto bound = take<std::array<std::uint32_t, 2>>(from);
+        for (const bool pixel : {false, true}) {
+            if (code[pixel])
+                set_shader(pixel, bound[pixel], code[pixel]->data(), code[pixel]->size());
+            bind_shader(pixel, bound[pixel]);
+        }
+    }
+    std::array<bool, 2> constants{};
+    if (parts & (change_constants << 0u))
+        constants[0] = take_constant_changes(from, state_.vertex_float_constants);
+    if (parts & (change_all_constants << 0u)) {
+        constants[0] = take_changed(from, state_.vertex_float_constants);
+        constants[0] |= take_changed(from, state_.vertex_int_constants);
+        constants[0] |= take_changed(from, state_.vertex_bool_constants);
+    }
+    if (parts & (change_constants << 1u))
+        constants[1] = take_constant_changes(from, state_.pixel_float_constants);
+    if (parts & (change_all_constants << 1u)) {
+        constants[1] = take_changed(from, state_.pixel_float_constants);
+        constants[1] |= take_changed(from, state_.pixel_int_constants);
+        constants[1] |= take_changed(from, state_.pixel_bool_constants);
+    }
+    for (const bool pixel : {false, true})
+        state_.constant_revision[pixel] += constants[pixel];
+    if (differs || constants[0] || constants[1])
+        changed();
+    return from;
 }
 
 bool NativeDeviceState::create_state_block(std::uint32_t type, NativeStateBlock &block) const {
@@ -2332,9 +2749,8 @@ bool NativeDeviceState::capture_state_block(NativeStateBlock &block) const {
                 values.texture_stage_states[stage][state] =
                     state_.texture_stage_states[stage][state];
             });
-        for (std::uint32_t stage = 0; stage < block.textures.size(); ++stage)
-            if (block.textures.test(stage))
-                values.textures[stage] = state_.textures[stage];
+        visit_set_bits(block.textures,
+                       [&](std::size_t stage) { values.textures[stage] = state_.textures[stage]; });
         for (std::uint32_t stream = 0; stream < block.streams.size(); ++stream) {
             if (block.streams.test(stream)) {
                 values.streams[stream].resource = state_.streams[stream].resource;
@@ -2476,22 +2892,19 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                        block.values.texture_stage_states[stage][state]);
                 next.texture_stage_state_valid[stage].set(state);
             });
-        for (std::uint32_t stage = 0; stage < block.textures.size(); ++stage)
-            if (block.textures.test(stage))
-                assign(texture_binding, next.textures[stage], block.values.textures[stage]);
-        for (std::uint32_t stream = 0; stream < block.streams.size(); ++stream)
-            if (block.streams.test(stream)) {
-                assign(stream_binding, next.streams[stream].resource,
-                       block.values.streams[stream].resource);
-                assign(vertex_layout, next.streams[stream].offset,
-                       block.values.streams[stream].offset);
-                assign(vertex_layout, next.streams[stream].stride,
-                       block.values.streams[stream].stride);
-            }
-        for (std::uint32_t stream = 0; stream < block.stream_frequencies.size(); ++stream)
-            if (block.stream_frequencies.test(stream))
-                assign(vertex_layout, next.streams[stream].frequency,
-                       block.values.streams[stream].frequency);
+        visit_set_bits(block.textures, [&](std::size_t stage) {
+            assign(texture_binding, next.textures[stage], block.values.textures[stage]);
+        });
+        visit_set_bits(block.streams, [&](std::size_t stream) {
+            assign(stream_binding, next.streams[stream].resource,
+                   block.values.streams[stream].resource);
+            assign(vertex_layout, next.streams[stream].offset, block.values.streams[stream].offset);
+            assign(vertex_layout, next.streams[stream].stride, block.values.streams[stream].stride);
+        });
+        visit_set_bits(block.stream_frequencies, [&](std::size_t stream) {
+            assign(vertex_layout, next.streams[stream].frequency,
+                   block.values.streams[stream].frequency);
+        });
         if (block.viewport) {
             const auto &viewport = block.values.viewport;
             if (next.viewport.x != viewport.x || next.viewport.y != viewport.y ||

@@ -125,7 +125,8 @@ using Str = std::string_view;
 
 namespace d3d9_gl {
 class NativeD3d9Device;
-}
+class NativeDeviceState;
+} // namespace d3d9_gl
 
 namespace recomp::d3d {
 
@@ -1426,5 +1427,6 @@ Status d3d9_check_depth_stencil_match(const D3d9CheckDepthStencilRequest &reques
 Status d3d9_check_device_format_conversion(const D3d9CheckFormatConversionRequest &request);
 AdapterInfoResult adapter_info();
 void d3d9_native_sync_state(const D3d9Device &src, d3d9_gl::NativeD3d9Device &dst);
+const d3d9_gl::NativeDeviceState &d3d9_native_state(const D3d9Device &device);
 
 } // namespace recomp::d3d
