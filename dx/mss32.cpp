@@ -22,6 +22,7 @@
 #include <vector>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
@@ -93,7 +94,7 @@ float driver_wet(uint32_t driver) {
 
 struct Sample {
     uint32_t handle = 0, driver = 0;
-    std::vector<int16_t> decoded;
+    std::shared_ptr<const std::vector<int16_t>> decoded;
     bool alive = false;
     int32_t channel = -1;
     RiffWave wave{};
@@ -101,7 +102,8 @@ struct Sample {
     uint32_t reverb_dry = 0x3f800000, reverb_wet = 0;
     uint32_t loops = 1, remaining = 0;
     bool playing = false;
-    uint32_t eos_cb = 0; // AIL_register_EOS_callback for a 2D sample
+    bool starting = false; // handed to the host, no stop since
+    uint32_t eos_cb = 0;   // AIL_register_EOS_callback for a 2D sample
     bool eos_fired = false;
     int32_t stream = -1;
 
@@ -180,6 +182,7 @@ void sample_stop(Sample &s) {
     if (s.channel >= 0)
         host_audio_stop(s.channel);
     s.playing = false;
+    s.starting = false;
     s.remaining = 0;
 }
 
@@ -304,7 +307,9 @@ void sample_update_3d_mix() {
 void sample_play(Sample &s) {
     HostAudioPlay p{};
     p.channel = s.channel;
-    p.pcm = s.decoded.empty() ? (const void *)(g_mem + s.wave.pcm) : s.decoded.data();
+    // Another thread may give the sample a new image while this one is submitted.
+    const auto decoded = s.decoded;
+    p.pcm = decoded ? (const void *)decoded->data() : g_mem + s.wave.pcm;
     p.bytes = s.wave.pcm_bytes;
     p.sample_rate = (int32_t)(s.rate ? s.rate : s.wave.rate);
     p.channels = s.wave.channels;
@@ -315,9 +320,19 @@ void sample_play(Sample &s) {
     host_audio_set_reverb_send(s.channel, s.driver,
                                bits_to_float(s.reverb_dry) * driver_dry(s.driver),
                                bits_to_float(s.reverb_wet) * driver_wet(s.driver));
-    host_audio_set_frequency(s.channel, s.rate);
-    host_audio_play(&p);
-    s.playing = true;
+    const uint32_t rate = s.rate;
+    s.starting = true;
+    {
+        // The caller holds no lock of this file: taking the baton back may wait
+        // for a thread that wants one.
+        SchedHostWait release(true);
+        host_audio_set_frequency(p.channel, rate);
+        host_audio_play(&p);
+    }
+    s.playing = s.starting;
+    s.starting = false;
+    if (!s.playing)
+        host_audio_stop(p.channel);
 }
 
 // The host loop flag is boolean. Finite repeats restart at completion on
@@ -554,7 +569,7 @@ uint32_t sample_image_bytes(uint32_t image, uint32_t explicit_bytes) {
 // MPEG is decoded once into PCM the sample owns.
 bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
     s.wave = RiffWave{};
-    s.decoded.clear();
+    s.decoded.reset();
     if (!image || !bytes || !gm_valid(image, bytes)) {
         LOGW("mss32: sample image %08x length %u is not guest memory", image, bytes);
         return false;
@@ -570,19 +585,23 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
                  wav.format, wav.bits);
             return false;
         }
-        std::vector<int16_t> frame;
-        while (source.decode_next(frame))
-            s.decoded.insert(s.decoded.end(), frame.begin(), frame.end());
+        auto decoded = std::make_shared<std::vector<int16_t>>();
+        {
+            SchedHostWait release(true);
+            std::vector<int16_t> frame;
+            while (source.decode_next(frame))
+                decoded->insert(decoded->end(), frame.begin(), frame.end());
+        }
         if (source.failed()) {
-            s.decoded.clear();
             LOGW("mss32: sample image %08x: WAVE decode failed", image);
             return false;
         }
-        if (s.decoded.empty()) {
+        if (decoded->empty()) {
             LOGW("mss32: sample image %08x: WAVE decoded to no PCM", image);
             return false;
         }
-        s.wave.pcm_bytes = uint32_t(s.decoded.size() * 2);
+        s.wave.pcm_bytes = uint32_t(decoded->size() * 2);
+        s.decoded = std::move(decoded);
         s.wave.rate = source.rate();
         s.wave.channels = (uint16_t)source.channels();
         s.wave.bits = 16;
@@ -594,16 +613,24 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
              bytes);
         return false;
     }
-    std::vector<int16_t> frame;
-    while (source.decode_next(frame)) {
-        if (s.decoded.size() + frame.size() > 64 * 1024 * 1024) {
-            s.decoded.clear();
-            LOGW("mss32: sample image %08x: decoded MPEG exceeds 128 MiB", image);
-            return false;
+    auto decoded = std::make_shared<std::vector<int16_t>>();
+    bool too_long = false;
+    {
+        SchedHostWait release(true);
+        std::vector<int16_t> frame;
+        while (!too_long && source.decode_next(frame)) {
+            too_long = decoded->size() + frame.size() > 64 * 1024 * 1024;
+            if (!too_long)
+                decoded->insert(decoded->end(), frame.begin(), frame.end());
         }
-        s.decoded.insert(s.decoded.end(), frame.begin(), frame.end());
     }
-    s.wave.pcm_bytes = uint32_t(s.decoded.size() * 2);
+    if (too_long) {
+        LOGW("mss32: sample image %08x: decoded MPEG exceeds 128 MiB", image);
+        return false;
+    }
+    s.wave.pcm_bytes = uint32_t(decoded->size() * 2);
+    if (!decoded->empty())
+        s.decoded = std::move(decoded);
     s.wave.rate = source.rate();
     s.wave.channels = (uint16_t)source.channels();
     s.wave.bits = 16;
@@ -953,11 +980,14 @@ void ail_resume_sample(X86 *c) {
 }
 
 void ail_sample_status(X86 *c) {
-    std::lock_guard<std::mutex> lock(g_stream_mutex);
-    Sample *s = sample_for(arg(c, 0));
-    if (s && s->stream >= 0) {
-        set_eax(c, stream_status((uint32_t)s->stream + 1));
-        return;
+    Sample *s = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_stream_mutex);
+        s = sample_for(arg(c, 0));
+        if (s && s->stream >= 0) {
+            set_eax(c, stream_status((uint32_t)s->stream + 1));
+            return;
+        }
     }
     if (s)
         sample_update(*s);
@@ -1008,7 +1038,7 @@ void ail_set_sample_type(X86 *c) {
     }
     if (s) {
         sample_stop(*s);
-        s->decoded.clear();
+        s->decoded.reset();
         s->wave.channels = format & 2 ? 2 : 1;
         s->wave.bits = format & 1 ? 16 : 8;
         if (!s->wave.rate)
@@ -1021,7 +1051,7 @@ void ail_set_sample_address(X86 *c) {
     uint32_t start = arg(c, 1), bytes = arg(c, 2);
     if (s) {
         sample_stop(*s);
-        s->decoded.clear();
+        s->decoded.reset();
         bool ok = start && bytes && gm_valid(start, bytes);
         s->wave.pcm = ok ? start : 0;
         s->wave.pcm_bytes = ok ? bytes : 0;
@@ -1109,11 +1139,18 @@ void ail_sample_reverb_levels(X86 *c) {
 }
 
 void ail_set_sample_playback_rate(X86 *c) {
-    std::lock_guard<std::mutex> lock(g_stream_mutex);
-    if (Sample *s = sample_for(arg(c, 0))) {
-        s->rate = arg(c, 1);
-        if (s->channel >= 0)
-            host_audio_set_frequency(s->channel, s->rate);
+    int32_t channel = -1;
+    const uint32_t rate = arg(c, 1);
+    {
+        std::lock_guard<std::mutex> lock(g_stream_mutex);
+        if (Sample *s = sample_for(arg(c, 0))) {
+            s->rate = rate;
+            channel = s->channel;
+        }
+    }
+    if (channel >= 0) {
+        SchedHostWait release(true);
+        host_audio_set_frequency(channel, rate);
     }
     set_eax(c, 0);
 }
@@ -1883,11 +1920,18 @@ void ail_set_3D_sample_distances(X86 *c) {
 }
 
 void ail_set_3D_sample_playback_rate(X86 *c) {
-    std::lock_guard<std::mutex> lock(g_stream_mutex);
-    if (Sample *s = sample_for(arg(c, 0))) {
-        s->rate = arg(c, 1);
-        if (s->channel >= 0 && s->rate)
-            host_audio_set_frequency(s->channel, s->rate);
+    int32_t channel = -1;
+    const uint32_t rate = arg(c, 1);
+    {
+        std::lock_guard<std::mutex> lock(g_stream_mutex);
+        if (Sample *s = sample_for(arg(c, 0))) {
+            s->rate = rate;
+            channel = s->channel;
+        }
+    }
+    if (channel >= 0 && rate) {
+        SchedHostWait release(true);
+        host_audio_set_frequency(channel, rate);
     }
     set_eax(c, 0);
 }
@@ -2415,7 +2459,7 @@ void ail_set_3D_sample_info(X86 *c) {
         return;
     }
     sample_stop(*s);
-    s->decoded.clear();
+    s->decoded.reset();
     bool ok = data && bytes && gm_valid(data, bytes);
     s->wave.pcm = ok ? data : 0;
     s->wave.pcm_bytes = ok ? bytes : 0;

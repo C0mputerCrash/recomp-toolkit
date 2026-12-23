@@ -43,6 +43,7 @@
 #include "../../dx/host_api.h"
 // The arithmetic lives in audio_math.cpp; this file is the engine.
 
+#include <cstring>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1499,14 +1500,18 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
     double peak = 0.0;
     {
         const uint8_t *pcm = (const uint8_t *)p->pcm;
-        int bits = p->bits == 8 ? 8 : 16;
-        uint32_t step = bits == 8 ? 1u : 2u;
-        for (uint32_t i = 0; i + step <= p->bytes; i += step) {
-            double v = bits == 8 ? (double)pcm[i] - 128.0
-                                 : (double)(int16_t)(uint16_t)(pcm[i] | (pcm[i + 1] << 8));
-            double a = (v < 0 ? -v : v) / (bits == 8 ? 128.0 : 32768.0);
-            if (a > peak)
-                peak = a;
+        int loudest = 0;
+        if (p->bits == 8) {
+            for (uint32_t i = 0; i < p->bytes; ++i)
+                loudest = std::max(loudest, std::abs((int)pcm[i] - 128));
+            peak = loudest / 128.0;
+        } else {
+            for (uint32_t i = 0; i < p->bytes / 2; ++i) {
+                int16_t v;
+                std::memcpy(&v, pcm + i * 2, sizeof v);
+                loudest = std::max(loudest, std::abs((int)v));
+            }
+            peak = loudest / 32768.0;
         }
     }
 
