@@ -26,6 +26,9 @@ def mangled_names(nm, elf):
         return [line.split(" ", 2)[2] for line in output.splitlines() if line[:1] != " "]
     result = collections.defaultdict(list)
     for plain, mangled in zip(names("-n", "-C"), names("-n")):
+        # Link-time optimization renames what was local to one source file.
+        plain = re.sub(r"( \[clone )?\.lto_priv\.\d+\]?", "", plain)
+        mangled = re.sub(r"\.lto_priv\.\d+", "", mangled)
         if mangled not in result[plain]:
             result[plain].append(mangled)
     return result
@@ -64,7 +67,8 @@ def main():
             elif name in LIBC:
                 sections = ["%s(.text .text.*)" % LIBC[name]]
             else:
-                sections = ["*(.text.%s)" % symbol for symbol in mangled.get(name, ())]
+                sections = ["*(.text.%s .text.%s.lto_priv.*)" % (symbol, symbol)
+                            for symbol in mangled.get(name, ())]
             for section in sections:
                 if section not in seen:
                     seen.add(section)
