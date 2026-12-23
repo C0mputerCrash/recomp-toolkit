@@ -21,10 +21,14 @@ namespace {
 constexpr uint32_t kRingBytes = 2u << 20;
 constexpr uint32_t kHeaderBytes = 32;
 constexpr uint32_t kGraphicsOnly = 1;
+constexpr uint32_t kFrameEnd = 2;
+constexpr uint32_t kFlags = kGraphicsOnly | kFrameEnd;
+// Showing every call to the other side moves a cache line between two cores each time.
+constexpr uint32_t kBatchBytes = 1024;
 constexpr size_t kHostStackBytes = 8u << 20; // a draw may compile a shader
 
 struct Header {
-    uint32_t bytes; // whole record; the rest of the ring when `fn` is null. Bit 0: kGraphicsOnly
+    uint32_t bytes; // whole record; the rest of the ring when `fn` is null. Low bits: kFlags
     uint32_t eax;
     void (*fn)(X86 *);
     const char *what;
@@ -38,20 +42,24 @@ Position g_head, g_tail;
 bool g_stopped = false; // main thread: started already or not wanted
 alignas(64) std::atomic<bool> g_worker_sleeps{false};
 std::atomic<uint64_t> g_wanted{0};
-std::atomic<bool> g_active{false};
 std::atomic<uint32_t> g_foreign{0};
 std::mutex g_mutex;
 std::condition_variable g_work, g_progress;
 
 uint32_t g_ring = 0;
 uint8_t *g_ring_host = nullptr;
-uint64_t g_tail_seen = 0, g_frame_end = 0;
+// Main thread only, apart from what the queue's thread reads for every call.
+struct alignas(64) Writer {
+    uint64_t end = 0;   // behind the last queued call
+    uint64_t shown = 0; // how far the queue knows about them
+    uint64_t tail_seen = 0, frame_end = 0;
+} g_writer;
 thread_local bool t_worker = false;
 
 const ImportPlanner *(*g_find)(const char *, const char *) = nullptr;
 void (*g_flush)() = nullptr;
 
-struct Report {
+struct alignas(64) Report {
     uint64_t queued = 0, bytes = 0, drain_ns = 0, full_ns = 0, frame_ns = 0, lock_ns = 0;
     std::map<std::string, uint64_t> drains;
 } g_report;
@@ -140,16 +148,17 @@ void note_failure(const Header &header, uint32_t eax) {
 
 // Room for one record; returns its offset in the ring and moves `head` to it.
 uint32_t reserve(uint32_t bytes, uint64_t &head) {
-    head = g_head.at.load(std::memory_order_relaxed);
+    head = g_writer.end;
     const uint32_t offset = uint32_t(head % kRingBytes);
     const uint32_t rest = kRingBytes - offset;
     const uint32_t skip = bytes + kHeaderBytes > rest ? rest : 0;
-    if (head + skip + bytes - g_tail_seen > kRingBytes) {
-        g_tail_seen = g_tail.at.load(std::memory_order_acquire);
-        if (head + skip + bytes - g_tail_seen > kRingBytes) {
+    if (head + skip + bytes - g_writer.tail_seen > kRingBytes) {
+        g_writer.tail_seen = g_tail.at.load(std::memory_order_acquire);
+        if (head + skip + bytes - g_writer.tail_seen > kRingBytes) {
+            import_queue_publish();
             const uint64_t target = head + skip + bytes - kRingBytes + kRingBytes / 8;
             g_report.full_ns += wait_for_tail(std::min(target, head));
-            g_tail_seen = g_tail.at.load(std::memory_order_acquire);
+            g_writer.tail_seen = g_tail.at.load(std::memory_order_acquire);
         }
     }
     if (!skip)
@@ -160,12 +169,10 @@ uint32_t reserve(uint32_t bytes, uint64_t &head) {
     return 0;
 }
 
-void publish(uint64_t head, uint32_t bytes) {
-    g_head.at.store(head);
-    if (g_worker_sleeps.load()) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_work.notify_one();
-    }
+void add(uint64_t head, uint32_t bytes) {
+    g_writer.end = head;
+    if (head - g_writer.shown >= kBatchBytes)
+        import_queue_publish();
     ++g_report.queued;
     g_report.bytes += bytes;
 }
@@ -177,7 +184,7 @@ void run_queue(X86 *c) {
     if (!lead || std::strcmp(lead, "0") != 0)
         os_thread_lead();
     const uint32_t esp = c->r[R_ESP];
-    uint64_t tail = g_tail.at.load();
+    uint64_t tail = g_tail.at.load(), head = tail, told = tail;
     bool held = false;
     const auto release = [&] {
         if (held)
@@ -185,14 +192,21 @@ void run_queue(X86 *c) {
         held = false;
     };
     while (!sched_exit_begun()) {
-        if (g_head.at.load(std::memory_order_acquire) == tail) {
-            release();
-            wait_for_work(tail);
-            continue;
+        if (head == tail) {
+            head = g_head.at.load(std::memory_order_acquire);
+            if (head == tail) {
+                release();
+                wait_for_work(tail);
+                continue;
+            }
         }
         const uint32_t offset = uint32_t(tail % kRingBytes);
         Header header;
         std::memcpy(&header, g_ring_host + offset, sizeof header);
+        if (told != tail && (header.bytes & kFlags) != kGraphicsOnly) {
+            finish(tail); // this one may take long
+            told = tail;
+        }
         if (header.fn) {
             if (header.bytes & kGraphicsOnly) {
                 if (sched_render_wanted())
@@ -212,11 +226,14 @@ void run_queue(X86 *c) {
             if (c->r[R_EAX] != header.eax)
                 note_failure(header, c->r[R_EAX]);
         }
-        tail += header.bytes & ~kGraphicsOnly;
-        finish(tail);
+        tail += header.bytes & ~kFlags;
+        if (tail == head || tail - told >= kBatchBytes) {
+            finish(tail);
+            told = tail;
+        }
     }
     release();
-    g_active.store(false);
+    g_import_queue_active.store(false);
     c->r[R_ESP] = esp;
     set_eax(c, 0);
 }
@@ -224,6 +241,19 @@ void run_queue(X86 *c) {
 const ImportShim kShims[] = {{"recomp.dll", "RunImportQueue", 1, run_queue}};
 
 } // namespace
+
+std::atomic<bool> g_import_queue_active{false};
+
+void import_queue_publish() {
+    if (g_writer.shown == g_writer.end)
+        return;
+    g_writer.shown = g_writer.end;
+    g_head.at.store(g_writer.end);
+    if (g_worker_sleeps.load()) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_work.notify_one();
+    }
+}
 
 void import_queue_set_planners(const ImportPlanner *(*find)(const char *, const char *)) {
     g_find = find;
@@ -240,10 +270,6 @@ bool import_queue_enabled() {
         return value && std::strcmp(value, "1") == 0;
     }();
     return enabled && g_sched_parallel && g_find;
-}
-
-bool import_queue_active() {
-    return g_active.load(std::memory_order_relaxed);
 }
 
 bool import_queue_on_worker() {
@@ -268,12 +294,12 @@ void import_queue_start(X86 *c) {
         return;
     }
     sched_main_always_detaches();
-    g_active.store(true);
+    g_import_queue_active.store(true);
     LOGW("import queue: graphics calls run on their own thread");
 }
 
 void import_queue_stop() {
-    if (g_active.exchange(false))
+    if (g_import_queue_active.exchange(false))
         LOGW("import queue: stopped");
     g_stopped = true;
 }
@@ -285,12 +311,16 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
     for (uint32_t n = 0; n < plan.copies; ++n)
         bytes += round_up(plan.copy[n].bytes);
 
-    if (plan.frame_end)
-        g_report.frame_ns += wait_for_tail(g_frame_end);
+    if (plan.frame_end) {
+        import_queue_publish();
+        g_report.frame_ns += wait_for_tail(g_writer.frame_end);
+    }
     uint64_t head = 0;
     const uint32_t offset = reserve(bytes, head);
 
-    const Header header{bytes | (plan.graphics_only ? kGraphicsOnly : 0), plan.eax, fn, what};
+    const uint32_t flags =
+        (plan.graphics_only ? kGraphicsOnly : 0) | (plan.frame_end ? kFrameEnd : 0);
+    const Header header{bytes | flags, plan.eax, fn, what};
     uint8_t *record = g_ring_host + offset;
     std::memcpy(record, &header, sizeof header);
     const uint32_t esp = c->r[R_ESP];
@@ -308,9 +338,11 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
     }
 
     head += bytes;
-    publish(head, bytes);
-    if (plan.frame_end)
-        g_frame_end = head;
+    add(head, bytes);
+    if (plan.frame_end) {
+        g_writer.frame_end = head;
+        import_queue_publish();
+    }
     if (plan.position)
         *plan.position = head;
 
@@ -330,7 +362,7 @@ void import_queue_push_own(void (*fn)(X86 *), const uint32_t *args, uint32_t arg
     std::memcpy(record, &header, sizeof header);
     std::memset(record + kHeaderBytes, 0, 4);
     std::memcpy(record + kHeaderBytes + 4, args, argc * 4);
-    publish(head + bytes, bytes);
+    add(head + bytes, bytes);
 }
 
 void import_queue_set_flush(void (*flush)()) {
@@ -338,11 +370,13 @@ void import_queue_set_flush(void (*flush)()) {
 }
 
 void import_queue_wait(uint64_t position) {
+    if (sched_current_is_main())
+        import_queue_publish();
     g_report.lock_ns += wait_for_tail(position);
 }
 
 uint64_t import_queue_end() {
-    return g_head.at.load(std::memory_order_relaxed);
+    return g_writer.end;
 }
 
 bool import_queue_passed(uint64_t position) {
@@ -350,10 +384,13 @@ bool import_queue_passed(uint64_t position) {
 }
 
 void import_queue_drain(const char *what) {
-    if (!g_active.load(std::memory_order_relaxed) || t_worker || sched_exit_begun())
+    if (!import_queue_active() || t_worker || sched_exit_begun())
         return;
-    if (g_flush && sched_current_is_main())
-        g_flush();
+    if (sched_current_is_main()) {
+        if (g_flush)
+            g_flush();
+        import_queue_publish();
+    }
     const uint64_t waited = wait_for_tail(g_head.at.load());
     if (sched_current_is_main()) {
         g_report.drain_ns += waited;
@@ -370,7 +407,7 @@ void import_queue_note_foreign() {
 }
 
 void import_queue_report(uint64_t frames) {
-    if (!g_active.load() || !frames)
+    if (!import_queue_active() || !frames)
         return;
     const double n = double(frames), ms = 1e6 * n;
     fprintf(stderr,

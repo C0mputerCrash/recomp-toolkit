@@ -861,28 +861,44 @@ struct QueueUse {
     uint32_t args[IMPORT_PLAN_ARGS];
 };
 
-const ImportPlanner *g_planners[TRAMP_MAX];
+struct QueuedImport {
+    const ImportPlanner *planner = nullptr;
+    std::string what;
+};
+QueuedImport g_queued[TRAMP_MAX];
+thread_local bool t_records = false; // the main thread, once it may queue calls
 
 // True when the call needs nothing further from the caller.
 bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
-    const TrampDispatch d = g_dispatch[idx];
-    if (import_queue_on_worker())
-        return false;
-    if (!sched_current_is_main()) {
-        import_queue_note_foreign();
-        import_queue_drain("other thread");
+    const TrampDispatch &d = g_dispatch[idx];
+    if (!t_records) {
+        if (import_queue_on_worker())
+            return false;
+        if (!sched_current_is_main()) {
+            import_queue_note_foreign();
+            import_queue_drain("other thread");
+            return false;
+        }
+        t_records = true;
+    }
+    QueuedImport &queued = g_queued[idx];
+    if (!queued.planner) {
+        const Tramp &tramp = tramps()[idx];
+        queued.what = tramp.desc;
+        queued.planner = import_queue_planner(tramp.dll.c_str(), tramp.name.c_str());
+    }
+    const ImportPlanner *planner = queued.planner;
+    const auto keep_args = [&] {
+        const uint32_t argc =
+            d.argc >= ARGC_UNKNOWN ? 0 : std::min<uint32_t>(d.argc, IMPORT_PLAN_ARGS);
+        memcpy(use.args, gm_ptr(c->r[R_ESP] + 4), argc * 4);
+    };
+    use.planner = planner;
+    use.active = import_queue_active();
+    if (!use.active) {
+        keep_args();
         return false;
     }
-    if (!g_planners[idx])
-        g_planners[idx] =
-            import_queue_planner(tramps()[idx].dll.c_str(), tramps()[idx].name.c_str());
-    const ImportPlanner *planner = g_planners[idx];
-    const uint32_t argc = d.argc >= ARGC_UNKNOWN ? 0 : std::min<uint32_t>(d.argc, IMPORT_PLAN_ARGS);
-    use.planner = planner;
-    memcpy(use.args, gm_ptr(c->r[R_ESP] + 4), argc * 4);
-    use.active = import_queue_active();
-    if (!use.active)
-        return false;
     if (planner->plan && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
         !(d.flags & kDispatchSlow) && !sched_in_atomic() && !sched_exit_begun()) {
         ImportPlan plan;
@@ -890,11 +906,12 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
         const ImportRun run = planner->plan(c, plan);
         if (run == ImportRun::later) {
             ++recomp_import_calls;
-            import_queue_push(c, d.fn, d.argc, d.pop, plan, tramps()[idx].desc.c_str());
+            import_queue_push(c, d.fn, d.argc, d.pop, plan, queued.what.c_str());
             return true;
         }
         if (run == ImportRun::beside) {
             import_queue_wait(plan.after);
+            keep_args();
             return false;
         }
         if (run == ImportRun::done) {
@@ -908,7 +925,8 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     } else if (planner->plan) {
         import_queue_note_foreign(); // the planner did not see this call
     }
-    import_queue_drain(tramps()[idx].desc.c_str());
+    import_queue_drain(queued.what.c_str());
+    keep_args();
     return false;
 }
 
@@ -919,6 +937,8 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     const uint32_t idx = (target - TRAMP_BASE) / TRAMP_STRIDE;
     if (idx < g_tramp_count && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
         baton_free(g_dispatch[idx].flags)) {
+        if (t_records)
+            import_queue_publish();
         const TrampDispatch d = g_dispatch[idx];
         const uint32_t ret_addr = rd32(c->r[R_ESP]);
         c->eip = ret_addr;
@@ -929,9 +949,11 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
         return true;
     }
     QueueUse queue;
-    if (idx < g_tramp_count && (g_dispatch[idx].flags & kDispatchQueue) && import_queue_enabled() &&
-        imports_queue_call(c, idx, queue))
+    if (idx < g_tramp_count && (g_dispatch[idx].flags & kDispatchQueue) &&
+        (t_records || import_queue_enabled()) && imports_queue_call(c, idx, queue))
         return true;
+    if (t_records)
+        import_queue_publish();
     if (const uint64_t waited = sched_attach(); waited && idx < g_tramp_count) {
         // Under the baton from here on.
         ImportWait &wait = g_import_waits[idx];
