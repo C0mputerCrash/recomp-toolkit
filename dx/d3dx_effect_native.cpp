@@ -4196,7 +4196,7 @@ Status d3dx_effect_set(D3dxEffect &effect, uint32_t handle, uint32_t setter,
     if ((data.size() % 4u) != 0)
         return invalid_call("ID3DXEffect::SetValue");
     const size_t word_count = data.size() / 4u;
-    uint32_t inline_words[128];
+    uint32_t inline_words[1024]; // room for an array of 64 matrices
     std::vector<uint32_t> large_words;
     uint32_t *words = inline_words;
     if (word_count > std::size(inline_words)) {
