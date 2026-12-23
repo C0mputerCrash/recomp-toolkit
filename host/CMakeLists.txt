@@ -92,11 +92,19 @@ if(RECOMP_SWITCH AND TARGET recomp_gen)
   find_program(ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" NO_CMAKE_FIND_ROOT_PATH REQUIRED)
   set(RECOMP_SWITCH_NACP "${RECOMP_OUT}/${RECOMP_APP_NAME}.nacp")
   set(RECOMP_SWITCH_NRO "${RECOMP_OUT}/${RECOMP_APP_NAME}.nro")
+  # The game directory may hold a 256x256 baseline JPEG for the menu.
+  set(RECOMP_SWITCH_ICON "${RECOMP_GAME_DIR}/switch/icon.jpg")
+  set(icon_args)
+  set(icon_depends)
+  if(EXISTS "${RECOMP_SWITCH_ICON}")
+    set(icon_args "--icon=${RECOMP_SWITCH_ICON}")
+    set(icon_depends "${RECOMP_SWITCH_ICON}")
+  endif()
   add_custom_command(
     OUTPUT "${RECOMP_SWITCH_NRO}" "${RECOMP_SWITCH_NACP}"
     COMMAND "${NACPTOOL}" --create "${RECOMP_GAME_NAME}" "recomp-toolkit" "${RECOMP_VERSION}" "${RECOMP_SWITCH_NACP}"
-    COMMAND "${ELF2NRO}" "$<TARGET_FILE:recomp_app>" "${RECOMP_SWITCH_NRO}" "--nacp=${RECOMP_SWITCH_NACP}"
-    DEPENDS recomp_app VERBATIM)
+    COMMAND "${ELF2NRO}" "$<TARGET_FILE:recomp_app>" "${RECOMP_SWITCH_NRO}" "--nacp=${RECOMP_SWITCH_NACP}" ${icon_args}
+    DEPENDS recomp_app ${icon_depends} VERBATIM)
   add_custom_target(switch_nro DEPENDS "${RECOMP_SWITCH_NRO}" "${RECOMP_SWITCH_NACP}")
 endif()
 
