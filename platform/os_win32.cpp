@@ -198,6 +198,22 @@ void os_thread_prefer_performance(void) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 }
 void os_thread_spread(unsigned) {}
+void os_thread_lead(void) {}
+uint32_t os_thread_cpu_token(void) {
+    return GetCurrentThreadId();
+}
+uint64_t os_thread_cpu_ns(uint32_t token) {
+    HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, token);
+    if (!thread)
+        return 0;
+    FILETIME created, ended, kernel, user;
+    const bool known = GetThreadTimes(thread, &created, &ended, &kernel, &user) != 0;
+    CloseHandle(thread);
+    const auto ticks = [](const FILETIME &t) {
+        return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime;
+    };
+    return known ? (ticks(kernel) + ticks(user)) * 100 : 0;
+}
 void os_thread_yield(void) {
     SwitchToThread();
 }

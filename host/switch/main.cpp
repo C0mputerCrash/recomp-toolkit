@@ -13,6 +13,7 @@
 #include "../../platform/frame_metrics.h"
 #include "../../platform/os_switch_paths.h"
 #include "../../platform/os_switch_sampler.h"
+#include "../../platform/os_switch_thread.h"
 #include "../../platform/switch_memory.h"
 #include "../../runtime/layout.h"
 #include "../../runtime/loader.h"
@@ -53,6 +54,7 @@ enum {
     WM_RBUTTONUP_ = 0x0205,
     WM_MBUTTONDOWN_ = 0x0207,
     WM_MBUTTONUP_ = 0x0208,
+    WM_MOUSEWHEEL_ = 0x020a,
 };
 
 constexpr int kDefaultWidth = 1280;
@@ -479,6 +481,28 @@ void post_mouse_button(int button, bool down, const char *source) {
                  host_input_read_count());
 }
 
+void post_mouse_wheel(int notches) {
+    const int32_t delta = notches * 120;
+    host_input_wheel(delta);
+    // The routed mouse queue takes moves and buttons only.
+    const uint32_t x = uint16_t(std::lround(g_cursor_x)), y = uint16_t(std::lround(g_cursor_y));
+    if (const uint32_t window = host_main_window())
+        host_post_message(window, WM_MOUSEWHEEL_, (uint32_t(delta) << 16) | g_mouse_buttons,
+                          (y << 16) | x);
+}
+
+// Zooms one notch at once and keeps going while the button is held.
+void hold_zoom(int direction) {
+    static int held = 0;
+    static uint32_t next_ms = 0;
+    const uint32_t now_ms = SDL_GetTicks();
+    if (direction && (direction != held || int32_t(now_ms - next_ms) >= 0)) {
+        post_mouse_wheel(direction);
+        next_ms = now_ms + (direction == held ? 90 : 220);
+    }
+    held = direction;
+}
+
 void post_sdl_mouse_position(int x, int y) {
     auto *window = switch_window();
     int w = 0, h = 0;
@@ -542,6 +566,7 @@ void poll_deko_pad() {
     left = new_left;
     right = new_right;
     plus = new_plus;
+    hold_zoom(int((buttons & HidNpadButton_ZR) != 0) - int((buttons & HidNpadButton_ZL) != 0));
 }
 
 // SDL's Switch video driver creates an EGL surface for every SDL window.
@@ -587,6 +612,8 @@ void poll_deko_mouse() {
         if ((state.buttons ^ last_buttons) & masks[n])
             post_mouse_button(int(n), (state.buttons & masks[n]) != 0, "mouse");
     last_buttons = state.buttons;
+    if (state.wheel_delta_y)
+        post_mouse_wheel(state.wheel_delta_y > 0 ? 1 : -1);
 }
 #endif
 
@@ -630,6 +657,10 @@ void pump_sdl_events() {
             }
             break;
         }
+        case SDL_MOUSEWHEEL:
+            if (event.wheel.y)
+                post_mouse_wheel(event.wheel.y);
+            break;
         case SDL_FINGERDOWN:
             if (!g_finger_active) {
                 g_finger_active = true;
@@ -697,6 +728,8 @@ void pump_sdl_events() {
         };
         const double ax = norm_axis(g_controller, SDL_CONTROLLER_AXIS_LEFTX);
         const double ay = norm_axis(g_controller, SDL_CONTROLLER_AXIS_LEFTY);
+        hold_zoom(int(norm_axis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 0.5) -
+                  int(norm_axis(g_controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 0.5));
         if (ax != 0.0 || ay != 0.0) {
             const double speed = 640.0;
             const double dx = ax * speed * dt;
@@ -996,6 +1029,13 @@ static int switch_app_main(int argc, char **argv) {
     }
     log_line("[switch] paths configured ok");
     switch_system_init(g_app_dir.c_str(), log_line);
+    if (const char *parallel = os_getenv("RECOMP_SCHED_PARALLEL");
+        parallel && !std::strcmp(parallel, "1")) {
+        const char *spare = os_getenv("RECOMP_SPARE_CORE");
+        uint32_t allowed = 0;
+        const uint32_t used = os_switch_use_cores(spare && !std::strcmp(spare, "1"), &allowed);
+        log_line("[switch] cores: allowed=%x used=%x", allowed, used);
+    }
     if (setting_enabled("RECOMP_FRAME_TIMING", "frame-timing.flag"))
         frame_timing_enable();
     if (setting_enabled("RECOMP_RENDER_METRICS", "render-metrics.flag")) {

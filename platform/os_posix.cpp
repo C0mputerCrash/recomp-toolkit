@@ -138,6 +138,13 @@ void os_thread_prefer_performance(void) {
 #endif
 }
 void os_thread_spread(unsigned) {}
+void os_thread_lead(void) {}
+uint32_t os_thread_cpu_token(void) {
+    return 0;
+}
+uint64_t os_thread_cpu_ns(uint32_t) {
+    return 0;
+}
 void os_thread_yield(void) {
     sched_yield();
 }

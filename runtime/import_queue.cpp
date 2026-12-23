@@ -173,6 +173,9 @@ void publish(uint64_t head, uint32_t bytes) {
 void run_queue(X86 *c) {
     t_worker = true;
     os_thread_spread(0);
+    const char *lead = recomp_env("RENDER_THREAD_PRIORITY");
+    if (!lead || std::strcmp(lead, "0") != 0)
+        os_thread_lead();
     const uint32_t esp = c->r[R_ESP];
     uint64_t tail = g_tail.at.load();
     bool held = false;
@@ -336,6 +339,14 @@ void import_queue_set_flush(void (*flush)()) {
 
 void import_queue_wait(uint64_t position) {
     g_report.lock_ns += wait_for_tail(position);
+}
+
+uint64_t import_queue_end() {
+    return g_head.at.load(std::memory_order_relaxed);
+}
+
+bool import_queue_passed(uint64_t position) {
+    return g_tail.at.load(std::memory_order_acquire) >= position;
 }
 
 void import_queue_drain(const char *what) {

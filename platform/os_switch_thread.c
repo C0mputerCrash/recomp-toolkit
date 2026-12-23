@@ -131,9 +131,40 @@ void os_thread_yield(void) {
     svcSleepThread(YieldType_WithCoreMigration);
 }
 
+static uint32_t used_cores = 0x7;
+
+uint32_t os_switch_use_cores(bool spare, uint32_t *allowed) {
+    u64 mask = 0;
+    if (R_FAILED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
+        mask = 0x7;
+    *allowed = (uint32_t)mask;
+    const uint32_t cores = (uint32_t)mask & (spare ? 0xf : 0x7);
+    if (cores & 1u && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, cores)))
+        used_cores = cores;
+    return used_cores;
+}
+
 void os_thread_spread(unsigned index) {
-    // Core 0 keeps the main thread.
-    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1 + (int)(index & 1u), 0x7);
+    // Core 0 is the main thread's first choice.
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1 + (int)(index & 1u), used_cores);
+}
+
+void os_thread_lead(void) {
+    // The main thread's priority. libnx starts every pthread at 0x3b.
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2c);
+}
+
+uint32_t os_thread_cpu_token(void) {
+    return threadGetCurHandle();
+}
+
+uint64_t os_thread_cpu_ns(uint32_t token) {
+    u64 ticks = 0;
+    if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, token, TickCountInfo_Total)) &&
+        R_FAILED(
+            svcGetInfo(&ticks, InfoType_ThreadTickCountDeprecated, token, TickCountInfo_Total)))
+        return 0;
+    return armTicksToNs(ticks);
 }
 
 OsThreadId os_thread_self(void) {

@@ -2783,6 +2783,8 @@ struct GuestThread {
     bool render_blocked = false; // waits in sched_render_enter
     bool parked = false;
     uint64_t offered_ns = 0; // first unanswered handoff to this thread
+    uint32_t cpu_token = 0;
+    uint64_t cpu_reported = 0;
     SchedulerCondition cv;
 #ifdef __SWITCH__
     uintptr_t host_stack_anchor = 0;
@@ -2976,6 +2978,7 @@ GuestThread *cur_thread() {
         m->host_stack_anchor = reinterpret_cast<uintptr_t>(&stack_anchor);
 #endif
         m->index = 0;
+        m->cpu_token = os_thread_cpu_token();
         m->id = 1;
         m->teb = TEB_BASE;
         m->tls = TLS_BASE;
@@ -4003,12 +4006,16 @@ void sched_metrics_present(uint32_t draws) {
                 const double a = parallel_metrics.attaches[n].exchange(0);
                 const double w = parallel_metrics.waits[n].exchange(0);
                 const double ms = parallel_metrics.wait_ns[n].exchange(0) / 1e6;
-                if (a)
+                GuestThread &t = *threads()[n];
+                const uint64_t cpu = t.finished ? 0 : os_thread_cpu_ns(t.cpu_token);
+                const double used = cpu > t.cpu_reported ? (cpu - t.cpu_reported) / 1e6 : 0;
+                t.cpu_reported = cpu;
+                if (a || used / frames >= 0.05)
                     fprintf(stderr,
                             "[sched-parallel] frames=%llu frame_ms=%.1f thread=%zu start=%08x "
-                            "attaches=%.1f waits=%.1f wait_ms=%.3f\n",
-                            (unsigned long long)frames, (now - since) / 1e6 / frames, n,
-                            threads()[n]->start, a / frames, w / frames, ms / frames);
+                            "cpu_ms=%.3f attaches=%.1f waits=%.1f wait_ms=%.3f\n",
+                            (unsigned long long)frames, (now - since) / 1e6 / frames, n, t.start,
+                            used / frames, a / frames, w / frames, ms / frames);
             }
             imports_report_waits(frames);
             since = now;
@@ -4538,6 +4545,28 @@ bool has_pending_apcs(GuestThread *t) {
     return pending;
 }
 
+// A short nap of the main thread, which would otherwise wait for the baton
+// several times as long. The host is served first, as in every other wait.
+bool sched_main_nap(uint32_t ms) {
+    if (!g_sched_parallel || !g_main_always_detaches || !t_is_guest || t_atomic || t_detached ||
+        !ms || ms > 4 || !cur_thread()->is_main)
+        return false;
+    const uint64_t until = os_monotonic_ns() + uint64_t(ms) * 1000000u;
+    if (g_idle_waiter) {
+        g_in_idle_slice = true;
+        g_idle_waiter(0.0);
+        g_in_idle_slice = false;
+        if (g_input_pending && g_input_drain && mods_hook_depth() == 0 && g_input_pending())
+            g_input_drain();
+    }
+    sched_detach(false);
+    for (uint64_t now; !g_exit_requested && (now = os_monotonic_ns()) < until;)
+        os_sleep_us((until - now) / 1000u + 1);
+    if (g_exit_requested)
+        sched_attach();
+    return true;
+}
+
 void sched_sleep_ms(uint32_t ms) {
     if (g_sched_parallel && t_detached) {
         // A worker holds nothing here, so the host can do the waiting.
@@ -4550,6 +4579,8 @@ void sched_sleep_ms(uint32_t ms) {
             sched_attach();
         return;
     }
+    if (sched_main_nap(ms))
+        return;
     sched_run_checkpoint();
     GuestThread *me = cur_thread();
     if (ms == 0) {
@@ -4819,6 +4850,7 @@ void *thread_host_main(void *arg) {
     t_is_guest = true;
     t_ctx = &t->ctx;
     t_id = t->id;
+    t->cpu_token = os_thread_cpu_token();
 
     g_sched_m.lock();
     while (g_baton != t->index && !g_exit_requested)

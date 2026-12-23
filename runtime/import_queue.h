@@ -58,6 +58,8 @@ void import_queue_set_flush(void (*flush)());
 // Returns once every call queued so far has run. `what` is counted for the report.
 void import_queue_drain(const char *what);
 void import_queue_wait(uint64_t position);
+uint64_t import_queue_end(); // the place behind the last queued call
+bool import_queue_passed(uint64_t position);
 // Counts graphics calls made by other guest threads.
 uint32_t import_queue_foreign_calls();
 void import_queue_note_foreign();

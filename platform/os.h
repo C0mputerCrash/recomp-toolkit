@@ -33,6 +33,11 @@ void os_thread_exit(void); // ends the calling thread; never returns
 void os_thread_prefer_performance(void);
 // Spreads threads over the cores by index. A no-op where the system balances.
 void os_thread_spread(unsigned index);
+// Runs the calling thread ahead of the other worker threads.
+void os_thread_lead(void);
+// Time a thread has spent on a core, by the token it took itself. 0 is unknown.
+uint32_t os_thread_cpu_token(void);
+uint64_t os_thread_cpu_ns(uint32_t token);
 // Lets another thread of the same priority run.
 void os_thread_yield(void);
 OsThreadId os_thread_self(void);
