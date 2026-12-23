@@ -20,9 +20,10 @@ The startup log identifies the directory and effective settings.
   `tools/switch_section_order.py` turns the same file into
   `switch/section-order.ld` in the game directory. The Switch link picks it up
   and places the sampled functions next to each other.
-- `RECOMP_PROFILE_SETTINGS=path|Tag=Value[;Tag=Value]` in `switches.txt` sets
-  elements of an XML settings file in the profile before the guest starts. The
-  previous file stays beside it as `.bak`.
+- `RECOMP_PROFILE_SETTINGS=path[,path]|Tag=Value[;Tag=Value]` in `switches.txt`
+  sets elements of XML settings files in the profile before the guest starts.
+  Files that do not exist yet are skipped. The previous file stays beside each
+  one as `.bak`.
 - `force-docked.flag` requests the docked output size and clock policy even
   in handheld mode. SDL and the display driver determine the actual drawable
   size, which is logged on mode changes.

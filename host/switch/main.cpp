@@ -351,19 +351,8 @@ void apply_switch_defaults() {
              os_getenv("RECOMP_D3D9_BACKEND"));
 }
 
-// RECOMP_PROFILE_SETTINGS=path/in/profile.xml|Tag=Value[;Tag=Value] sets elements of a
-// settings file the guest keeps in its profile, before the guest reads it.
-void apply_profile_settings() {
-    const char *spec = os_getenv("RECOMP_PROFILE_SETTINGS");
-    if (!spec || !*spec)
-        return;
-    const std::string text = spec;
-    const size_t bar = text.find('|');
-    if (bar == std::string::npos || text.find("..") != std::string::npos) {
-        log_line("[switch] profile settings: expected path|Tag=Value, got %s", spec);
-        return;
-    }
-    const std::string path = g_app_dir + "/profile/" + text.substr(0, bar);
+// Sets the elements of `text` (Tag=Value[;Tag=Value]) from `first` on in one file.
+void apply_profile_settings(const std::string &path, const std::string &text, size_t first) {
     const std::string backup = path + ".bak";
     if (!file_exists(path) && file_exists(backup))
         std::rename(backup.c_str(), path.c_str());
@@ -379,7 +368,7 @@ void apply_profile_settings() {
         return;
     }
     bool changed = false;
-    for (size_t at = bar + 1; at < text.size();) {
+    for (size_t at = first; at < text.size();) {
         size_t end = std::min(text.find(';', at), text.size());
         for (size_t next; end < text.size(); end = next) {
             next = std::min(text.find(';', end + 1), text.size());
@@ -425,6 +414,25 @@ void apply_profile_settings() {
     }
     if (!ok)
         log_line("[switch] profile settings: cannot write %s", path.c_str());
+}
+
+// RECOMP_PROFILE_SETTINGS=path/in/profile.xml[,path]|Tag=Value[;Tag=Value] sets elements
+// of settings files the guest keeps in its profile, before the guest reads them.
+void apply_profile_settings() {
+    const char *spec = os_getenv("RECOMP_PROFILE_SETTINGS");
+    if (!spec || !*spec)
+        return;
+    const std::string text = spec;
+    const size_t bar = text.find('|');
+    if (bar == std::string::npos || text.find("..") != std::string::npos) {
+        log_line("[switch] profile settings: expected path|Tag=Value, got %s", spec);
+        return;
+    }
+    for (size_t at = 0; at < bar;) {
+        const size_t end = std::min(text.find(',', at), bar);
+        apply_profile_settings(g_app_dir + "/profile/" + text.substr(at, end - at), text, bar + 1);
+        at = end + 1;
+    }
 }
 
 void switch_swap_window(void *, void *window) {
