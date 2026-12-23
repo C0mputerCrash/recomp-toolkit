@@ -118,7 +118,11 @@ NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id
         return {NativeGuestBufferStatus::invalid_resource};
     }
     const bool starting = !active_;
-    if (starting && !(retain_ && synchronized_ && shadow_stamp_ == snapshot.generation)) {
+    // A discarding lock leaves the old contents undefined. Only memory that was never filled needs
+    // them, so that a caller sees defined bytes.
+    const bool discarded = !fresh && (flags & lock_discard);
+    if (starting && !discarded &&
+        !(retain_ && synchronized_ && shadow_stamp_ == snapshot.generation)) {
         if (!memory.write(memory.context, staging_address_, snapshot.bytes->data(), total)) {
             if (fresh)
                 release_staging(budget, memory);
@@ -173,9 +177,9 @@ NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id
     return {NativeGuestBufferStatus::ok, pointer};
 }
 
-NativeGuestBufferStatus
-NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResources &resources, std::uint32_t resource_id,
-                                          const NativeGuestMemory &memory) {
+NativeGuestBufferStatus NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResources &resources,
+                                                                  std::uint32_t resource_id,
+                                                                  const NativeGuestMemory &memory) {
     NativeResourceSnapshot snapshot = resources.buffer_snapshot(resource_id);
     if (!snapshot || !snapshot.bytes || snapshot.bytes->size() != size_)
         return NativeGuestBufferStatus::invalid_resource;
