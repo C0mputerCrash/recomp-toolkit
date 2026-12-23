@@ -1027,8 +1027,9 @@ void k_ReadFile(X86 *c) {
     {
         FRAME_METRIC_SCOPE(Io);
         // An overlapped read seeks first, and that pair must stay together.
-        SchedHostWait release(!ov && want >= 16384);
-        n = os_fd_read(o->fd, g_mem + buf, want);
+        const int fd = o->fd;
+        SchedHostWait release(!ov);
+        n = os_fd_read(fd, g_mem + buf, want);
     }
     if (recomp_env("TRACE_FILES"))
         LOGW("file: read handle=%08x want=%u got=%lld", arg(c, 0), want, (long long)n);
@@ -1116,6 +1117,12 @@ void k_SetFilePointer(X86 *c) {
     set_eax(c, (uint32_t)pos);
 }
 
+static bool file_stat(const HObj *o, OsStat *out) {
+    const int fd = o->fd;
+    SchedHostWait release(true);
+    return os_fd_stat(fd, out) == 0;
+}
+
 // Access/write times use the same host stat seam as directory enumeration.
 void k_GetFileTime(X86 *c) {
     HObj *o = handle_get(arg(c, 0), H_FILE);
@@ -1136,7 +1143,7 @@ void k_GetFileTime(X86 *c) {
         return;
     }
     OsStat st{};
-    if (os_fd_stat(o->fd, &st) != 0) {
+    if (!file_stat(o, &st)) {
         set_last_error(ERROR_INVALID_HANDLE_);
         set_eax(c, 0);
         return;
@@ -1158,7 +1165,7 @@ void k_GetFileSize(X86 *c) {
         return;
     }
     OsStat st{};
-    if (os_fd_stat(o->fd, &st) != 0) {
+    if (!file_stat(o, &st)) {
         set_eax(c, INVALID_HANDLE_VALUE_);
         return;
     }
@@ -1185,7 +1192,7 @@ void k_GetFileInformationByHandle(X86 *c) {
         return;
     }
     OsStat st{};
-    if (os_fd_stat(o->fd, &st) != 0) {
+    if (!file_stat(o, &st)) {
         set_last_error(ERROR_INVALID_HANDLE_);
         set_eax(c, 0);
         return;
@@ -1215,9 +1222,12 @@ void k_CloseHandle(X86 *c) {
         set_eax(c, 1);
         return;
     }
-    if ((o->kind == H_FILE || o->kind == H_MAPPING) && o->fd >= 0)
-        os_fd_close(o->fd);
+    const int fd = o->kind == H_FILE || o->kind == H_MAPPING ? o->fd : -1;
     handles().erase(h);
+    if (fd >= 0) {
+        SchedHostWait release(true);
+        os_fd_close(fd);
+    }
     set_eax(c, 1);
 }
 
@@ -4559,7 +4569,15 @@ bool sched_main_nap(uint32_t ms) {
     if (!g_sched_parallel || !g_main_always_detaches || !t_is_guest || t_atomic || t_detached ||
         !ms || ms > 4 || !cur_thread()->is_main)
         return false;
-    const uint64_t until = os_monotonic_ns() + uint64_t(ms) * 1000000u;
+    // A nap after enough work is a courtesy to other threads, not a wait for one:
+    // they get the baton, but no time passes. One nap after the other is a wait.
+    static const bool skip = [] {
+        const char *value = recomp_env("SCHED_SKIP_NAPS");
+        return value && value[0] == '1';
+    }();
+    static uint64_t last = 0;
+    const uint64_t start = os_monotonic_ns(), length = uint64_t(ms) * 1000000u;
+    const uint64_t until = skip && start - last > length * 4 ? start : start + length;
     if (g_idle_waiter) {
         g_in_idle_slice = true;
         g_idle_waiter(0.0);
@@ -4570,6 +4588,7 @@ bool sched_main_nap(uint32_t ms) {
     sched_detach(false);
     for (uint64_t now; !g_exit_requested && (now = os_monotonic_ns()) < until;)
         os_sleep_us((until - now) / 1000u + 1);
+    last = os_monotonic_ns();
     if (g_exit_requested)
         sched_attach();
     return true;
@@ -6313,19 +6332,29 @@ static uint32_t open_file(const std::string &name, uint32_t access, uint32_t dis
         OsStat before{};
         existed = !current.empty() && os_stat(current.c_str(), &before) == 0 && !before.is_dir;
     }
-    int fd = os_fd_open(host.c_str(), flags);
+    int fd;
+    OsStat st{};
+    bool usable = false;
+    {
+        SchedHostWait release(true);
+        fd = os_fd_open(host.c_str(), flags);
+        // POSIX open(O_RDONLY) accepts directories. Win32 requires an explicit
+        // backup-semantics OPEN_EXISTING request; otherwise the guest must see
+        // failure here, before it treats a directory handle as a packfile.
+        if (fd >= 0) {
+            usable =
+                os_fd_stat(fd, &st) == 0 && (!st.is_dir || (disp == 3 && (attrs & 0x02000000u)));
+            if (!usable)
+                os_fd_close(fd);
+        }
+    }
     if (fd < 0) {
         if (recomp_env("TRACE_FILES"))
             LOGW("file: open FAILED \"%s\" host=\"%s\"", name.c_str(), host.c_str());
         set_last_error(ERROR_FILE_NOT_FOUND_);
         return INVALID_HANDLE_VALUE_;
     }
-    // POSIX open(O_RDONLY) accepts directories. Win32 requires an explicit
-    // backup-semantics OPEN_EXISTING request; otherwise the guest must see
-    // failure here, before it treats a directory handle as a packfile.
-    OsStat st{};
-    if (os_fd_stat(fd, &st) != 0 || (st.is_dir && (disp != 3 || !(attrs & 0x02000000u)))) {
-        os_fd_close(fd);
+    if (!usable) {
         set_last_error(ERROR_ACCESS_DENIED_);
         return INVALID_HANDLE_VALUE_;
     }
