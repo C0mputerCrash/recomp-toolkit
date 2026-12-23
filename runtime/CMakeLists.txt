@@ -53,6 +53,9 @@ else()
 endif()
 target_compile_options(recomp_runtime PRIVATE ${RECOMP_WARN_HOST})
 recomp_optimize(recomp_runtime 2)
+if(RECOMP_SWITCH AND RECOMP_SWITCH_LTO)
+  target_compile_options(recomp_runtime PRIVATE -flto=auto)
+endif()
 
 # POPM_TESTING compiles the test-only entry points (loader reset, owner
 # counter seam, scheduler latch reset). None exists in a real build.
