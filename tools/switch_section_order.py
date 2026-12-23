@@ -42,6 +42,8 @@ def main():
     parser.add_argument("--nm", required=True)
     parser.add_argument("--from", dest="start", type=float, default=0, help="hot phase, seconds")
     parser.add_argument("--to", dest="end", type=float, default=float("inf"))
+    parser.add_argument("--also", type=re.compile, metavar="REGEX",
+                        help="functions newer than the samples that belong to the hot phase")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     metadata, offsets, names = load_symbols(args.symbols)
@@ -59,7 +61,8 @@ def main():
             counter[name] += weight
     mangled = mangled_names(args.nm, args.elf)
     lines, seen = [], set()
-    for counter in (hot_self, hot_stack, other):
+    also = collections.Counter(name for name in mangled if args.also and args.also.search(name))
+    for counter in (hot_self, also, hot_stack, other):
         for name, _ in counter.most_common():
             guest = GUEST.match(name)
             if guest:
