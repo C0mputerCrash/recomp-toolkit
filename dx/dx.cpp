@@ -646,6 +646,7 @@ void dx_register_shims() {
     galaxy_stub_register();
     bink_register();
     weanetr_register();
+    netcomengine3_register();
     dplayx_register();
     mf_register();
     // The audio shims need a tick on the main guest thread: the game drives

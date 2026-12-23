@@ -293,20 +293,30 @@ void s_StrToIntW(X86 *c) {
     }
     set_eax(c, (uint32_t)(minus ? -value : value));
 }
-void s_PathFindExtensionW(X86 *c) {
-    uint32_t p = arg(c, 0), len = 0;
+uint32_t wide_extension(uint32_t p) {
+    uint32_t len = 0;
     while (wide_unit(p, len))
         ++len;
     for (uint32_t i = len; i-- > 0;) {
         uint16_t ch = wide_unit(p, i);
-        if (ch == '.') {
-            set_eax(c, p + i * 2);
-            return;
-        }
+        if (ch == '.')
+            return p + i * 2;
         if (ch == '\\' || ch == '/' || ch == ':')
             break;
     }
-    set_eax(c, p + len * 2);
+    return p + len * 2;
+}
+void s_PathFindExtensionW(X86 *c) {
+    set_eax(c, wide_extension(arg(c, 0)));
+}
+void s_PathRemoveExtensionW(X86 *c) {
+    const uint32_t path = arg(c, 0);
+    if (path) {
+        const uint32_t extension = wide_extension(path);
+        if (rd16(extension))
+            wr16(extension, 0);
+    }
+    set_eax(c, 0);
 }
 void s_PathFindFileNameW(X86 *c) {
     uint32_t p = arg(c, 0), name = p;
@@ -766,6 +776,7 @@ const ImportShim shims[] = {
     {"SHLWAPI.dll", "StrCmpNIW", 3, s_StrCmpNIW},
     {"SHLWAPI.dll", "StrToIntW", 1, s_StrToIntW},
     {"SHLWAPI.dll", "PathFindExtensionW", 1, s_PathFindExtensionW},
+    {"SHLWAPI.dll", "PathRemoveExtensionW", 1, s_PathRemoveExtensionW},
     {"SHLWAPI.dll", "PathFindFileNameW", 1, s_PathFindFileNameW},
     {"SHLWAPI.dll", "PathIsURLW", 1, s_PathIsURLW},
     {"SHLWAPI.dll", "PathIsRelativeW", 1, s_PathIsRelativeW},
@@ -808,6 +819,8 @@ const ImportShim shims[] = {
     {"WININET.dll", "InternetSetOptionA", 4, wininet_offline},
     {"WININET.dll", "InternetSetStatusCallback", 2, wininet_offline},
     {"WININET.dll", "InternetCloseHandle", 1, yes},
+    {"WININET.dll", "InternetGetCookieW", 4, wininet_offline},
+    {"WININET.dll", "InternetSetCookieW", 3, wininet_offline},
 };
 } // namespace
 void misc_dlls_register() {

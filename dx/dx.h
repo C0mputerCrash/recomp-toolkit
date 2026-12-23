@@ -51,6 +51,7 @@ void soundlib_register();
 void galaxy_stub_register();
 void bink_register();
 void weanetr_register();
+void netcomengine3_register();
 // DirectPlay creation entry points: no networking, every call is declined.
 void dplayx_register();
 // Media Foundation: the session, the topology it is given and the file it

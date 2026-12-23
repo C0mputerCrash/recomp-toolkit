@@ -1809,7 +1809,7 @@ void k_GetVersion(X86 *c) {
 
 static constexpr char kComputerName[] = "RECOMP-PC";
 
-static void computer_name(X86 *c, uint32_t out, uint32_t size, uint32_t error) {
+static void computer_name(X86 *c, uint32_t out, uint32_t size, uint32_t error, bool wide = false) {
     constexpr uint32_t required = sizeof kComputerName;
     if (!size || !gm_valid(size, 4)) {
         set_last_error(87);
@@ -1823,18 +1823,26 @@ static void computer_name(X86 *c, uint32_t out, uint32_t size, uint32_t error) {
         set_eax(c, 0);
         return;
     }
-    if (!out || !gm_valid(out, required)) {
+    if (!out || !gm_valid(out, wide ? required * 2 : required)) {
         set_last_error(87);
         set_eax(c, 0);
         return;
     }
-    memcpy(g_mem + out, kComputerName, required);
+    if (wide)
+        for (uint32_t i = 0; i < required; ++i)
+            wr16(out + i * 2, uint8_t(kComputerName[i]));
+    else
+        memcpy(g_mem + out, kComputerName, required);
     wr32(size, required - 1);
     set_eax(c, 1);
 }
 
 void k_GetComputerNameA(X86 *c) {
     computer_name(c, arg(c, 0), arg(c, 1), 111);
+}
+
+void k_GetComputerNameW(X86 *c) {
+    computer_name(c, arg(c, 0), arg(c, 1), 111, true);
 }
 
 void k_GetComputerNameExA(X86 *c) {
@@ -7512,6 +7520,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "IsBadCodePtr", 1, k_IsBadCodePtr},
     // ABI known; these APIs remain unsupported and stop with a named diagnostic.
     {"KERNEL32.dll", "GetComputerNameA", 2, k_GetComputerNameA},
+    {"KERNEL32.dll", "GetComputerNameW", 2, k_GetComputerNameW},
     {"KERNEL32.dll", "GetComputerNameExA", 3, k_GetComputerNameExA},
     {"KERNEL32.dll", "WinExec", 2, imports_unsupported},
     {"KERNEL32.dll", "lstrcpynA", 3, imports_unsupported},
