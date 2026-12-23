@@ -4,11 +4,16 @@
 
 #include "com.h"
 #include "runtime/import_queue.h"
+#include "runtime/memory.h"
+#include "runtime/win32.h"
+#include "platform/os.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -60,6 +65,118 @@ uint32_t g_draws = 0, g_foreign = 0;
 std::vector<uint32_t> g_locked;
 std::unordered_map<uint32_t, uint64_t> g_unlocks; // where each buffer was last unlocked
 Buffers g_bound{};
+
+// A lock that discards the contents gets memory of its own, so it does not wait
+// for the draws that still read the old ones.
+constexpr uint32_t kLockReadOnly = 0x10, kLockDiscard = 0x2000, kLockKnown = 0xf810;
+constexpr uint32_t kRectLockKnown = 0x2810; // and no system lock
+constexpr uint64_t kMaxBlockBytes = 32u << 20;
+constexpr uint32_t kInvalidCall = 0x8876086c;
+
+struct Block {
+    uint32_t address;
+    uint64_t after; // free once the queue has passed this place
+};
+struct Discarded {
+    uint32_t id, size, block, start, end, count, foreign;
+};
+std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_buffers; // id and size
+std::unordered_map<uint32_t, Discarded> g_discarded;                   // locks still open
+std::array<std::deque<Block>, 33> g_blocks;                            // by power of two
+uint64_t g_block_bytes = 0;
+
+// Level 0 of a small texture the game keeps rewriting. The game writes to a copy
+// of its own, and only the rectangle it had locked goes into the queue.
+struct Level {
+    D3d9Level info;
+    uint32_t pitch = 0, copy = 0;
+    uint32_t learn_from = 0; // the real lock whose contents start the copy
+    uint32_t block = 0;      // the open lock's
+    uint32_t rect[4] = {};
+    bool open = false, read_only = false, stale = false;
+
+    uint32_t bytes() const {
+        return pitch * info.height;
+    }
+    uint32_t row() const {
+        return (rect[2] - rect[0]) * info.texel;
+    }
+    uint32_t block_bytes() const {
+        return kRectBlockHeader + (rect[3] - rect[1]) * row();
+    }
+    uint32_t offset() const {
+        return rect[1] * pitch + rect[0] * info.texel;
+    }
+};
+constexpr uint32_t kMaxLevelBytes = 1u << 20;
+std::unordered_map<uint32_t, Level> g_levels;
+std::unordered_map<uint32_t, uint32_t> g_once_locked; // the id of each texture locked before
+
+bool discards_renamed() {
+    static const bool on = [] {
+        const char *value = recomp_env("RENDER_RENAME_BUFFERS");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
+
+uint32_t block_class(uint32_t size) {
+    return std::max(8u, uint32_t(std::bit_width(size - 1)));
+}
+
+uint32_t take_block(uint32_t size) {
+    const uint32_t bits = block_class(size);
+    auto &blocks = g_blocks[bits];
+    if (!blocks.empty() && import_queue_passed(blocks.front().after)) {
+        const uint32_t address = blocks.front().address;
+        blocks.pop_front();
+        return address;
+    }
+    if (bits > 24 || g_block_bytes + (1ull << bits) > kMaxBlockBytes)
+        return 0;
+    SchedBaton baton;
+    const uint32_t address = heap_alloc(1u << bits, false, 16);
+    if (address)
+        g_block_bytes += 1ull << bits;
+    return address;
+}
+
+void release_block(uint32_t address, uint32_t size) {
+    if (address)
+        g_blocks[block_class(size)].push_back({address, import_queue_end()});
+}
+
+void forget_level(std::unordered_map<uint32_t, Level>::iterator level) {
+    release_block(level->second.copy, level->second.bytes());
+    g_levels.erase(level);
+}
+
+void forget_levels() {
+    for (auto level = g_levels.begin(); level != g_levels.end();) {
+        const auto next = std::next(level);
+        if (level->second.open)
+            level->second.stale = true;
+        else
+            forget_level(level);
+        level = next;
+    }
+}
+
+void queue_contents(uint32_t buffer, const Discarded &lock) {
+    if (lock.start >= lock.end)
+        return;
+    const uint32_t args[] = {buffer, lock.id, lock.block, lock.start, lock.end - lock.start};
+    import_queue_push_own(d3d9_replace_buffer, args, 5, "buffer contents");
+}
+
+void finish_discard(uint32_t buffer) {
+    const auto open = g_discarded.find(buffer);
+    queue_contents(buffer, open->second);
+    const uint64_t end = import_queue_end();
+    g_unlocks[buffer] = end;
+    g_blocks[block_class(open->second.size)].push_back({open->second.block, end});
+    g_discarded.erase(open);
+}
 
 // Geometry bindings wait for the next draw, where only the changed ones are queued.
 struct Geometry {
@@ -138,6 +255,7 @@ void forget_targets() {
 }
 
 void forget_all() {
+    forget_levels();
     forget_targets();
     g_known.effects.clear();
     g_known.handles.clear();
@@ -170,6 +288,11 @@ ImportRun draw(X86 *, ImportPlan &) {
     ++g_draws;
     check_foreign();
     flush_geometry();
+    for (const auto &[buffer, lock] : g_discarded)
+        if (std::find(g_bound.begin(), g_bound.end(), buffer) != g_bound.end()) {
+            queue_contents(buffer, lock);
+            return ImportRun::now;
+        }
     for (uint32_t buffer : g_locked)
         if (std::find(g_bound.begin(), g_bound.end(), buffer) != g_bound.end())
             return ImportRun::now;
@@ -249,7 +372,10 @@ ImportRun set_target(X86 *c, ImportPlan &) {
         return ImportRun::later;
     const uint32_t target = arg(c, 2);
     g_known.bound_target = target;
-    const auto size = g_known.target_sizes.find(target);
+    auto size = g_known.target_sizes.find(target);
+    uint32_t width = 0, height = 0;
+    if (size == g_known.target_sizes.end() && target && d3d9_surface_size(target, &width, &height))
+        size = g_known.target_sizes.insert({target, {width, height}}).first;
     g_known.viewport_valid = size != g_known.target_sizes.end();
     g_known.target = target;
     if (g_known.viewport_valid)
@@ -345,24 +471,171 @@ ImportRun present(X86 *c, ImportPlan &plan) {
     return ImportRun::later;
 }
 
+// True when the lock is answered here.
+bool discard(X86 *c, ImportPlan &plan) {
+    const uint32_t buffer = arg(c, 0), offset = arg(c, 1), to = arg(c, 3), flags = arg(c, 4);
+    auto open = g_discarded.find(buffer);
+    if (open != g_discarded.end() && open->second.foreign != import_queue_foreign_calls()) {
+        finish_discard(buffer); // another thread may have unlocked it
+        open = g_discarded.end();
+    }
+    const bool nested = open != g_discarded.end();
+    if (!nested) {
+        const auto known = g_buffers.find(buffer);
+        if (!(flags & kLockDiscard) || known == g_buffers.end() || !discards_renamed() ||
+            std::find(g_locked.begin(), g_locked.end(), buffer) != g_locked.end())
+            return false;
+        if (d3d9_buffer_id(buffer) != known->second.first) {
+            g_buffers.erase(known);
+            return false;
+        }
+    }
+    const uint32_t total = nested ? open->second.size : g_buffers[buffer].second;
+    const uint32_t size = arg(c, 2) || offset > total ? arg(c, 2) : total - offset;
+    if (offset > total || size > total - offset || !to || !gm_fits(to, 4) ||
+        (flags & ~kLockKnown) || ((flags & kLockReadOnly) && (flags & kLockDiscard))) {
+        plan.eax = kInvalidCall;
+        return nested;
+    }
+    if (!nested) {
+        const uint32_t block = take_block(total);
+        if (!block)
+            return false;
+        open = g_discarded
+                   .insert({buffer,
+                            {g_buffers[buffer].first, total, block, total, 0, 0,
+                             import_queue_foreign_calls()}})
+                   .first;
+    }
+    Discarded &lock = open->second;
+    ++lock.count;
+    if (!(flags & kLockReadOnly)) {
+        lock.start = std::min(lock.start, offset);
+        lock.end = std::max(lock.end, offset + size);
+    }
+    wr32(to, lock.block + offset);
+    return true;
+}
+
 // Queued draws read the unlocked contents, which a new lock leaves alone.
 ImportRun lock(X86 *c, ImportPlan &plan) {
+    if (discard(c, plan))
+        return ImportRun::done;
     const auto unlock = g_unlocks.find(arg(c, 0));
     plan.after = unlock != g_unlocks.end() ? unlock->second : 0;
     return ImportRun::beside;
 }
 
 void locked(const uint32_t *args, uint32_t eax) {
-    if (!eax)
-        g_locked.push_back(args[0]);
+    if (eax)
+        return;
+    g_locked.push_back(args[0]);
+    if (args[4] & kLockDiscard)
+        if (const uint32_t size = d3d9_shadow_buffer_size(args[0]))
+            g_buffers[args[0]] = {d3d9_buffer_id(args[0]), size};
 }
 
 ImportRun unlock(X86 *c, ImportPlan &plan) {
+    if (const auto open = g_discarded.find(arg(c, 0)); open != g_discarded.end()) {
+        if (--open->second.count == 0)
+            finish_discard(arg(c, 0));
+        return ImportRun::done;
+    }
     plan.position = &g_unlocks[arg(c, 0)];
     const auto lock = std::find(g_locked.begin(), g_locked.end(), arg(c, 0));
     if (lock != g_locked.end())
         g_locked.erase(lock);
     return ImportRun::later;
+}
+
+ImportRun lock_rect(X86 *c, ImportPlan &plan) {
+    check_foreign();
+    const uint32_t out = arg(c, 2), rect = arg(c, 3), flags = arg(c, 4);
+    const auto known = g_levels.find(arg(c, 0));
+    if (known == g_levels.end() || !known->second.copy)
+        return ImportRun::now;
+    Level &level = known->second;
+    if (level.open) {
+        plan.eax = kInvalidCall;
+        return ImportRun::done;
+    }
+    uint32_t region[] = {0, 0, level.info.width, level.info.height};
+    if (rect && gm_fits(rect, sizeof region))
+        std::memcpy(region, gm_ptr(rect), sizeof region);
+    std::memcpy(level.rect, region, sizeof region);
+    const bool usable = !arg(c, 1) && !(flags & ~kRectLockKnown) && out && gm_fits(out, 8) &&
+                        region[0] < region[2] && region[2] <= level.info.width &&
+                        region[1] < region[3] && region[3] <= level.info.height &&
+                        d3d9_texture_id(arg(c, 0)) == level.info.id;
+    level.block = usable ? take_block(level.block_bytes()) : 0;
+    if (!level.block) {
+        forget_level(known);
+        return ImportRun::now;
+    }
+    level.open = true;
+    level.read_only = (flags & kLockReadOnly) != 0;
+    wr32(out, level.pitch);
+    wr32(out + 4, level.copy + level.offset());
+    return ImportRun::done;
+}
+
+void rect_locked(const uint32_t *args, uint32_t eax) {
+    if (eax || args[1] || (args[4] & ~kRectLockKnown) || !discards_renamed() ||
+        g_levels.size() >= 16)
+        return;
+    D3d9Level info;
+    if (!d3d9_texture_level(args[0], &info))
+        return;
+    if (g_once_locked.size() > 4096)
+        g_once_locked.clear();
+    uint32_t &seen = g_once_locked[args[0]];
+    if (seen != info.id) {
+        seen = info.id;
+        return;
+    }
+    Level level;
+    level.info = info;
+    level.pitch = rd32(args[2]);
+    if (args[3])
+        for (uint32_t n = 0; n < 2; ++n)
+            level.rect[n] = rd32(args[3] + n * 4);
+    if (level.pitch < info.width * info.texel ||
+        uint64_t(level.pitch) * info.height > kMaxLevelBytes)
+        return;
+    level.learn_from = rd32(args[2] + 4) - level.offset();
+    if (gm_fits(level.learn_from, level.bytes()))
+        g_levels[args[0]] = level;
+}
+
+ImportRun unlock_rect(X86 *c, ImportPlan &) {
+    const auto known = g_levels.find(arg(c, 0));
+    if (known == g_levels.end())
+        return ImportRun::now;
+    Level &level = known->second;
+    if (!level.copy) {
+        level.copy = arg(c, 1) ? 0 : take_block(level.bytes());
+        if (level.copy)
+            std::memcpy(gm_ptr(level.copy), gm_ptr(level.learn_from), level.bytes());
+        else
+            g_levels.erase(known);
+        return ImportRun::now;
+    }
+    if (!level.open)
+        return ImportRun::now;
+    if (!level.read_only) {
+        const uint32_t row = level.row(), from = level.copy + level.offset();
+        for (uint32_t n = 0; n < level.rect[3] - level.rect[1]; ++n)
+            std::memcpy(gm_ptr(level.block + kRectBlockHeader + n * row),
+                        gm_ptr(from + n * level.pitch), row);
+        const uint32_t args[] = {arg(c, 0),     level.info.id, level.block,   level.rect[0],
+                                 level.rect[1], level.rect[2], level.rect[3], row};
+        import_queue_push_own(d3d9_replace_rect, args, 8, "texture contents");
+    }
+    release_block(level.block, level.block_bytes());
+    level.open = false;
+    if (level.stale)
+        forget_level(known);
+    return ImportRun::done;
 }
 
 uint64_t handle_key(uint32_t effect, uint32_t handle) {
@@ -450,6 +723,19 @@ void changed_targets(const uint32_t *, uint32_t) {
     forget_targets();
 }
 
+void changed_geometry(const uint32_t *, uint32_t) {
+    forget_geometry();
+}
+
+void changed_levels(const uint32_t *, uint32_t) {
+    forget_levels();
+}
+
+void changed_textures(const uint32_t *, uint32_t) {
+    forget_targets();
+    forget_levels();
+}
+
 void changed_all(const uint32_t *, uint32_t) {
     forget_all();
 }
@@ -494,6 +780,11 @@ const Rule kRules[] = {
     {"IDirect3DDevice9::GetRenderTarget", {get_target, got_target}},
     {"IDirect3DSurface9::GetDesc", {get_desc, got_desc}},
     {"IDirect3DSurface9::Release", {release_surface, surface_released}},
+    {"IDirect3DTexture9::LockRect", {lock_rect, rect_locked}},
+    {"IDirect3DTexture9::UnlockRect", {unlock_rect}},
+    {"IDirect3DSurface9::UnlockRect", {nullptr, changed_levels}},
+    {"IDirect3DDevice9::CreateVertexBuffer", {nullptr, changed_geometry}},
+    {"IDirect3DDevice9::CreateIndexBuffer", {nullptr, changed_geometry}},
     {"IDirect3DDevice9::TestCooperativeLevel", {test_device, device_tested}},
     {"IDirect3DDevice9::BeginScene", {later}},
     {"IDirect3DDevice9::EndScene", {later}},
@@ -530,7 +821,8 @@ const Rule kRules[] = {
 };
 
 const ImportPlanner *find(const char *, const char *name) {
-    static const ImportPlanner plain, targets{nullptr, changed_targets}, all{nullptr, changed_all};
+    static const ImportPlanner plain, targets{nullptr, changed_targets},
+        textures{nullptr, changed_textures}, all{nullptr, changed_all};
     for (const Rule &rule : kRules)
         if (std::strcmp(rule.name, name) == 0)
             return &rule.planner;
@@ -546,7 +838,13 @@ const ImportPlanner *find(const char *, const char *name) {
         return &plain;
     if (std::strstr(name, "Effect") || method == "Reset")
         return &all;
-    return &targets;
+    for (const char *kept :
+         {"Release", "CreateTexture", "CreateRenderTarget", "CreateDepthStencilSurface",
+          "CreateVertexDeclaration", "CreateVertexShader", "CreatePixelShader", "CreateQuery",
+          "GetData", "Issue"})
+        if (method == kept)
+            return &targets;
+    return &textures;
 }
 
 } // namespace

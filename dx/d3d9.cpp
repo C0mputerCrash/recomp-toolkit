@@ -6703,6 +6703,50 @@ static void buffer_unlock_wgpu(X86 *c) {
     com_ret(c, bridge_result(c, status));
 }
 
+static ComObj *d3d9_buffer(uint32_t address) {
+    ComObj *o = com_this(address);
+    return o && (o->kind == K_D3D9VB || o->kind == K_D3D9IB) && o->d3d9_resource ? o : nullptr;
+}
+
+uint32_t d3d9_buffer_id(uint32_t address) {
+    const ComObj *o = d3d9_buffer(address);
+    return o ? o->id : 0;
+}
+
+uint32_t d3d9_shadow_buffer_size(uint32_t address) {
+    ComObj *o = d3d9_buffer(address);
+    d3d9_gl::NativeResourceDescriptor descriptor;
+    if (!o || !d3d9_gl_device_for_resource(o) || !o->d3d9_resource->native_shadow_resources ||
+        !o->d3d9_resource->native_shadow_resources->descriptor(o->id, descriptor) ||
+        descriptor.byte_size > UINT32_MAX)
+        return 0;
+    return uint32_t(descriptor.byte_size);
+}
+
+void d3d9_replace_buffer(X86 *c) {
+    ComObj *o = d3d9_buffer(arg(c, 0));
+    const uint32_t id = arg(c, 1), offset = arg(c, 3), size = arg(c, 4);
+    const uint32_t from = arg(c, 2) + offset;
+    set_eax(c, D3DERR_INVALIDCALL);
+    if (!o || o->id != id || !gm_fits(from, size))
+        return;
+    auto &resource = *o->d3d9_resource;
+    auto *shadow = resource.native_shadow_resources;
+    auto current = shadow ? shadow->buffer_snapshot(id) : d3d9_gl::NativeResourceSnapshot{};
+    if (!current || !current.bytes || offset > current.bytes->size() ||
+        size > current.bytes->size() - offset)
+        return;
+    const uint8_t *bytes = gm_ptr(from);
+    const bool same = std::memcmp(current.bytes->data() + offset, bytes, size) == 0;
+    current = {};
+    if (!same && !shadow->update_buffer(id, offset, bytes, size)) {
+        resource.mark_native_buffer_shadow_dirty();
+        return;
+    }
+    resource.mark_native_buffer_shadow_clean(id);
+    set_eax(c, D3D_OK9);
+}
+
 void VB_Lock(X86 *c) {
     buffer_lock_wgpu(c);
 }
@@ -6945,6 +6989,105 @@ void Tex_LockRect(X86 *c) {
 }
 void Tex_UnlockRect(X86 *c) {
     level_unlock_wgpu(c, com_this_arg(c), 0, arg(c, 1));
+}
+
+static ComObj *d3d9_texture_2d(uint32_t address) {
+    ComObj *o = com_this(address);
+    return o && o->kind == K_D3D9TEXTURE && o->d3d9_resource ? o : nullptr;
+}
+
+uint32_t d3d9_texture_id(uint32_t address) {
+    const ComObj *o = d3d9_texture_2d(address);
+    return o ? o->id : 0;
+}
+
+bool d3d9_texture_level(uint32_t address, D3d9Level *level) {
+    SchedBaton baton;
+    ComObj *o = d3d9_texture_2d(address);
+    if (!o || !d3d9_guest_rect_owner(o))
+        return false;
+    const auto texture = o->d3d9_resource->texture_descriptor();
+    if (texture.status.code != recomp::d3d::StatusCode::Ok)
+        return false;
+    uint32_t texel = 0;
+    switch (texture.descriptor.format) {
+    case 28: // A8
+    case 50: // L8
+        texel = 1;
+        break;
+    case 23: // R5G6B5
+    case 25: // A1R5G5B5
+    case 26: // A4R4G4B4
+    case 51: // A8L8
+        texel = 2;
+        break;
+    case 21:  // A8R8G8B8
+    case 22:  // X8R8G8B8
+    case 114: // R32F
+        texel = 4;
+        break;
+    case 113: // A16B16G16R16F
+        texel = 8;
+        break;
+    case 116: // A32B32G32R32F
+        texel = 16;
+        break;
+    default:
+        return false;
+    }
+    *level = {o->id, texture.descriptor.width, texture.descriptor.height, texel};
+    return true;
+}
+
+bool d3d9_surface_size(uint32_t address, uint32_t *width, uint32_t *height) {
+    SchedBaton baton;
+    ComObj *s = com_this(address);
+    if (!s || s->kind != K_D3D9SURFACE)
+        return false;
+    if (s->d3d9_implicit) {
+        ComObj *dev = com_get(s->dev_d3d);
+        if (!dev || !dev->d3d9_device || s->d3d9_target_depth)
+            return false;
+        const auto result = dev->d3d9_device->backbuffer_descriptor();
+        *width = result.descriptor.width;
+        *height = result.descriptor.height;
+        return result.status.code == recomp::d3d::StatusCode::Ok && *width && *height;
+    }
+    ComObj *owner = s->d3d9_parent ? com_get(s->d3d9_parent) : nullptr;
+    if (!owner || !owner->d3d9_resource || s->d3d9_volume)
+        return false;
+    const auto level = owner->d3d9_resource->texture_level_descriptor(s->d3d9_face, s->d3d9_level);
+    *width = level.descriptor.width;
+    *height = level.descriptor.height;
+    return level.status.code == recomp::d3d::StatusCode::Ok && *width && *height;
+}
+
+void d3d9_replace_rect(X86 *c) {
+    SchedBaton baton;
+    const uint32_t texture = arg(c, 0), id = arg(c, 1), block = arg(c, 2), row = arg(c, 7);
+    const uint32_t rect[] = {arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6)};
+    const uint32_t rows = rect[3] - rect[1], out = block + 32, box = block + 40;
+    set_eax(c, D3DERR_INVALIDCALL);
+    if (d3d9_texture_id(texture) != id || !gm_fits(block, kRectBlockHeader + rows * row))
+        return;
+    const auto call = [&](void (*method)(X86 *), std::initializer_list<uint32_t> args) {
+        const uint32_t esp = c->r[R_ESP];
+        uint32_t to = block;
+        for (uint32_t value : args)
+            wr32(to += 4, value);
+        c->r[R_ESP] = block;
+        method(c);
+        c->r[R_ESP] = esp;
+        return c->r[R_EAX] == D3D_OK9;
+    };
+    for (uint32_t n = 0; n < 4; ++n)
+        wr32(box + n * 4, rect[n]);
+    if (!call(Tex_LockRect, {texture, 0, out, box, 0}))
+        return;
+    const uint32_t pitch = rd32(out), bits = rd32(out + 4);
+    for (uint32_t n = 0; n < rows; ++n)
+        std::memcpy(gm_ptr(bits + n * pitch), gm_ptr(block + kRectBlockHeader + n * row), row);
+    call(Tex_UnlockRect, {texture, 0});
 }
 
 static void autogen_set_filter(X86 *c) {
