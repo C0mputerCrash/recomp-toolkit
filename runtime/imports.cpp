@@ -864,9 +864,50 @@ struct QueueUse {
 struct QueuedImport {
     const ImportPlanner *planner = nullptr;
     const char *what = nullptr;
+    bool planned = false; // the planner may decide about a call
 };
 QueuedImport g_queued[TRAMP_MAX];
 thread_local bool t_records = false; // the main thread, once it may queue calls
+X86 *g_recorder = nullptr;           // its registers, once the queue runs
+
+void keep_args(X86 *c, const TrampDispatch &d, QueueUse &use) {
+    const uint32_t argc = d.argc >= ARGC_UNKNOWN ? 0 : std::min<uint32_t>(d.argc, IMPORT_PLAN_ARGS);
+    memcpy(use.args, gm_ptr(c->r[R_ESP] + 4), argc * 4);
+}
+
+// The calls imports_queue_call would hand to the planner, told apart with few reads.
+inline bool goes_to_planner(const X86 *c, uint32_t idx) {
+    return c == g_recorder && idx < TRAMP_MAX && g_queued[idx].planned &&
+           !(g_dispatch[idx].flags & kDispatchSlow) && !g_import_tracing.flags &&
+           !g_call_observer && !g_return_observer && import_queue_active() && sched_runs_free();
+}
+
+// True when the call needs nothing further from the caller.
+bool imports_plan_call(X86 *c, uint32_t idx, QueueUse &use) {
+    const TrampDispatch &d = g_dispatch[idx];
+    const QueuedImport &queued = g_queued[idx];
+    ImportPlan plan;
+    plan.graphics_only = queued.planner->graphics_only;
+    const ImportRun run = queued.planner->plan(c, plan);
+    if (run == ImportRun::later) {
+        ++recomp_import_calls;
+        import_queue_push(c, d.fn, d.argc, d.pop, plan, queued.what);
+        return true;
+    }
+    if (run == ImportRun::done) {
+        const uint32_t ret_addr = rd32(c->r[R_ESP]);
+        set_eax(c, plan.eax);
+        c->r[R_ESP] += d.pop;
+        c->eip = ret_addr;
+        return true;
+    }
+    if (run == ImportRun::beside)
+        import_queue_wait(plan.after);
+    else
+        import_queue_drain(queued.what);
+    keep_args(c, d, use);
+    return false;
+}
 
 // True when the call needs nothing further from the caller.
 bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
@@ -887,47 +928,27 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
         static std::deque<std::string> names;
         queued.what = names.emplace_back(tramp.desc).c_str();
         queued.planner = import_queue_planner(tramp.dll.c_str(), tramp.name.c_str());
+        queued.planned = queued.planner->plan != nullptr;
     }
     const ImportPlanner *planner = queued.planner;
-    const auto keep_args = [&] {
-        const uint32_t argc =
-            d.argc >= ARGC_UNKNOWN ? 0 : std::min<uint32_t>(d.argc, IMPORT_PLAN_ARGS);
-        memcpy(use.args, gm_ptr(c->r[R_ESP] + 4), argc * 4);
-    };
     use.planner = planner;
     use.active = import_queue_active();
     if (!use.active) {
-        keep_args();
+        keep_args(c, d, use);
         return false;
     }
+    g_recorder = c;
     if (planner->plan && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
         !(d.flags & kDispatchSlow) && !sched_in_atomic() && !sched_exit_begun()) {
-        ImportPlan plan;
-        plan.graphics_only = planner->graphics_only;
-        const ImportRun run = planner->plan(c, plan);
-        if (run == ImportRun::later) {
-            ++recomp_import_calls;
-            import_queue_push(c, d.fn, d.argc, d.pop, plan, queued.what);
-            return true;
-        }
-        if (run == ImportRun::beside) {
-            import_queue_wait(plan.after);
-            keep_args();
+        if (!imports_plan_call(c, idx, use))
             return false;
-        }
-        if (run == ImportRun::done) {
-            const uint32_t ret_addr = rd32(c->r[R_ESP]);
-            set_eax(c, plan.eax);
-            c->r[R_ESP] += d.pop;
-            c->eip = ret_addr;
-            sched_import_leave();
-            return true;
-        }
-    } else if (planner->plan) {
-        import_queue_note_foreign(); // the planner did not see this call
+        sched_import_leave();
+        return true;
     }
+    if (planner->plan)
+        import_queue_note_foreign(); // the planner did not see this call
     import_queue_drain(queued.what);
-    keep_args();
+    keep_args(c, d, use);
     return false;
 }
 
@@ -936,8 +957,15 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     if (!imports_is_trampoline(target))
         return false;
     const uint32_t idx = (target - TRAMP_BASE) / TRAMP_STRIDE;
-    if (idx < g_tramp_count && !g_import_tracing.flags && !g_call_observer && !g_return_observer &&
-        baton_free(g_dispatch[idx].flags)) {
+    QueueUse queue;
+    const bool planned = goes_to_planner(c, idx);
+    if (planned) {
+        queue.planner = g_queued[idx].planner;
+        queue.active = true;
+        if (imports_plan_call(c, idx, queue))
+            return true;
+    } else if (idx < g_tramp_count && !g_import_tracing.flags && !g_call_observer &&
+               !g_return_observer && baton_free(g_dispatch[idx].flags)) {
         if (t_records)
             import_queue_publish();
         const TrampDispatch d = g_dispatch[idx];
@@ -949,8 +977,7 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
         sched_import_leave();
         return true;
     }
-    QueueUse queue;
-    if (idx < g_tramp_count && (g_dispatch[idx].flags & kDispatchQueue) &&
+    if (!planned && idx < g_tramp_count && (g_dispatch[idx].flags & kDispatchQueue) &&
         (t_records || import_queue_enabled()) && imports_queue_call(c, idx, queue))
         return true;
     if (t_records)
@@ -1080,8 +1107,15 @@ Callbacks &callback_state() {
 }
 } // namespace
 
+// The size of this thread's callback stack.
+static thread_local uint32_t t_callback_depth = 0;
+
 uint32_t recomp_callback_depth(void) {
-    return (uint32_t)callback_state().stack.size();
+    return t_callback_depth;
+}
+
+const uint32_t *recomp_callback_depth_here() {
+    return &t_callback_depth;
 }
 
 void recomp_callback_truncate(uint32_t depth) {
@@ -1090,6 +1124,7 @@ void recomp_callback_truncate(uint32_t depth) {
         local.recycle(local.stack.back());
         local.stack.pop_back();
     }
+    t_callback_depth = (uint32_t)local.stack.size();
 }
 
 void recomp_callback_reset(X86 *c) {
@@ -1099,6 +1134,7 @@ void recomp_callback_reset(X86 *c) {
             local.recycle(local.stack[i]);
             local.stack.erase(local.stack.begin() + i);
         }
+    t_callback_depth = (uint32_t)local.stack.size();
 }
 
 void recomp_callback_return(X86 *c) {
@@ -1196,6 +1232,7 @@ uint32_t guest_call(X86 *c, uint32_t fn, const uint32_t *args, int nargs) {
     c->r[R_ESP] = esp;
     call->return_sp = esp;
     local.stack.push_back(call);
+    t_callback_depth = (uint32_t)local.stack.size();
     if (!RECOMP_SETJMP(call->env))
         recomp_run(c, fn);
     sched_attach();
@@ -1204,6 +1241,7 @@ uint32_t guest_call(X86 *c, uint32_t fn, const uint32_t *args, int nargs) {
     c->r[R_ESP] = call->saved_esp;
     c->eip = call->saved_eip;
     local.stack.pop_back();
+    t_callback_depth = (uint32_t)local.stack.size();
     local.recycle(call);
     return eax;
 }

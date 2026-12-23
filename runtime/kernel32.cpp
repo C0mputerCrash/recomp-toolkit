@@ -4432,6 +4432,10 @@ bool sched_exit_begun() {
     return g_exit_begun.load(std::memory_order_relaxed);
 }
 
+bool sched_runs_free() {
+    return t_detached && !t_atomic && !sched_exit_begun();
+}
+
 void sched_import_leave() {
     if (t_atomic || t_detached || !t_is_guest)
         return;

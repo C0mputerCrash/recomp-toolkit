@@ -473,6 +473,8 @@ void sched_main_always_detaches();
 bool sched_in_atomic();
 // True from the first request to end the process on.
 bool sched_exit_begun();
+// This guest thread runs without the baton, outside any atomic stretch, and nothing ends it.
+bool sched_runs_free();
 // Lets other guest threads run while the caller waits for the display or GPU.
 // sched_render_enter holds back their graphics calls until the wait is over.
 void sched_render_enter();

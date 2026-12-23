@@ -156,12 +156,16 @@ RecompEntryFn recomp_icall_resolve(uint32_t target) {
 
 void recomp_icall_miss(X86 *c, uint32_t target, uint32_t site) {
 #ifndef RECOMP_CHECK_CALL_FACTS
-    if (!recomp_observe_on && target - GUEST_SHIM_BASE >= GUEST_SHIM_END - GUEST_SHIM_BASE)
-        if (RecompEntryFn fn = recomp_icall_resolve(target)) {
+    if (!recomp_observe_on) {
+        if (target - GUEST_SHIM_BASE < GUEST_SHIM_END - GUEST_SHIM_BASE) {
+            if (!recomp_frame_watch && imports_dispatch(c, target))
+                return;
+        } else if (RecompEntryFn fn = recomp_icall_resolve(target)) {
             fn(c);
             recomp_return(c);
             return;
         }
+    }
 #endif
     recomp_icall_slow(c, target, site);
 }

@@ -132,9 +132,12 @@ void wait_for_work(uint64_t tail) {
         sched_import_leave();
         g_sleeps.fetch_add(1, std::memory_order_relaxed);
         std::unique_lock<std::mutex> lock(g_mutex);
-        g_worker_sleeps.store(true);
-        while (g_head.at.load() == tail && !sched_exit_begun())
+        for (;;) {
+            g_worker_sleeps.store(true); // import_queue_publish() clears it with every wake-up
+            if (g_head.at.load() != tail || sched_exit_begun())
+                break;
             g_work.wait_for(lock, std::chrono::milliseconds(4));
+        }
         g_worker_sleeps.store(false);
     }
     g_idle_ns.fetch_add(os_monotonic_ns() - start, std::memory_order_relaxed);
@@ -258,8 +261,10 @@ void import_queue_publish() {
         return;
     g_writer.shown = g_writer.end;
     g_head.at.store(g_writer.end);
-    if (g_worker_sleeps.load()) {
-        std::lock_guard<std::mutex> lock(g_mutex);
+    // Waking takes longer than the next few batches, and the woken thread needs the mutex.
+    if (g_worker_sleeps.load() && g_worker_sleeps.exchange(false)) {
+        g_mutex.lock();
+        g_mutex.unlock();
         g_work.notify_one();
     }
 }
@@ -334,8 +339,10 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
     std::memcpy(record, &header, sizeof header);
     const uint32_t esp = c->r[R_ESP];
     uint8_t *stack = record + kHeaderBytes;
+    const uint8_t *arguments = gm_ptr(esp);
+    for (uint32_t n = 0; n < frame; n += 16) // whole blocks; the stack goes on behind them
+        std::memcpy(stack + n, arguments + n, 16);
     std::memset(stack, 0, 4);
-    std::memcpy(stack + 4, gm_ptr(esp + 4), argc * 4);
     uint32_t at = kHeaderBytes + frame;
     for (uint32_t n = 0; n < plan.copies; ++n) {
         const ImportPlan::Copy &copy = plan.copy[n];
@@ -359,7 +366,6 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
     set_eax(c, plan.eax);
     c->r[R_ESP] = esp + pop;
     c->eip = ret_addr;
-    sched_import_leave();
 }
 
 void import_queue_push_own(void (*fn)(X86 *), const uint32_t *args, uint32_t argc,

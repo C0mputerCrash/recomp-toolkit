@@ -125,6 +125,9 @@ void imports_call_leaves_surfaces();
 // Parallel mode: prints which imports waited longest for the baton, then resets.
 void imports_report_waits(uint64_t frames);
 
+// Where the calling thread's recomp_callback_depth is kept, for as long as the thread lives.
+const uint32_t *recomp_callback_depth_here();
+
 // Trampoline for an already-known import, or 0. Does not allocate.
 uint32_t imports_trampoline_for(const char *dll, const char *name);
 // Like imports_trampoline_for but allocates on demand when the name is one of

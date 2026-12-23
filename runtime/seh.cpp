@@ -26,15 +26,15 @@ struct SehFrame {
     uint32_t registration;
     uint32_t establishing_eip;
     uint64_t generation;
-    bool orphan;
-    jmp_buf env;
-    uint32_t profile_depth;
     size_t dispatch_depth;
+    uint32_t profile_depth;
     uint32_t callback_depth;
     uint32_t landing_depth;
+    bool orphan;
     bool active_landing;
     bool retired;
     bool finished;
+    jmp_buf env;
 };
 
 // Heap records outlive guest callbacks, including those abandoned by longjmp.
@@ -67,6 +67,8 @@ struct SehState {
     static constexpr size_t pool_limit = 64;
     SehFrame *pool[pool_limit]{};
     size_t pool_size = 0;
+    const size_t pool_room = frame_pool_enabled() ? pool_limit : 0;
+    const uint32_t *const callback_depth = recomp_callback_depth_here();
 
     // The caller sets every other field; env stays uninitialised until setjmp.
     SehFrame *acquire_frame() {
@@ -76,7 +78,7 @@ struct SehState {
         return f;
     }
     void release_frame(SehFrame *f) {
-        if (frame_pool_enabled() && pool_size < pool_limit)
+        if (pool_size < pool_room)
             pool[pool_size++] = f;
         else
             delete f;
@@ -132,10 +134,13 @@ SehState::~SehState() {
 }
 thread_local SehState tls_storage;
 
-SehState &seh_state() {
-    if (RECOMP_UNLIKELY(!tls_pointer))
-        tls_pointer = &tls_storage;
+[[gnu::noinline]] SehState &first_seh_state() {
+    tls_pointer = &tls_storage;
     return *tls_pointer;
+}
+[[gnu::always_inline]] inline SehState &seh_state() {
+    SehState *state = tls_pointer;
+    return RECOMP_UNLIKELY(!state) ? first_seh_state() : *state;
 }
 #ifdef POPM_TESTING
 thread_local RecompSehUnhandledHook unhandled_hook = nullptr;
@@ -163,7 +168,7 @@ void trace_frames(X86 *c, const char *phase) {
     abort();
 }
 
-[[noreturn]] void invalid_chain(X86 *c, uint32_t reg, uint32_t target, const char *why) {
+[[noreturn, gnu::cold]] void invalid_chain(X86 *c, uint32_t reg, uint32_t target, const char *why) {
     LOGW("SEH: %s (registration=%08x target=%08x FS=%08x ESP=%08x)", why, reg, target, c->fs_base,
          c->r[R_ESP]);
     fatal_abort();
@@ -171,17 +176,22 @@ void trace_frames(X86 *c, const char *phase) {
 
 // Bounds come from this guest thread's TEB, so heap-backed worker stacks are
 // checked as strictly as the main stack. Validate before any registration read.
-uint32_t chain_head(X86 *c) {
+[[gnu::always_inline]] inline uint32_t chain_head(X86 *c) {
     if (!c->fs_base || !gm_valid(c->fs_base, 12))
         invalid_chain(c, 0, 0, "invalid TEB");
     return rd32(c->fs_base);
 }
 
-void validate_registration(X86 *c, uint32_t reg, uint32_t target) {
-    chain_head(c);
+// Only after chain_head, which checks the TEB.
+[[gnu::always_inline]] inline void check_registration(X86 *c, uint32_t reg, uint32_t target) {
     uint32_t lo = rd32(c->fs_base + 8), hi = rd32(c->fs_base + 4);
     if (lo >= hi || !gm_valid(lo, hi - lo) || hi - lo < 8 || reg < lo || reg > hi - 8 || (reg & 3))
         invalid_chain(c, reg, target, "registration outside guest stack");
+}
+
+void validate_registration(X86 *c, uint32_t reg, uint32_t target) {
+    chain_head(c);
+    check_registration(c, reg, target);
 }
 
 // Trivial automatic storage only: a handler can leave this walk by longjmp.
@@ -359,8 +369,8 @@ void recomp_seh_validate_chain_body(X86 *c, const char *phase, const char *detai
 jmp_buf *recomp_seh_frame_enter(X86 *c) {
     SehState &state = seh_state();
     recomp_seh_validate_chain(c, "enter", "");
-    uint32_t reg = chain_head(c);
-    validate_registration(c, reg, 0);
+    const uint32_t reg = chain_head(c);
+    check_registration(c, reg, 0);
     // A new registration at REG is the live chain head at the current stack
     // top: no older record of this thread at or below REG can still be live.
     // Such records are left behind when a split function's epilogue restored
@@ -382,9 +392,9 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
     f->registration = reg;
     f->generation = ++state.generation;
     f->establishing_eip = c->eip;
-    f->profile_depth = recomp_profile_depth();
+    f->profile_depth = recomp_profile_enabled ? recomp_profile_depth() : 0;
     f->dispatch_depth = state.dispatches.size();
-    f->callback_depth = recomp_callback_depth();
+    f->callback_depth = *state.callback_depth;
     state.frames.push_back(f); // individually allocated: growing the vector cannot move env
     LOGV("SEH enter: registration=%08x established=%08x ESP=%08x handler=%08x", f->registration,
          f->establishing_eip, c->r[R_ESP], rd32(f->registration + 4));
@@ -400,7 +410,7 @@ void recomp_seh_frame_orphan(X86 *c, uint64_t mark) {
     SehState &state = seh_state();
     for (SehFrame *f : state.frames)
         if (f->cpu == c && f->generation > mark && !f->retired &&
-            f->callback_depth == recomp_callback_depth() && f->registration >= c->r[R_ESP]) {
+            f->callback_depth == *state.callback_depth && f->registration >= c->r[R_ESP]) {
             f->orphan = true;
             LOGV("SEH orphan: registration=%08x established=%08x EIP=%08x ESP=%08x",
                  f->registration, f->establishing_eip, c->eip, c->r[R_ESP]);
@@ -434,7 +444,7 @@ void recomp_seh_frame_leave(X86 *c) {
     // are unlinked even when the stack has not yet passed them.
     const uint32_t head = chain_head(c), esp = c->r[R_ESP];
     const uint32_t limit = head > esp ? head : esp;
-    const uint32_t depth = recomp_callback_depth();
+    const uint32_t depth = *state.callback_depth;
     bool removed = false;
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *f = state.frames[i];
