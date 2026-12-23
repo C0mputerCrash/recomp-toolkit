@@ -25,6 +25,9 @@ constexpr uint32_t kFrameEnd = 2;
 constexpr uint32_t kFlags = kGraphicsOnly | kFrameEnd;
 // Showing every call to the other side moves a cache line between two cores each time.
 constexpr uint32_t kBatchBytes = 1024;
+// While the queue keeps up, only this much of the ring is used and stays in the cache.
+constexpr uint32_t kNearBytes = 128u << 10;
+constexpr uint32_t kLookBytes = 16u << 10;   // how often the main thread looks where it is
 constexpr size_t kHostStackBytes = 8u << 20; // a draw may compile a shader
 
 struct Header {
@@ -52,7 +55,7 @@ uint8_t *g_ring_host = nullptr;
 struct alignas(64) Writer {
     uint64_t end = 0;   // behind the last queued call
     uint64_t shown = 0; // how far the queue knows about them
-    uint64_t tail_seen = 0, frame_end = 0;
+    uint64_t tail_seen = 0, frame_end = 0, look_at = 0;
 } g_writer;
 thread_local bool t_worker = false;
 
@@ -151,7 +154,13 @@ uint32_t reserve(uint32_t bytes, uint64_t &head) {
     head = g_writer.end;
     const uint32_t offset = uint32_t(head % kRingBytes);
     const uint32_t rest = kRingBytes - offset;
-    const uint32_t skip = bytes + kHeaderBytes > rest ? rest : 0;
+    bool again = false;
+    if (head >= g_writer.look_at) {
+        g_writer.look_at = head + kLookBytes;
+        g_writer.tail_seen = g_tail.at.load(std::memory_order_acquire);
+        again = offset >= kNearBytes && head - g_writer.tail_seen <= kNearBytes / 2;
+    }
+    const uint32_t skip = again || bytes + kHeaderBytes > rest ? rest : 0;
     if (head + skip + bytes - g_writer.tail_seen > kRingBytes) {
         g_writer.tail_seen = g_tail.at.load(std::memory_order_acquire);
         if (head + skip + bytes - g_writer.tail_seen > kRingBytes) {

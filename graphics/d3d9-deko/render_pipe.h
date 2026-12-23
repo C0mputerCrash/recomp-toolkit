@@ -96,7 +96,7 @@ class RenderPipe final : private d3d9_gl::NativeResourceFollower {
     std::unique_ptr<std::uint8_t[]> ring_;
     // The caller's side.
     d3d9_gl::NativeStateWriter writer_;
-    std::uint64_t written_ = 0, begun_ = 0, last_present_ = 0;
+    std::uint64_t written_ = 0, begun_ = 0, last_present_ = 0, tail_seen_ = 0, look_at_ = 0;
     // The renderer's side.
     d3d9_gl::NativeD3d9Device mirror_;
     std::uint32_t token_ = 0;
@@ -113,7 +113,7 @@ class RenderPipe final : private d3d9_gl::NativeResourceFollower {
     std::string failure_;
 
     std::atomic<std::uint64_t> records_{0}, shared_bytes_{0}, full_ns_{0}, frame_ns_{0},
-        drain_ns_{0}, idle_ns_{0}, naps_{0};
+        drain_ns_{0}, idle_ns_{0}, naps_{0}, skipped_{0};
     std::uint64_t reported_frames_ = 0, reported_at_ = 0, reported_cpu_ = 0, reported_tail_ = 0;
 };
 

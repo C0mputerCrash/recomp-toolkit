@@ -40,6 +40,9 @@ namespace {
 
 constexpr std::size_t kRingBytes = 8u << 20;
 constexpr std::size_t kAlign = 16;
+// While the renderer keeps up, only this much of the ring is used and stays in the cache.
+constexpr std::size_t kNearBytes = 256u << 10;
+constexpr std::size_t kLookBytes = 32u << 10; // how often the caller looks where it is
 // A sleeping renderer is woken for this much work, not for every call.
 constexpr std::size_t kWakeBytes = 32u << 10;
 // Longer contents travel in memory of their own.
@@ -168,11 +171,22 @@ std::uint8_t *RenderPipe::begin(Kind kind, std::size_t bytes) {
     const std::size_t total = sizeof(Record) + bytes + kAlign;
     std::size_t offset = std::size_t(written_ % kRingBytes);
     const std::size_t rest = kRingBytes - offset;
-    const std::size_t skip = total > rest ? rest : 0;
-    if (written_ + skip + total - tail_.load(std::memory_order_acquire) > kRingBytes)
-        wait_until(std::min<std::uint64_t>(written_,
-                                           written_ + skip + total - kRingBytes + kRingBytes / 4),
-                   full_ns_);
+    bool again = false;
+    if (written_ >= look_at_) {
+        look_at_ = written_ + kLookBytes;
+        tail_seen_ = tail_.load(std::memory_order_acquire);
+        again = offset >= kNearBytes && written_ - tail_seen_ <= kNearBytes / 2;
+    }
+    const std::size_t skip = again || total > rest ? rest : 0;
+    if (written_ + skip + total - tail_seen_ > kRingBytes) {
+        tail_seen_ = tail_.load(std::memory_order_acquire);
+        if (written_ + skip + total - tail_seen_ > kRingBytes) {
+            wait_until(std::min<std::uint64_t>(written_, written_ + skip + total - kRingBytes +
+                                                             kRingBytes / 4),
+                       full_ns_);
+            tail_seen_ = tail_.load(std::memory_order_acquire);
+        }
+    }
     if (skip) {
         const Record filler{std::uint32_t(rest), Kind::skip};
         std::memcpy(ring_.get() + offset, &filler, sizeof filler);
@@ -455,6 +469,8 @@ void RenderPipe::loop() {
         if (record.kind != Kind::skip) {
             play(record, from);
             records_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            skipped_.fetch_add(record.bytes, std::memory_order_relaxed);
         }
         tail += record.bytes;
         tail_.store(tail);
@@ -624,7 +640,7 @@ void RenderPipe::report() {
                  (unsigned long long)reported_frames_, double(now - reported_at_) / ms,
                  double(cpu - reported_cpu_) / ms, double(idle_ns_.exchange(0)) / ms,
                  double(naps_.exchange(0)) / frames, double(records_.exchange(0)) / frames,
-                 double(tail - reported_tail_) / 1024.0 / frames,
+                 double(tail - reported_tail_ - skipped_.exchange(0)) / 1024.0 / frames,
                  double(shared_bytes_.exchange(0)) / 1024.0 / frames,
                  double(frame_ns_.exchange(0)) / ms, double(full_ns_.exchange(0)) / ms,
                  double(drain_ns_.exchange(0)) / ms);

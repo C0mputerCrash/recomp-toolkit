@@ -863,7 +863,7 @@ struct QueueUse {
 
 struct QueuedImport {
     const ImportPlanner *planner = nullptr;
-    std::string what;
+    const char *what = nullptr;
 };
 QueuedImport g_queued[TRAMP_MAX];
 thread_local bool t_records = false; // the main thread, once it may queue calls
@@ -884,7 +884,8 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     QueuedImport &queued = g_queued[idx];
     if (!queued.planner) {
         const Tramp &tramp = tramps()[idx];
-        queued.what = tramp.desc;
+        static std::deque<std::string> names;
+        queued.what = names.emplace_back(tramp.desc).c_str();
         queued.planner = import_queue_planner(tramp.dll.c_str(), tramp.name.c_str());
     }
     const ImportPlanner *planner = queued.planner;
@@ -906,7 +907,7 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
         const ImportRun run = planner->plan(c, plan);
         if (run == ImportRun::later) {
             ++recomp_import_calls;
-            import_queue_push(c, d.fn, d.argc, d.pop, plan, queued.what.c_str());
+            import_queue_push(c, d.fn, d.argc, d.pop, plan, queued.what);
             return true;
         }
         if (run == ImportRun::beside) {
@@ -925,7 +926,7 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     } else if (planner->plan) {
         import_queue_note_foreign(); // the planner did not see this call
     }
-    import_queue_drain(queued.what.c_str());
+    import_queue_drain(queued.what);
     keep_args();
     return false;
 }
