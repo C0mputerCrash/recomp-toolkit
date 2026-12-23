@@ -868,6 +868,21 @@ struct Renderer::Impl {
         Image *image = nullptr;
     };
     std::array<TextureBindingCache, d3d9_gl::native_sampler_slot_count> texture_bindings{};
+    // Bindings that a slot held before, valid while no image was discarded.
+    struct TextureHistory {
+        TextureBindingCache binding;
+        std::uint64_t discards = 0;
+    };
+    std::vector<TextureHistory> texture_history = std::vector<TextureHistory>(1024);
+    std::uint64_t image_discards = 1;
+    TextureHistory &texture_history_slot(std::uint32_t resource,
+                                         const std::array<std::uint32_t, 14> &states) {
+        std::uint64_t h = resource;
+        for (unsigned n = 1; n <= 11; ++n)
+            h = h * 0x100000001b3ull ^ states[n];
+        h *= 0x9e3779b185ebca87ull;
+        return texture_history[h >> 54];
+    }
     struct PreparedTextures {
         const d3d9_gl::NativeDeviceSnapshot *device = nullptr;
         const d3d9_gl::CpuShadowResources *resources = nullptr;
@@ -896,7 +911,23 @@ struct Renderer::Impl {
     std::uint64_t shader_revision = 0;
     std::map<const ShaderProgram *, std::uint32_t> shader_uploads;
     std::map<std::array<std::uint32_t, 12>, std::uint32_t> sampler_ids;
-    std::map<std::pair<std::uint32_t, std::uint64_t>, std::uint32_t> uploads;
+    struct UploadKey {
+        std::uint32_t id = 0, releases = 0;
+        std::uint64_t generation = 0;
+        bool operator==(const UploadKey &other) const {
+            return id == other.id && releases == other.releases && generation == other.generation;
+        }
+        std::uint64_t hash() const {
+            const auto h = (std::uint64_t(id) << 20 ^ generation) * 0x9e3779b185ebca87ull;
+            return h ^ (h >> 32);
+        }
+    };
+    BatchTable<UploadKey, std::uint32_t> uploads;
+    // An ID may return with an old generation, so its key counts releases too.
+    std::array<std::uint32_t, 256> upload_releases{};
+    UploadKey upload_key(std::uint32_t id, std::uint64_t generation) const {
+        return {id, upload_releases[id & (upload_releases.size() - 1)], generation};
+    }
     WindowUploadCache<> window_uploads;
     std::uint64_t metric_window_hits = 0, metric_window_uploads = 0, metric_window_bytes = 0,
                   metric_window_draws = 0;
@@ -2243,6 +2274,7 @@ struct Renderer::Impl {
         uploaded_blend_count = 0;
     }
     void discard_image(std::map<std::uint32_t, std::unique_ptr<Image>>::iterator it) {
+        ++image_discards;
         prepared_textures = {};
         retired_image_bytes[batch_slot] += it->second->allocation_size;
         retired_images[batch_slot].push_back(std::move(it->second));
@@ -3242,10 +3274,9 @@ struct Renderer::Impl {
             if (metrics)
                 ++metric_resident_fallbacks;
         }
-        auto key = std::make_pair(id, snapshot.generation);
-        auto it = uploads.find(key);
-        if (it != uploads.end()) {
-            gpu_address = address(it->second);
+        const auto key = upload_key(id, snapshot.generation);
+        if (const auto *uploaded = uploads.find(key)) {
+            gpu_address = address(*uploaded);
             return true;
         }
         std::uint32_t offset = 0;
@@ -3253,7 +3284,7 @@ struct Renderer::Impl {
             error = "deko3d upload arena exhausted";
             return false;
         }
-        uploads.emplace(key, offset);
+        uploads.insert(key, offset);
         gpu_address = address(offset);
         return true;
     }
@@ -3279,9 +3310,8 @@ struct Renderer::Impl {
                 ++metric_window_hits;
             return true;
         }
-        const auto full = uploads.find({id, snapshot.generation});
-        if (full != uploads.end()) {
-            gpu_address = address(full->second) + window.offset;
+        if (const auto *full = uploads.find(upload_key(id, snapshot.generation))) {
+            gpu_address = address(*full) + window.offset;
             return true;
         }
         std::uint32_t offset = 0;
@@ -4054,10 +4084,19 @@ struct Renderer::Impl {
             const auto slot = pixel ? n : 17u + n;
             auto &cached = texture_bindings[slot];
             const auto revision = resources.texture_revision();
-            const bool same_binding = cached.image && cached.owner == &resources &&
-                                      cached.resource == texture.value &&
-                                      cached.states == snapshot.sampler_states[slot] &&
-                                      cached.valid_states == snapshot.sampler_state_valid[slot];
+            const auto &states = snapshot.sampler_states[slot];
+            const auto matches = [&](const TextureBindingCache &binding) {
+                return binding.image && binding.owner == &resources &&
+                       binding.resource == texture.value && binding.states == states &&
+                       binding.valid_states == snapshot.sampler_state_valid[slot];
+            };
+            bool same_binding = matches(cached);
+            auto &history = texture_history_slot(texture.value, states);
+            if (!same_binding && history.discards == image_discards && matches(history.binding)) {
+                cached = history.binding;
+                cached.image->last_used_ns = frame_ns;
+                same_binding = true;
+            }
             auto use_cached = [&]() {
                 if (cached.image->rendered) {
                     texture_barrier_pending = true;
@@ -4079,6 +4118,7 @@ struct Renderer::Impl {
             const auto generation = resources.generation(texture.value);
             if (same_binding && cached.generation == generation && cached.lod == texture_lod) {
                 cached.revision = revision;
+                history = {cached, image_discards};
                 use_cached();
                 continue;
             }
@@ -4230,6 +4270,7 @@ struct Renderer::Impl {
                       snapshot.sampler_states[slot],
                       snapshot.sampler_state_valid[slot],
                       image};
+            history = {cached, image_discards};
         }
         prepared.device = &snapshot;
         prepared.resources = &resources;
@@ -6483,9 +6524,7 @@ void Renderer::release(std::uint32_t resource) {
         if (binding.resource == resource)
             binding = {};
     i.resident_buffers.erase(resource);
-    auto upload = i.uploads.lower_bound({resource, 0});
-    while (upload != i.uploads.end() && upload->first.first == resource)
-        upload = i.uploads.erase(upload);
+    ++i.upload_releases[resource & (i.upload_releases.size() - 1)];
     auto found = i.images.find(resource);
     if (found == i.images.end())
         return;
