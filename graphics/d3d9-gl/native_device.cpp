@@ -45,10 +45,9 @@ template <std::size_t N, typename Fn> void visit_set_bits(const std::bitset<N> &
 
 // Calls visit(first, end) for every run of set bits.
 template <std::size_t N, typename Fn>
-void visit_set_ranges(const std::bitset<N> &bits, Fn &&visit) {
-    const auto words = words_of(bits);
+void visit_set_ranges(const std::array<std::uint64_t, N> &words, Fn &&visit) {
     std::size_t first = 0, end = 0;
-    for (std::size_t base = 0; base < N; base += 64) {
+    for (std::size_t base = 0; base < N * 64; base += 64) {
         auto word = words[base / 64];
         while (word) {
             const auto low = unsigned(std::countr_zero(word));
@@ -90,7 +89,7 @@ bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> 
         copy(0, N);
         return changed;
     }
-    visit_set_ranges(mask, copy);
+    visit_set_ranges(words_of(mask), copy);
     return changed;
 }
 
@@ -243,24 +242,41 @@ struct FixedMaps {
 template <std::size_t Size>
 void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source, bool pixel,
                           std::uint64_t since, const std::array<float, Size> &values) {
-    std::bitset<Size / 4> written;
-    const auto &changes = source.constant_changes[pixel];
-    for (auto n = since; n != source.constant_revision[pixel]; ++n) {
-        const auto &change = changes[(n + 1) % changes.size()];
-        for (std::size_t index = change.first; index < change.end; ++index)
-            written.set(index);
-    }
     std::uint8_t *count_at = at;
     at += sizeof(std::uint32_t);
     std::uint32_t count = 0;
-    visit_set_ranges(written, [&](std::size_t first, std::size_t end) {
+    const auto emit = [&](std::size_t first, std::size_t end) {
         put(at, std::uint16_t(first));
         put(at, std::uint16_t(end));
         const auto bytes = (end - first) * 4 * sizeof(float);
         std::memcpy(at, values.data() + first * 4, bytes);
         at += bytes;
         ++count;
-    });
+    };
+    const auto &changes = source.constant_changes[pixel];
+    const auto revision = source.constant_revision[pixel];
+    if (revision - since == 1) {
+        const auto &change = changes[revision % changes.size()];
+        emit(change.first, change.end);
+    } else {
+        std::array<std::uint64_t, (Size / 4 + 63) / 64> written{};
+        constexpr auto full = ~std::uint64_t{0};
+        for (auto n = since; n != revision; ++n) {
+            const auto &change = changes[(n + 1) % changes.size()];
+            const unsigned first = change.first, last = change.end - 1u;
+            const auto lo = full << (first % 64);
+            const auto hi = full >> (63 - last % 64);
+            if (first / 64 == last / 64) {
+                written[first / 64] |= lo & hi;
+            } else {
+                written[first / 64] |= lo;
+                for (auto word = first / 64 + 1; word < last / 64; ++word)
+                    written[word] = full;
+                written[last / 64] |= hi;
+            }
+        }
+        visit_set_ranges(written, emit);
+    }
     std::memcpy(count_at, &count, sizeof count);
 }
 
