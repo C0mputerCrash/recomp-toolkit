@@ -65,29 +65,10 @@ void visit_set_ranges(const std::array<std::uint64_t, N> &words, Fn &&visit) {
         visit(first, end);
 }
 
-// Records what the current constant revision wrote.
-void note_constant_change(NativeDeviceSnapshot &snapshot, bool pixel, std::size_t first,
-                          std::size_t end) {
-    auto &changes = snapshot.constant_changes[pixel];
-    const auto revision = snapshot.constant_revision[pixel];
-    changes[revision % changes.size()] = {revision, static_cast<std::uint16_t>(first),
-                                          static_cast<std::uint16_t>(end)};
-}
-
-struct RegisterSpan {
-    NativeDeviceSnapshot &snapshot;
-    bool pixel;
-    std::size_t first = 0, end = 0;
-
-    void flush() const {
-        ++snapshot.constant_revision[pixel];
-        note_constant_change(snapshot, pixel, first, end);
-    }
-};
-
 template <std::size_t Stride, bool Compare, std::size_t N, typename T, std::size_t Size>
 bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> &source,
-                          std::array<T, Size> &destination, RegisterSpan *span = nullptr) {
+                          std::array<T, Size> &destination, std::size_t *changed_first = nullptr,
+                          std::size_t *changed_end = nullptr) {
     static_assert(Size == N * Stride);
     bool changed = false;
     auto copy = [&](std::size_t first, std::size_t end) {
@@ -98,14 +79,9 @@ bool copy_register_ranges(const std::bitset<N> &mask, const std::array<T, Size> 
                 return;
         }
         std::memcpy(destination.data() + offset, source.data() + offset, bytes);
-        if (span) {
-            if (!changed) {
-                span->first = first;
-            } else if (first - span->end >= 32) {
-                span->flush();
-                span->first = first;
-            }
-            span->end = end;
+        if (changed_first) {
+            *changed_first = changed ? std::min(*changed_first, first) : first;
+            *changed_end = changed ? std::max(*changed_end, end) : end;
         }
         changed = true;
     };
@@ -159,6 +135,15 @@ bool transform_changes_since(const NativeDeviceSnapshot &snapshot, std::uint64_t
         }
     }
     return false;
+}
+
+// Records what the current constant revision wrote.
+void note_constant_change(NativeDeviceSnapshot &snapshot, bool pixel, std::size_t first,
+                          std::size_t end) {
+    auto &changes = snapshot.constant_changes[pixel];
+    const auto revision = snapshot.constant_revision[pixel];
+    changes[revision % changes.size()] = {revision, static_cast<std::uint16_t>(first),
+                                          static_cast<std::uint16_t>(end)};
 }
 
 bool constant_changes_known(const NativeDeviceSnapshot &snapshot, bool pixel, std::uint64_t since) {
@@ -3018,14 +3003,14 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
                     : 0u;
             assign(other, next.pixel_shader, ps);
         }
-        RegisterSpan spans[] = {{next, false}, {next, true}};
+        std::array<std::size_t, 2> first{}, end{};
         std::array<bool, 2> floats{}, others{};
         floats[0] = copy_register_ranges<4, true>(block.vertex_float_constants,
                                                   block.values.vertex_float_constants,
-                                                  next.vertex_float_constants, &spans[0]);
+                                                  next.vertex_float_constants, &first[0], &end[0]);
         floats[1] = copy_register_ranges<4, true>(block.pixel_float_constants,
                                                   block.values.pixel_float_constants,
-                                                  next.pixel_float_constants, &spans[1]);
+                                                  next.pixel_float_constants, &first[1], &end[1]);
         others[0] = copy_register_ranges<4, true>(block.vertex_int_constants,
                                                   block.values.vertex_int_constants,
                                                   next.vertex_int_constants);
@@ -3041,10 +3026,9 @@ bool NativeDeviceState::apply_state_block(const NativeStateBlock &block) {
             constants[pixel] = floats[pixel] || others[pixel];
             if (!constants[pixel])
                 continue;
-            if (others[pixel])
-                ++next.constant_revision[pixel];
-            else
-                spans[pixel].flush();
+            ++next.constant_revision[pixel];
+            if (!others[pixel])
+                note_constant_change(next, pixel, first[pixel], end[pixel]);
         }
         vertex_layout |= stream_binding;
         geometry |= vertex_layout;
