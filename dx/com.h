@@ -318,6 +318,8 @@ struct ComObj {
     // A ref hook can release an owner's lifetime reference when only internal
     // references remain, avoiding device -> bound resource -> device cycles.
     int32_t internal_refs = 0;
+    // The rest, counted on its own: binding on the render thread leaves it alone.
+    int32_t guest_refs = 0;
     bool alive = false;
     uint32_t views[IF_COUNT] = {0}; // guest address of each interface view
     // The first view ever handed out. COM requires QueryInterface(IID_IUnknown)

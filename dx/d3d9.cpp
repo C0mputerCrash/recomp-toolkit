@@ -6713,6 +6713,11 @@ uint32_t d3d9_buffer_id(uint32_t address) {
     return o ? o->id : 0;
 }
 
+bool d3d9_buffer_last_reference(uint32_t address) {
+    const ComObj *o = d3d9_buffer(address);
+    return o && o->guest_refs == 1;
+}
+
 uint32_t d3d9_shadow_buffer_size(uint32_t address) {
     ComObj *o = d3d9_buffer(address);
     d3d9_gl::NativeResourceDescriptor descriptor;

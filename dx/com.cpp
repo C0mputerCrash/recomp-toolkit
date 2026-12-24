@@ -117,6 +117,7 @@ ComObj *com_new(ComKind kind) {
     o.id = (uint32_t)objects().size(); // ids are 1-based; 0 means none
     o.kind = kind;
     o.refs = 1;
+    o.guest_refs = 1;
     o.alive = true;
     publish_object(&o);
     return &o;
@@ -343,12 +344,14 @@ static void notify_refs(ComObj *o) {
 void com_addref(ComObj *o) {
     if (o) {
         ++o->refs;
+        ++o->guest_refs;
         notify_refs(o);
     }
 }
 void com_internalize(ComObj *o) {
     if (o) {
         ++o->internal_refs;
+        --o->guest_refs;
         notify_refs(o);
     }
 }
@@ -359,16 +362,7 @@ void com_retain_internal(ComObj *o) {
         notify_refs(o);
     }
 }
-void com_release_internal(ComObj *o) {
-    if (o) {
-        --o->internal_refs;
-        com_release(o);
-    }
-}
-
-int32_t com_release(ComObj *o) {
-    if (!o || !o->alive)
-        return 0;
+static int32_t drop_reference(ComObj *o) {
     if (--o->refs > 0) {
         // A hook may release an owner and recursively destroy this pinned
         // resource. Do not run a second destruction after notifying it.
@@ -381,6 +375,21 @@ int32_t com_release(ComObj *o) {
     }
     com_destroy(o);
     return 0;
+}
+
+void com_release_internal(ComObj *o) {
+    if (o) {
+        --o->internal_refs;
+        if (o->alive)
+            drop_reference(o);
+    }
+}
+
+int32_t com_release(ComObj *o) {
+    if (!o || !o->alive)
+        return 0;
+    --o->guest_refs;
+    return drop_reference(o);
 }
 
 void com_destroy(ComObj *o) {

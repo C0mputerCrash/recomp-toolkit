@@ -12,6 +12,8 @@ void d3d9_note_guest_frame();
 void d3d9_set_geometry(X86 *c);
 // The id of the vertex or index buffer at `address`, 0 for anything else.
 uint32_t d3d9_buffer_id(uint32_t address);
+// True when the next Release of the buffer is the guest's last one.
+bool d3d9_buffer_last_reference(uint32_t address);
 // Its size if its contents live in the shadow copy, else 0. Needs the baton.
 uint32_t d3d9_shadow_buffer_size(uint32_t address);
 // Takes over new contents: (buffer, id, guest copy of the whole buffer, offset, size).

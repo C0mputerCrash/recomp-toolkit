@@ -283,6 +283,11 @@ ImportRun later(X86 *, ImportPlan &) {
     return ImportRun::later;
 }
 
+// Reads what never changes, so queued calls do not matter.
+ImportRun beside(X86 *, ImportPlan &) {
+    return ImportRun::beside;
+}
+
 // The draw reads a buffer that is still locked from the guest's memory.
 ImportRun draw(X86 *, ImportPlan &) {
     ++g_draws;
@@ -428,7 +433,7 @@ ImportRun get_desc(X86 *c, ImportPlan &) {
     const auto known = g_known.surfaces.find(arg(c, 0));
     if (known == g_known.surfaces.end() || !known->second.described || !to ||
         !gm_fits(to, sizeof(SurfaceDesc)))
-        return ImportRun::now;
+        return ImportRun::beside;
     std::memcpy(gm_ptr(to), known->second.desc.data(), sizeof(SurfaceDesc));
     return ImportRun::done;
 }
@@ -545,6 +550,17 @@ ImportRun unlock(X86 *c, ImportPlan &plan) {
     const auto lock = std::find(g_locked.begin(), g_locked.end(), arg(c, 0));
     if (lock != g_locked.end())
         g_locked.erase(lock);
+    return ImportRun::later;
+}
+
+ImportRun release_buffer(X86 *c, ImportPlan &) {
+    const uint32_t buffer = arg(c, 0);
+    if (g_discarded.count(buffer) ||
+        std::find(g_locked.begin(), g_locked.end(), buffer) != g_locked.end() ||
+        !d3d9_buffer_last_reference(buffer))
+        return ImportRun::now;
+    flush_geometry(); // the device keeps a buffer alive that is bound
+    g_buffers.erase(buffer);
     return ImportRun::later;
 }
 
@@ -780,6 +796,10 @@ const Rule kRules[] = {
     {"IDirect3DDevice9::GetRenderTarget", {get_target, got_target}},
     {"IDirect3DSurface9::GetDesc", {get_desc, got_desc}},
     {"IDirect3DSurface9::Release", {release_surface, surface_released}},
+    {"IDirect3DVertexBuffer9::Release", {release_buffer, changed_geometry}},
+    {"IDirect3DIndexBuffer9::Release", {release_buffer, changed_geometry}},
+    {"IDirect3DTexture9::GetLevelDesc", {beside}},
+    {"IDirect3DTexture9::GetLevelCount", {beside}},
     {"IDirect3DTexture9::LockRect", {lock_rect, rect_locked}},
     {"IDirect3DTexture9::UnlockRect", {unlock_rect}},
     {"IDirect3DSurface9::UnlockRect", {nullptr, changed_levels}},
