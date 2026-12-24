@@ -3208,6 +3208,9 @@ struct D3d9HostDevice {
                                                          uint32_t level,
                                                          const recomp::d3d::D3d9Rect &rect,
                                                          bool rect_present, uint32_t color_key);
+    bool d3dx_surface_share(D3d9HostResource &target, uint32_t face, uint32_t level,
+                            const D3d9HostResource &source, uint32_t source_face,
+                            uint32_t source_level);
     recomp::d3d::Status d3dx_surface_store(D3d9HostResource &resource, uint32_t face,
                                            uint32_t level, const recomp::d3d::D3d9Rect &rect,
                                            bool rect_present,
@@ -4553,6 +4556,16 @@ D3d9HostDevice::d3dx_surface_read(D3d9HostResource &resource, uint32_t face, uin
                                   uint32_t color_key) {
     return recomp::d3d::d3d9_d3dx_surface_read(*value, *resource.value, face, level, rect,
                                                rect_present, color_key);
+}
+
+inline bool D3d9HostDevice::d3dx_surface_share(D3d9HostResource &target, uint32_t face,
+                                               uint32_t level, const D3d9HostResource &source,
+                                               uint32_t source_face, uint32_t source_level) {
+    if (!recomp::d3d::d3d9_d3dx_surface_share(*target.value, face, level, *source.value,
+                                              source_face, source_level))
+        return false;
+    target.mark_native_texture_shadow_dirty();
+    return true;
 }
 
 inline recomp::d3d::Status

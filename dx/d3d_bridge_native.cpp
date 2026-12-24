@@ -2660,6 +2660,23 @@ D3dxSurfaceReadResult d3d9_d3dx_surface_read(D3d9Device &, D3d9Resource &resourc
                     size_t(rw) * 4u);
     return {ok_status(), std::move(out_data)};
 }
+bool d3d9_d3dx_surface_share(D3d9Resource &target, uint32_t face, uint32_t level,
+                             const D3d9Resource &source, uint32_t source_face,
+                             uint32_t source_level) {
+    const auto format = [](const D3d9Resource &resource) {
+        return resource.resource_type == 1u ? resource.surface_desc.format
+                                            : resource.texture_desc.format;
+    };
+    auto *to = target.find_level(face, level);
+    const auto *from = source.find_level(source_face, source_level);
+    if (!to || !from || to == from || format(target) != format(source) ||
+        to->width != from->width || to->height != from->height || to->pitch != from->pitch ||
+        from->bytes.empty() || to->bytes.size() != from->bytes.size())
+        return false;
+    to->bytes = from->bytes;
+    ++to->generation;
+    return true;
+}
 Status d3d9_d3dx_surface_store(D3d9Device &, D3d9Resource &resource, uint32_t face, uint32_t level,
                                const D3d9Rect &rect, bool has_rect, const D3dxSurfaceData &data,
                                uint32_t) {

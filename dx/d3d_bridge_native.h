@@ -1187,6 +1187,10 @@ D3dxSurfaceReadResult d3d9_d3dx_surface_read(D3d9Device &device, D3d9Resource &r
                                              std::uint32_t face, std::uint32_t level,
                                              const D3d9Rect &rect, bool rect_present,
                                              std::uint32_t color_key);
+// Lets both levels use the same bytes; false when they differ in format or size.
+bool d3d9_d3dx_surface_share(D3d9Resource &target, std::uint32_t face, std::uint32_t level,
+                             const D3d9Resource &source, std::uint32_t source_face,
+                             std::uint32_t source_level);
 Status d3d9_d3dx_surface_store(D3d9Device &device, D3d9Resource &resource, std::uint32_t face,
                                std::uint32_t level, const D3d9Rect &rect, bool rect_present,
                                const D3dxSurfaceData &snapshot, std::uint32_t filter);

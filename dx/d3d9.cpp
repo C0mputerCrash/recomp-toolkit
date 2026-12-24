@@ -2646,6 +2646,12 @@ void X_D3DXLoadSurfaceFromSurface(X86 *c) {
         return;
     }
     uint32_t filter = arg(c, 6), color_key = arg(c, 7);
+    if (!dpresent && !spresent && !color_key &&
+        dev->d3d9_device->d3dx_surface_share(*downer->d3d9_resource, df, dl, *sowner->d3d9_resource,
+                                             sf, sl)) {
+        com_ret(c, 0);
+        return;
+    }
     recomp::d3d::D3dxSurfaceReadResult read = dev->d3d9_device->d3dx_surface_read(
         *sowner->d3d9_resource, sf, sl, srect, spresent, color_key);
     if (read.status.code != recomp::d3d::StatusCode::Ok) {
