@@ -37,12 +37,15 @@ struct Effect {
 
 using SurfaceDesc = std::array<uint8_t, 32>;
 
+// Facts about a surface end with it, the next one at its address has another number.
 struct Surface {
+    uint32_t id = 0;
     bool described = false;
     bool returned = false; // GetRenderTarget answered with this very address
     SurfaceDesc desc{};
-    uint32_t references = 0; // what its last Release answered
-    uint32_t borrowed = 0;   // queued GetRenderTarget calls not released yet
+    uint32_t references = 0;        // what its last Release answered
+    uint32_t borrowed = 0;          // queued GetRenderTarget calls not released yet
+    uint32_t width = 0, height = 0; // of a render target
 };
 
 // Sixteen streams and the index buffer.
@@ -51,8 +54,7 @@ using Buffers = std::array<uint32_t, 17>;
 struct Known {
     bool viewport_valid = false;
     Viewport viewport{};
-    uint32_t target = 0; // whose size the next GetViewport reports
-    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> target_sizes;
+    uint32_t target = 0;       // whose size the next GetViewport reports
     uint32_t bound_target = 0; // render target 0
     std::unordered_map<uint32_t, Surface> surfaces;
     std::unordered_map<uint32_t, Effect> effects;
@@ -248,10 +250,30 @@ void geometry_device(uint32_t device) {
 void forget_targets() {
     g_known.viewport_valid = false;
     g_known.target = 0;
-    g_known.target_sizes.clear();
     g_known.bound_target = 0;
     g_known.surfaces.clear();
     forget_geometry();
+}
+
+Surface *known_surface(uint32_t address) {
+    const auto known = g_known.surfaces.find(address);
+    if (known == g_known.surfaces.end())
+        return nullptr;
+    if (known->second.id == d3d9_surface_id(address))
+        return &known->second;
+    g_known.surfaces.erase(known);
+    return nullptr;
+}
+
+Surface *surface_at(uint32_t address) {
+    if (Surface *known = known_surface(address))
+        return known;
+    const uint32_t id = d3d9_surface_id(address);
+    if (!id)
+        return nullptr;
+    Surface &surface = g_known.surfaces[address];
+    surface.id = id;
+    return &surface;
 }
 
 void forget_all() {
@@ -377,25 +399,23 @@ ImportRun set_target(X86 *c, ImportPlan &) {
         return ImportRun::later;
     const uint32_t target = arg(c, 2);
     g_known.bound_target = target;
-    auto size = g_known.target_sizes.find(target);
-    uint32_t width = 0, height = 0;
-    if (size == g_known.target_sizes.end() && target && d3d9_surface_size(target, &width, &height))
-        size = g_known.target_sizes.insert({target, {width, height}}).first;
-    g_known.viewport_valid = size != g_known.target_sizes.end();
+    Surface *surface = surface_at(target);
+    if (surface && !surface->width && !d3d9_surface_size(target, &surface->width, &surface->height))
+        surface->width = 0;
+    g_known.viewport_valid = surface && surface->width;
     g_known.target = target;
     if (g_known.viewport_valid)
-        g_known.viewport = {0, 0, size->second.first, size->second.second, 0.0f, 1.0f};
+        g_known.viewport = {0, 0, surface->width, surface->height, 0.0f, 1.0f};
     return ImportRun::later;
 }
 
 // The queued call takes the reference and writes to the copied pointer.
 ImportRun get_target(X86 *c, ImportPlan &plan) {
     check_foreign();
-    const auto known = g_known.surfaces.find(g_known.bound_target);
-    if (arg(c, 1) || !g_known.bound_target || known == g_known.surfaces.end() ||
-        !known->second.returned || !known->second.references || !copy(c, plan, 2, sizeof(uint32_t)))
+    Surface *known = arg(c, 1) ? nullptr : known_surface(g_known.bound_target);
+    if (!known || !known->returned || !known->references || !copy(c, plan, 2, sizeof(uint32_t)))
         return ImportRun::now;
-    ++known->second.borrowed;
+    ++known->borrowed;
     wr32(arg(c, 2), g_known.bound_target);
     return ImportRun::later;
 }
@@ -406,44 +426,54 @@ void got_target(const uint32_t *args, uint32_t eax) {
     const uint32_t surface = rd32(args[2]);
     if (!g_known.bound_target)
         g_known.bound_target = surface;
-    if (surface && g_known.bound_target == surface)
-        g_known.surfaces[surface].returned = true;
+    if (Surface *known = g_known.bound_target == surface ? surface_at(surface) : nullptr)
+        known->returned = true;
 }
 
 ImportRun release_surface(X86 *c, ImportPlan &plan) {
     check_foreign();
-    const auto known = g_known.surfaces.find(arg(c, 0));
-    if (known == g_known.surfaces.end() || !known->second.borrowed)
+    Surface *known = known_surface(arg(c, 0));
+    if (!known || !known->borrowed)
         return ImportRun::now;
-    --known->second.borrowed;
-    plan.eax = known->second.references;
+    --known->borrowed;
+    plan.eax = known->references;
     return ImportRun::later;
 }
 
 void surface_released(const uint32_t *args, uint32_t eax) {
-    if (eax)
-        g_known.surfaces[args[0]].references = eax;
-    else
+    if (args[0] == g_known.bound_target && !eax)
         forget_targets();
+    else if (Surface *surface = eax ? surface_at(args[0]) : nullptr)
+        surface->references = eax;
+    else
+        g_known.surfaces.erase(args[0]);
+}
+
+// The new reference makes the next Release answer something else.
+void got_level(const uint32_t *args, uint32_t eax) {
+    forget_geometry();
+    forget_levels();
+    if (Surface *known = eax || !args[2] ? nullptr : known_surface(rd32(args[2])))
+        known->references = 0;
 }
 
 ImportRun get_desc(X86 *c, ImportPlan &) {
     check_foreign();
     const uint32_t to = arg(c, 1);
-    const auto known = g_known.surfaces.find(arg(c, 0));
-    if (known == g_known.surfaces.end() || !known->second.described || !to ||
-        !gm_fits(to, sizeof(SurfaceDesc)))
+    const Surface *known = known_surface(arg(c, 0));
+    if (!known || !known->described || !to || !gm_fits(to, sizeof(SurfaceDesc)))
         return ImportRun::beside;
-    std::memcpy(gm_ptr(to), known->second.desc.data(), sizeof(SurfaceDesc));
+    std::memcpy(gm_ptr(to), known->desc.data(), sizeof(SurfaceDesc));
     return ImportRun::done;
 }
 
 void got_desc(const uint32_t *args, uint32_t eax) {
     if (eax || !args[1])
         return;
-    Surface &surface = g_known.surfaces[args[0]];
-    std::memcpy(surface.desc.data(), gm_ptr(args[1]), sizeof(SurfaceDesc));
-    surface.described = true;
+    if (Surface *surface = surface_at(args[0])) {
+        std::memcpy(surface->desc.data(), gm_ptr(args[1]), sizeof(SurfaceDesc));
+        surface->described = true;
+    }
 }
 
 ImportRun get_viewport(X86 *c, ImportPlan &) {
@@ -461,8 +491,12 @@ void got_viewport(const uint32_t *args, uint32_t eax) {
     std::memcpy(&g_known.viewport, gm_ptr(args[1]), sizeof(Viewport));
     g_known.viewport_valid = true;
     const Viewport &v = g_known.viewport;
-    if (g_known.target && !v.x && !v.y && v.min_z == 0.0f && v.max_z == 1.0f)
-        g_known.target_sizes[g_known.target] = {v.width, v.height};
+    if (v.x || v.y || v.min_z != 0.0f || v.max_z != 1.0f)
+        return;
+    if (Surface *target = surface_at(g_known.target)) {
+        target->width = v.width;
+        target->height = v.height;
+    }
 }
 
 ImportRun present(X86 *c, ImportPlan &plan) {
@@ -735,15 +769,16 @@ void device_tested(const uint32_t *, uint32_t eax) {
     g_known.device_ready = !eax;
 }
 
-void changed_targets(const uint32_t *, uint32_t) {
-    forget_targets();
-}
-
 void changed_geometry(const uint32_t *, uint32_t) {
     forget_geometry();
 }
 
 void changed_levels(const uint32_t *, uint32_t) {
+    forget_levels();
+}
+
+void changed_contents(const uint32_t *, uint32_t) {
+    forget_geometry();
     forget_levels();
 }
 
@@ -798,6 +833,7 @@ const Rule kRules[] = {
     {"IDirect3DSurface9::Release", {release_surface, surface_released}},
     {"IDirect3DVertexBuffer9::Release", {release_buffer, changed_geometry}},
     {"IDirect3DIndexBuffer9::Release", {release_buffer, changed_geometry}},
+    {"IDirect3DTexture9::GetSurfaceLevel", {nullptr, got_level}},
     {"IDirect3DTexture9::GetLevelDesc", {beside}},
     {"IDirect3DTexture9::GetLevelCount", {beside}},
     {"IDirect3DTexture9::LockRect", {lock_rect, rect_locked}},
@@ -841,8 +877,9 @@ const Rule kRules[] = {
 };
 
 const ImportPlanner *find(const char *, const char *name) {
-    static const ImportPlanner plain, targets{nullptr, changed_targets},
-        textures{nullptr, changed_textures}, all{nullptr, changed_all};
+    static const ImportPlanner plain, geometry{nullptr, changed_geometry},
+        contents{nullptr, changed_contents}, textures{nullptr, changed_textures},
+        all{nullptr, changed_all};
     for (const Rule &rule : kRules)
         if (std::strcmp(rule.name, name) == 0)
             return &rule.planner;
@@ -863,7 +900,13 @@ const ImportPlanner *find(const char *, const char *name) {
           "CreateVertexDeclaration", "CreateVertexShader", "CreatePixelShader", "CreateQuery",
           "GetData", "Issue"})
         if (method == kept)
-            return &targets;
+            return &geometry;
+    // Neither the render target nor the viewport is theirs to change.
+    for (const char *kept :
+         {"CheckDeviceFormat", "D3DXLoadSurfaceFromSurface", "D3DXGetImageInfoFromFileInMemory",
+          "D3DXCreateTextureFromFileInMemoryEx"})
+        if (method == kept)
+            return &contents;
     return &textures;
 }
 

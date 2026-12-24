@@ -7050,6 +7050,13 @@ bool d3d9_texture_level(uint32_t address, D3d9Level *level) {
     return true;
 }
 
+uint32_t d3d9_surface_id(uint32_t address) {
+    if (!address || !gm_valid(address, COM_VIEW_SIZE) || rd32(address + COM_OFF_magic) != COM_MAGIC)
+        return 0;
+    const ComObj *s = com_get(rd32(address + COM_OFF_obj));
+    return s && s->kind == K_D3D9SURFACE ? s->id : 0;
+}
+
 bool d3d9_surface_size(uint32_t address, uint32_t *width, uint32_t *height) {
     SchedBaton baton;
     ComObj *s = com_this(address);

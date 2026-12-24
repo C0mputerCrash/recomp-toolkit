@@ -20,6 +20,8 @@ uint32_t d3d9_shadow_buffer_size(uint32_t address);
 void d3d9_replace_buffer(X86 *c);
 // The size of a color surface. False if it is unknown.
 bool d3d9_surface_size(uint32_t address, uint32_t *width, uint32_t *height);
+// Zero unless a surface lives there. No two objects ever share a number.
+uint32_t d3d9_surface_id(uint32_t address);
 // Level 0 of a 2D texture of an uncompressed format. `texel` is in bytes.
 struct D3d9Level {
     uint32_t id, width, height, texel;
