@@ -19,7 +19,7 @@
 namespace {
 
 constexpr uint32_t kRingBytes = 2u << 20;
-constexpr uint32_t kHeaderBytes = 32;
+constexpr uint32_t kHeaderBytes = 16;
 constexpr uint32_t kGraphicsOnly = 1;
 constexpr uint32_t kFrameEnd = 2;
 constexpr uint32_t kFlags = kGraphicsOnly | kFrameEnd;
@@ -31,11 +31,11 @@ constexpr uint32_t kLookBytes = 16u << 10;   // how often the main thread looks 
 constexpr size_t kHostStackBytes = 8u << 20; // a draw may compile a shader
 
 struct Header {
-    uint32_t bytes; // whole record; the rest of the ring when `fn` is null. Low bits: kFlags
+    uint32_t bytes; // whole record; the rest of the ring when target is null. Low bits: kFlags
     uint32_t eax;
-    void (*fn)(X86 *);
-    const char *what;
+    const ImportQueueTarget *target;
 };
+static_assert(sizeof(Header) <= kHeaderBytes);
 
 struct alignas(64) Position {
     std::atomic<uint64_t> at{0};
@@ -148,7 +148,8 @@ void note_failure(const Header &header, uint32_t eax) {
     g_failed.fetch_add(1, std::memory_order_relaxed);
     if (told < 16) {
         ++told;
-        LOGW("import queue: %s returned %08x, the caller saw %08x", header.what, eax, header.eax);
+        LOGW("import queue: %s returned %08x, the caller saw %08x", header.target->what, eax,
+             header.eax);
     }
 }
 
@@ -175,7 +176,7 @@ uint32_t reserve(uint32_t bytes, uint64_t &head) {
     }
     if (!skip)
         return offset;
-    const Header filler{skip, 0, nullptr, nullptr};
+    const Header filler{skip, 0, nullptr};
     std::memcpy(g_ring_host + offset, &filler, sizeof filler);
     head += skip;
     return 0;
@@ -219,7 +220,7 @@ void run_queue(X86 *c) {
             finish(tail); // this one may take long
             told = tail;
         }
-        if (header.fn) {
+        if (header.target) {
             if (header.bytes & kGraphicsOnly) {
                 if (sched_render_wanted())
                     release();
@@ -234,7 +235,7 @@ void run_queue(X86 *c) {
             }
             c->r[R_ESP] = g_ring + offset + kHeaderBytes;
             c->eip = 0;
-            header.fn(c);
+            header.target->fn(c);
             if (c->r[R_EAX] != header.eax)
                 note_failure(header, c->r[R_EAX]);
         }
@@ -318,8 +319,8 @@ void import_queue_stop() {
     g_stopped = true;
 }
 
-void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
-                       const ImportPlan &plan, const char *what) {
+void import_queue_push(X86 *c, const ImportQueueTarget *target, uint32_t argc, uint32_t pop,
+                       const ImportPlan &plan) {
     const uint32_t frame = round_up(4 + argc * 4);
     uint32_t bytes = kHeaderBytes + frame;
     for (uint32_t n = 0; n < plan.copies; ++n)
@@ -334,7 +335,7 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
 
     const uint32_t flags =
         (plan.graphics_only ? kGraphicsOnly : 0) | (plan.frame_end ? kFrameEnd : 0);
-    const Header header{bytes | flags, plan.eax, fn, what};
+    const Header header{bytes | flags, plan.eax, target};
     uint8_t *record = g_ring_host + offset;
     std::memcpy(record, &header, sizeof header);
     const uint32_t esp = c->r[R_ESP];
@@ -368,12 +369,11 @@ void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
     c->eip = ret_addr;
 }
 
-void import_queue_push_own(void (*fn)(X86 *), const uint32_t *args, uint32_t argc,
-                           const char *what) {
+void import_queue_push_own(const ImportQueueTarget *target, const uint32_t *args, uint32_t argc) {
     const uint32_t bytes = kHeaderBytes + round_up(4 + argc * 4);
     uint64_t head = 0;
     uint8_t *record = g_ring_host + reserve(bytes, head);
-    const Header header{bytes | kGraphicsOnly, 0, fn, what};
+    const Header header{bytes | kGraphicsOnly, 0, target};
     std::memcpy(record, &header, sizeof header);
     std::memset(record + kHeaderBytes, 0, 4);
     std::memcpy(record + kHeaderBytes + 4, args, argc * 4);

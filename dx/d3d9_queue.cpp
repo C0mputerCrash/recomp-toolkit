@@ -168,7 +168,8 @@ void queue_contents(uint32_t buffer, const Discarded &lock) {
     if (lock.start >= lock.end)
         return;
     const uint32_t args[] = {buffer, lock.id, lock.block, lock.start, lock.end - lock.start};
-    import_queue_push_own(d3d9_replace_buffer, args, 5, "buffer contents");
+    static constexpr ImportQueueTarget target{d3d9_replace_buffer, "buffer contents"};
+    import_queue_push_own(&target, args, 5);
 }
 
 void finish_discard(uint32_t buffer) {
@@ -232,7 +233,8 @@ void flush_geometry() {
     args[0] = g.device;
     args[1] = streams;
     args[2] = frequencies;
-    import_queue_push_own(d3d9_set_geometry, args, count, "geometry");
+    static constexpr ImportQueueTarget target{d3d9_set_geometry, "geometry"};
+    import_queue_push_own(&target, args, count);
 }
 
 void forget_geometry() {
@@ -679,7 +681,8 @@ ImportRun unlock_rect(X86 *c, ImportPlan &) {
                         gm_ptr(from + n * level.pitch), row);
         const uint32_t args[] = {arg(c, 0),     level.info.id, level.block,   level.rect[0],
                                  level.rect[1], level.rect[2], level.rect[3], row};
-        import_queue_push_own(d3d9_replace_rect, args, 8, "texture contents");
+        static constexpr ImportQueueTarget target{d3d9_replace_rect, "texture contents"};
+        import_queue_push_own(&target, args, 8);
     }
     release_block(level.block, level.block_bytes());
     level.open = false;

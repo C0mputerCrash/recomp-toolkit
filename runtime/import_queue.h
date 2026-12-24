@@ -52,11 +52,15 @@ inline bool import_queue_active() {
 bool import_queue_on_worker();
 void import_queue_start(X86 *c);
 void import_queue_stop(); // for good; the queue has to be drained
-void import_queue_push(X86 *c, void (*fn)(X86 *), uint32_t argc, uint32_t pop,
-                       const ImportPlan &plan, const char *what);
+// Both the target and its name must stay valid until the worker has finished.
+struct ImportQueueTarget {
+    void (*fn)(X86 *);
+    const char *what;
+};
+void import_queue_push(X86 *c, const ImportQueueTarget *target, uint32_t argc, uint32_t pop,
+                       const ImportPlan &plan);
 // Queues a graphics-only call of the graphics layer's own with the given stack arguments.
-void import_queue_push_own(void (*fn)(X86 *), const uint32_t *args, uint32_t argc,
-                           const char *what);
+void import_queue_push_own(const ImportQueueTarget *target, const uint32_t *args, uint32_t argc);
 // Main thread only: shows the queue the calls it does not know about yet. They are shown in
 // batches, so this has to happen before anything another thread could react to.
 void import_queue_publish();
