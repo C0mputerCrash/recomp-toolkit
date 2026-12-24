@@ -536,9 +536,8 @@ bool parse(const uint8_t *code, size_t len, Preshader &out, FxError &err) {
 }
 
 bool read_component(const Preshader &ps, const std::vector<std::array<float, 4>> &inputs,
-                    const std::vector<std::array<double, 4>> &output,
-                    const std::vector<std::array<double, 4>> &temp, const Operand &op,
-                    uint32_t component, double &val, FxError &err) {
+                    const std::vector<float> &output, const std::vector<float> &temp,
+                    const Operand &op, uint32_t component, double &val, FxError &err) {
     if (op.has_index) {
         err = unsupported("Preshader", "preshader relative addressing is not implemented");
         return false;
@@ -568,23 +567,19 @@ bool read_component(const Preshader &ps, const std::vector<std::array<float, 4>>
         return true;
     }
     case kTableOConst: {
-        const size_t reg = off / 4u;
-        const size_t lane = off % 4u;
-        if (reg >= output.size()) {
+        if (off >= output.size()) {
             err = invalid_data("preshader output register read is out of bounds");
             return false;
         }
-        val = output[reg][lane];
+        val = output[off];
         return true;
     }
     case kTableTemp: {
-        const size_t reg = off / 4u;
-        const size_t lane = off % 4u;
-        if (reg >= temp.size()) {
+        if (off >= temp.size()) {
             err = invalid_data("preshader temporary read is out of bounds");
             return false;
         }
-        val = temp[reg][lane];
+        val = temp[off];
         return true;
     }
     case kTableOBConst:
@@ -598,10 +593,9 @@ bool read_component(const Preshader &ps, const std::vector<std::array<float, 4>>
     }
 }
 
-bool write_component(std::vector<std::array<double, 4>> &output,
-                     std::vector<std::array<double, 4>> &temp, const Operand &op,
+bool write_component(std::vector<float> &output, std::vector<float> &temp, const Operand &op,
                      uint32_t component, double raw, FxError &err) {
-    const double val = double(float(raw));
+    const float val = float(raw);
     if (op.has_index) {
         err = unsupported("Preshader", "preshader relative addressing is not implemented");
         return false;
@@ -611,22 +605,20 @@ bool write_component(std::vector<std::array<double, 4>> &output,
         return false;
     }
     const uint32_t off = op.offset + component;
-    const size_t reg = off / 4u;
-    const size_t lane = off % 4u;
     if (op.table == kTableOConst) {
-        if (reg >= output.size()) {
+        if (off >= output.size()) {
             err = invalid_data("preshader output register write is out of bounds");
             return false;
         }
-        output[reg][lane] = val;
+        output[off] = val;
         return true;
     }
     if (op.table == kTableTemp) {
-        if (reg >= temp.size()) {
+        if (off >= temp.size()) {
             err = invalid_data("preshader temporary write is out of bounds");
             return false;
         }
-        temp[reg][lane] = val;
+        temp[off] = val;
         return true;
     }
     if (op.table == kTableOBConst || op.table == kTableOIConst) {
@@ -717,10 +709,10 @@ bool eval_op(uint32_t op, const std::array<double, kMaxInputs> &a, double &out, 
 }
 
 bool evaluate(const Preshader &ps, const std::vector<std::array<float, 4>> &inputs,
-              std::vector<float> &flat, FxError &err) {
-    static thread_local std::vector<std::array<double, 4>> temp, output;
-    temp.assign(ps.registers(kTableTemp), {0.0, 0.0, 0.0, 0.0});
-    output.assign(ps.registers(kTableOConst), {0.0, 0.0, 0.0, 0.0});
+              std::vector<float> &output, FxError &err) {
+    static thread_local std::vector<float> temp;
+    temp.assign(ps.registers(kTableTemp) * 4u, 0.f);
+    output.assign(ps.registers(kTableOConst) * 4u, 0.f);
     for (const auto &ins : ps.ins) {
         if (ins.op == 0x500u) {
             double sum = 0.0;
@@ -753,10 +745,6 @@ bool evaluate(const Preshader &ps, const std::vector<std::array<float, 4>> &inpu
                 return false;
         }
     }
-    flat.resize(output.size() * 4u);
-    for (size_t i = 0; i < output.size(); ++i)
-        for (size_t k = 0; k < 4u; ++k)
-            flat[i * 4u + k] = float(output[i][k]);
     return true;
 }
 
@@ -960,6 +948,10 @@ struct EfxTechnique {
     std::vector<uint32_t> annotations;
 };
 
+struct ShaderBinding {
+    uint32_t param, register_set, register_index, register_count;
+};
+
 struct EfxObject {
     std::vector<uint8_t> data;
     std::vector<uint8_t> param;
@@ -973,14 +965,13 @@ struct EfxObject {
     mutable FxError saved_outputs_error{};
 
     mutable bool ctab_params_init = false;
-    mutable std::vector<size_t> ctab_params;
+    mutable std::vector<ShaderBinding> bindings;
     mutable FxError ctab_params_error{};
 
     mutable bool preshader_init = false;
     mutable std::shared_ptr<CompiledPreshader> preshader;
     mutable FxError preshader_error{};
 
-    mutable bool layouts_init = false;
     mutable std::vector<LayoutEntry> layouts;
 
     mutable uint64_t const_version = 0;
@@ -3319,22 +3310,26 @@ bool apply_sampler_state(const D3dxEffect &effect, StateSink &sink, const EfxSta
 bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixel,
                             const EfxObject &object, ApplyCtx ctx, std::optional<uint64_t> changed,
                             FxError &err) {
-    const auto *ctab = object_ctab(object, err);
-    if (!ctab)
-        return false;
     if (!object.ctab_params_init) {
+        const auto *ctab = object_ctab(object, err);
+        if (!ctab)
+            return false;
+        std::vector<size_t> params;
+        if (ctab_params(effect, *ctab, "shader constant", params, object.ctab_params_error)) {
+            object.layouts = build_ctab_layouts(effect, *ctab, params);
+            object.bindings.reserve(ctab->size());
+            for (size_t i = 0; i < ctab->size(); ++i) {
+                const auto &c = (*ctab)[i];
+                object.bindings.push_back(
+                    {uint32_t(params[i]), c.register_set, c.register_index, c.register_count});
+            }
+            object.sampler_plans.resize(ctab->size());
+        }
         object.ctab_params_init = true;
-        FxError e{};
-        if (!ctab_params(effect, *ctab, "shader constant", object.ctab_params, e))
-            object.ctab_params_error = std::move(e);
     }
     if (object.ctab_params_error) {
         err = object.ctab_params_error;
         return false;
-    }
-    if (!object.layouts_init) {
-        object.layouts_init = true;
-        object.layouts = build_ctab_layouts(effect, *ctab, object.ctab_params);
     }
 
     bool samplers_settled = false;
@@ -3354,16 +3349,14 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
         }
         samplers_settled = !samplers_dirty;
     }
-    if (object.sampler_plans.size() != ctab->size())
-        object.sampler_plans.resize(ctab->size());
 
     auto stale = [&](size_t idx) {
         return !changed.has_value() || effect_param_version(effect, idx) > *changed;
     };
 
-    for (size_t i = 0; i < ctab->size(); ++i) {
-        const auto &c = (*ctab)[i];
-        const size_t idx = object.ctab_params[i];
+    for (size_t i = 0; i < object.bindings.size(); ++i) {
+        const auto &c = object.bindings[i];
+        const size_t idx = c.param;
         if (c.register_set == kD3dxrsFloat4) {
             if (stale(idx)) {
                 if (!sink.shader_registers(
@@ -3461,11 +3454,11 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
         object.dependencies_known = true;
         auto &constants = object.constant_dependencies;
         auto &samplers = object.sampler_dependencies;
-        for (size_t i = 0; i < ctab->size(); ++i) {
-            const size_t idx = object.ctab_params[i];
-            if ((*ctab)[i].register_set == kD3dxrsFloat4) {
+        for (const auto &binding : object.bindings) {
+            const size_t idx = binding.param;
+            if (binding.register_set == kD3dxrsFloat4) {
                 constants.push_back(idx);
-            } else if ((*ctab)[i].register_set == kD3dxrsSampler) {
+            } else if (binding.register_set == kD3dxrsSampler) {
                 const auto *states = sampler_param_states(effect, idx);
                 if (!states) {
                     object.dependencies_known = false;
