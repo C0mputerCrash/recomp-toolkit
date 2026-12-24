@@ -2517,8 +2517,27 @@ static inline void fprem_flags(uint16_t *status, unsigned bits, int incomplete) 
     *status = sw;
 }
 
+/* The remainder of A / B and the low bits of the quotient with one division.
+ * Below 2**52 the rounded quotient is off by one at most, and what is left
+ * over is a multiple of B's last bit no larger than B, so it is exact. */
+static inline int fprem_short(double A, double B, double *rest, unsigned *bits) {
+    double q, r;
+    if (!(A < B * 0x1p52 && A <= 0x1p900 && B >= 0x1p-900))
+        return 0;
+    q = trunc(A / B);
+    r = fma(-q, B, A);
+    if (r < 0.0) {
+        r += B;
+        q -= 1.0;
+    }
+    *rest = r;
+    *bits = (unsigned)((int64_t)q & 7);
+    return 1;
+}
+
 static inline double fprem_sw(uint16_t *sw, double a, double b, int ieee) {
     double A, B, r;
+    unsigned low;
     int ea, eb;
     if (b == 0.0 || isnan(a) || isnan(b) || isinf(a)) {
         *sw = (uint16_t)((*sw & (uint16_t)~0x4700u) | 0x0001u);
@@ -2530,6 +2549,10 @@ static inline double fprem_sw(uint16_t *sw, double a, double b, int ieee) {
     }
     A = fabs(a);
     B = fabs(b);
+    if (!ieee && fprem_short(A, B, &r, &low)) {
+        fprem_flags(sw, low, 0);
+        return a < 0 ? -r : r;
+    }
     ea = ilogb(A);
     eb = ilogb(B);
     if (ea - eb >= 64) {
