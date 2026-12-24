@@ -14,6 +14,7 @@
 #include "../../platform/os_switch_paths.h"
 #include "../../platform/os_switch_sampler.h"
 #include "../../platform/os_switch_thread.h"
+#include "../../platform/switch_code_pages.h"
 #include "../../platform/switch_memory.h"
 #include "../../runtime/layout.h"
 #include "../../runtime/loader.h"
@@ -1053,10 +1054,25 @@ uint32_t host_pad_state(HostPadState *out) {
 
 } // extern "C"
 
+// Runs before anything starts a thread, main() only waits meanwhile.
+static void enlarge_code_pages() {
+    const char *on = os_getenv("RECOMP_SWITCH_LARGE_PAGES");
+    if (!on || std::strcmp(on, "1"))
+        return;
+    SwitchCodePages pages;
+    const int moved = switch_code_pages_enlarge(&pages);
+    log_line("[switch] large pages for the program: moved=%d mib=%zu ms=%u rc=%08x "
+             "read_ns=%.1f->%.1f",
+             moved, pages.moved_bytes >> 20, pages.micros / 1000, pages.result,
+             pages.read_before / 10.0, pages.read_after / 10.0);
+    std::fflush(stderr);
+}
+
 static int switch_app_main(int argc, char **argv) {
     resolve_switch_paths(argc, argv);
     init_sd_logging();
     apply_switch_defaults();
+    enlarge_code_pages();
     apply_profile_settings();
     log_memory_info("startup");
 
