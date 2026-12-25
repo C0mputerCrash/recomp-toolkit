@@ -663,21 +663,21 @@ static void d3d9_ref_del(uint32_t id) {
     if (ComObj *o = com_get(id))
         com_release_internal(o);
 }
+static uint32_t d3d9_view_id(const std::unordered_map<uint32_t, uint32_t> &map, uint32_t handle) {
+    if (!handle)
+        return 0u;
+    auto it = map.find(handle);
+    return it == map.end() ? 0u : it->second;
+}
 static std::array<uint32_t, kD3d9BindingSlots>
 d3d9_binding_ids(ComObj *dev, const recomp::d3d::D3d9Bindings &bindings) {
     std::array<uint32_t, kD3d9BindingSlots> out{};
     std::copy(bindings.textures.begin(), bindings.textures.end(), out.begin());
     std::copy(bindings.streams.begin(), bindings.streams.end(), out.begin() + 16);
     out[32] = bindings.indices;
-    auto resolve = [&](const std::unordered_map<uint32_t, uint32_t> &map, uint32_t handle) {
-        if (!handle)
-            return 0u;
-        auto it = map.find(handle);
-        return it == map.end() ? 0u : it->second;
-    };
-    out[33] = resolve(dev->d3d9_device->shader_views, bindings.vertex_shader);
-    out[34] = resolve(dev->d3d9_device->shader_views, bindings.pixel_shader);
-    out[35] = resolve(dev->d3d9_device->decl_views, bindings.declaration);
+    out[33] = d3d9_view_id(dev->d3d9_device->shader_views, bindings.vertex_shader);
+    out[34] = d3d9_view_id(dev->d3d9_device->shader_views, bindings.pixel_shader);
+    out[35] = d3d9_view_id(dev->d3d9_device->decl_views, bindings.declaration);
 #if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
     std::copy(bindings.vertex_textures.begin(), bindings.vertex_textures.end(),
               out.begin() + kD3d9VertexTextureBindingSlot);
@@ -752,6 +752,40 @@ static void d3d9_refresh_bindings(ComObj *dev, bool effect_pass = false) {
     }();
     if (count_refreshes)
         recomp::d3d::d3d9_note_binding_refresh(live_unchanged && recording_unchanged, effect_pass);
+}
+static void d3d9_refresh_effect_bindings(ComObj *dev, bool pass) {
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
+    auto &host = *dev->d3d9_device;
+    const auto &native = recomp::d3d::d3d9_native_state(*host.value);
+    if (!host.recording_block && !native.recording_state_block()) {
+        const auto &state = native.snapshot();
+        if (pass && state.declaration)
+            d3d9_fvf_decl_view(dev, state.declaration);
+        std::array<uint32_t, kD3d9BindingSlots> released;
+        size_t count = 0;
+        auto bind = [&](size_t slot, uint32_t id) {
+            auto &current = host.live_bindings[slot];
+            if (current == id)
+                return;
+            if (id)
+                d3d9_ref_add(id);
+            if (current)
+                released[count++] = current;
+            current = id;
+        };
+        for (size_t i = 0; i < 16; ++i)
+            bind(i, state.textures[i]);
+        bind(33, d3d9_view_id(host.shader_views, state.vertex_shader));
+        bind(34, d3d9_view_id(host.shader_views, state.pixel_shader));
+        bind(35, d3d9_view_id(host.decl_views, state.declaration));
+        for (size_t i = 0; i < 4; ++i)
+            bind(kD3d9VertexTextureBindingSlot + i, state.textures[17 + i]);
+        for (size_t i = 0; i < count; ++i)
+            d3d9_ref_del(released[i]);
+        return;
+    }
+#endif
+    d3d9_refresh_bindings(dev, pass);
 }
 static void d3d9_bind_slot(ComObj *dev, size_t slot, uint32_t id) {
     D3d9HostDevice *host = dev->d3d9_device.get();
@@ -4616,7 +4650,7 @@ static uint32_t efx_run(X86 *c, ComObj *fx, ComObj *dev, recomp::d3d::D3dxEffect
         else {
             dev->d3d9_device->sync_native_state_from_bridge();
             if (result.bindings_changed)
-                d3d9_refresh_bindings(dev, true);
+                d3d9_refresh_effect_bindings(dev, true);
         }
     }
     recomp::d3d::d3dx_effect_recycle(*host->value, std::move(result.commands),
@@ -4715,7 +4749,7 @@ void Efx_End(X86 *c) {
         recomp::d3d::d3dx_effect_end(*host->value, *dev->d3d9_device->value);
     if (host->restores_state) {
         dev->d3d9_device->sync_native_state_from_bridge();
-        d3d9_refresh_bindings(dev);
+        d3d9_refresh_effect_bindings(dev, false);
     }
     host->restores_state = false;
     if (result.code == recomp::d3d::StatusCode::Ok)
