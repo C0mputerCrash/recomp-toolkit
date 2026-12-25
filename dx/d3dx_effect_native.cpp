@@ -789,18 +789,24 @@ struct EfxValue {
     std::vector<EfxState> sampler;
 };
 
-enum class RegisterShape : uint8_t { Copy, Transpose4x4, General };
+enum class RegisterShape : uint8_t {
+    Copy,
+    Transpose4x4,
+    Vector,
+    General,
+    InvalidClass,
+    InvalidSpan,
+    InvalidType
+};
 
 struct RegisterLayout {
-    size_t rows = 1;
-    size_t cols = 1;
-    size_t stride = 1;
-    bool columns = false;
-    size_t lanes = 0;
-    size_t valid = 0;
-    bool is_float = false;
-    uint32_t param_type = 0;
     size_t needed = 0;
+    uint32_t rows = 1;
+    uint32_t cols = 1;
+    uint32_t stride = 1;
+    uint32_t param_type = 0;
+    uint8_t lanes = 0;
+    bool columns = false;
     RegisterShape shape = RegisterShape::General;
 
     size_t index(size_t element, size_t reg, size_t lane) const {
@@ -832,8 +838,24 @@ struct RegisterLayout {
             std::memcpy(out, data, out_floats * 4u);
             return true;
         }
+        if (shape == RegisterShape::Vector) {
+            std::memcpy(out, data, 4u);
+            out[1] = out[2] = out[3] = 0.f;
+            if (lanes >= 2u)
+                std::memcpy(out + 1, data + 4u, 4u);
+            if (lanes == 3u)
+                std::memcpy(out + 2, data + 8u, 4u);
+            return true;
+        }
         if (shape == RegisterShape::Transpose4x4) {
-            for (size_t r = 0; r < regs; ++r) {
+            size_t r = 0;
+            for (; r + 4u <= regs; r += 4u) {
+                for (size_t col = 0; col < 4u; ++col)
+                    for (size_t row = 0; row < 4u; ++row)
+                        std::memcpy(out + r * 4u + col * 4u + row,
+                                    data + r * 16u + row * 16u + col * 4u, 4u);
+            }
+            for (; r < regs; ++r) {
                 const size_t base = (r / 4u * 16u + (r % 4u)) * 4u;
                 for (size_t lane = 0; lane < 4u; ++lane) {
                     float v = 0.f;
@@ -845,7 +867,8 @@ struct RegisterLayout {
         }
         std::fill_n(out, out_floats, 0.f);
         if (needed > 0) {
-            const size_t step = columns ? cols * 4u : 4u;
+            const size_t valid = columns ? cols : rows;
+            const size_t step = columns ? size_t(cols) * 4u : 4u;
             for (size_t r = 0; r < regs; ++r) {
                 const size_t element = r / stride;
                 const size_t reg = r % stride;
@@ -855,7 +878,7 @@ struct RegisterLayout {
                 for (size_t lane = 0; lane < lanes; ++lane) {
                     uint32_t word = 0;
                     std::memcpy(&word, data + idx, 4u);
-                    if (is_float) {
+                    if (param_type == kFxtFloat) {
                         std::memcpy(&out[r * 4u + lane], &word, 4u);
                     } else {
                         out[r * 4u + lane] = convert_u32(word);
@@ -868,17 +891,15 @@ struct RegisterLayout {
     }
 };
 
-struct LayoutEntry {
-    bool ok = false;
-    RegisterLayout layout{};
-    FxError error{};
+struct ShaderBinding {
+    uint32_t param, register_set, register_index, register_count;
 };
 
 struct CompiledPreshader {
     preshader::Preshader program;
-    std::vector<CtabConstInfo> constants;
+    std::vector<ShaderBinding> constants;
     std::vector<size_t> params;
-    std::vector<LayoutEntry> layouts;
+    std::vector<RegisterLayout> layouts;
     std::vector<uint32_t> outputs;
     std::vector<std::array<float, 4>> inputs = std::vector<std::array<float, 4>>(256u);
     bool has_cached = false;
@@ -948,10 +969,6 @@ struct EfxTechnique {
     std::vector<uint32_t> annotations;
 };
 
-struct ShaderBinding {
-    uint32_t param, register_set, register_index, register_count;
-};
-
 struct EfxObject {
     std::vector<uint8_t> data;
     std::vector<uint8_t> param;
@@ -972,7 +989,7 @@ struct EfxObject {
     mutable std::shared_ptr<CompiledPreshader> preshader;
     mutable FxError preshader_error{};
 
-    mutable std::vector<LayoutEntry> layouts;
+    mutable std::vector<RegisterLayout> layouts;
 
     mutable uint64_t const_version = 0;
     // The effect's parameter layout and shader table are immutable after loading.
@@ -2634,12 +2651,12 @@ bool sampler_uses_name(const D3dxEffect &effect, size_t index, const std::vector
     return false;
 }
 
-LayoutEntry build_register_layout(const EfxParam &param, const CtabConstInfo &constant) {
-    LayoutEntry out{};
-    const size_t rows = std::max(param.type_.rows, 1u);
-    const size_t cols = std::max(param.type_.cols, 1u);
+RegisterLayout build_register_layout(const EfxParam &param, const CtabConstInfo &constant) {
+    RegisterLayout layout{};
+    const uint32_t rows = std::max(param.type_.rows, 1u);
+    const uint32_t cols = std::max(param.type_.cols, 1u);
     const size_t count = constant.register_count;
-    size_t stride = 0;
+    uint32_t stride = 0;
     if (constant.class_ == kFxcMatrixColumns)
         stride = constant.columns;
     else if (constant.class_ == kFxcMatrixRows)
@@ -2647,21 +2664,21 @@ LayoutEntry build_register_layout(const EfxParam &param, const CtabConstInfo &co
     else if (constant.class_ == kFxcScalar || constant.class_ == kFxcVector)
         stride = 1u;
     else {
-        out.error = unsupported("BeginPass", "shader constant class is unsupported");
-        return out;
+        layout.shape = RegisterShape::InvalidClass;
+        return layout;
     }
-    if (stride == 0 || count > 256u || count > stride * std::max(constant.elements, 1u)) {
-        out.error = invalid_data("shader constant register span is invalid");
-        return out;
+    if (stride == 0 || count > 256u || count > size_t(stride) * std::max(constant.elements, 1u)) {
+        layout.shape = RegisterShape::InvalidSpan;
+        return layout;
     }
     const bool columns = constant.class_ == kFxcMatrixColumns;
-    const size_t lanes = columns ? std::min({size_t(constant.rows), rows, size_t(4u)})
-                                 : std::min({size_t(constant.columns), cols, size_t(4u)});
+    const size_t lanes = columns ? std::min<size_t>({size_t(constant.rows), rows, size_t(4u)})
+                                 : std::min<size_t>({size_t(constant.columns), cols, size_t(4u)});
     const size_t valid = columns ? cols : rows;
     if (lanes > 0 && valid > 0 && param.type_.type_ != kFxtFloat && param.type_.type_ != kFxtInt &&
         param.type_.type_ != kFxtBool) {
-        out.error = unsupported("BeginPass", "shader constant type is unsupported");
-        return out;
+        layout.shape = RegisterShape::InvalidType;
+        return layout;
     }
     const bool is_float = param.type_.type_ == kFxtFloat;
     RegisterShape shape = RegisterShape::General;
@@ -2671,14 +2688,13 @@ LayoutEntry build_register_layout(const EfxParam &param, const CtabConstInfo &co
         else if (columns && rows == 4u && cols == 4u)
             shape = RegisterShape::Transpose4x4;
     }
-    RegisterLayout layout{};
+    if (is_float && !columns && count == 1u && lanes > 0 && lanes < 4u)
+        shape = RegisterShape::Vector;
     layout.rows = rows;
     layout.cols = cols;
     layout.stride = stride;
     layout.columns = columns;
-    layout.lanes = lanes;
-    layout.valid = valid;
-    layout.is_float = is_float;
+    layout.lanes = uint8_t(lanes);
     layout.param_type = param.type_.type_;
     layout.shape = shape;
     if (lanes > 0) {
@@ -2689,19 +2705,20 @@ LayoutEntry build_register_layout(const EfxParam &param, const CtabConstInfo &co
             }
         }
     }
-    out.ok = true;
-    out.layout = layout;
-    return out;
+    return layout;
 }
 
-std::vector<LayoutEntry> build_ctab_layouts(const D3dxEffect &effect,
-                                            const std::vector<CtabConstInfo> &ctab,
-                                            const std::vector<size_t> &params) {
-    std::vector<LayoutEntry> out;
+void build_ctab_layouts(const D3dxEffect &effect, const std::vector<CtabConstInfo> &ctab,
+                        const std::vector<size_t> &params, std::vector<RegisterLayout> &out,
+                        std::vector<ShaderBinding> &bindings) {
+    bindings.reserve(ctab.size());
     out.reserve(ctab.size());
-    for (size_t i = 0; i < ctab.size(); ++i)
-        out.push_back(build_register_layout(effect.params[params[i]], ctab[i]));
-    return out;
+    for (size_t i = 0; i < ctab.size(); ++i) {
+        const auto &c = ctab[i];
+        bindings.push_back(
+            {uint32_t(params[i]), c.register_set, c.register_index, c.register_count});
+        out.push_back(build_register_layout(effect.params[params[i]], c));
+    }
 }
 
 bool ctab_params(const D3dxEffect &effect, const std::vector<CtabConstInfo> &ctab, const char *what,
@@ -2719,16 +2736,21 @@ bool ctab_params(const D3dxEffect &effect, const std::vector<CtabConstInfo> &cta
     return true;
 }
 
-bool constant_registers_into(const D3dxEffect &effect, size_t index, const LayoutEntry &entry,
+bool constant_registers_into(const D3dxEffect &effect, size_t index, const RegisterLayout &entry,
                              float *out, size_t out_floats, FxError &err) {
-    if (!entry.ok) {
-        err = entry.error;
+    if (entry.shape >= RegisterShape::InvalidClass) {
+        if (entry.shape == RegisterShape::InvalidClass)
+            err = unsupported("BeginPass", "shader constant class is unsupported");
+        else if (entry.shape == RegisterShape::InvalidSpan)
+            err = invalid_data("shader constant register span is invalid");
+        else
+            err = unsupported("BeginPass", "shader constant type is unsupported");
         return false;
     }
     bool found = false;
     bool ok = false;
     found = effect_with_numeric(effect, index, [&](const uint8_t *data, size_t len) {
-        ok = entry.layout.write(data, len, out, out_floats, err);
+        ok = entry.write(data, len, out, out_floats, err);
     });
     if (!found) {
         err = invalid_data("shader constant parameter has no numeric value");
@@ -2740,11 +2762,12 @@ bool constant_registers_into(const D3dxEffect &effect, size_t index, const Layou
 std::shared_ptr<CompiledPreshader> compile_preshader(const D3dxEffect &effect, const uint8_t *code,
                                                      size_t len, FxError &err) {
     auto compiled = std::make_shared<CompiledPreshader>();
+    std::vector<CtabConstInfo> constants;
     if (!preshader::parse(code, len, compiled->program, err) ||
-        !parse_ctab(code, len, compiled->constants, err) ||
-        !ctab_params(effect, compiled->constants, "preshader input", compiled->params, err))
+        !parse_ctab(code, len, constants, err) ||
+        !ctab_params(effect, constants, "preshader input", compiled->params, err))
         return nullptr;
-    compiled->layouts = build_ctab_layouts(effect, compiled->constants, compiled->params);
+    build_ctab_layouts(effect, constants, compiled->params, compiled->layouts, compiled->constants);
     compiled->outputs = compiled->program.output_registers();
     return compiled;
 }
@@ -3316,13 +3339,7 @@ bool apply_shader_constants(const D3dxEffect &effect, StateSink &sink, bool pixe
             return false;
         std::vector<size_t> params;
         if (ctab_params(effect, *ctab, "shader constant", params, object.ctab_params_error)) {
-            object.layouts = build_ctab_layouts(effect, *ctab, params);
-            object.bindings.reserve(ctab->size());
-            for (size_t i = 0; i < ctab->size(); ++i) {
-                const auto &c = (*ctab)[i];
-                object.bindings.push_back(
-                    {uint32_t(params[i]), c.register_set, c.register_index, c.register_count});
-            }
+            build_ctab_layouts(effect, *ctab, params, object.layouts, object.bindings);
             object.sampler_plans.resize(ctab->size());
         }
         object.ctab_params_init = true;
