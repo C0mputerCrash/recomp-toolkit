@@ -103,6 +103,7 @@ struct Sample {
     uint32_t loops = 1, remaining = 0;
     bool playing = false;
     bool starting = false; // handed to the host, no stop since
+    bool looping = false;  // handed to the host as an endless loop
     uint32_t eos_cb = 0;   // AIL_register_EOS_callback for a 2D sample
     bool eos_fired = false;
     int32_t stream = -1;
@@ -304,7 +305,7 @@ void sample_update_3d_mix() {
             sample_apply_mix(s);
 }
 
-void sample_play(Sample &s) {
+void sample_play(Sample &s, uint32_t start_offset = 0) {
     HostAudioPlay p{};
     p.channel = s.channel;
     // Another thread may give the sample a new image while this one is submitted.
@@ -314,7 +315,9 @@ void sample_play(Sample &s) {
     p.sample_rate = (int32_t)(s.rate ? s.rate : s.wave.rate);
     p.channels = s.wave.channels;
     p.bits = s.wave.bits;
-    p.loop = s.loops == 0 ? 1 : 0;
+    s.looping = s.loops == 0;
+    p.loop = s.looping ? 1 : 0;
+    p.start_offset = start_offset;
     p.volume = std::max(-10000, sample_volume(s));
     p.pan = s.is_3d ? sample3d_pan_mb(s) : miles_pan_mb(s.pan01);
     host_audio_set_reverb_send(s.channel, s.driver,
@@ -333,6 +336,17 @@ void sample_play(Sample &s) {
     s.starting = false;
     if (!s.playing)
         host_audio_stop(p.channel);
+}
+
+// Titles start a sample first and set its loop count right after, which Miles
+// applies to the sound that is already playing.
+void sample_set_loops(Sample &s, uint32_t loops) {
+    s.loops = s.remaining = loops;
+    if (!s.playing || s.looping == (loops == 0) || !s.wave.pcm_bytes)
+        return;
+    const uint32_t frame_bytes = std::max(1u, s.wave.channels * (s.wave.bits / 8u));
+    const uint32_t at = host_audio_played_bytes(s.channel) % s.wave.pcm_bytes;
+    sample_play(s, at - at % frame_bytes);
 }
 
 // The host loop flag is boolean. Finite repeats restart at completion on
@@ -1066,7 +1080,7 @@ void ail_set_sample_address(X86 *c) {
 
 void ail_set_sample_loop_count(X86 *c) {
     if (Sample *s = sample_for(arg(c, 0)))
-        s->loops = arg(c, 1);
+        sample_set_loops(*s, arg(c, 1));
     set_eax(c, 0);
 }
 
@@ -1894,7 +1908,7 @@ void ail_set_3D_sample_file(X86 *c) {
 
 void ail_set_3D_sample_loop_count(X86 *c) {
     if (Sample *s = sample_for(arg(c, 0)))
-        s->loops = arg(c, 1);
+        sample_set_loops(*s, arg(c, 1));
     set_eax(c, 0);
 }
 
