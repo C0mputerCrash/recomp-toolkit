@@ -32,6 +32,10 @@ struct ImportPlan {
 };
 
 struct ImportPlanner {
+    static ImportRun later(X86 *, ImportPlan &) {
+        return ImportRun::later;
+    }
+
     ImportRun (*plan)(X86 *c, ImportPlan &plan) = nullptr; // null: always now
     void (*ran)(const uint32_t *args, uint32_t eax) = nullptr;
     bool starts_queue = false;

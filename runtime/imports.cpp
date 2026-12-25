@@ -863,9 +863,8 @@ struct QueueUse {
 };
 
 struct QueuedImport {
-    const ImportPlanner *planner = nullptr;
+    ImportPlanner planner;
     const ImportQueueTarget *target = nullptr;
-    bool planned = false; // the planner may decide about a call
 };
 const ImportQueueTarget *queue_target(void (*fn)(X86 *), const char *what) {
     // Rebinding a trampoline must not change calls already in the ring.
@@ -873,7 +872,7 @@ const ImportQueueTarget *queue_target(void (*fn)(X86 *), const char *what) {
     targets.push_back({fn, what});
     return &targets.back();
 }
-QueuedImport g_queued[TRAMP_MAX];
+alignas(64) QueuedImport g_queued[TRAMP_MAX];
 thread_local bool t_records = false; // the main thread, once it may queue calls
 X86 *g_recorder = nullptr;           // its registers, once the queue runs
 
@@ -884,7 +883,7 @@ void keep_args(X86 *c, const TrampDispatch &d, QueueUse &use) {
 
 // The calls imports_queue_call would hand to the planner, told apart with few reads.
 inline bool goes_to_planner(const X86 *c, uint32_t idx) {
-    return c == g_recorder && idx < TRAMP_MAX && g_queued[idx].planned &&
+    return c == g_recorder && idx < TRAMP_MAX && g_queued[idx].planner.plan &&
            !(g_dispatch[idx].flags & kDispatchSlow) && !g_import_tracing.flags &&
            !g_call_observer && !g_return_observer && import_queue_active() && sched_runs_free();
 }
@@ -894,8 +893,9 @@ bool imports_plan_call(X86 *c, uint32_t idx, QueueUse &use) {
     const TrampDispatch &d = g_dispatch[idx];
     QueuedImport &queued = g_queued[idx];
     ImportPlan plan;
-    plan.graphics_only = queued.planner->graphics_only;
-    const ImportRun run = queued.planner->plan(c, plan);
+    plan.graphics_only = queued.planner.graphics_only;
+    const auto decide = queued.planner.plan;
+    const ImportRun run = decide == ImportPlanner::later ? ImportRun::later : decide(c, plan);
     if (run == ImportRun::later) {
         ++recomp_import_calls;
         if (RECOMP_UNLIKELY(queued.target->fn != d.fn))
@@ -932,14 +932,13 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
         t_records = true;
     }
     QueuedImport &queued = g_queued[idx];
-    if (!queued.planner) {
+    if (!queued.target) {
         const Tramp &tramp = tramps()[idx];
         static std::deque<std::string> names;
         queued.target = queue_target(d.fn, names.emplace_back(tramp.desc).c_str());
-        queued.planner = import_queue_planner(tramp.dll.c_str(), tramp.name.c_str());
-        queued.planned = queued.planner->plan != nullptr;
+        queued.planner = *import_queue_planner(tramp.dll.c_str(), tramp.name.c_str());
     }
-    const ImportPlanner *planner = queued.planner;
+    const ImportPlanner *planner = &queued.planner;
     use.planner = planner;
     use.active = import_queue_active();
     if (!use.active) {
@@ -969,7 +968,7 @@ bool imports_queue_call(X86 *c, uint32_t idx, QueueUse &use) {
     QueueUse queue;
     const bool planned = goes_to_planner(c, idx);
     if (planned) {
-        queue.planner = g_queued[idx].planner;
+        queue.planner = &g_queued[idx].planner;
         queue.active = true;
         if (imports_plan_call(c, idx, queue))
             return true;

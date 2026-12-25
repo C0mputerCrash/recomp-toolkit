@@ -303,10 +303,6 @@ bool copy(X86 *c, ImportPlan &plan, uint32_t index, uint64_t bytes) {
     return true;
 }
 
-ImportRun later(X86 *, ImportPlan &) {
-    return ImportRun::later;
-}
-
 // Reads what never changes, so queued calls do not matter.
 ImportRun beside(X86 *, ImportPlan &) {
     return ImportRun::beside;
@@ -815,15 +811,15 @@ const Rule kRules[] = {
     {"IDirect3DDevice9::SetStreamSource", {set_stream}},
     {"IDirect3DDevice9::SetStreamSourceFreq", {set_frequency}},
     {"IDirect3DDevice9::SetIndices", {set_indices}},
-    {"IDirect3DDevice9::SetVertexDeclaration", graphics(later)},
-    {"IDirect3DDevice9::SetFVF", {later}},
-    {"IDirect3DDevice9::SetVertexShader", graphics(later)},
-    {"IDirect3DDevice9::SetPixelShader", graphics(later)},
-    {"IDirect3DDevice9::SetTexture", graphics(later)},
-    {"IDirect3DDevice9::SetRenderState", graphics(later)},
-    {"IDirect3DDevice9::SetSamplerState", graphics(later)},
-    {"IDirect3DDevice9::SetTextureStageState", graphics(later)},
-    {"IDirect3DDevice9::SetDepthStencilSurface", {later}},
+    {"IDirect3DDevice9::SetVertexDeclaration", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetFVF", {ImportPlanner::later}},
+    {"IDirect3DDevice9::SetVertexShader", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetPixelShader", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetTexture", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetRenderState", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetSamplerState", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetTextureStageState", graphics(ImportPlanner::later)},
+    {"IDirect3DDevice9::SetDepthStencilSurface", {ImportPlanner::later}},
     {"IDirect3DDevice9::SetScissorRect", graphics(with_block<1, 16>)},
     {"IDirect3DDevice9::SetTransform", graphics(with_block<2, 64>)},
     {"IDirect3DDevice9::SetVertexShaderConstantF", graphics(with_array<2, 3, 16>)},
@@ -845,8 +841,8 @@ const Rule kRules[] = {
     {"IDirect3DDevice9::CreateVertexBuffer", {nullptr, changed_geometry}},
     {"IDirect3DDevice9::CreateIndexBuffer", {nullptr, changed_geometry}},
     {"IDirect3DDevice9::TestCooperativeLevel", {test_device, device_tested}},
-    {"IDirect3DDevice9::BeginScene", {later}},
-    {"IDirect3DDevice9::EndScene", {later}},
+    {"IDirect3DDevice9::BeginScene", {ImportPlanner::later}},
+    {"IDirect3DDevice9::EndScene", {ImportPlanner::later}},
     {"IDirect3DDevice9::Clear", {clear}},
     {"IDirect3DDevice9::StretchRect", {stretch}},
     {"IDirect3DDevice9::DrawPrimitive", graphics(draw)},
@@ -872,10 +868,10 @@ const Rule kRules[] = {
     {"ID3DXEffect::SetMatrixTranspose", graphics(set_block<64>, learn_handle)},
     {"ID3DXEffect::SetMatrixTransposeArray", graphics(set_blocks<64>, learn_handle)},
     {"ID3DXEffect::Begin", graphics(begin, began)},
-    {"ID3DXEffect::BeginPass", graphics(later)},
-    {"ID3DXEffect::CommitChanges", graphics(later)},
-    {"ID3DXEffect::EndPass", graphics(later)},
-    {"ID3DXEffect::End", graphics(later)},
+    {"ID3DXEffect::BeginPass", graphics(ImportPlanner::later)},
+    {"ID3DXEffect::CommitChanges", graphics(ImportPlanner::later)},
+    {"ID3DXEffect::EndPass", graphics(ImportPlanner::later)},
+    {"ID3DXEffect::End", graphics(ImportPlanner::later)},
     {"ID3DXEffect::SetStateManager", {nullptr, manager_set}},
 };
 
