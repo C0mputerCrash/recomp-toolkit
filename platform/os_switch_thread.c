@@ -127,11 +127,29 @@ void os_thread_exit(void) {
 
 void os_thread_prefer_performance(void) {}
 
-void os_thread_yield(void) {
-    svcSleepThread(YieldType_WithCoreMigration);
-}
+enum { lead_priority = 0x2c, worker_priority = 0x3b, main_core = 0, lead_cores = 0x6 };
 
 static uint32_t used_cores = 0x7;
+static Handle main_thread = INVALID_HANDLE;
+static struct {
+    Handle thread;
+    int core;
+} leads[4];
+static unsigned lead_count;
+static bool main_reserved;
+static Mutex cores_mutex;
+static atomic_bool main_has_core;
+static _Thread_local bool is_main;
+static _Thread_local int first_core = 1;
+
+bool os_thread_has_core(void) {
+    return is_main && atomic_load_explicit(&main_has_core, memory_order_relaxed);
+}
+
+void os_thread_yield(void) {
+    // Yielding passes over the threads of lower priority.
+    svcSleepThread(os_thread_has_core() ? 20000 : YieldType_WithCoreMigration);
+}
 
 uint32_t os_switch_use_cores(bool spare, uint32_t *allowed) {
     u64 mask = 0;
@@ -141,17 +159,50 @@ uint32_t os_switch_use_cores(bool spare, uint32_t *allowed) {
     const uint32_t cores = (uint32_t)mask & (spare ? 0xf : 0x7);
     if (cores & 1u && R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, cores)))
         used_cores = cores;
+    main_thread = threadGetCurHandle();
+    is_main = true;
     return used_cores;
+}
+
+static void place_lead(unsigned index) {
+    svcSetThreadCoreMask(leads[index].thread, leads[index].core,
+                         main_reserved ? lead_cores : used_cores);
+}
+
+bool os_switch_reserve_main_core(bool reserve) {
+    mutexLock(&cores_mutex);
+    if (main_thread != INVALID_HANDLE && (used_cores & lead_cores) == lead_cores &&
+        reserve != main_reserved) {
+        const Result rc =
+            svcSetThreadPriority(main_thread, reserve ? lead_priority : worker_priority);
+        if (R_SUCCEEDED(rc)) {
+            main_reserved = reserve;
+            svcSetThreadCoreMask(main_thread, main_core, reserve ? 1u << main_core : used_cores);
+            for (unsigned n = 0; n < lead_count; ++n)
+                place_lead(n);
+            atomic_store_explicit(&main_has_core, reserve, memory_order_relaxed);
+        }
+    }
+    const bool reserved = main_reserved;
+    mutexUnlock(&cores_mutex);
+    return reserved;
 }
 
 void os_thread_spread(unsigned index) {
     // Core 0 is the main thread's first choice.
-    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1 + (int)(index & 1u), used_cores);
+    first_core = 1 + (int)(index & 1u);
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, first_core, used_cores);
 }
 
 void os_thread_lead(void) {
-    // The main thread's priority. libnx starts every pthread at 0x3b.
-    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2c);
+    svcSetThreadPriority(CUR_THREAD_HANDLE, lead_priority);
+    mutexLock(&cores_mutex);
+    if (lead_count < sizeof leads / sizeof *leads) {
+        leads[lead_count].thread = threadGetCurHandle();
+        leads[lead_count].core = first_core;
+        place_lead(lead_count++);
+    }
+    mutexUnlock(&cores_mutex);
 }
 
 uint32_t os_thread_cpu_token(void) {

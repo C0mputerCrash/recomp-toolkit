@@ -35,6 +35,8 @@ void os_thread_prefer_performance(void);
 void os_thread_spread(unsigned index);
 // Runs the calling thread ahead of the other worker threads.
 void os_thread_lead(void);
+// True for a main thread with a core to itself, which need not make room for others.
+bool os_thread_has_core(void);
 // Time a thread has spent on a core, by the token it took itself. 0 is unknown.
 uint32_t os_thread_cpu_token(void);
 uint64_t os_thread_cpu_ns(uint32_t token);

@@ -20,6 +20,12 @@ int os_switch_reap_detached(size_t *pending);
 // kernel allows in `allowed`.
 uint32_t os_switch_use_cores(bool spare, uint32_t *allowed);
 
+// Gives the thread that called os_switch_use_cores the first core and the priority
+// of the leading threads, which then keep to the second and third core. Otherwise
+// it is one of many: libnx starts it as a pthread, at the lowest priority.
+// Any thread may switch between the two. Returns whether the main thread has its core.
+bool os_switch_reserve_main_core(bool reserve);
+
 #ifdef __cplusplus
 }
 #endif

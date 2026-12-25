@@ -4462,7 +4462,7 @@ static void sched_parallel_checkpoint() {
         // Switch cores do not preempt threads of equal priority.
         static thread_local uint32_t rounds = 0;
         static thread_local double yielded = 0.0;
-        if (++rounds % 16 == 0) {
+        if (++rounds % 16 == 0 && !os_thread_has_core()) {
             const double now = sched_now();
             if (now - yielded >= 0.002) {
                 yielded = now;

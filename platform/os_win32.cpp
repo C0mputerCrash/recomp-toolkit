@@ -199,6 +199,9 @@ void os_thread_prefer_performance(void) {
 }
 void os_thread_spread(unsigned) {}
 void os_thread_lead(void) {}
+bool os_thread_has_core(void) {
+    return false;
+}
 uint32_t os_thread_cpu_token(void) {
     return GetCurrentThreadId();
 }

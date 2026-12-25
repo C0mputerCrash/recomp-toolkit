@@ -913,6 +913,9 @@ bool ensure_fallback_gl() {
     return true;
 }
 
+bool g_main_core = false;
+bool g_compare_main_core = false; // take turns, so that one run shows the difference
+
 // One line per 10 s of presenting marks load phases without the profiler.
 void note_timeline() {
     static double last_t = 0.0;
@@ -921,7 +924,10 @@ void note_timeline() {
     if (g_present_count != 1 && t - last_t < 10.0)
         return;
     const double fps = t > last_t ? double(g_present_count - last_presents) / (t - last_t) : 0.0;
-    log_line("[timeline] t=%.1fs presents=%" PRIu64 " fps=%.2f", t, g_present_count, fps);
+    log_line("[timeline] t=%.1fs presents=%" PRIu64 " fps=%.2f main_core=%d", t, g_present_count,
+             fps, int(g_main_core));
+    if (g_compare_main_core)
+        g_main_core = os_switch_reserve_main_core(!g_main_core);
     if (g_sample_timeline_clocks && last_presents)
         switch_system_profile_status();
     last_t = t;
@@ -1094,6 +1100,13 @@ static int switch_app_main(int argc, char **argv) {
         uint32_t allowed = 0;
         const uint32_t used = os_switch_use_cores(spare && !std::strcmp(spare, "1"), &allowed);
         log_line("[switch] cores: allowed=%x used=%x", allowed, used);
+        const char *reserve = os_getenv("RECOMP_SWITCH_MAIN_CORE");
+        if (reserve && (!std::strcmp(reserve, "1") || !std::strcmp(reserve, "2"))) {
+            g_main_core = os_switch_reserve_main_core(true);
+            g_compare_main_core = reserve[0] == '2';
+            log_line("[switch] main thread on a core of its own: %d (compare=%d)", int(g_main_core),
+                     int(g_compare_main_core));
+        }
     }
     if (setting_enabled("RECOMP_FRAME_TIMING", "frame-timing.flag"))
         frame_timing_enable();
