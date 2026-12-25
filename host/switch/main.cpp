@@ -96,6 +96,7 @@ uint32_t g_last_log_sync_ms = 0;
 uint32_t g_last_log_flush_ms = 0;
 long g_last_log_sync_position = -1;
 uint64_t g_present_count = 0;
+bool g_sample_timeline_clocks = false;
 bool g_finger_active = false;
 SDL_TouchID g_touch_id = 0;
 SDL_FingerID g_finger_id = 0;
@@ -921,6 +922,8 @@ void note_timeline() {
         return;
     const double fps = t > last_t ? double(g_present_count - last_presents) / (t - last_t) : 0.0;
     log_line("[timeline] t=%.1fs presents=%" PRIu64 " fps=%.2f", t, g_present_count, fps);
+    if (g_sample_timeline_clocks && last_presents)
+        switch_system_profile_status();
     last_t = t;
     last_presents = g_present_count;
 }
@@ -1108,6 +1111,7 @@ static int switch_app_main(int argc, char **argv) {
         const std::string path = g_app_dir + "/cpu-samples.bin";
         const bool ok = os_switch_sampler_start(
             path.c_str(), period >= 1 && period <= 1000 ? uint32_t(period) : 10);
+        g_sample_timeline_clocks = ok && !switch_system_profile_enabled();
         log_line("[switch] CPU stack samples: %s (started=%d)", path.c_str(), int(ok));
     }
     if (switch_system_profile_enabled()) {
