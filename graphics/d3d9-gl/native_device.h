@@ -481,6 +481,12 @@ class NativeStateWriter {
     NativeViewport viewport_{};
     NativeScissor scissor_{};
     std::array<bool, 2> explicit_{};
+    decltype(NativeDeviceSnapshot::render_states) render_states_{};
+    decltype(NativeDeviceSnapshot::render_state_valid) render_state_valid_{};
+    decltype(NativeDeviceSnapshot::sampler_states) sampler_states_{};
+    decltype(NativeDeviceSnapshot::sampler_state_valid) sampler_state_valid_{};
+    decltype(NativeDeviceSnapshot::vertex_float_constants) vertex_constants_{};
+    decltype(NativeDeviceSnapshot::pixel_float_constants) pixel_constants_{};
     std::map<std::uint32_t, NativeLight> lights_;
     std::map<std::uint32_t, bool> light_enabled_;
     std::map<std::uint32_t, std::array<float, 4>> clip_planes_;

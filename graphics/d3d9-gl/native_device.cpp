@@ -215,6 +215,57 @@ template <typename T> bool take_changed(const std::uint8_t *&at, T &value) {
     return changed;
 }
 
+// A draw changes a few of the many states. Only their words go to the reader,
+// each behind its index, or all of them if that is shorter.
+constexpr std::uint32_t all_words = UINT32_MAX;
+
+template <typename T>
+void put_word_changes(std::uint8_t *&at, bool known, T &sent, const T &value) {
+    static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(std::uint32_t) == 0);
+    constexpr std::size_t words = sizeof(T) / sizeof(std::uint32_t), block = 16;
+    constexpr std::size_t most = words / 4;
+    std::array<std::uint32_t, words> now, old;
+    std::memcpy(now.data(), &value, sizeof value);
+    std::memcpy(old.data(), &sent, sizeof sent);
+    std::array<std::uint32_t, most + block> changed;
+    std::size_t count = 0;
+    for (std::size_t first = 0; known && first < words && count <= most; first += block) {
+        const std::size_t end = std::min(first + block, words);
+        std::uint32_t differs = 0;
+        for (std::size_t n = first; n < end; ++n)
+            differs |= now[n] ^ old[n];
+        for (std::size_t n = first; differs && n < end; ++n)
+            if (now[n] != old[n])
+                changed[count++] = std::uint32_t(n);
+    }
+    if (!known || count > most) {
+        put(at, all_words);
+        put(at, value);
+    } else {
+        put(at, std::uint32_t(count));
+        for (std::size_t n = 0; n < count; ++n) {
+            put(at, changed[n]);
+            put(at, now[changed[n]]);
+        }
+    }
+    if (!known || count)
+        sent = value;
+}
+
+template <typename T> bool take_word_changes(const std::uint8_t *&at, T &value) {
+    auto count = take<std::uint32_t>(at);
+    if (count == all_words)
+        return take_changed(at, value);
+    bool changed = false;
+    for (; count; --count) {
+        auto *to = reinterpret_cast<std::uint8_t *>(&value) + take<std::uint32_t>(at) * 4;
+        const auto now = take<std::uint32_t>(at);
+        changed |= std::memcmp(to, &now, sizeof now) != 0;
+        std::memcpy(to, &now, sizeof now);
+    }
+    return changed;
+}
+
 enum StateChange : std::uint32_t {
     change_raster = 1u << 0,
     change_view = 1u << 1,
@@ -239,9 +290,12 @@ struct FixedMaps {
     std::map<std::uint32_t, std::array<float, 4>> clip_planes;
 };
 
+// Of the registers written since the last draw, only those with another value
+// than at that draw go to the reader. Many are written back and forth in between.
 template <std::size_t Size>
 void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source, bool pixel,
-                          std::uint64_t since, const std::array<float, Size> &values) {
+                          std::uint64_t since, const std::array<float, Size> &values,
+                          std::array<float, Size> &sent) {
     std::uint8_t *count_at = at;
     at += sizeof(std::uint32_t);
     std::uint32_t count = 0;
@@ -250,33 +304,38 @@ void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source,
         put(at, std::uint16_t(end));
         const auto bytes = (end - first) * 4 * sizeof(float);
         std::memcpy(at, values.data() + first * 4, bytes);
+        std::memcpy(sent.data() + first * 4, values.data() + first * 4, bytes);
         at += bytes;
         ++count;
     };
     const auto &changes = source.constant_changes[pixel];
     const auto revision = source.constant_revision[pixel];
-    if (revision - since == 1) {
-        const auto &change = changes[revision % changes.size()];
-        emit(change.first, change.end);
-    } else {
-        std::array<std::uint64_t, (Size / 4 + 63) / 64> written{};
-        constexpr auto full = ~std::uint64_t{0};
-        for (auto n = since; n != revision; ++n) {
-            const auto &change = changes[(n + 1) % changes.size()];
-            const unsigned first = change.first, last = change.end - 1u;
-            const auto lo = full << (first % 64);
-            const auto hi = full >> (63 - last % 64);
-            if (first / 64 == last / 64) {
-                written[first / 64] |= lo & hi;
-            } else {
-                written[first / 64] |= lo;
-                for (auto word = first / 64 + 1; word < last / 64; ++word)
-                    written[word] = full;
-                written[last / 64] |= hi;
-            }
+    std::array<std::uint64_t, (Size / 4 + 63) / 64> written{};
+    constexpr auto full = ~std::uint64_t{0};
+    for (auto n = since; n != revision; ++n) {
+        const auto &change = changes[(n + 1) % changes.size()];
+        const unsigned first = change.first, last = change.end - 1u;
+        const auto lo = full << (first % 64);
+        const auto hi = full >> (63 - last % 64);
+        if (first / 64 == last / 64) {
+            written[first / 64] |= lo & hi;
+        } else {
+            written[first / 64] |= lo;
+            for (auto word = first / 64 + 1; word < last / 64; ++word)
+                written[word] = full;
+            written[last / 64] |= hi;
         }
-        visit_set_ranges(written, emit);
     }
+    for (std::size_t word = 0; word < written.size(); ++word)
+        for (auto rest = written[word]; rest; rest &= rest - 1) {
+            const auto index = word * 64 + std::size_t(std::countr_zero(rest));
+            std::array<std::uint64_t, 2> now, old;
+            std::memcpy(now.data(), values.data() + index * 4, sizeof now);
+            std::memcpy(old.data(), sent.data() + index * 4, sizeof old);
+            if (!((now[0] ^ old[0]) | (now[1] ^ old[1])))
+                written[word] &= ~(rest & -rest);
+        }
+    visit_set_ranges(written, emit);
     std::memcpy(count_at, &count, sizeof count);
 }
 
@@ -2396,8 +2455,8 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
     };
     if (differs(raster_, s.raster_revision)) {
         parts |= change_raster;
-        put(at, s.render_states);
-        put(at, s.render_state_valid);
+        put_word_changes(at, known_, render_states_, s.render_states);
+        put_word_changes(at, known_, render_state_valid_, s.render_state_valid);
     }
     const auto viewport = targets.resolved_viewport(s);
     const auto scissor = targets.resolved_scissor(s);
@@ -2447,8 +2506,8 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
     }
     if (differs(samplers_, s.sampler_revision)) {
         parts |= change_samplers;
-        put(at, s.sampler_states);
-        put(at, s.sampler_state_valid);
+        put_word_changes(at, known_, sampler_states_, s.sampler_states);
+        put_word_changes(at, known_, sampler_state_valid_, s.sampler_state_valid);
     }
     if (differs(textures_, s.texture_binding_revision)) {
         parts |= change_textures;
@@ -2505,9 +2564,11 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
         if (known_ && constant_changes_known(s, pixel, since)) {
             parts |= change_constants << unsigned(pixel);
             if (pixel)
-                put_constant_changes(at, s, pixel, since, s.pixel_float_constants);
+                put_constant_changes(at, s, pixel, since, s.pixel_float_constants,
+                                     pixel_constants_);
             else
-                put_constant_changes(at, s, pixel, since, s.vertex_float_constants);
+                put_constant_changes(at, s, pixel, since, s.vertex_float_constants,
+                                     vertex_constants_);
             continue;
         }
         parts |= change_all_constants << unsigned(pixel);
@@ -2515,10 +2576,12 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
             put(at, s.pixel_float_constants);
             put(at, s.pixel_int_constants);
             put(at, s.pixel_bool_constants);
+            pixel_constants_ = s.pixel_float_constants;
         } else {
             put(at, s.vertex_float_constants);
             put(at, s.vertex_int_constants);
             put(at, s.vertex_bool_constants);
+            vertex_constants_ = s.vertex_float_constants;
         }
     }
     known_ = true;
@@ -2534,8 +2597,8 @@ const std::uint8_t *NativeDeviceState::read_changes(const std::uint8_t *from) {
         return from;
     bool differs = false, raster = false;
     if (parts & change_raster) {
-        raster = take_changed(from, state_.render_states);
-        raster |= take_changed(from, state_.render_state_valid);
+        raster = take_word_changes(from, state_.render_states);
+        raster |= take_word_changes(from, state_.render_state_valid);
     }
     if (parts & change_view) {
         const auto viewport = take<NativeViewport>(from);
@@ -2571,8 +2634,8 @@ const std::uint8_t *NativeDeviceState::read_changes(const std::uint8_t *from) {
     }
     bool samplers = false, textures = false;
     if (parts & change_samplers) {
-        samplers = take_changed(from, state_.sampler_states);
-        samplers |= take_changed(from, state_.sampler_state_valid);
+        samplers = take_word_changes(from, state_.sampler_states);
+        samplers |= take_word_changes(from, state_.sampler_state_valid);
     }
     if (parts & change_textures)
         textures = take_changed(from, state_.textures);
