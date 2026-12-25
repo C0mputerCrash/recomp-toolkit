@@ -2,6 +2,7 @@
 #include "../shader_cache.h"
 #include "../shader_2d.h"
 #include "../shader_simple_output.h"
+#include "../shader_merged.h"
 
 #include <algorithm>
 #include <chrono>
@@ -102,7 +103,8 @@ int verify_cache(const std::filesystem::path &source, const std::string &directo
 }
 
 int specialize_cache(const std::filesystem::path &input_dir,
-                     const std::filesystem::path &output_dir, bool simple_output) {
+                     const std::filesystem::path &output_dir, bool simple_output,
+                     const std::vector<std::uint16_t> &merged) {
     std::error_code ec;
     if (!std::filesystem::is_directory(input_dir, ec) || ec ||
         std::filesystem::exists(output_dir, ec) || ec ||
@@ -129,13 +131,17 @@ int specialize_cache(const std::filesystem::path &input_dir,
             ++failed;
             continue;
         }
-        const bool specialized = simple_output ? d3d9_deko::specialize_pixel_simple_output(source)
-                                               : d3d9_deko::specialize_pixel_sampler_2d(source);
+        std::vector<std::uint16_t> used;
+        const bool specialized = !merged.empty()
+                                     ? d3d9_deko::specialize_vertex_merged(source, merged, used)
+                                 : simple_output ? d3d9_deko::specialize_pixel_simple_output(source)
+                                                 : d3d9_deko::specialize_pixel_sampler_2d(source);
         if (!specialized) {
             ++skipped;
             continue;
         }
-        auto result = uam::compile(uam::Stage::Fragment, source.c_str());
+        auto result = uam::compile(merged.empty() ? uam::Stage::Fragment : uam::Stage::Vertex,
+                                   source.c_str());
         if (!result.ok ||
             !d3d9_deko::shader_cache::save(output_dir.string(), source, result.dksh)) {
             std::cerr << entry.path() << ": " << result.log << '\n';
@@ -144,14 +150,27 @@ int specialize_cache(const std::filesystem::path &input_dir,
             ++compiled;
         }
     }
-    std::cout << (simple_output ? "Simple output" : "2D") << " variants compiled=" << compiled
-              << " skipped=" << skipped << " failed=" << failed << '\n';
+    std::cout << (!merged.empty() ? "Merged"
+                  : simple_output ? "Simple output"
+                                  : "2D")
+              << " variants compiled=" << compiled << " skipped=" << skipped << " failed=" << failed
+              << '\n';
     return compiled && !failed ? 0 : 1;
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
+    constexpr char merged_option[] = "--specialize-cache-merged=";
+    if (argc == 4 && std::string(argv[1]).rfind(merged_option, 0) == 0) {
+        const auto registers = d3d9_deko::parse_registers(argv[1] + sizeof(merged_option) - 1);
+        if (registers.empty())
+            return 2;
+        uam::init(true);
+        const int result = specialize_cache(argv[2], argv[3], false, registers);
+        uam::shutdown();
+        return result;
+    }
     if (argc != 4 ||
         (std::string(argv[1]) != "vert" && std::string(argv[1]) != "frag" &&
          std::string(argv[1]) != "--batch" && std::string(argv[1]) != "--cache-batch" &&
@@ -163,6 +182,8 @@ int main(int argc, char **argv) {
                "       deko_uam_host --batch|--cache-batch <source-directory> <output-directory>\n"
                "       deko_uam_host --verify-cache <source-directory> <cache-directory>\n"
                "       deko_uam_host --specialize-cache-2d|--specialize-cache-simple "
+               "<cache-directory> <new-directory>\n"
+               "       deko_uam_host --specialize-cache-merged=<registers> "
                "<cache-directory> <new-directory>\n";
         return 2;
     }
@@ -171,8 +192,8 @@ int main(int argc, char **argv) {
     uam::init(true);
     if (std::string(argv[1]) == "--specialize-cache-2d" ||
         std::string(argv[1]) == "--specialize-cache-simple") {
-        const int result = specialize_cache(argv[2], argv[3],
-                                            std::string(argv[1]) == "--specialize-cache-simple");
+        const int result = specialize_cache(
+            argv[2], argv[3], std::string(argv[1]) == "--specialize-cache-simple", {});
         uam::shutdown();
         return result;
     }

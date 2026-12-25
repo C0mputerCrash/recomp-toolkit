@@ -437,6 +437,9 @@ class NativeDeviceState {
     }
     // Plays back what a NativeStateWriter wrote; returns the end of it.
     const std::uint8_t *read_changes(const std::uint8_t *from);
+    // Whether that would change nothing but these vertex float registers.
+    using Registers = std::array<std::uint64_t, 4>;
+    bool changes_only(const std::uint8_t *from, const Registers &registers) const;
 
   private:
     friend class NativeStateWriter;

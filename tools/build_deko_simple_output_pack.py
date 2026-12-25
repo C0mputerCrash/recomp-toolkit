@@ -1,4 +1,4 @@
-"""Build a packed Deko3D cache with offline simple-output pixel variants."""
+"""Build a packed Deko3D cache with offline simple-output or merged variants."""
 
 import argparse
 import hashlib
@@ -17,6 +17,9 @@ def main():
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--base-cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--merged-constants", metavar="REGISTERS",
+                        help="build vertex variants for merged draws instead; the value is that of "
+                             "RECOMP_DEKO3D_MERGE_CONSTANTS")
     args = parser.parse_args()
     if not args.base_cache.is_dir() or args.output.exists():
         parser.error("The base cache must exist and the output must be new")
@@ -24,7 +27,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="deko-simple-", dir=args.output.parent) as temp:
         work = Path(temp)
         variants = work / "variants"
-        subprocess.run([str(args.compiler.resolve()), "--specialize-cache-simple",
+        option = (f"--specialize-cache-merged={args.merged_constants}" if args.merged_constants
+                  else "--specialize-cache-simple")
+        subprocess.run([str(args.compiler.resolve()), option,
                         str(args.base_cache.resolve()), str(variants)], check=True)
         merged = work / "merged"
         merged.mkdir()

@@ -21,6 +21,7 @@
 #include "../graphics/d3d9-deko/shader_2d.h"
 #include "../graphics/d3d9-deko/shader_cache.h"
 #include "../graphics/d3d9-deko/shader_jit.h"
+#include "../graphics/d3d9-deko/shader_merged.h"
 #endif
 
 #include <deko3d.h>
@@ -712,7 +713,15 @@ struct Renderer::Impl {
         JitGpu *gpu = nullptr;
         std::uint32_t state = 0;
     };
-    std::array<LastJit, 6> last_jit{};
+    std::array<LastJit, 7> last_jit{};
+    struct MergedProgram {
+        std::vector<std::uint16_t> registers;
+        // Registers that the shader itself defines, by their place in the array.
+        std::vector<std::pair<std::size_t, std::array<float, 4>>> defined;
+    };
+    std::vector<std::uint16_t> merge_constants;
+    std::map<const ShaderProgram *, MergedProgram> merged_programs;
+    std::pair<const ShaderProgram *, const MergedProgram *> last_merged{};
     bool state_shaders = true;
     unsigned state_misses_logged = 0;
     struct PixelVariant {
@@ -1150,7 +1159,7 @@ struct Renderer::Impl {
         DkGpuAddr address = 0;
         std::size_t size = 0;
     };
-    std::array<UniformBinding, 4> bound_uniforms{};
+    std::array<UniformBinding, 5> bound_uniforms{};
     std::array<UniformBinding, 3> bound_storage{};
     DkGpuAddr bound_index_address = 0;
     DkIdxFormat bound_index_format = DkIdxFormat_Uint16;
@@ -2904,6 +2913,11 @@ struct Renderer::Impl {
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         const char *state_flag = os_getenv("RECOMP_DEKO3D_STATE_SHADERS");
         state_shaders = !state_flag || state_flag[0] != '0';
+        const char *merge_flag = os_getenv("RECOMP_DEKO3D_MERGE_CONSTANTS");
+        if (merge_flag && std::strcmp(merge_flag, "0"))
+            merge_constants = parse_registers(merge_flag);
+        if (merge_constants.size() * merged_draws_limit > merged_vectors)
+            merge_constants.clear();
 #endif
         const char *stage_flag = os_getenv("RECOMP_DEKO3D_STAGE_TIMING");
         stage_timing = metrics && stage_flag && stage_flag[0] == '1';
@@ -3746,14 +3760,18 @@ struct Renderer::Impl {
 
     const DkShader *jit_shader(const ShaderProgram &program, bool pixel,
                                const ShaderProgram *protect = nullptr, bool samplers_2d = false,
-                               bool simple_output = false, const PixelState *state = nullptr) {
+                               bool simple_output = false, const PixelState *state = nullptr,
+                               bool merged = false) {
         if (!jit)
             return nullptr;
         auto &last =
-            last_jit[state   ? 5
+            last_jit[merged  ? 6
+                     : state ? 5
                      : pixel ? (simple_output ? (samplers_2d ? 4 : 3) : (samplers_2d ? 2 : 1))
                              : 0];
-        const auto state_key = state ? pixel_state_key(*state) | 0x80000000u : 0u;
+        const auto state_key = state    ? pixel_state_key(*state) | 0x80000000u
+                               : merged ? 0x40000000u
+                                        : 0u;
         if (last.program != &program || last.state != state_key) {
             const auto key = std::make_tuple(&program, samplers_2d, simple_output, state_key);
             auto found = jit_gpu.find(key);
@@ -3772,7 +3790,8 @@ struct Renderer::Impl {
             return nullptr;
         std::vector<std::uint8_t> bytes;
         std::string error;
-        auto status = jit->request(program, pixel, bytes, error, samplers_2d, simple_output, state);
+        auto status = jit->request(program, pixel, bytes, error, samplers_2d, simple_output, state,
+                                   merged ? &merge_constants : nullptr);
         gpu.polled_frame = jit_frame;
         gpu.pending = status == ShaderJit::Status::pending;
         if (gpu.pending)
@@ -3820,6 +3839,40 @@ struct Renderer::Impl {
 #endif
 
 #ifdef RECOMP_D3D9_DEKO3D_JIT
+    const MergedProgram *merged_program(const d3d9_gl::NativeDeviceState &native) {
+        const auto &s = native.snapshot();
+        if (merge_constants.empty() || !jit || !s.vertex_shader || bisect_mode || trace_active() ||
+            std::any_of(s.streams.begin(), s.streams.end(),
+                        [](const auto &stream) { return stream.frequency > 1; }))
+            return nullptr;
+        std::string error;
+        const auto *vp = program(native, false, error);
+        if (!vp || vp->fast_vertex.mode)
+            return nullptr;
+        if (last_merged.first != vp) {
+            auto found = merged_programs.find(vp);
+            if (found == merged_programs.end()) {
+                MergedProgram entry;
+                auto source = specialize(*vp, false, nullptr, nullptr, nullptr);
+                if (specialize_vertex_merged(source, merge_constants, entry.registers))
+                    for (std::size_t n = 0; n < entry.registers.size(); ++n) {
+                        const auto &values = vp->ir.float_definitions;
+                        if (const auto value = values.find(entry.registers[n]);
+                            value != values.end())
+                            entry.defined.emplace_back(n * 4, value->second);
+                    }
+                else
+                    entry.registers.clear();
+                found = merged_programs.emplace(vp, std::move(entry)).first;
+            }
+            last_merged = {vp, &found->second};
+        }
+        if (last_merged.second->registers.empty() ||
+            !jit_shader(*vp, false, nullptr, false, false, nullptr, true))
+            return nullptr;
+        return last_merged.second;
+    }
+
     // Shader compiled for exactly this alpha test, target count and set of
     // texture kinds. Returns null when the generic variants must be used.
     JitGpu *state_shader(const d3d9_gl::NativeDeviceState &native, const ShaderProgram &program,
@@ -4649,7 +4702,7 @@ struct Renderer::Impl {
     bool draw(const d3d9_gl::NativeD3d9Device &native, const d3d9_gl::BoundDrawRequest &request,
               const d3d9_gl::InlineDrawRequest *up, const std::uint8_t *vertices,
               std::size_t vertex_bytes, const std::uint8_t *indices, std::size_t index_bytes,
-              std::string &error) {
+              std::string &error, const MergedDraws *merged = nullptr) {
         using namespace d3d9_gl;
         RenderPhase phase(*this, "draw-prepare");
         if (phase.active)
@@ -4892,6 +4945,11 @@ struct Renderer::Impl {
             return false;
         }
         const BoundGeometry &geometry = *selected_geometry;
+        if (merged && geometry.shader.vertices.instances != 1) {
+            error = "merged draws with instances of their own";
+            return false;
+        }
+        const auto instances = merged ? merged->count : geometry.shader.vertices.instances;
         timing.mark(DrawRaster);
         std::array<DkImageView, 4> colors;
         std::array<const DkImageView *, 4> ptrs{};
@@ -5065,7 +5123,7 @@ struct Renderer::Impl {
         bool pixel_state = false;
 #ifdef RECOMP_D3D9_DEKO3D_JIT
         if (!fixed_vs && !fast_vs)
-            jit_vs = jit_shader(*vp, false);
+            jit_vs = jit_shader(*vp, false, nullptr, false, false, nullptr, merged != nullptr);
         if (!fixed_ps && !fast_ps) {
             const bool use_2d = pp->ir.sampled_slots && prepared_textures[1].samplers_2d;
             const bool simple_output =
@@ -5135,6 +5193,13 @@ struct Renderer::Impl {
         if (data_offset > data_size * 3 / 4 ||
             (data_offset && needed_upload > data_size - data_offset))
             rotate_batch();
+        const auto merged_size =
+            merged ? std::size_t(merged->registers) * merged->count * 16 : 0;
+        std::uint32_t merged_offset = 0;
+        if (merged && (!jit_vs || !upload(merged->values, merged_size, 256, merged_offset))) {
+            error = "missing shader or room for merged draws";
+            return false;
+        }
         std::uint32_t vcode = 0, pcode = 0, vu = 0, pu = 0, vstate = 0, pstate = 0;
         const auto vs_float_size = std::size_t(vs_float_count) * 4 * sizeof(float);
         const auto ps_float_size = std::size_t(ps_float_count) * 4 * sizeof(float);
@@ -5318,6 +5383,8 @@ struct Renderer::Impl {
         bind_uniform(1, DkStage_Fragment, 0, pu, ps_float_size);
         bind_uniform(2, DkStage_Vertex, 1, vstate, sizeof(Constants) - sizeof(vc.floats));
         bind_uniform(3, DkStage_Fragment, 1, pstate, sizeof(Constants) - sizeof(pc.floats));
+        if (merged)
+            bind_uniform(4, DkStage_Vertex, 2, merged_offset, merged_size);
         if (!vp->words.empty() && !fast_vs && !jit_vs)
             bind_storage(0, DkStage_Vertex, 0, vcode, vp->words.size() * sizeof(Word));
         if (blend_matrices)
@@ -5337,11 +5404,10 @@ struct Renderer::Impl {
                 bound_index_format = format;
             }
             dkCmdBufDrawIndexed(
-                commands, prim, geometry.primitive.count, geometry.shader.vertices.instances, 0,
+                commands, prim, geometry.primitive.count, instances, 0,
                 compact_vertices ? std::int32_t(rebased_vertex) : geometry.base_vertex, 0);
         } else
-            dkCmdBufDraw(commands, prim, geometry.primitive.count,
-                         geometry.shader.vertices.instances,
+            dkCmdBufDraw(commands, prim, geometry.primitive.count, instances,
                          compact_vertices ? 0 : geometry.first_vertex, 0);
         timing.mark(DrawTail);
         pending = true;
@@ -5909,6 +5975,38 @@ std::unique_ptr<Renderer> Renderer::create(std::uint32_t width, std::uint32_t he
 bool Renderer::draw(const d3d9_gl::NativeD3d9Device &device,
                     const d3d9_gl::BoundDrawRequest &request, std::string &error) {
     return impl_->draw(device, request, nullptr, nullptr, 0, nullptr, 0, error);
+}
+const std::vector<std::uint16_t> *
+Renderer::merged_registers(const d3d9_gl::NativeD3d9Device &device) {
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+    const auto *merged = impl_->merged_program(device.state());
+    return merged ? &merged->registers : nullptr;
+#else
+    return nullptr;
+#endif
+}
+bool Renderer::draw_merged(const d3d9_gl::NativeD3d9Device &device,
+                           const d3d9_gl::BoundDrawRequest &request, const MergedDraws &draws,
+                           std::string &error) {
+#ifdef RECOMP_D3D9_DEKO3D_JIT
+    const auto *merged = impl_->merged_program(device.state());
+    if (!merged)
+        return false;
+    MergedDraws now = draws;
+    now.registers = std::uint32_t(merged->registers.size());
+    std::vector<float> values;
+    if (!merged->defined.empty()) {
+        const auto each = merged->registers.size() * 4;
+        values.assign(draws.values, draws.values + each * draws.count);
+        for (std::size_t n = 0; n < draws.count; ++n)
+            for (const auto &[place, value] : merged->defined)
+                std::copy(value.begin(), value.end(), values.begin() + n * each + place);
+        now.values = values.data();
+    }
+    return impl_->draw(device, request, nullptr, nullptr, 0, nullptr, 0, error, &now);
+#else
+    return false;
+#endif
 }
 bool Renderer::draw_inline(const d3d9_gl::NativeD3d9Device &device,
                            const d3d9_gl::InlineDrawRequest &request, const std::uint8_t *vertices,

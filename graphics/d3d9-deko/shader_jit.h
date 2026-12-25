@@ -17,7 +17,8 @@ class ShaderJit {
 
     Status request(const ShaderProgram &program, bool pixel, std::vector<std::uint8_t> &dksh,
                    std::string &error, bool samplers_2d = false, bool simple_output = false,
-                   const PixelState *state = nullptr);
+                   const PixelState *state = nullptr,
+                   const std::vector<std::uint16_t> *merged = nullptr);
     std::uint64_t cache_hits();
     std::uint64_t cache_misses();
 

@@ -219,3 +219,21 @@ python tools/build_deko_simple_output_pack.py --compiler <deko_uam_host> --base-
 Keep the original `deko-cache` directory beside the pack for fallback.
 `ps_simple` in render metrics counts draws using a simple-output variant.
 Hardware measurements are needed to determine the performance impact.
+
+## Merged draws
+
+With `RECOMP_RENDER_SPLIT=1`, consecutive draws that differ only in some vertex
+float registers can become the instances of one draw.
+`RECOMP_DEKO3D_MERGE_CONSTANTS` lists these registers, for example
+`0-3,12-14`; without it, or with 0, every draw keeps its own call. At most 16
+registers are possible. The vertex shader variant for merged draws has to be in
+the pack. Without it, the draws are issued one by one.
+
+Generate a replacement pack with the same list:
+
+```text
+python tools/build_deko_simple_output_pack.py --merged-constants 0-3,12-14 --compiler <deko_uam_host> --base-cache <deko-cache-directory> --output <new-pack-file>
+```
+
+`merged` in the `[render-split]` metrics counts the draws saved per frame. The
+order of the draws and the values each one uses stay the same.

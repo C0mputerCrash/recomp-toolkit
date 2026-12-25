@@ -6,11 +6,20 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace d3d9_deko {
 
 struct Rect {
     std::int32_t left, top, right, bottom;
+};
+
+// Draws with the same request and state. `values` has the contents of the merged
+// registers for the first draw, then for the second and so on.
+struct MergedDraws {
+    const float *values = nullptr;
+    std::uint32_t count = 0;
+    std::uint32_t registers = 0; // set by the renderer
 };
 
 class Renderer {
@@ -21,6 +30,13 @@ class Renderer {
     ~Renderer();
     bool draw(const d3d9_gl::NativeD3d9Device &device, const d3d9_gl::BoundDrawRequest &request,
               std::string &error);
+    // The vertex float registers in which the draws of one call may differ with
+    // the bound shader. Null means that each draw needs a call of its own.
+    const std::vector<std::uint16_t> *merged_registers(const d3d9_gl::NativeD3d9Device &device);
+    // On failure nothing was drawn. The state then is that of the last draw.
+    bool draw_merged(const d3d9_gl::NativeD3d9Device &device,
+                     const d3d9_gl::BoundDrawRequest &request, const MergedDraws &draws,
+                     std::string &error);
     bool draw_inline(const d3d9_gl::NativeD3d9Device &device,
                      const d3d9_gl::InlineDrawRequest &request, const std::uint8_t *vertices,
                      std::size_t vertex_bytes, const std::uint8_t *indices, std::size_t index_bytes,

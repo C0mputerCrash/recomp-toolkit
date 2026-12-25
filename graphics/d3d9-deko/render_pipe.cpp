@@ -1,4 +1,5 @@
 #include "render_pipe.h"
+#include "shader_merged.h"
 
 #include "platform/os.h"
 #include "runtime/win32.h"
@@ -159,6 +160,7 @@ bool RenderPipe::restart(std::uint32_t width, std::uint32_t height, std::uint32_
         drain();
         mirror_.state() = d3d9_gl::NativeDeviceState{};
         writer_ = {};
+        held_ = {};
         failed_.store(false);
     }
     renderer_.reset();
@@ -458,6 +460,18 @@ void RenderPipe::loop() {
     std::uint64_t tail = 0;
     while (true) {
         if (head_.load(std::memory_order_acquire) == tail) {
+            if (held_.count) {
+                const std::uint64_t start = os_monotonic_ns();
+                const bool more = !wanted_.load() && spin([&] {
+                    return head_.load(std::memory_order_acquire) != tail;
+                });
+                idle_ns_.fetch_add(os_monotonic_ns() - start, std::memory_order_relaxed);
+                if (more)
+                    continue;
+                flush();
+                played(tail);
+                continue;
+            }
             // Without a caller left, nobody may join this thread either.
             if (stopping_.load() || sched_exit_begun())
                 break;
@@ -473,15 +487,21 @@ void RenderPipe::loop() {
             skipped_.fetch_add(record.bytes, std::memory_order_relaxed);
         }
         tail += record.bytes;
-        tail_.store(tail);
-        const std::uint64_t wanted = wanted_.load();
-        if (wanted && tail >= wanted) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            wanted_.store(0);
-            progress_.notify_all();
-        }
+        // Who waits for the end of the ring wants the held draws done as well.
+        if (!held_.count)
+            played(tail);
     }
     ended_.store(true);
+}
+
+void RenderPipe::played(std::uint64_t tail) {
+    tail_.store(tail);
+    const std::uint64_t wanted = wanted_.load();
+    if (wanted && tail >= wanted) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        wanted_.store(0);
+        progress_.notify_all();
+    }
 }
 
 void RenderPipe::wait_for_records(std::uint64_t tail) {
@@ -504,15 +524,78 @@ void RenderPipe::check(bool ok, const char *what, const std::string &error) {
     LOGW("d3d9: deko3d %s failed: %s", what, error.c_str());
 }
 
+// Adds the bound state's values to those of the held draws.
+void RenderPipe::hold() {
+    const auto &constants = mirror_.state().snapshot().vertex_float_constants;
+    for (const auto n : *held_.registers)
+        held_.values.insert(held_.values.end(), constants.data() + n * 4,
+                            constants.data() + n * 4 + 4);
+    ++held_.count;
+}
+
+bool RenderPipe::merge(const d3d9_gl::BoundDrawRequest &request, const std::uint8_t *from) {
+    const auto &held = held_.request;
+    if (!held_.count || held_.count == merged_draws_limit || request.type != held.type ||
+        request.primitive_count != held.primitive_count || request.indexed != held.indexed ||
+        request.start != held.start || request.base_vertex != held.base_vertex ||
+        request.min_vertex != held.min_vertex || request.num_vertices != held.num_vertices ||
+        !mirror_.state().changes_only(from, held_.mask))
+        return false;
+    mirror_.state().read_changes(from);
+    hold();
+    return true;
+}
+
+void RenderPipe::flush() {
+    const auto count = held_.count;
+    if (!count)
+        return;
+    held_.count = 0;
+    std::string error;
+    if (count > 1) {
+        if (renderer_->draw_merged(mirror_, held_.request, {held_.values.data(), count}, error)) {
+            merged_.fetch_add(count - 1, std::memory_order_relaxed);
+            return;
+        }
+        error.clear();
+    }
+    const float *values = held_.values.data();
+    for (std::uint32_t n = 0; n < count; ++n) {
+        if (count > 1)
+            for (const auto index : *held_.registers) {
+                mirror_.state().set_float_constants(false, index, values, 1);
+                values += 4;
+            }
+        check(renderer_->draw(mirror_, held_.request, error), "draw", error);
+    }
+}
+
 void RenderPipe::play(const Record &record, const std::uint8_t *from) {
     std::string error;
     auto &resources = mirror_.resources();
+    if (record.kind != Kind::draw)
+        flush();
     switch (record.kind) {
     case Kind::skip:
         break;
     case Kind::draw: {
         const auto request = take<d3d9_gl::BoundDrawRequest>(from);
+        if (merge(request, from))
+            break;
+        flush();
         mirror_.state().read_changes(from);
+        if (const auto *registers = renderer_->merged_registers(mirror_)) {
+            if (held_.registers != registers) {
+                held_.registers = registers;
+                held_.mask = {};
+                for (const auto n : *registers)
+                    held_.mask[n / 64] |= std::uint64_t{1} << (n % 64);
+            }
+            held_.request = request;
+            held_.values.clear();
+            hold();
+            break;
+        }
         check(renderer_->draw(mirror_, request, error), "draw", error);
         break;
     }
@@ -633,17 +716,18 @@ void RenderPipe::report() {
         return;
     const std::uint64_t cpu = os_thread_cpu_ns(token_), tail = tail_.load();
     const double frames = double(reported_frames_), ms = 1e6 * frames;
-    std::fprintf(stderr,
-                 "[render-split] frames=%llu wall_ms=%.3f cpu_ms=%.3f idle_ms=%.3f naps=%.1f "
-                 "records=%.1f kb=%.1f shared_kb=%.1f caller_waits_ms: frame=%.3f full=%.3f "
-                 "result=%.3f\n",
-                 (unsigned long long)reported_frames_, double(now - reported_at_) / ms,
-                 double(cpu - reported_cpu_) / ms, double(idle_ns_.exchange(0)) / ms,
-                 double(naps_.exchange(0)) / frames, double(records_.exchange(0)) / frames,
-                 double(tail - reported_tail_ - skipped_.exchange(0)) / 1024.0 / frames,
-                 double(shared_bytes_.exchange(0)) / 1024.0 / frames,
-                 double(frame_ns_.exchange(0)) / ms, double(full_ns_.exchange(0)) / ms,
-                 double(drain_ns_.exchange(0)) / ms);
+    std::fprintf(
+        stderr,
+        "[render-split] frames=%llu wall_ms=%.3f cpu_ms=%.3f idle_ms=%.3f naps=%.1f "
+        "records=%.1f merged=%.1f kb=%.1f shared_kb=%.1f caller_waits_ms: frame=%.3f full=%.3f "
+        "result=%.3f\n",
+        (unsigned long long)reported_frames_, double(now - reported_at_) / ms,
+        double(cpu - reported_cpu_) / ms, double(idle_ns_.exchange(0)) / ms,
+        double(naps_.exchange(0)) / frames, double(records_.exchange(0)) / frames,
+        double(merged_.exchange(0)) / frames,
+        double(tail - reported_tail_ - skipped_.exchange(0)) / 1024.0 / frames,
+        double(shared_bytes_.exchange(0)) / 1024.0 / frames, double(frame_ns_.exchange(0)) / ms,
+        double(full_ns_.exchange(0)) / ms, double(drain_ns_.exchange(0)) / ms);
     reported_frames_ = 0;
     reported_at_ = now;
     reported_cpu_ = cpu;

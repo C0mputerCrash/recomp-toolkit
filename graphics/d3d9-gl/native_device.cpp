@@ -266,6 +266,25 @@ template <typename T> bool take_word_changes(const std::uint8_t *&at, T &value) 
     return changed;
 }
 
+template <typename T> bool take_same(const std::uint8_t *&at, const T &value) {
+    const bool same = !std::memcmp(&value, at, sizeof value);
+    at += sizeof value;
+    return same;
+}
+template <typename T> bool take_same_words(const std::uint8_t *&at, const T &value) {
+    auto count = take<std::uint32_t>(at);
+    if (count == all_words)
+        return take_same(at, value);
+    bool same = true;
+    for (; count; --count) {
+        const auto *old = reinterpret_cast<const std::uint8_t *>(&value);
+        old += take<std::uint32_t>(at) * 4;
+        same &= !std::memcmp(old, at, sizeof(std::uint32_t));
+        at += sizeof(std::uint32_t);
+    }
+    return same;
+}
+
 enum StateChange : std::uint32_t {
     change_raster = 1u << 0,
     change_view = 1u << 1,
@@ -337,6 +356,21 @@ void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source,
         }
     visit_set_ranges(written, emit);
     std::memcpy(count_at, &count, sizeof count);
+}
+
+template <std::size_t Size>
+bool same_constants(const std::uint8_t *&at, const std::array<float, Size> &values,
+                    const NativeDeviceState::Registers *except) {
+    for (auto count = take<std::uint32_t>(at); count; --count) {
+        const std::size_t first = take<std::uint16_t>(at), end = take<std::uint16_t>(at);
+        for (auto n = first; n < end; ++n, at += 4 * sizeof(float)) {
+            if (except && n / 64 < except->size() && ((*except)[n / 64] >> (n % 64)) & 1u)
+                continue;
+            if (std::memcmp(values.data() + n * 4, at, 4 * sizeof(float)))
+                return false;
+        }
+    }
+    return true;
 }
 
 template <std::size_t Size>
@@ -2589,6 +2623,39 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
     target_revision_ = t.revision;
     std::memcpy(to, &parts, sizeof parts);
     return at;
+}
+
+bool NativeDeviceState::changes_only(const std::uint8_t *from, const Registers &registers) const {
+    const auto parts = take<std::uint32_t>(from);
+    constexpr std::uint32_t known = change_raster | change_samplers | change_textures |
+                                    change_geometry | change_constants | change_constants << 1u;
+    if (parts & ~known)
+        return false;
+    if ((parts & change_raster) && (!take_same_words(from, state_.render_states) ||
+                                    !take_same_words(from, state_.render_state_valid)))
+        return false;
+    if ((parts & change_samplers) && (!take_same_words(from, state_.sampler_states) ||
+                                      !take_same_words(from, state_.sampler_state_valid)))
+        return false;
+    if ((parts & change_textures) && !take_same(from, state_.textures))
+        return false;
+    if (parts & change_geometry) {
+        const auto streams = take<std::array<NativeStreamBinding, 16>>(from);
+        for (std::size_t n = 0; n < streams.size(); ++n) {
+            const auto &now = streams[n], &old = state_.streams[n];
+            if (now.resource != old.resource || now.offset != old.offset ||
+                now.stride != old.stride || now.frequency != old.frequency)
+                return false;
+        }
+        if (!take_same(from, state_.indices) || !take_same(from, state_.fvf) ||
+            !take_same(from, state_.declaration))
+            return false;
+    }
+    if ((parts & change_constants) &&
+        !same_constants(from, state_.vertex_float_constants, &registers))
+        return false;
+    return !(parts & (change_constants << 1u)) ||
+           same_constants(from, state_.pixel_float_constants, nullptr);
 }
 
 const std::uint8_t *NativeDeviceState::read_changes(const std::uint8_t *from) {

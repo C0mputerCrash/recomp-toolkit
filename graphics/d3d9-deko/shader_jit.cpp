@@ -5,6 +5,7 @@
 #include "shader_specialize.h"
 #include "jit_sources.h"
 #include "shader_simple_output.h"
+#include "shader_merged.h"
 #include "uam_api.h"
 #include "../../platform/os.h"
 
@@ -117,20 +118,24 @@ ShaderJit::~ShaderJit() = default;
 
 ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
                                      std::vector<std::uint8_t> &dksh, std::string &error,
-                                     bool samplers_2d, bool simple_output,
-                                     const PixelState *state) {
-    if ((samplers_2d || simple_output || state) && !pixel)
+                                     bool samplers_2d, bool simple_output, const PixelState *state,
+                                     const std::vector<std::uint16_t> *merged) {
+    if (((samplers_2d || simple_output || state) && !pixel) || (merged && pixel))
         return Status::unsupported;
     auto &i = *impl_;
     std::lock_guard<std::mutex> lock(i.mutex);
     const auto key = std::make_tuple(&program, samplers_2d, simple_output,
-                                     state ? pixel_state_key(*state) | 0x80000000u : 0u);
+                                     state    ? pixel_state_key(*state) | 0x80000000u
+                                     : merged ? 0x40000000u
+                                              : 0u);
     auto found = i.entries.find(key);
     if (found == i.entries.end()) {
         auto source = state ? specialize_pixel_state(program, *state)
                             : specialize(program, pixel, jit_sources::common, jit_sources::vsh,
                                          jit_sources::fsh);
-        if (source.empty() || (samplers_2d && !specialize_pixel_sampler_2d(source)) ||
+        std::vector<std::uint16_t> used;
+        if (source.empty() || (merged && !specialize_vertex_merged(source, *merged, used)) ||
+            (samplers_2d && !specialize_pixel_sampler_2d(source)) ||
             (simple_output && !specialize_pixel_simple_output(source))) {
             i.entries[key].status = Status::unsupported;
             return Status::unsupported;
@@ -150,7 +155,7 @@ ShaderJit::Status ShaderJit::request(const ShaderProgram &program, bool pixel,
         dump_source(resources, source, pixel);
         // Specialized variants are shipped as offline-compiled cache entries.
         // Fall back to the generic shader when the cache lacks this variant.
-        if (samplers_2d || simple_output || state) {
+        if (samplers_2d || simple_output || state || merged) {
             i.entries[key].status = Status::unsupported;
             return Status::unsupported;
         }
