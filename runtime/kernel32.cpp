@@ -3642,20 +3642,40 @@ const uint32_t CS_OFF_LOCK_COUNT = 4; // -1 unowned, else recursion - 1
 const uint32_t CS_OFF_RECURSION = 8;
 const uint32_t CS_OFF_OWNER = 12; // owning thread id, 0 unowned
 
-bool critsec_available(uint32_t cs, uint32_t tid) {
-    if (!cs || !gm_valid(cs, 24))
-        return true;
-    uint32_t owner = rd32(cs + CS_OFF_OWNER);
-    return owner == 0 || owner == tid;
+// Threads in or entering a wait for a section. A thread counts itself before it
+// looks at the owner for the last time, and a section is given up before the
+// count is read, so one of the two always sees the other.
+std::atomic<uint32_t> g_critsec_waiters{0};
+
+// A section is owned through its owner word alone, so taking and leaving one
+// nobody waits for needs no lock. One at an odd address is guarded by
+// g_sched_m instead.
+bool critsec_has_word(uint32_t cs) {
+    return !(cs & 3);
 }
 
-void critsec_take(uint32_t cs, uint32_t tid) {
+std::atomic_ref<uint32_t> critsec_owner(uint32_t cs) {
+    return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t *>(g_mem + cs + CS_OFF_OWNER));
+}
+
+bool critsec_take(uint32_t cs, uint32_t tid) {
     if (!cs || !gm_valid(cs, 24))
-        return;
-    uint32_t rec = rd32(cs + CS_OFF_OWNER) == tid ? rd32(cs + CS_OFF_RECURSION) : 0;
-    wr32(cs + CS_OFF_OWNER, tid);
+        return true;
+    uint32_t owner = 0;
+    if (critsec_has_word(cs)) {
+        owner = critsec_owner(cs).load();
+        if (owner != tid && (owner || !critsec_owner(cs).compare_exchange_strong(owner, tid)))
+            return false;
+    } else {
+        owner = rd32(cs + CS_OFF_OWNER);
+        if (owner && owner != tid)
+            return false;
+        wr32(cs + CS_OFF_OWNER, tid);
+    }
+    const uint32_t rec = owner == tid ? rd32(cs + CS_OFF_RECURSION) : 0;
     wr32(cs + CS_OFF_RECURSION, rec + 1);
     wr32(cs + CS_OFF_LOCK_COUNT, rec); // LockCount is recursion - 1
+    return true;
 }
 
 // Caller holds g_sched_m.  Can this blocked thread's wait complete now?  If it
@@ -3696,9 +3716,8 @@ bool sched_satisfy_locked(GuestThread *t) {
         if (!take_objects_locked(t, t->wait_h, t->wait_n, t->wait_all, &t->wait_result))
             return false;
     } else if (t->wait_kind == W_CRITSEC) {
-        if (!critsec_available(t->wait_cs, t->id))
+        if (!critsec_take(t->wait_cs, t->id))
             return false;
-        critsec_take(t->wait_cs, t->id);
         t->wait_result = 0;
     } else if (t->wait_kind == W_NONE && t->has_deadline) {
         return false; // a plain sleep: only time releases it
@@ -4756,14 +4775,18 @@ uint32_t sched_wait_objects_ex(X86 *c, const uint32_t *handles, uint32_t count, 
 
 void sched_enter_critsec(uint32_t cs) {
     GuestThread *me = cur_thread();
+    if (critsec_has_word(cs) && critsec_take(cs, me->id))
+        return;
     g_sched_m.lock();
-    if (critsec_available(cs, me->id)) {
-        critsec_take(cs, me->id);
+    g_critsec_waiters.fetch_add(1);
+    if (critsec_take(cs, me->id)) {
+        g_critsec_waiters.fetch_sub(1);
         g_sched_m.unlock();
         return;
     }
     if (g_sched_parallel && t_detached) {
         // Blocking needs the baton; the section may be free once it is here.
+        g_critsec_waiters.fetch_sub(1);
         g_sched_m.unlock();
         sched_attach();
         sched_enter_critsec(cs);
@@ -4776,29 +4799,29 @@ void sched_enter_critsec(uint32_t cs) {
     me->has_deadline = false; // EnterCriticalSection does not time out
     g_sched_m.unlock();
     guest_block("critical section");
+    g_critsec_waiters.fetch_sub(1);
 }
 
 bool sched_try_critsec(uint32_t cs) {
     GuestThread *me = cur_thread();
-    g_sched_m.lock();
-    bool got = critsec_available(cs, me->id);
-    if (got)
-        critsec_take(cs, me->id);
-    g_sched_m.unlock();
-    return got;
+    if (critsec_has_word(cs))
+        return critsec_take(cs, me->id);
+    std::lock_guard<SchedMutex> lock(g_sched_m);
+    return critsec_take(cs, me->id);
 }
 
 void sched_leave_critsec(uint32_t cs) {
     if (!cs || !gm_valid(cs, 24))
         return;
     GuestThread *me = cur_thread();
-    g_sched_m.lock();
+    std::unique_lock<SchedMutex> lock(g_sched_m, std::defer_lock);
+    if (!critsec_has_word(cs))
+        lock.lock();
     if (rd32(cs + CS_OFF_OWNER) != me->id) {
         // Leaving a section this thread does not own is a guest bug; Windows
         // corrupts the section rather than diagnosing it, so say so once.
         log_once("critsec-not-owner",
                  "LeaveCriticalSection(%08x) from thread %u, which does not own it", cs, me->id);
-        g_sched_m.unlock();
         return;
     }
     uint32_t rec = rd32(cs + CS_OFF_RECURSION);
@@ -4806,21 +4829,26 @@ void sched_leave_critsec(uint32_t cs) {
         --rec;
     wr32(cs + CS_OFF_RECURSION, rec);
     wr32(cs + CS_OFF_LOCK_COUNT, rec ? rec - 1 : 0xffffffffu);
-    bool contended = false;
-    if (!rec) {
+    if (rec)
+        return;
+    if (critsec_has_word(cs))
+        critsec_owner(cs).store(0);
+    else
         wr32(cs + CS_OFF_OWNER, 0);
-        // Only a thread blocked on this very section can be released by it, and
-        // it still has to be handed the baton before it runs. Waking every
-        // parked host thread for each release made them all contend for
-        // g_sched_m (the common case is an uncontended section nobody waits on).
-        for (GuestThread *t : threads())
-            if (t->blocked && t->wait_kind == W_CRITSEC && t->wait_cs == cs) {
-                sched_reconsider_locked(t);
-                contended = true;
-                break;
-            }
-    }
-    g_sched_m.unlock();
+    if (!g_critsec_waiters.load())
+        return;
+    if (!lock.owns_lock())
+        lock.lock();
+    // Only a thread blocked on this very section can be released by it, and it
+    // still has to be handed the baton before it runs.
+    bool contended = false;
+    for (GuestThread *t : threads())
+        if (t->blocked && t->wait_kind == W_CRITSEC && t->wait_cs == cs) {
+            sched_reconsider_locked(t);
+            contended = true;
+            break;
+        }
+    lock.unlock();
     // The yield hands the section to its waiter; without it the releaser can
     // loop back and retake it before any checkpoint, starving the waiter.
     if (contended && !g_sched_parallel)
