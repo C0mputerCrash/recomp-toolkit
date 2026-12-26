@@ -21,11 +21,12 @@
 #include "mp3_source.h"
 #include <algorithm>
 #include <limits.h>
+#include <utility>
 
 // Probe the first frame for format without consuming it from the caller.
-bool Mp3Source::open(const std::vector<uint8_t> &bytes, bool complete) {
+bool Mp3Source::open(std::vector<uint8_t> bytes, bool complete) {
     complete_ = complete;
-    bytes_ = bytes;
+    bytes_ = std::move(bytes);
     rate_ = channels_ = 0;
     duration_ = -1;
     seek_frames(0);

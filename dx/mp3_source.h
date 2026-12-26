@@ -7,7 +7,7 @@
 #include "../third_party/minimp3/minimp3.h"
 
 struct Mp3Source {
-    bool open(const std::vector<uint8_t> &bytes, bool complete = true);
+    bool open(std::vector<uint8_t> bytes, bool complete = true);
     void append(const uint8_t *bytes, size_t size, bool complete);
     bool decode_next(std::vector<int16_t> &out);
     uint32_t rate() const {

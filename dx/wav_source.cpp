@@ -68,8 +68,8 @@ bool WavSource::open_adpcm() {
 #endif
 }
 
-bool WavSource::open(const std::vector<uint8_t> &bytes, uint32_t max_pcm_bytes) {
-    bytes_ = bytes;
+bool WavSource::open(std::vector<uint8_t> bytes, uint32_t max_pcm_bytes) {
+    bytes_ = std::move(bytes);
     adpcm_.reset();
     data_off_ = 0;
     data_bytes_ = 0;

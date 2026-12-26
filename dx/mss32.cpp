@@ -23,6 +23,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
@@ -581,7 +582,7 @@ uint32_t sample_image_bytes(uint32_t image, uint32_t explicit_bytes) {
 // as either a RIFF WAVE or a bare MPEG audio file (Miles ships its MP3 codec
 // in Data/Miles), so both are accepted: RIFF PCM stays in the guest image, and
 // MPEG is decoded once into PCM the sample owns.
-bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
+bool sample_decode_image(Sample &s, uint32_t image, uint32_t bytes, size_t &pcm_bytes) {
     s.wave = RiffWave{};
     s.decoded.reset();
     if (!image || !bytes || !gm_valid(image, bytes)) {
@@ -594,7 +595,7 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
     WavImage wav{};
     if (riff_parse_wave_host(host.data(), host.size(), &wav)) {
         WavSource source;
-        if (!source.open(host, 64 * 1024 * 1024)) {
+        if (!source.open(std::move(host), 64 * 1024 * 1024)) {
             LOGW("mss32: sample image %08x: WAVE format %04x bits=%u could not be decoded", image,
                  wav.format, wav.bits);
             return false;
@@ -603,8 +604,15 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
         {
             SchedHostWait release(true);
             std::vector<int16_t> frame;
-            while (source.decode_next(frame))
+            const auto samples = source.total_frames() * source.channels();
+            if (samples && samples <= 32 * 1024 * 1024) {
+                pcm_bytes = samples * sizeof(int16_t);
+                decoded->reserve(samples);
+            }
+            while (source.decode_next(frame)) {
+                pcm_bytes = (decoded->size() + frame.size()) * sizeof(int16_t);
                 decoded->insert(decoded->end(), frame.begin(), frame.end());
+            }
         }
         if (source.failed()) {
             LOGW("mss32: sample image %08x: WAVE decode failed", image);
@@ -622,7 +630,7 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
         return true;
     }
     Mp3Source source;
-    if (!source.open(host)) {
+    if (!source.open(std::move(host))) {
         LOGW("mss32: sample image %08x length %u is not a decodable WAVE or MPEG image", image,
              bytes);
         return false;
@@ -632,7 +640,14 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
     {
         SchedHostWait release(true);
         std::vector<int16_t> frame;
+        const auto frames = source.duration_frames();
+        if (frames > 0 && uint64_t(frames) <= (64 * 1024 * 1024) / source.channels()) {
+            const size_t samples = size_t(frames) * source.channels();
+            pcm_bytes = samples * sizeof(int16_t);
+            decoded->reserve(samples);
+        }
         while (!too_long && source.decode_next(frame)) {
+            pcm_bytes = (decoded->size() + frame.size()) * sizeof(int16_t);
             too_long = decoded->size() + frame.size() > 64 * 1024 * 1024;
             if (!too_long)
                 decoded->insert(decoded->end(), frame.begin(), frame.end());
@@ -649,6 +664,19 @@ bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
     s.wave.channels = (uint16_t)source.channels();
     s.wave.bits = 16;
     return s.wave.pcm_bytes != 0;
+}
+
+bool sample_load_image(Sample &s, uint32_t image, uint32_t bytes) {
+    size_t pcm_bytes = 0;
+    try {
+        return sample_decode_image(s, image, bytes, pcm_bytes);
+    } catch (const std::bad_alloc &) {
+        s.wave = RiffWave{};
+        s.decoded.reset();
+        LOGW("mss32: cannot allocate sound image %08x input_bytes=%u pcm_bytes=%zu", image, bytes,
+             pcm_bytes);
+        return false;
+    }
 }
 
 void ail_set_sample_file(X86 *c) {
@@ -1411,7 +1439,11 @@ bool read_stream_via_callbacks(X86 *c, uint32_t guest_name, std::vector<uint8_t>
     if (size > 0 && size <= (64 << 20)) {
         // The answer is the caller's own notion of a position: one that serves
         // files out of an archive returns the place in the archive.
-        guest_call(c, seek, fhandle, 0, 0);
+        if (guest_call(c, seek, fhandle, 0, 0) == UINT32_MAX) {
+            guest_call(c, close, fhandle);
+            bytes.clear();
+            return false;
+        }
         bytes.resize((size_t)size);
         const uint32_t chunk_cap = (uint32_t)std::min<int32_t>(size, 256 * 1024);
         uint32_t buf = heap_alloc(chunk_cap, false);

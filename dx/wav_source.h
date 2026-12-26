@@ -14,7 +14,7 @@ struct WavSource {
     WavSource(const WavSource &) = delete;
     WavSource &operator=(const WavSource &) = delete;
 
-    bool open(const std::vector<uint8_t> &bytes, uint32_t max_pcm_bytes = 0);
+    bool open(std::vector<uint8_t> bytes, uint32_t max_pcm_bytes = 0);
     bool decode_next(std::vector<int16_t> &out);
     uint32_t rate() const {
         return rate_;
