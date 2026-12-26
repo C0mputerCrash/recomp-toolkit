@@ -41,6 +41,7 @@
 #include "sink.h"
 #include "resample.h"
 #include "../../dx/host_api.h"
+#include "../../dx/shared_pcm.h"
 // The arithmetic lives in audio_math.cpp; this file is the engine.
 
 #include <cstring>
@@ -96,13 +97,23 @@ void trace(const char *fmt, ...) {
 
 // --- the players -------------------------------------------------------------
 //
-// A segment is one scheduled buffer: stereo floats at its own rate, unpanned
+// A segment holds stereo floats or a view of immutable PCM16 at its own rate
 // (the player applies the channel's pan gains, so a live pan change is a gain
 // update and not a re-decode). A player plays its segments in order, resampling each
 // to the render rate with a six-tap Lanczos kernel. Band-limited
 // interpolation of a signal already at full scale lands above it - which is
 // what the clipper is for, and what its test measures.
+struct PcmLane {
+    const int16_t *data;
+    uint32_t stride;
+    float operator[](int frame) const {
+        return float(data[uint32_t(frame) * stride]) / 32768.0f;
+    }
+};
+
 struct Segment {
+    SharedPcm16 source;
+    uint32_t first_sample = 0, source_frames = 0, stride = 0;
     std::vector<float> l, r;
     uint32_t rate = 22050;
     bool loop = false;
@@ -110,7 +121,7 @@ struct Segment {
     uint64_t generation = 0;
     uint32_t bytes = 0;
     uint32_t frames() const {
-        return uint32_t(l.size());
+        return source ? source_frames : uint32_t(l.size());
     }
 };
 struct Player {
@@ -225,6 +236,12 @@ void *g_music_context = nullptr;
 
 // One frame of a segment at fractional position `pos`, into `l`/`r`.
 inline void sample_at(const Segment &s, double pos, float *l, float *r) {
+    if (s.source) {
+        const auto *p = s.source->data() + s.first_sample;
+        audio_resample::sample(PcmLane{p, s.stride}, PcmLane{p + s.stride - 1, s.stride},
+                               int(s.frames()), s.loop, pos, l, r);
+        return;
+    }
     audio_resample::sample(s.l.data(), s.r.data(), int(s.frames()), s.loop, pos, l, r);
 }
 
@@ -329,7 +346,11 @@ void render_block(float *left, float *right, uint32_t frames) {
 }
 
 struct Channel {
-    std::vector<uint8_t> pcm;    // the whole buffer, copied
+    std::vector<uint8_t> pcm;
+    SharedPcm16 source;
+    uint32_t pcm_bytes() const {
+        return source ? uint32_t(source->size() * sizeof(int16_t)) : uint32_t(pcm.size());
+    }
     int bits = 16, channels = 2; // the source format
     uint32_t base_rate = 22050;  // the rate the buffer was made with
     uint32_t rate = 0;           // the rate it is playing at now
@@ -432,6 +453,12 @@ float segment_peak(const Segment *s) {
     if (!s)
         return 0.0f;
     float peak = 0.0f;
+    if (s->source) {
+        const auto *p = s->source->data() + s->first_sample;
+        for (uint32_t i = 0; i < s->source_frames * s->stride; ++i)
+            peak = std::max(peak, float(std::abs(int(p[i]))) / 32768.0f);
+        return peak;
+    }
     for (const auto *v : {&s->l, &s->r})
         for (float x : *v) {
             const float a = x < 0 ? -x : x;
@@ -522,27 +549,34 @@ void reconcile_locked(int32_t id, Channel &ch) {
     if (!ch.playing || ch.loop || ch.streaming || finished != ch.generation)
         return;
     ch.playing = false;
-    ch.cursor = (uint32_t)ch.pcm.size();
+    ch.cursor = ch.pcm_bytes();
+    ch.source.reset();
 }
 
 uint32_t align_down(uint32_t bytes, uint32_t frame) {
     return frame ? bytes - (bytes % frame) : bytes;
 }
 
-// A stereo float segment holding the channel's PCM from `from` to `to`, with
-// unpanned. Stereo whatever the source is, so the player's pan can attenuate
+// An unpanned segment from `from` to `to`. Stereo output lets the player attenuate
 // one side of a mono sound too. Allocation only: no player is
 // touched, so this is safe under the data lock. Null when memory runs out: the
 // sound stays silent instead of ending the program.
 std::shared_ptr<Segment> make_segment(const Channel &ch, uint32_t from, uint32_t to) try {
     uint32_t frame_bytes = host_audio_frame_bytes(ch.bits, ch.channels);
-    if (!frame_bytes || to <= from || to > ch.pcm.size())
+    if (!frame_bytes || to <= from || to > ch.pcm_bytes())
         return nullptr;
     uint32_t frames = (to - from) / frame_bytes;
     if (!frames)
         return nullptr;
     auto s = std::make_shared<Segment>();
     s->rate = ch.rate ? ch.rate : ch.base_rate;
+    if (ch.source) {
+        s->source = ch.source;
+        s->first_sample = from / sizeof(int16_t);
+        s->stride = ch.channels;
+        s->source_frames = frames;
+        return s;
+    }
     s->l.assign(frames, 0.0f);
     s->r.assign(frames, 0.0f);
     uint32_t written = host_audio_decode_pcm(ch.pcm.data() + from, to - from, ch.bits, ch.channels,
@@ -574,7 +608,7 @@ struct Job {
 Job plan_locked(int32_t id, Channel &ch, uint32_t from) {
     Job job;
     uint32_t frame_bytes = host_audio_frame_bytes(ch.bits, ch.channels);
-    uint32_t total = (uint32_t)ch.pcm.size();
+    uint32_t total = ch.pcm_bytes();
     if (!frame_bytes || !total)
         return job;
     from = align_down(from < total ? from : 0, frame_bytes);
@@ -775,7 +809,7 @@ extern "C" int32_t host_audio_stream(int32_t id) {
     {
         DataLock held;
         Channel *channel = channel_for(id, false);
-        if (!channel || channel->pcm.empty())
+        if (!channel || !channel->pcm_bytes())
             return -1;
         reconcile_locked(id, *channel);
         if (channel->streaming)
@@ -794,7 +828,7 @@ extern "C" int32_t host_audio_stream(int32_t id) {
         Channel *channel = channel_for(id, false);
         if (!channel)
             return -1;
-        uint32_t total = (uint32_t)channel->pcm.size();
+        uint32_t total = channel->pcm_bytes();
         from = channel->cursor;
         if (have_time)
             from =
@@ -901,9 +935,9 @@ extern "C" int32_t host_audio_write(int32_t id, const void *pcm, uint32_t offset
     {
         DataLock held;
         Channel *channel = channel_for(id, false);
-        if (!channel || channel->pcm.empty())
+        if (!channel || !channel->pcm_bytes())
             return 0;
-        uint32_t total = (uint32_t)channel->pcm.size();
+        uint32_t total = channel->pcm_bytes();
         uint32_t frame = host_audio_frame_bytes(channel->bits, channel->channels);
         if (!frame || offset >= total)
             return 0;
@@ -915,6 +949,15 @@ extern "C" int32_t host_audio_write(int32_t id, const void *pcm, uint32_t offset
             return 0;
 
         // The authoritative copy, so a later Play starts from what is there now.
+        if (channel->source) {
+            const auto *data = reinterpret_cast<const uint8_t *>(channel->source->data());
+            try {
+                channel->pcm.assign(data, data + total);
+            } catch (const std::bad_alloc &) {
+                return 0;
+            }
+            channel->source.reset();
+        }
         memcpy(channel->pcm.data() + offset, pcm, accepted);
 
         if (g_ops) {
@@ -1186,7 +1229,7 @@ extern "C" uint32_t host_audio_voice_remaining_bytes(int32_t id) {
     Channel *channel = channel_for(id, false);
     if (!channel || !channel->playing)
         return 0;
-    const uint32_t total = (uint32_t)channel->pcm.size();
+    const uint32_t total = channel->pcm_bytes();
     return total > at ? total - at : 0;
 }
 
@@ -1203,7 +1246,7 @@ extern "C" int32_t host_audio_queue(int32_t id, const void *pcm, uint32_t bytes)
     {
         DataLock held;
         Channel *channel = channel_for(id, false);
-        if (!channel || channel->pcm.empty())
+        if (!channel || !channel->pcm_bytes())
             return 0;
         if (channel->loop) {
             log_once("audio: a queue arrived for a looping channel, where a buffer "
@@ -1489,6 +1532,10 @@ extern "C" void host_audio_offline_end(void) {
 }
 
 extern "C" void host_audio_play(const HostAudioPlay *p) {
+    host_audio_play_shared(p, {});
+}
+
+void host_audio_play_shared(const HostAudioPlay *p, const SharedPcm16 &samples) {
     if (!p || !p->pcm || !p->bytes)
         return;
     std::lock_guard<std::mutex> api(g_api_mutex);
@@ -1539,7 +1586,14 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
                    p->channel, peak);
             fflush(stdout);
         }
-        channel->pcm.assign((const uint8_t *)p->pcm, (const uint8_t *)p->pcm + p->bytes);
+        if (samples && p->bits == 16 && samples->data() == p->pcm &&
+            samples->size() * sizeof(int16_t) == p->bytes) {
+            std::vector<uint8_t>().swap(channel->pcm);
+            channel->source = samples;
+        } else {
+            channel->pcm.assign((const uint8_t *)p->pcm, (const uint8_t *)p->pcm + p->bytes);
+            channel->source.reset();
+        }
         // A Play replaces whatever was on the channel, stream included, and the
         // queue accounting starts again with it.
         channel->streaming = false;
@@ -1578,10 +1632,11 @@ extern "C" void host_audio_stop(int32_t id) {
         // The cursor is what a DirectSound buffer keeps across a Stop, and what
         // the next Play resumes from.
         if (have_time)
-            channel->cursor = host_audio_position_bytes(
-                sample_time, channel->start_offset, (uint32_t)channel->pcm.size(), channel->bits,
-                channel->channels, channel->loop ? 1 : 0);
+            channel->cursor =
+                host_audio_position_bytes(sample_time, channel->start_offset, channel->pcm_bytes(),
+                                          channel->bits, channel->channels, channel->loop ? 1 : 0);
         ++channel->generation; // orphan any completion in flight
+        channel->source.reset();
         channel->playing = false;
     }
     audio_check_unlocked("stopping a player");
@@ -1653,7 +1708,7 @@ template <class Apply> static void reschedule_from_current(int32_t id, Apply app
             return;
         const bool redo = apply(*channel);
         reconcile_locked(id, *channel);
-        playing = redo && channel->playing && !channel->pcm.empty();
+        playing = redo && channel->playing && channel->pcm_bytes() != 0;
     }
     if (!playing)
         return;
@@ -1667,9 +1722,8 @@ template <class Apply> static void reschedule_from_current(int32_t id, Apply app
             return;
         uint32_t at = channel->cursor;
         if (have_time)
-            at = host_audio_position_bytes(sample_time, channel->start_offset,
-                                           (uint32_t)channel->pcm.size(), channel->bits,
-                                           channel->channels, channel->loop ? 1 : 0);
+            at = host_audio_position_bytes(sample_time, channel->start_offset, channel->pcm_bytes(),
+                                           channel->bits, channel->channels, channel->loop ? 1 : 0);
         job = plan_locked(id, *channel, at);
     }
     perform(job);
@@ -1744,7 +1798,7 @@ static uint32_t audio_advance(int32_t id, bool *playing_out) {
     Channel *channel = channel_for(id, false);
     if (!channel)
         return 0;
-    uint32_t total = (uint32_t)channel->pcm.size();
+    uint32_t total = channel->pcm_bytes();
     uint32_t next;
     if (have_time && sample_time > 0) {
         next = host_audio_position_bytes(sample_time, channel->start_offset, total, channel->bits,

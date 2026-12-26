@@ -7,6 +7,7 @@
 #include "dx.h"
 #include "audio3d.h"
 #include "host_api.h"
+#include "shared_pcm.h"
 #include "riff.h"
 #include "mp3_source.h"
 #include "wav_source.h"
@@ -326,12 +327,18 @@ void sample_play(Sample &s, uint32_t start_offset = 0) {
                                bits_to_float(s.reverb_wet) * driver_wet(s.driver));
     const uint32_t rate = s.rate;
     s.starting = true;
-    {
+    try {
         // The caller holds no lock of this file: taking the baton back may wait
         // for a thread that wants one.
         SchedHostWait release(true);
         host_audio_set_frequency(p.channel, rate);
-        host_audio_play(&p);
+        if (decoded)
+            host_audio_play_shared(&p, decoded);
+        else
+            host_audio_play(&p);
+    } catch (const std::bad_alloc &) {
+        LOGW("mss32: cannot start channel %d (%u bytes), skipping sample", p.channel, p.bytes);
+        s.starting = false;
     }
     s.playing = s.starting;
     s.starting = false;

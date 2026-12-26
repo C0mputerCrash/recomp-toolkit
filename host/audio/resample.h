@@ -4,13 +4,13 @@
 
 namespace audio_resample {
 static_assert(audio_lanczos::weights[0] == 1.0f &&
-              audio_lanczos::weights[audio_lanczos::samples_per_unit] == 0.0f &&
-              audio_lanczos::weights[2 * audio_lanczos::samples_per_unit] == 0.0f &&
-              audio_lanczos::weights[3 * audio_lanczos::samples_per_unit] == 0.0f,
+                  audio_lanczos::weights[audio_lanczos::samples_per_unit] == 0.0f &&
+                  audio_lanczos::weights[2 * audio_lanczos::samples_per_unit] == 0.0f &&
+                  audio_lanczos::weights[3 * audio_lanczos::samples_per_unit] == 0.0f,
               "Integer-position resampling requires an interpolating kernel");
 
-inline void interior(const float *left, const float *right, int i, float frac, float *l,
-                     float *r) {
+template <class Samples>
+inline void interior(Samples left, Samples right, int i, float frac, float *l, float *r) {
     constexpr unsigned unit = audio_lanczos::samples_per_unit;
     const float scaled = frac * float(unit);
     const unsigned index = static_cast<unsigned>(scaled);
@@ -22,8 +22,8 @@ inline void interior(const float *left, const float *right, int i, float frac, f
     auto backward = [&](unsigned base) {
         return table[base - index] + t * (table[base - index - 1] - table[base - index]);
     };
-    const float weights[] = {forward(2 * unit), forward(unit), forward(0),
-                             backward(unit), backward(2 * unit), backward(3 * unit)};
+    const float weights[] = {forward(2 * unit), forward(unit),      forward(0),
+                             backward(unit),    backward(2 * unit), backward(3 * unit)};
     float sl = 0, sr = 0;
     for (int k = 0; k < 6; ++k) {
         sl += left[i + k - 2] * weights[k];
@@ -34,8 +34,8 @@ inline void interior(const float *left, const float *right, int i, float frac, f
 }
 
 // n is positive and both channels contain n finite PCM samples.
-inline void sample(const float *left, const float *right, int n, bool loop, double pos,
-                   float *l, float *r) {
+template <class Samples>
+inline void sample(Samples left, Samples right, int n, bool loop, double pos, float *l, float *r) {
     const int i = int(pos);
     const float frac = float(pos - i);
     if (frac == 0.0f) {

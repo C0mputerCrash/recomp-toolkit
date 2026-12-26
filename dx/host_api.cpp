@@ -4,6 +4,7 @@
 // -DRECOMP_NULL_HOST makes them strong, which pins a headless run to doing
 // nothing graphical or audible even if a host object file is on the link line.
 #include "host_api.h"
+#include "shared_pcm.h"
 #include <string.h>
 #include "../platform/os.h"
 
@@ -338,6 +339,10 @@ HOST_DEFAULT HostDrawMapping host_render_draw_mapping_for_test(HostFrameHandle, 
 HOST_DEFAULT int host_render_legacy_frame_for_test(HostFrameHandle) {
     return 0;
 }
+}
+
+HOST_DEFAULT void host_audio_play_shared(const HostAudioPlay *play, const SharedPcm16 &) {
+    host_audio_play(play);
 }
 
 extern "C" HOST_DEFAULT int host_d3d_accepts_draw(void) {
