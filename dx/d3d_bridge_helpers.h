@@ -1217,6 +1217,7 @@ struct D3d9HostDevice {
 #endif
     }
 
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
     // Reads the pixels the GPU holds; a null source is the back buffer.
     recomp::d3d::Status read_color_target(const d3d9_gl::D3d9ColorView *source,
                                           recomp::d3d::D3dxSurfaceData &pixels) {
@@ -1261,6 +1262,7 @@ struct D3d9HostDevice {
         return gl_failure(Code::Backend, "D3D9 GL readback unavailable on this platform");
 #endif
     }
+#endif
 
 #if defined(_WIN32)
     std::string validate_gl_shader(bool pixel, rust::Slice<const uint32_t> code) {
@@ -3208,9 +3210,11 @@ struct D3d9HostDevice {
                                                          uint32_t level,
                                                          const recomp::d3d::D3d9Rect &rect,
                                                          bool rect_present, uint32_t color_key);
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
     bool d3dx_surface_share(D3d9HostResource &target, uint32_t face, uint32_t level,
                             const D3d9HostResource &source, uint32_t source_face,
                             uint32_t source_level);
+#endif
     recomp::d3d::Status d3dx_surface_store(D3d9HostResource &resource, uint32_t face,
                                            uint32_t level, const recomp::d3d::D3d9Rect &rect,
                                            bool rect_present,
@@ -4558,6 +4562,7 @@ D3d9HostDevice::d3dx_surface_read(D3d9HostResource &resource, uint32_t face, uin
                                                rect_present, color_key);
 }
 
+#if defined(RECOMP_D3D9_GL_NATIVE_ONLY)
 inline bool D3d9HostDevice::d3dx_surface_share(D3d9HostResource &target, uint32_t face,
                                                uint32_t level, const D3d9HostResource &source,
                                                uint32_t source_face, uint32_t source_level) {
@@ -4567,6 +4572,7 @@ inline bool D3d9HostDevice::d3dx_surface_share(D3d9HostResource &target, uint32_
     target.mark_native_texture_shadow_dirty();
     return true;
 }
+#endif
 
 inline recomp::d3d::Status
 D3d9HostDevice::d3dx_surface_store(D3d9HostResource &resource, uint32_t face, uint32_t level,
