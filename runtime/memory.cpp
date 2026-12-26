@@ -739,6 +739,10 @@ bool low_heap::enabled() {
     return low_requested;
 }
 
+bool low_heap::active() {
+    return low_active;
+}
+
 void mem_init() {
     ++g_heap_generation;
     recomp_seh_reset(nullptr);
@@ -782,6 +786,7 @@ void recomp_arena_swap(uint8_t *other, size_t size) {
 }
 
 void mem_shutdown() {
+    low_requested = low_active = false;
     ++g_heap_generation;
     recomp_seh_reset(nullptr);
     if (g_mem) {

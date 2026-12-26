@@ -955,6 +955,13 @@ static int test_low_reserve() {
             const auto file = heap_alloc(3200439, true);
             if (!check(file == large + (40u << 20), "file fits beside the large allocation"))
                 return 1;
+            X86 cpu{};
+            loader_init_context(&cpu);
+            const uint32_t info = file + 16;
+            check(call_import(&cpu, "KERNEL32.dll", "VirtualQuery", {file, info, 28}) == 28 &&
+                      rd32(info + 4) == low_heap::split && rd32(info + 16) == 0x1000 &&
+                      rd32(info + 20) == 4 && rd32(info + 24) == 0x20000,
+                  "low heap is committed read/write private memory");
             wr32(file, 42);
             check(heap_realloc(file, 4u << 20, true) == file && rd32(file) == 42 &&
                       heap_size(file) == (4u << 20) && !rd32(file + (4u << 20) - 4),
@@ -967,7 +974,8 @@ static int test_low_reserve() {
     }
     os_unsetenv("RECOMP_HEAP_LOW_RESERVE");
     mem_init();
-    check(!low_heap::enabled() && heap_stats().free_bytes == HEAP_LIMIT - HEAP_BASE,
+    check(!low_heap::enabled() && !low_heap::active() &&
+              heap_stats().free_bytes == HEAP_LIMIT - HEAP_BASE,
           "reset releases the reserve");
     return g_failures ? 1 : 0;
 }

@@ -8,4 +8,5 @@ constexpr uint32_t base = 0x04000000u;
 constexpr uint32_t split = 0x09000000u;
 constexpr uint32_t end = 0x0e000000u;
 bool enabled();
+bool active();
 } // namespace low_heap
