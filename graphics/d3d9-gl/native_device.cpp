@@ -312,11 +312,10 @@ struct FixedMaps {
 // Of the registers written since the last draw, only those with another value
 // than at that draw go to the reader. Many are written back and forth in between.
 template <std::size_t Size>
-void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source, bool pixel,
+bool put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source, bool pixel,
                           std::uint64_t since, const std::array<float, Size> &values,
                           std::array<float, Size> &sent) {
-    std::uint8_t *count_at = at;
-    at += sizeof(std::uint32_t);
+    auto *count_at = at;
     std::uint32_t count = 0;
     const auto emit = [&](std::size_t first, std::size_t end) {
         put(at, std::uint16_t(first));
@@ -329,10 +328,14 @@ void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source,
     };
     const auto &changes = source.constant_changes[pixel];
     const auto revision = source.constant_revision[pixel];
+    if (since > revision || revision - since > changes.size())
+        return false;
     std::array<std::uint64_t, (Size / 4 + 63) / 64> written{};
     constexpr auto full = ~std::uint64_t{0};
     for (auto n = since; n != revision; ++n) {
         const auto &change = changes[(n + 1) % changes.size()];
+        if (change.revision != n + 1)
+            return false;
         const unsigned first = change.first, last = change.end - 1u;
         const auto lo = full << (first % 64);
         const auto hi = full >> (63 - last % 64);
@@ -354,8 +357,10 @@ void put_constant_changes(std::uint8_t *&at, const NativeDeviceSnapshot &source,
             if (!((now[0] ^ old[0]) | (now[1] ^ old[1])))
                 written[word] &= ~(rest & -rest);
         }
+    at += sizeof(std::uint32_t);
     visit_set_ranges(written, emit);
     std::memcpy(count_at, &count, sizeof count);
+    return true;
 }
 
 template <std::size_t Size>
@@ -2571,12 +2576,14 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
         put(at, t.render_targets);
         put(at, t.depth_stencil);
     }
-    if (differs(shaders_, state.shader_revision()))
+    const bool shaders_changed = differs(shaders_, state.shader_revision());
+    if (shaders_changed)
         for (auto &sent : sent_shaders_)
             sent.clear();
     const std::array<std::uint32_t, 2> bound{s.vertex_shader, s.pixel_shader};
     for (const bool pixel : {false, true}) {
-        if (!bound[pixel] || sent_shaders_[pixel].count(bound[pixel]))
+        if (!bound[pixel] || (!shaders_changed && bound[pixel] == bound_shaders_[pixel]) ||
+            sent_shaders_[pixel].count(bound[pixel]))
             continue;
         const auto *code = state.shader_bytecode_view(pixel);
         if (!code)
@@ -2595,14 +2602,11 @@ std::uint8_t *NativeStateWriter::write(const NativeDeviceState &state,
         const auto since = constants_[pixel];
         if (!differs(constants_[pixel], s.constant_revision[pixel]))
             continue;
-        if (known_ && constant_changes_known(s, pixel, since)) {
+        if (known_ && (pixel ? put_constant_changes(at, s, pixel, since, s.pixel_float_constants,
+                                                    pixel_constants_)
+                             : put_constant_changes(at, s, pixel, since, s.vertex_float_constants,
+                                                    vertex_constants_))) {
             parts |= change_constants << unsigned(pixel);
-            if (pixel)
-                put_constant_changes(at, s, pixel, since, s.pixel_float_constants,
-                                     pixel_constants_);
-            else
-                put_constant_changes(at, s, pixel, since, s.vertex_float_constants,
-                                     vertex_constants_);
             continue;
         }
         parts |= change_all_constants << unsigned(pixel);
