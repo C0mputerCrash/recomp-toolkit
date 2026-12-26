@@ -2865,6 +2865,32 @@ D3dxMatrixResult d3dx_matrix_transpose(rust::Slice<const float> a) {
     return out;
 }
 
+template <int Col> static bool eliminate_column(double (&m)[4][8], double &det) {
+    int pivot = Col;
+    for (int r = Col + 1; r < 4; ++r)
+        if (std::fabs(m[r][Col]) > std::fabs(m[pivot][Col]))
+            pivot = r;
+    const double diag = m[pivot][Col];
+    if (std::fabs(diag) < 1e-12)
+        return false;
+    if (pivot != Col) {
+        for (int c = Col; c < 8; ++c)
+            std::swap(m[Col][c], m[pivot][c]);
+        det = -det;
+    }
+    det *= diag;
+    for (int c = Col + 1; c < 8; ++c)
+        m[Col][c] /= diag;
+    for (int r = 0; r < 4; ++r) {
+        if (r == Col)
+            continue;
+        const double factor = m[r][Col];
+        for (int c = Col + 1; c < 8; ++c)
+            m[r][c] -= factor * m[Col][c];
+    }
+    return true;
+}
+
 D3dxMatrixInverseResult d3dx_matrix_inverse(rust::Slice<const float> a) {
     D3dxMatrixInverseResult out{};
     if (a.size() != 16) {
@@ -2878,33 +2904,12 @@ D3dxMatrixInverseResult d3dx_matrix_inverse(rust::Slice<const float> a) {
         m[r][4 + r] = 1.0;
     }
     double det = 1.0;
-    for (int col = 0; col < 4; ++col) {
-        int pivot = col;
-        for (int r = col + 1; r < 4; ++r)
-            if (std::fabs(m[r][col]) > std::fabs(m[pivot][col]))
-                pivot = r;
-        if (std::fabs(m[pivot][col]) < 1e-12) {
-            out.status = ok_status();
-            out.valid = false;
-            out.determinant = 0.f;
-            return out;
-        }
-        if (pivot != col) {
-            for (int c = 0; c < 8; ++c)
-                std::swap(m[col][c], m[pivot][c]);
-            det = -det;
-        }
-        const double diag = m[col][col];
-        det *= diag;
-        for (int c = 0; c < 8; ++c)
-            m[col][c] /= diag;
-        for (int r = 0; r < 4; ++r) {
-            if (r == col)
-                continue;
-            const double factor = m[r][col];
-            for (int c = 0; c < 8; ++c)
-                m[r][c] -= factor * m[col][c];
-        }
+    if (!eliminate_column<0>(m, det) || !eliminate_column<1>(m, det) ||
+        !eliminate_column<2>(m, det) || !eliminate_column<3>(m, det)) {
+        out.status = ok_status();
+        out.valid = false;
+        out.determinant = 0.f;
+        return out;
     }
     out.status = ok_status();
     out.valid = true;
