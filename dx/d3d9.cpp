@@ -4,6 +4,8 @@
 #include "dx.h"
 #include "../runtime/guest.h"
 #include "../runtime/memory.h"
+#include "../runtime/loader.h"
+#include <mutex>
 #include "host_api.h"
 #include "frame_dump.h"
 #include "d3d9_constants.inc"
@@ -250,8 +252,102 @@ static recomp::d3d::GuestBufferBudget &d3d9_buffer_budget() {
     return *budget;
 }
 
+namespace {
+struct LowBufferArena {
+    static constexpr uint32_t end = 0x0e000000u;
+    static constexpr uint32_t capacity = 160u << 20;
+    static constexpr uint32_t base = end - capacity;
+    static constexpr uint32_t page = 8192;
+    std::mutex mutex;
+    std::array<uint16_t, capacity / page> runs{};
+    uint64_t generation = 0;
+    uint32_t used = 0, peak = 0;
+    bool available = false;
+
+    bool fits() const {
+        if (HEAP_BASE < GUEST_SHIM_END || !gm_valid(base, capacity) || !loader_image_limit() ||
+            loader_image_limit() > base)
+            return false;
+        for (uint32_t i = 0; i < loader_module_count(); ++i) {
+            const auto *module = loader_module(i);
+            if (!module || (module->base < end && uint64_t(module->base) + module->size > base))
+                return false;
+        }
+        return true;
+    }
+
+    uint32_t take(uint32_t size) {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (generation != heap_generation()) {
+            generation = heap_generation();
+            runs.fill(0);
+            used = peak = 0;
+            available = fits();
+            LOGW("d3d9: low buffer arena %s capacity_mib=%u", available ? "enabled" : "unavailable",
+                 capacity >> 20);
+        }
+        if (!available || size > capacity - used)
+            return 0;
+        const uint32_t count = (size + page - 1) / page;
+        // Only the first page of each live allocation stores its length.
+        for (uint32_t i = 0, space = 0; i < runs.size();) {
+            if (runs[i]) {
+                i += runs[i];
+                space = 0;
+                continue;
+            }
+            ++i;
+            if (++space == count) {
+                runs[i - count] = static_cast<uint16_t>(count);
+                used += count * page;
+                if ((used >> 23) > (peak >> 23))
+                    LOGW("d3d9: low buffer arena used_mib=%u request=%u", used >> 20, size);
+                peak = std::max(peak, used);
+                return base + (i - count) * page;
+            }
+        }
+        return 0;
+    }
+};
+
+LowBufferArena low_buffers;
+
+uint32_t allocate_buffer(void *context, uint32_t size, uint32_t align) noexcept {
+    if (g_mem && size >= LowBufferArena::page && align && align <= LowBufferArena::page &&
+        !(align & (align - 1))) {
+        if (const auto address = low_buffers.take(size))
+            return address;
+    }
+    return guest_memory_allocate(context, size, align);
+}
+
+uint32_t free_buffer(void *context, uint32_t address, uint64_t generation) noexcept {
+    if (HEAP_BASE < GUEST_SHIM_END || address < LowBufferArena::base ||
+        address >= LowBufferArena::end)
+        return guest_memory_free(context, address, generation);
+    std::lock_guard<std::mutex> guard(low_buffers.mutex);
+    if (!g_mem || generation != heap_generation() || generation != low_buffers.generation ||
+        address % LowBufferArena::page)
+        return 0;
+    auto &count = low_buffers.runs[(address - LowBufferArena::base) / LowBufferArena::page];
+    if (!count)
+        return 0;
+    low_buffers.used -= count * LowBufferArena::page;
+    count = 0;
+    return 1;
+}
+} // namespace
+
 static d3d9_gl::NativeGuestMemory
 d3d9_native_guest_memory(const GuestMemoryCallbacks &callbacks) noexcept {
+    static const bool enabled = [] {
+        const char *value = recomp_env("D3D9_LOW_BUFFER_ARENA");
+        return value && strcmp(value, "1") == 0;
+    }();
+    if (enabled && callbacks.allocate == guest_memory_allocate &&
+        callbacks.free == guest_memory_free)
+        return {callbacks.context, callbacks.validate, callbacks.read,      callbacks.write,
+                allocate_buffer,   free_buffer,        callbacks.generation};
     return {callbacks.context,  callbacks.validate, callbacks.read,      callbacks.write,
             callbacks.allocate, callbacks.free,     callbacks.generation};
 }
