@@ -366,11 +366,7 @@ void recomp_seh_validate_chain_body(X86 *c, const char *phase, const char *detai
     snprintf(last.detail, sizeof last.detail, "%s", detail);
 }
 
-jmp_buf *recomp_seh_frame_enter(X86 *c) {
-    SehState &state = seh_state();
-    recomp_seh_validate_chain(c, "enter", "");
-    const uint32_t reg = chain_head(c);
-    check_registration(c, reg, 0);
+[[gnu::noinline]] static void discard_stale_frames(SehState &state, X86 *c, uint32_t reg) {
     // A new registration at REG is the live chain head at the current stack
     // top: no older record of this thread at or below REG can still be live.
     // Such records are left behind when a split function's epilogue restored
@@ -384,6 +380,19 @@ jmp_buf *recomp_seh_frame_enter(X86 *c) {
         if (old->registration > reg)
             break;
         state.drop_frame(i);
+    }
+}
+
+jmp_buf *recomp_seh_frame_enter(X86 *c) {
+    SehState &state = seh_state();
+    recomp_seh_validate_chain(c, "enter", "");
+    const uint32_t reg = chain_head(c);
+    check_registration(c, reg, 0);
+    if (!state.frames.empty()) {
+        const SehFrame *last = state.frames.back();
+        if (RECOMP_UNLIKELY(last->cpu != c || last->active_landing || last->retired ||
+                            last->registration <= reg))
+            discard_stale_frames(state, c, reg);
     }
     SehFrame *f = state.acquire_frame();
     f->cpu = c;
@@ -435,16 +444,7 @@ jmp_buf *recomp_seh_frame_adopt(X86 *c) {
     return nullptr;
 }
 
-void recomp_seh_frame_leave(X86 *c) {
-    SehState &state = seh_state();
-    recomp_seh_validate_chain(c, "leave", "");
-    // FS:[0] has already been restored by the guest epilogue. It may do
-    // this before popping local storage, while ESP is still below the removed
-    // record. In the ascending x86 chain, records below the restored head
-    // are unlinked even when the stack has not yet passed them.
-    const uint32_t head = chain_head(c), esp = c->r[R_ESP];
-    const uint32_t limit = head > esp ? head : esp;
-    const uint32_t depth = *state.callback_depth;
+[[gnu::noinline]] static void leave_slow(SehState &state, X86 *c, uint32_t limit, uint32_t depth) {
     bool removed = false;
     for (size_t i = state.frames.size(); i-- > 0;) {
         SehFrame *f = state.frames[i];
@@ -464,6 +464,37 @@ void recomp_seh_frame_leave(X86 *c) {
     }
     if (!removed)
         LOGV("SEH leave: no retired frame at ESP=%08x", c->r[R_ESP]);
+}
+
+void recomp_seh_frame_leave(X86 *c) {
+    SehState &state = seh_state();
+    recomp_seh_validate_chain(c, "leave", "");
+    // FS:[0] has already been restored by the guest epilogue. It may do
+    // this before popping local storage, while ESP is still below the removed
+    // record. In the ascending x86 chain, records below the restored head
+    // are unlinked even when the stack has not yet passed them.
+    const uint32_t head = chain_head(c), esp = c->r[R_ESP];
+    const uint32_t limit = head > esp ? head : esp;
+    const uint32_t depth = *state.callback_depth;
+    // For ordinary returns the live suffix is contiguous. Stop at precisely
+    // the same boundary as leave_slow. Keep verbose logging, callback crossings,
+    // landings and all deallocation in the general path.
+    if (log_level() < 2) {
+        while (!state.frames.empty()) {
+            SehFrame *f = state.frames.back();
+            if (RECOMP_UNLIKELY(f->cpu != c || f->active_landing || f->retired))
+                break;
+            if (f->registration >= limit)
+                return;
+            if (RECOMP_UNLIKELY(f->callback_depth != depth || state.pool_size == state.pool_room))
+                break;
+            state.frames.pop_back();
+            state.pool[state.pool_size++] = f;
+        }
+        if (state.frames.empty())
+            return;
+    }
+    leave_slow(state, c, limit, depth);
 }
 
 uint32_t recomp_seh_pending_target(void) {

@@ -645,6 +645,39 @@ static void fatal_case(const char *which) {
     invoke(&c, "RaiseException", {0x12345678, 0, 0, 0});
 }
 
+// Two guest contexts can share a host thread. After popping its newest
+// registration, the first context still has to retire an older one across
+// the second context's checkpoint without disturbing that checkpoint.
+static void interleaved_leave() {
+    recomp_seh_reset(nullptr);
+    X86 a, b;
+    loader_init_context(&a);
+    loader_init_context(&b);
+    const uint32_t top = a.r[R_ESP];
+    const uint32_t end = 0xffffffff;
+    a.r[R_ESP] = top - 32;
+    registration(&a, top - 32, end, handler_search);
+    recomp_seh_frame_enter(&a);
+    b.r[R_ESP] = top - 64;
+    registration(&b, top - 64, end, handler_search);
+    recomp_seh_frame_enter(&b);
+    a.r[R_ESP] = top - 96;
+    registration(&a, top - 96, top - 32, handler_search);
+    recomp_seh_frame_enter(&a);
+    CHECK(recomp_seh_test_frame_count(&a) == 2);
+    CHECK(recomp_seh_test_frame_count(&b) == 1);
+    a.r[R_ESP] = top;
+    wr32(a.fs_base, end);
+    recomp_seh_frame_leave(&a);
+    CHECK(recomp_seh_test_frame_count(&a) == 0);
+    CHECK(recomp_seh_test_frame_count(&b) == 1);
+    b.r[R_ESP] = top;
+    wr32(b.fs_base, end);
+    recomp_seh_frame_leave(&b);
+    CHECK(recomp_seh_test_frame_count(&b) == 0);
+    recomp_seh_reset(nullptr);
+}
+
 static void frame_pool_reuse() {
     recomp_seh_reset(nullptr);
     X86 c;
@@ -834,6 +867,7 @@ int main(int argc, char **argv) {
     cleanup_landing(false, true);
     cleanup_landing(true);
     teardown();
+    interleaved_leave();
     frame_pool_reuse();
     char exe[4096];
     CHECK(os_exe_path(exe, sizeof exe) == 0);
