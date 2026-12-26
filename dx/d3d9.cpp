@@ -4,6 +4,7 @@
 #include "dx.h"
 #include "../runtime/guest.h"
 #include "../runtime/memory.h"
+#include "../runtime/low_heap.h"
 #include "../runtime/loader.h"
 #include <mutex>
 #include "host_api.h"
@@ -254,23 +255,27 @@ static recomp::d3d::GuestBufferBudget &d3d9_buffer_budget() {
 
 namespace {
 struct LowBufferArena {
-    static constexpr uint32_t end = 0x0e000000u;
-    static constexpr uint32_t capacity = 160u << 20;
-    static constexpr uint32_t base = end - capacity;
+    static constexpr uint32_t base = low_heap::base;
+    static uint32_t end() {
+        return low_heap::enabled() ? low_heap::split : low_heap::end;
+    }
+    static uint32_t capacity() {
+        return end() - base;
+    }
     static constexpr uint32_t page = 8192;
     std::mutex mutex;
-    std::array<uint16_t, capacity / page> runs{};
+    std::array<uint16_t, (low_heap::end - base) / page> runs{};
     uint64_t generation = 0;
     uint32_t used = 0, peak = 0;
     bool available = false;
 
     bool fits() const {
-        if (HEAP_BASE < GUEST_SHIM_END || !gm_valid(base, capacity) || !loader_image_limit() ||
+        if (HEAP_BASE < GUEST_SHIM_END || !gm_valid(base, capacity()) || !loader_image_limit() ||
             loader_image_limit() > base)
             return false;
         for (uint32_t i = 0; i < loader_module_count(); ++i) {
             const auto *module = loader_module(i);
-            if (!module || (module->base < end && uint64_t(module->base) + module->size > base))
+            if (!module || (module->base < end() && uint64_t(module->base) + module->size > base))
                 return false;
         }
         return true;
@@ -284,13 +289,14 @@ struct LowBufferArena {
             used = peak = 0;
             available = fits();
             LOGW("d3d9: low buffer arena %s capacity_mib=%u", available ? "enabled" : "unavailable",
-                 capacity >> 20);
+                 capacity() >> 20);
         }
-        if (!available || size > capacity - used)
+        if (!available || size > capacity() - used)
             return 0;
         const uint32_t count = (size + page - 1) / page;
         // Only the first page of each live allocation stores its length.
-        for (uint32_t i = 0, space = 0; i < runs.size();) {
+        const uint32_t pages = capacity() / page;
+        for (uint32_t i = 0, space = 0; i < pages;) {
             if (runs[i]) {
                 i += runs[i];
                 space = 0;
@@ -323,7 +329,7 @@ uint32_t allocate_buffer(void *context, uint32_t size, uint32_t align) noexcept 
 
 uint32_t free_buffer(void *context, uint32_t address, uint64_t generation) noexcept {
     if (HEAP_BASE < GUEST_SHIM_END || address < LowBufferArena::base ||
-        address >= LowBufferArena::end)
+        address >= LowBufferArena::end())
         return guest_memory_free(context, address, generation);
     std::lock_guard<std::mutex> guard(low_buffers.mutex);
     if (!g_mem || generation != heap_generation() || generation != low_buffers.generation ||

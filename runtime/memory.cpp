@@ -1,6 +1,7 @@
 #include "seh.h"
 #define RECOMP_GUEST_MEMORY_OWNER 1 /* defines and maps g_mem */
 #include "memory.h"
+#include "low_heap.h"
 #include "win32.h"
 #include "loader.h"
 
@@ -240,7 +241,7 @@ void budget_change(uint32_t addr, uint32_t old_size, uint32_t old_req, uint32_t 
     g_budget.live_requested = g_budget.live_requested - old_req + new_req;
     g_budget.peak_rounded = std::max(g_budget.peak_rounded, g_budget.live_rounded);
     g_budget.peak_requested = std::max(g_budget.peak_requested, g_budget.live_requested);
-    if (new_size)
+    if (new_size && addr >= HEAP_BASE)
         g_budget.highest_end = std::max(g_budget.highest_end, uint64_t(addr) + new_size);
     const uint64_t old_extent = old_end ? old_end - HEAP_BASE : 0;
     const uint64_t extent = g_budget.highest_end ? g_budget.highest_end - HEAP_BASE : 0;
@@ -671,7 +672,26 @@ void canary_tick() {
     }
 }
 
+static bool low_requested = false;
+static bool low_active = false;
+
+static bool low_range_available() {
+    if (!loader_image_limit() || loader_image_limit() > low_heap::split ||
+        !gm_valid(low_heap::split, low_heap::end - low_heap::split))
+        return false;
+    for (uint32_t i = 0; i < loader_module_count(); ++i) {
+        const auto *module = loader_module(i);
+        if (!module || (module->base < low_heap::end &&
+                        uint64_t(module->base) + module->size > low_heap::split))
+            return false;
+    }
+    return true;
+}
+
 void heap_reset() {
+    const char *reserve = recomp_env("HEAP_LOW_RESERVE");
+    low_requested = HEAP_BASE >= GUEST_SHIM_END && reserve && !strcmp(reserve, "1");
+    low_active = false;
     if (!g_live)
         g_live = new std::map<uint32_t, LiveAlloc>();
     g_heap_trace = recomp_env("HEAP_TRACE") != nullptr;
@@ -714,6 +734,10 @@ uint8_t *reserve_arena() {
 }
 
 } // namespace
+
+bool low_heap::enabled() {
+    return low_requested;
+}
 
 void mem_init() {
     ++g_heap_generation;
@@ -819,7 +843,17 @@ uint32_t heap_alloc(uint32_t size, bool zero, uint32_t align) {
         align = 16;
     uint32_t need = align_up((size ? size : 1) + canary_pad(), 16);
 
-    if (Blk *b = first_fit(g_free_root, need, align)) {
+    Blk *b = first_fit(g_free_root, need, align);
+    // Keep the normal guest layout until an allocation actually fails. The
+    // existing free index, hash and realloc path all use absolute addresses.
+    constexpr uint32_t extra = low_heap::end - low_heap::split;
+    if (!b && low_requested && !low_active && need <= extra && low_range_available()) {
+        block_add(nullptr, low_heap::split, extra, 0, false);
+        low_active = true;
+        LOGW("heap: low reserve activated capacity_mib=%u request=%u", extra >> 20, size);
+        b = first_fit(g_free_root, need, align);
+    }
+    if (b) {
         uint32_t start = b->addr, len = b->size;
         uint32_t user = align_up(start, align);
         uint32_t pad = user - start;
@@ -1077,11 +1111,16 @@ HeapStats heap_stats() {
 std::string heap_check() {
     if (!g_block_head)
         return "heap not initialised";
-    uint32_t cursor = HEAP_BASE;
+    bool in_low = low_active;
+    uint32_t cursor = in_low ? low_heap::split : HEAP_BASE;
     bool prev_free = false;
     char buf[160];
     for (Blk *b = g_block_head; b; b = b->next) {
-        if (b->addr != cursor) {
+        if (in_low && cursor == low_heap::end) {
+            cursor = HEAP_BASE;
+            in_low = prev_free = false;
+        }
+        if (b->addr != cursor || (in_low && b->size > low_heap::end - cursor)) {
             snprintf(buf, sizeof buf, "gap or overlap at %08x (expected %08x)", b->addr, cursor);
             return buf;
         }

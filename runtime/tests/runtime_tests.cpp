@@ -13,6 +13,7 @@
 #include "../loader.h"
 #include "../discovery.h"
 #include "../memory.h"
+#include "../low_heap.h"
 #include "../win32.h"
 #include "../native_seam.h"
 #include "../../platform/os.h"
@@ -931,6 +932,44 @@ static void test_discovery_recorder() {
     }
     os_unsetenv("RECOMP_DISCOVERY");
     remove_tree(dir);
+}
+
+// Isolated because this consumes the whole main heap and resets the arena.
+static int test_low_reserve() {
+    if (HEAP_BASE < GUEST_SHIM_END)
+        return 77;
+    for (bool enabled : {false, true}) {
+        os_setenv("RECOMP_HEAP_LOW_RESERVE", enabled ? "1" : "0");
+        if (!check(loader_load(recomp_env("EXE")), "load test image"))
+            return 2;
+        const auto initial = heap_stats();
+        const auto fill = heap_alloc(static_cast<uint32_t>(initial.largest_free));
+        if (!check(fill >= HEAP_BASE, "fill primary heap without touching the reserve"))
+            return 1;
+        const auto large = heap_alloc(40u << 20, false, 65536);
+        if (!enabled) {
+            check(!large, "reserve stays disabled");
+        } else {
+            if (!check(large == low_heap::split, "aligned low allocation after primary exhaustion"))
+                return 1;
+            const auto file = heap_alloc(3200439, true);
+            if (!check(file == large + (40u << 20), "file fits beside the large allocation"))
+                return 1;
+            wr32(file, 42);
+            check(heap_realloc(file, 4u << 20, true) == file && rd32(file) == 42 &&
+                      heap_size(file) == (4u << 20) && !rd32(file + (4u << 20) - 4),
+                  "low realloc preserves contents and clears growth");
+            check(heap_free(file) && heap_free(large), "free low blocks");
+            check(heap_stats().largest_free == low_heap::end - low_heap::split,
+                  "coalesce only inside the reserve");
+        }
+        check(heap_free(fill) && heap_check().empty(), "disjoint heap invariants");
+    }
+    os_unsetenv("RECOMP_HEAP_LOW_RESERVE");
+    mem_init();
+    check(!low_heap::enabled() && heap_stats().free_bytes == HEAP_LIMIT - HEAP_BASE,
+          "reset releases the reserve");
+    return g_failures ? 1 : 0;
 }
 
 static void test_allocator() {
@@ -8026,6 +8065,8 @@ int main(int argc, char **argv) {
     os_setenv("RECOMP_REGISTRY", "build/recomp/registry-test.json");
     if (!recomp_env("LOG"))
         os_setenv("RECOMP_LOG", "1");
+    if (argc == 2 && !strcmp(argv[1], "--low-heap-reserve"))
+        return test_low_reserve();
     // The suite loads the developer's game image; without one (the kit's
     // stub game, a checkout with no original/) there is nothing to test.
     if (FILE *image = fopen(RECOMP_DEVELOPER_EXE, "rb"))
