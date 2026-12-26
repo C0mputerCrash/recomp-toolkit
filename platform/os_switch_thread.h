@@ -26,6 +26,12 @@ uint32_t os_switch_use_cores(bool spare, uint32_t *allowed);
 // Any thread may switch between the two. Returns whether the main thread has its core.
 bool os_switch_reserve_main_core(bool reserve);
 
+// Lets the main thread and those that called os_thread_paces_frame go ahead of the
+// other workers, behind the leading threads. The main thread then keeps off the
+// spare core and the others off the first, so that they do not wait for each other.
+// Any thread may switch it. Does nothing to a main thread with a core of its own.
+void os_switch_prefer_frame_threads(bool prefer);
+
 #ifdef __cplusplus
 }
 #endif

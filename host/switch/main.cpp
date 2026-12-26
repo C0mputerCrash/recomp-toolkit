@@ -915,6 +915,8 @@ bool ensure_fallback_gl() {
 
 bool g_main_core = false;
 bool g_compare_main_core = false; // take turns, so that one run shows the difference
+bool g_frame_threads = false;
+bool g_compare_frame_threads = false;
 
 // One line per 10 s of presenting marks load phases without the profiler.
 void note_timeline() {
@@ -924,10 +926,14 @@ void note_timeline() {
     if (g_present_count != 1 && t - last_t < 10.0)
         return;
     const double fps = t > last_t ? double(g_present_count - last_presents) / (t - last_t) : 0.0;
-    log_line("[timeline] t=%.1fs presents=%" PRIu64 " fps=%.2f main_core=%d", t, g_present_count,
-             fps, int(g_main_core));
+    log_line("[timeline] t=%.1fs presents=%" PRIu64 " fps=%.2f main_core=%d frame_threads=%d", t,
+             g_present_count, fps, int(g_main_core), int(g_frame_threads));
     if (g_compare_main_core)
         g_main_core = os_switch_reserve_main_core(!g_main_core);
+    if (g_compare_frame_threads) {
+        g_frame_threads = !g_frame_threads;
+        os_switch_prefer_frame_threads(g_frame_threads);
+    }
     if (g_sample_timeline_clocks && last_presents)
         switch_system_profile_status();
     last_t = t;
@@ -1106,6 +1112,14 @@ static int switch_app_main(int argc, char **argv) {
             g_compare_main_core = reserve[0] == '2';
             log_line("[switch] main thread on a core of its own: %d (compare=%d)", int(g_main_core),
                      int(g_compare_main_core));
+        }
+        const char *frame = os_getenv("RECOMP_SWITCH_FRAME_THREADS");
+        if (frame && (!std::strcmp(frame, "1") || !std::strcmp(frame, "2"))) {
+            g_frame_threads = true;
+            g_compare_frame_threads = frame[0] == '2';
+            os_switch_prefer_frame_threads(true);
+            log_line("[switch] threads the frame waits for go first (compare=%d)",
+                     int(g_compare_frame_threads));
         }
     }
     if (setting_enabled("RECOMP_FRAME_TIMING", "frame-timing.flag"))

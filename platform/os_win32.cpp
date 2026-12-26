@@ -199,6 +199,7 @@ void os_thread_prefer_performance(void) {
 }
 void os_thread_spread(unsigned) {}
 void os_thread_lead(void) {}
+void os_thread_paces_frame(void) {}
 bool os_thread_has_core(void) {
     return false;
 }

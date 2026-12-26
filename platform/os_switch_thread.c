@@ -24,11 +24,14 @@ struct OsThread {
 static Mutex detached_mutex;
 static OsThread *detached_head;
 
+static void forget_frame_thread(void);
+
 static void *thread_entry(void *arg) {
     OsThread *t = arg;
     atomic_store_explicit(&t->kernel_handle, threadGetCurHandle(), memory_order_release);
     os_switch_sampler_enter();
     void *result = t->fn(t->arg);
+    forget_frame_thread();
     os_switch_sampler_leave();
     return result;
 }
@@ -121,13 +124,21 @@ void os_thread_detach(OsThread *t) {
 }
 
 void os_thread_exit(void) {
+    forget_frame_thread();
     os_switch_sampler_leave();
     pthread_exit(NULL);
 }
 
 void os_thread_prefer_performance(void) {}
 
-enum { lead_priority = 0x2c, worker_priority = 0x3b, main_core = 0, lead_cores = 0x6 };
+enum {
+    lead_priority = 0x2c,
+    frame_priority = 0x3a,
+    worker_priority = 0x3b,
+    main_core = 0,
+    spare_core = 3,
+    lead_cores = 0x6
+};
 
 static uint32_t used_cores = 0x7;
 static Handle main_thread = INVALID_HANDLE;
@@ -139,11 +150,17 @@ static unsigned lead_count;
 static bool main_reserved;
 static Mutex cores_mutex;
 static atomic_bool main_has_core;
+static Handle frame_threads[2] = {INVALID_HANDLE, INVALID_HANDLE};
+static bool frame_first;
+static atomic_bool frame_threads_first;
 static _Thread_local bool is_main;
+static _Thread_local bool paces_frame;
 static _Thread_local int first_core = 1;
 
 bool os_thread_has_core(void) {
-    return is_main && atomic_load_explicit(&main_has_core, memory_order_relaxed);
+    return (is_main && atomic_load_explicit(&main_has_core, memory_order_relaxed)) ||
+           ((is_main || paces_frame) &&
+            atomic_load_explicit(&frame_threads_first, memory_order_relaxed));
 }
 
 void os_thread_yield(void) {
@@ -169,6 +186,60 @@ static void place_lead(unsigned index) {
                          main_reserved ? lead_cores : used_cores);
 }
 
+static void place_frame_thread(Handle thread) {
+    const uint32_t cores = used_cores & ~(1u << main_core);
+    svcSetThreadPriority(thread, frame_first ? frame_priority : worker_priority);
+    svcSetThreadCoreMask(thread, cores & 1u << spare_core ? spare_core : 2,
+                         frame_first ? cores : used_cores);
+}
+
+static void place_main_thread(void) {
+    if (main_thread == INVALID_HANDLE || main_reserved)
+        return;
+    svcSetThreadPriority(main_thread, frame_first ? frame_priority : worker_priority);
+    svcSetThreadCoreMask(main_thread, main_core,
+                         frame_first ? used_cores & ~(1u << spare_core) : used_cores);
+}
+
+void os_switch_prefer_frame_threads(bool prefer) {
+    mutexLock(&cores_mutex);
+    if (prefer != frame_first && used_cores & 1u << 2) {
+        frame_first = prefer;
+        atomic_store_explicit(&frame_threads_first, prefer, memory_order_relaxed);
+        place_main_thread();
+        for (unsigned n = 0; n < sizeof frame_threads / sizeof *frame_threads; ++n)
+            if (frame_threads[n] != INVALID_HANDLE)
+                place_frame_thread(frame_threads[n]);
+    }
+    mutexUnlock(&cores_mutex);
+}
+
+void os_thread_paces_frame(void) {
+    if (is_main || paces_frame)
+        return;
+    mutexLock(&cores_mutex);
+    for (unsigned n = 0; n < sizeof frame_threads / sizeof *frame_threads && !paces_frame; ++n)
+        if (frame_threads[n] == INVALID_HANDLE) {
+            frame_threads[n] = threadGetCurHandle();
+            paces_frame = true;
+            if (frame_first)
+                place_frame_thread(frame_threads[n]);
+        }
+    mutexUnlock(&cores_mutex);
+}
+
+// The kernel may give the handle to another thread.
+static void forget_frame_thread(void) {
+    if (!paces_frame)
+        return;
+    mutexLock(&cores_mutex);
+    for (unsigned n = 0; n < sizeof frame_threads / sizeof *frame_threads; ++n)
+        if (frame_threads[n] == threadGetCurHandle())
+            frame_threads[n] = INVALID_HANDLE;
+    paces_frame = false;
+    mutexUnlock(&cores_mutex);
+}
+
 bool os_switch_reserve_main_core(bool reserve) {
     mutexLock(&cores_mutex);
     if (main_thread != INVALID_HANDLE && (used_cores & lead_cores) == lead_cores &&
@@ -180,6 +251,7 @@ bool os_switch_reserve_main_core(bool reserve) {
             svcSetThreadCoreMask(main_thread, main_core, reserve ? 1u << main_core : used_cores);
             for (unsigned n = 0; n < lead_count; ++n)
                 place_lead(n);
+            place_main_thread();
             atomic_store_explicit(&main_has_core, reserve, memory_order_relaxed);
         }
     }

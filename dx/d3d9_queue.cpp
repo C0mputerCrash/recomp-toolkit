@@ -84,6 +84,7 @@ struct Discarded {
 };
 std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> g_buffers; // id and size
 std::unordered_map<uint32_t, Discarded> g_discarded;                   // locks still open
+std::unordered_map<uint32_t, Discarded>::node_type g_spare_discarded;  // saves an allocation
 std::array<std::deque<Block>, 33> g_blocks;                            // by power of two
 uint64_t g_block_bytes = 0;
 
@@ -178,7 +179,7 @@ void finish_discard(uint32_t buffer) {
     const uint64_t end = import_queue_end();
     g_unlocks[buffer] = end;
     g_blocks[block_class(open->second.size)].push_back({open->second.block, end});
-    g_discarded.erase(open);
+    g_spare_discarded = g_discarded.extract(open);
 }
 
 // Geometry bindings wait for the next draw, where only the changed ones are queued.
@@ -538,11 +539,15 @@ bool discard(X86 *c, ImportPlan &plan) {
         const uint32_t block = take_block(total);
         if (!block)
             return false;
-        open = g_discarded
-                   .insert({buffer,
-                            {g_buffers[buffer].first, total, block, total, 0, 0,
-                             import_queue_foreign_calls()}})
-                   .first;
+        const Discarded fresh{g_buffers[buffer].first,     total, block, total, 0, 0,
+                              import_queue_foreign_calls()};
+        if (g_spare_discarded) {
+            g_spare_discarded.key() = buffer;
+            g_spare_discarded.mapped() = fresh;
+            open = g_discarded.insert(std::move(g_spare_discarded)).position;
+        } else {
+            open = g_discarded.insert({buffer, fresh}).first;
+        }
     }
     Discarded &lock = open->second;
     ++lock.count;
