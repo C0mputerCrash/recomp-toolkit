@@ -868,6 +868,7 @@ struct Renderer::Impl {
     std::array<std::size_t, 2> retired_image_bytes{};
     std::uint64_t frame_ns = 0, heap_checked_ns = 0;
     std::size_t heap_free = 0, evicted_images = 0;
+    bool heap_pressure_seen = false;
     struct TextureBindingCache {
         std::uint32_t resource = 0, lod = 0, handle = 0, flags = 0;
         std::uint64_t generation = 0, revision = 0;
@@ -2305,16 +2306,19 @@ struct Renderer::Impl {
         // Measuring walks the whole heap with the allocator locked, about 48 ms on hardware.
         // Far from the limit, wait as long as a loss of 16 MiB per second would allow.
         const std::uint64_t spare = heap_free > host_heap_low ? heap_free - host_heap_low : 0;
+        const bool urgent = pressure && !heap_pressure_seen;
+        heap_pressure_seen = pressure;
         const std::uint64_t seconds =
-            pressure ? 1 : std::clamp<std::uint64_t>(spare / (16u * 1024 * 1024), 1, 30);
-        if (now - heap_checked_ns < seconds * 1000000000ull)
+            pressure ? 1 : std::clamp<std::uint64_t>(spare / (16u * 1024 * 1024), 3, 30);
+        if (!urgent && heap_checked_ns && now - heap_checked_ns < seconds * 1000000000ull)
             return;
         heap_checked_ns = now;
         heap_free = switch_memory_free();
         if (heap_free >= host_heap_low && !pressure)
             return;
         const auto wanted = host_heap_high > heap_free ? host_heap_high - heap_free : 0;
-        const std::uint64_t idle_ns = pressure ? 2000000000ull : 10000000000ull;
+        const std::uint64_t idle_ns =
+            pressure || heap_free < host_heap_low / 2 ? 2000000000ull : 10000000000ull;
         std::vector<std::pair<std::uint64_t, std::uint32_t>> idle;
         for (const auto &[id, image] : images)
             if (image->restorable && now - image->last_used_ns >= idle_ns)
@@ -2336,15 +2340,16 @@ struct Renderer::Impl {
             // Both batches must pass their fences before the memory is free.
             rotate_batch();
             rotate_batch();
-            heap_free = switch_memory_free();
         }
         evicted_images += count;
-        if (heap_free >= host_heap_low)
+        if (pressure && heap_free >= host_heap_low) {
             switch_memory_rearm();
+            heap_pressure_seen = switch_memory_pressure();
+        }
         if (count || pressure)
             std::fprintf(stderr,
                          "[deko3d-memory] dropped=%zu images, %zu MiB idle textures, "
-                         "heap_free=%zu MiB pressure=%d\n",
+                         "heap_free_before=%zu MiB pressure=%d\n",
                          count, dropped >> 20, heap_free >> 20, pressure ? 1 : 0);
     }
     void mark_image_rendered(Image *image) {
@@ -5193,8 +5198,7 @@ struct Renderer::Impl {
         if (data_offset > data_size * 3 / 4 ||
             (data_offset && needed_upload > data_size - data_offset))
             rotate_batch();
-        const auto merged_size =
-            merged ? std::size_t(merged->registers) * merged->count * 16 : 0;
+        const auto merged_size = merged ? std::size_t(merged->registers) * merged->count * 16 : 0;
         std::uint32_t merged_offset = 0;
         if (merged && (!jit_vs || !upload(merged->values, merged_size, 256, merged_offset))) {
             error = "missing shader or room for merged draws";
