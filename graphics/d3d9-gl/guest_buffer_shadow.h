@@ -80,6 +80,8 @@ class NativeGuestBuffer {
                                                    const NativeGuestMemory &memory);
 
     std::uint32_t staging_address_ = 0;
+    // The staging memory holds size_ bytes of the buffer, starting at base_.
+    std::uint32_t base_ = 0;
     std::uint32_t size_ = 0;
     std::uint64_t generation_ = 0;
     std::uint64_t shadow_stamp_ = 0;
@@ -88,6 +90,8 @@ class NativeGuestBuffer {
     bool active_ = false;
     bool synchronized_ = false;
     bool writable_ = false;
+    // Set once the whole buffer did not fit into guest memory.
+    bool ranged_ = false;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> writable_ranges_;
     std::vector<std::uint8_t> scratch_;
 };

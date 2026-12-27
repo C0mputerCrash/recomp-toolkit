@@ -97,18 +97,27 @@ NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id
     if (!staging_address_) {
         const auto remaining =
             budget.retained_bytes_ <= retained_limit ? retained_limit - budget.retained_bytes_ : 0;
-        const auto address = memory.allocate(memory.context, total, 16);
+        std::uint32_t address = 0;
+        if (!ranged_ || range_size == total)
+            address = memory.allocate(memory.context, total, 16);
+        base_ = 0;
+        size_ = total;
+        if (!address && range_size && range_size < total) {
+            address = memory.allocate(memory.context, range_size, 16);
+            ranged_ = true;
+            base_ = offset;
+            size_ = range_size;
+        }
         if (!address)
             return {NativeGuestBufferStatus::out_of_memory};
         staging_address_ = address;
         generation_ = generation;
-        size_ = total;
-        retain_ = total <= remaining;
+        retain_ = size_ == total && total <= remaining;
         if (retain_)
             budget.retained_bytes_ += total;
         fresh = true;
-    } else if (size_ != total) {
-        return {NativeGuestBufferStatus::invalid_resource};
+    } else if (offset < base_ || offset - base_ > size_ || range_size > size_ - (offset - base_)) {
+        return {NativeGuestBufferStatus::out_of_memory};
     }
 
     const auto snapshot = resources.buffer_snapshot(resource_id);
@@ -123,7 +132,8 @@ NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id
     const bool discarded = !fresh && (flags & lock_discard);
     if (starting && !discarded &&
         !(retain_ && synchronized_ && shadow_stamp_ == snapshot.generation)) {
-        if (!memory.write(memory.context, staging_address_, snapshot.bytes->data(), total)) {
+        if (!memory.write(memory.context, staging_address_, snapshot.bytes->data() + base_,
+                          size_)) {
             if (fresh)
                 release_staging(budget, memory);
             return {NativeGuestBufferStatus::invalid_memory};
@@ -131,7 +141,7 @@ NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id
         shadow_stamp_ = snapshot.generation;
     }
 
-    if (lock_count_ == UINT32_MAX || offset > UINT32_MAX - staging_address_) {
+    if (lock_count_ == UINT32_MAX || offset - base_ > UINT32_MAX - staging_address_) {
         if (fresh)
             release_staging(budget, memory);
         return {NativeGuestBufferStatus::invalid_request};
@@ -145,7 +155,7 @@ NativeGuestBuffer::lock(CpuShadowResources &resources, std::uint32_t resource_id
             return {NativeGuestBufferStatus::out_of_memory};
         }
     }
-    const auto pointer = staging_address_ + offset;
+    const auto pointer = staging_address_ + (offset - base_);
     if (!write_u32(memory, guest_output_pointer, pointer)) {
         if (fresh)
             release_staging(budget, memory);
@@ -181,14 +191,15 @@ NativeGuestBufferStatus NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResou
                                                                   std::uint32_t resource_id,
                                                                   const NativeGuestMemory &memory) {
     NativeResourceSnapshot snapshot = resources.buffer_snapshot(resource_id);
-    if (!snapshot || !snapshot.bytes || snapshot.bytes->size() != size_)
+    if (!snapshot || !snapshot.bytes || snapshot.bytes->size() < std::size_t(base_) + size_)
         return NativeGuestBufferStatus::invalid_resource;
     if (writable_ranges_.empty())
         return NativeGuestBufferStatus::ok;
-    std::uint32_t min_start = size_;
+    const std::uint32_t limit = base_ + size_;
+    std::uint32_t min_start = limit;
     std::uint32_t max_end = 0;
     for (const auto &[start, end] : writable_ranges_) {
-        if (start > end || end > size_)
+        if (start < base_ || start > end || end > limit)
             return NativeGuestBufferStatus::invalid_resource;
         if (start < end) {
             min_start = std::min(min_start, start);
@@ -198,9 +209,9 @@ NativeGuestBufferStatus NativeGuestBuffer::copy_staging_to_shadow(CpuShadowResou
     if (min_start >= max_end)
         return NativeGuestBufferStatus::ok;
     const std::uint32_t span = max_end - min_start;
-    if (min_start > UINT32_MAX - staging_address_)
+    if (min_start - base_ > UINT32_MAX - staging_address_)
         return NativeGuestBufferStatus::invalid_request;
-    const auto read = read_staging(memory, staging_address_ + min_start, span, scratch_);
+    const auto read = read_staging(memory, staging_address_ + (min_start - base_), span, scratch_);
     if (read != NativeGuestBufferStatus::ok)
         return read;
     if (writable_ranges_.size() == 1) {
@@ -308,6 +319,7 @@ NativeGuestBufferStatus NativeGuestBuffer::release_staging(NativeGuestBufferBudg
             result = NativeGuestBufferStatus::invalid_memory;
     }
     staging_address_ = 0;
+    base_ = 0;
     size_ = 0;
     generation_ = 0;
     shadow_stamp_ = 0;
