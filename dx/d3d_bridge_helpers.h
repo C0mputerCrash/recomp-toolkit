@@ -453,8 +453,13 @@ struct D3d9HostDevice {
         } else {
             LOGW("d3d9: GL program binaries unavailable: %s", binary_api_error.c_str());
         }
-        const d3d9_gl::SessionConfig session_config{
-            width, height, color_format, depth_format, 32u * 1024u * 1024u, 16, 512, 256};
+#if defined(__SWITCH__)
+        constexpr size_t arena_bytes = size_t{32} << 20;
+#else
+        constexpr size_t arena_bytes = size_t{256} << 20;
+#endif
+        const d3d9_gl::SessionConfig session_config{width,       height, color_format, depth_format,
+                                                    arena_bytes, 16,     512,          256};
         const auto session_result = gl_session->initialize(session_config);
         if (!session_result) {
             error = "D3D9 GL programmable session initialization failed (status=" +

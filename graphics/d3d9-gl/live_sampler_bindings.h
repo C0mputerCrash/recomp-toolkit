@@ -185,7 +185,7 @@ LiveSamplerResult capture_live_samplers(const Device &device, Lookup lookup, con
             return {LiveSamplerStatus::unsupported_texture, stage, 6, d.usage};
         if (!(d.format == 21 || d.format == 22 || d.format == 23 || float_color_format(d.format) ||
               d.format == 0x31545844 || d.format == 0x33545844 || d.format == 0x35545844 ||
-              d.format == 28 || depth_texture))
+              d.format == 28 || d.format == 50 || d.format == 51 || depth_texture))
             return {LiveSamplerStatus::unsupported_texture, stage, 7, d.format};
         if (lod.value)
             return {LiveSamplerStatus::unsupported_view, stage};

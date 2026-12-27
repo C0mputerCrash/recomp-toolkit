@@ -41,8 +41,9 @@ enum class TextureUploadStatus {
 };
 
 inline bool supported_texture_format(uint32_t format) {
-    return format == 21 || format == 22 || format == 23 || format == 28 || format == 0x31545844 ||
-           format == 0x33545844 || format == 0x35545844 || bool(float_color_format(format));
+    return format == 21 || format == 22 || format == 23 || format == 28 || format == 50 ||
+           format == 51 || format == 0x31545844 || format == 0x33545844 || format == 0x35545844 ||
+           bool(float_color_format(format));
 }
 
 // Uploads a validated, contiguous D3D9 2D mip chain into a caller-owned GL
