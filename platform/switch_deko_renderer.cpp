@@ -2904,16 +2904,25 @@ struct Renderer::Impl {
         dkImageLayoutMakerDefaults(&maker, device);
         maker.type = type;
         maker.format = format;
-        const bool color_2d = type == DkImageType_2D && format != DkImageFormat_Z24X8 &&
-                              format != DkImageFormat_Z24S8 && format != DkImageFormat_ZF32 &&
-                              format != DkImageFormat_Z16 && format != DkImageFormat_RGBA_BC1 &&
-                              format != DkImageFormat_RGBA_BC2 && format != DkImageFormat_RGBA_BC3;
+        const bool compressed = format == DkImageFormat_RGBA_BC1 ||
+                                format == DkImageFormat_RGBA_BC2 ||
+                                format == DkImageFormat_RGBA_BC3;
+        const bool color_2d = type == DkImageType_2D && !compressed &&
+                              format != DkImageFormat_Z24X8 && format != DkImageFormat_Z24S8 &&
+                              format != DkImageFormat_ZF32 && format != DkImageFormat_Z16;
         maker.flags = (color_2d ? DkImageFlags_Usage2DEngine : 0) |
                       (render ? DkImageFlags_UsageRender | DkImageFlags_HwCompression : 0);
         maker.dimensions[0] = w;
         maker.dimensions[1] = h;
         maker.dimensions[2] = d;
         maker.mipLevels = levels;
+        // For 6 to 8 rows deko3d picks blocks of two GOBs, counts the memory for one and
+        // writes past the end of the image. One GOB holds all of these rows.
+        const auto rows = compressed ? (h + 3) / 4 : h;
+        if (type != DkImageType_3D && rows > 5 && rows <= 8) {
+            maker.flags |= DkImageFlags_CustomTileSize;
+            maker.tileSize = DkTileSize_OneGob;
+        }
         DkImageLayout layout;
         dkImageLayoutInitialize(&layout, &maker);
         auto size = dkImageLayoutGetSize(&layout);
