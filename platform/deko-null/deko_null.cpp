@@ -7,6 +7,7 @@
 #include <deko3d.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +43,7 @@ struct ShaderData {
 struct LayoutData {
     DkImageLayoutMaker maker;
     std::uint64_t size;
+    std::uint32_t alignment;
 };
 static_assert(sizeof(LayoutData) <= sizeof(DkImageLayout));
 struct ImageData {
@@ -107,42 +109,97 @@ std::uint32_t format_bytes(DkImageFormat format) {
         return 2;
     return 4;
 }
-// Images hold their levels one after the other, layer by layer, without padding.
+// Block-linear layout as in deko3d: 64 byte x 8 row GOBs, 2^tile_h of them stacked and
+// 2^tile_d deep per block. Smaller levels use smaller blocks. deko3d shrinks the block of
+// level 0 only when it computes sizes, not when it addresses the level.
+struct Level {
+    std::uint64_t offset = 0, size = 0;
+    std::uint32_t gobs_wide = 0, blocks_high = 0, tile_h = 0, tile_d = 0;
+};
+struct Tiling {
+    std::uint32_t unit, block, rows, depth, tile_h, tile_d;
+    explicit Tiling(const DkImageLayoutMaker &maker) {
+        const auto log2 = [](std::uint32_t value) {
+            return std::min(std::uint32_t(std::bit_width(std::max(value, 1u))) - 1u, 4u);
+        };
+        const bool volume = maker.type == DkImageType_3D;
+        unit = format_bytes(maker.format);
+        block = block_format(maker.format) ? 4 : 1;
+        rows = (std::max(maker.dimensions[1], 1u) + block - 1) / block;
+        depth = volume ? std::max(maker.dimensions[2], 1u) : 1u;
+        const bool custom = maker.flags & DkImageFlags_CustomTileSize;
+        tile_h = volume   ? 0u
+                 : custom ? std::uint32_t(maker.tileSize)
+                          : log2((rows + rows / 2 + 7) / 8);
+        tile_d = !volume ? 0u : custom ? std::uint32_t(maker.tileSize) : log2(depth + depth / 2);
+    }
+    static std::uint32_t shrink(std::uint32_t tile, std::uint32_t gob, std::uint32_t size) {
+        while (tile && size <= gob << (tile - 1))
+            --tile;
+        return tile;
+    }
+    Level level(const DkImageLayoutMaker &maker, std::uint32_t wanted) const {
+        Level result;
+        for (std::uint32_t n = 0;; ++n) {
+            const auto w = (std::max(maker.dimensions[0] >> n, 1u) + block - 1) / block;
+            const auto h = (std::max(maker.dimensions[1] >> n, 1u) + block - 1) / block;
+            const auto d = std::max(depth >> n, 1u);
+            const auto small_h = shrink(tile_h, 8, h), small_d = shrink(tile_d, 1, d);
+            const auto high = [&](std::uint32_t tile) {
+                return ((h + 7) / 8 + (1u << tile) - 1) >> tile;
+            };
+            result.offset += result.size;
+            result.gobs_wide = (w * unit + 63) / 64;
+            result.tile_h = n ? small_h : tile_h;
+            result.tile_d = n ? small_d : tile_d;
+            result.blocks_high = high(result.tile_h);
+            result.size = (std::uint64_t(result.gobs_wide) * high(small_h) *
+                           ((d + (1u << small_d) - 1) >> small_d))
+                          << (9 + small_h + small_d);
+            if (n == wanted)
+                return result;
+        }
+    }
+    std::uint64_t layer_size(const DkImageLayoutMaker &maker) const {
+        const auto last = level(maker, std::max(maker.mipLevels, 1u) - 1);
+        const auto bytes = last.offset + last.size;
+        if (maker.type != DkImageType_Cubemap)
+            return bytes;
+        const auto tile = std::uint64_t(512) << shrink(tile_h, 8, rows);
+        return (bytes + tile - 1) / tile * tile;
+    }
+};
 // Copies run when they are recorded.
 void copy_image(const DkImageView *view, const DkImageRect *rect, const DkCopyBuf *buffer,
                 bool to_image) {
     const auto &image = data<ImageData>(view->pImage);
     const auto &maker = image.layout.maker;
-    const auto unit = format_bytes(maker.format);
-    const std::uint32_t block = block_format(maker.format) ? 4 : 1;
-    const bool volume = maker.type == DkImageType_3D;
-    std::uint64_t offset = 0, layer = 0;
-    std::uint32_t width = 0, height = 0;
-    for (std::uint32_t level = 0; level < std::max(maker.mipLevels, 1u); ++level) {
-        const auto w = (std::max(maker.dimensions[0] >> level, 1u) + block - 1) / block;
-        const auto h = (std::max(maker.dimensions[1] >> level, 1u) + block - 1) / block;
-        const auto d = volume ? std::max(maker.dimensions[2] >> level, 1u) : 1u;
-        if (level == view->mipLevelOffset) {
-            offset = layer;
-            width = w;
-            height = h;
-        }
-        layer += std::uint64_t(w) * h * d * unit;
-    }
-    offset += layer * view->layerOffset;
-    const auto columns = (rect->width + block - 1) / block,
-               rows = (rect->height + block - 1) / block;
-    for (std::uint32_t z = 0; z < rect->depth; ++z)
-        for (std::uint32_t y = 0; y < rows; ++y) {
-            auto *in_image = reinterpret_cast<std::uint8_t *>(std::uintptr_t(
-                image.address + offset +
-                ((std::uint64_t(rect->z + z) * height + rect->y / block + y) * width +
-                 rect->x / block) *
-                    unit));
-            auto *in_buffer = reinterpret_cast<std::uint8_t *>(
-                std::uintptr_t(buffer->addr + (std::uint64_t(z) * rows + y) * columns * unit));
-            std::memcpy(to_image ? in_image : in_buffer, to_image ? in_buffer : in_image,
-                        std::size_t(columns) * unit);
+    const Tiling tiling(maker);
+    const auto level = tiling.level(maker, view->mipLevelOffset);
+    const auto base = image.address + level.offset + tiling.layer_size(maker) * view->layerOffset;
+    const auto rows = (rect->height + tiling.block - 1) / tiling.block;
+    const auto left = rect->x / tiling.block * tiling.unit;
+    const auto bytes = (rect->width + tiling.block - 1) / tiling.block * tiling.unit;
+    for (std::uint32_t slice = 0; slice < rect->depth; ++slice)
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            const auto y = rect->y / tiling.block + row, z = rect->z + slice, gob = y / 8;
+            for (std::uint32_t at = 0; at < bytes;) {
+                const auto x = left + at, count = std::min(64 - x % 64, bytes - at);
+                const auto block =
+                    (std::uint64_t(z >> level.tile_d) * level.blocks_high + (gob >> level.tile_h)) *
+                        level.gobs_wide +
+                    x / 64;
+                const auto inside = ((z & ((1u << level.tile_d) - 1)) << level.tile_h) +
+                                    (gob & ((1u << level.tile_h) - 1));
+                auto *in_image = reinterpret_cast<std::uint8_t *>(
+                    std::uintptr_t(base + (block << (9 + level.tile_h + level.tile_d)) +
+                                   inside * 512 + y % 8 * 64 + x % 64));
+                auto *in_buffer = reinterpret_cast<std::uint8_t *>(std::uintptr_t(
+                    buffer->addr + (std::uint64_t(slice) * rows + row) * bytes + at));
+                std::memcpy(to_image ? in_image : in_buffer, to_image ? in_buffer : in_image,
+                            count);
+                at += count;
+            }
         }
 }
 } // namespace
@@ -395,25 +452,17 @@ DkStage dkShaderGetStage(DkShader const *obj) {
 void dkImageLayoutInitialize(DkImageLayout *obj, DkImageLayoutMaker const *maker) {
     auto &layout = data<LayoutData>(obj);
     layout.maker = *maker;
-    std::uint32_t size[3];
-    for (unsigned n = 0; n < 3; ++n)
-        size[n] = std::max(maker->dimensions[n], 1u);
-    const bool blocks = block_format(maker->format), volume = maker->type == DkImageType_3D;
-    const auto layers = volume ? 1u : maker->type == DkImageType_Cubemap ? size[2] * 6u : size[2];
-    std::uint64_t bytes = 0;
-    for (std::uint32_t level = 0; level < std::max(maker->mipLevels, 1u); ++level) {
-        const auto w = std::max(size[0] >> level, 1u), h = std::max(size[1] >> level, 1u);
-        const auto d = volume ? std::max(size[2] >> level, 1u) : 1u;
-        bytes += std::uint64_t(blocks ? (w + 3) / 4 : w) * (blocks ? (h + 3) / 4 : h) * d *
-                 format_bytes(maker->format);
-    }
-    layout.size = (bytes * layers + 0xffff) & ~std::uint64_t(0xffff);
+    const auto layers = maker->type == DkImageType_Cubemap ? 6u : 1u;
+    const auto bytes = Tiling(*maker).layer_size(*maker) * layers;
+    const bool compressed = maker->flags & DkImageFlags_HwCompression;
+    layout.alignment = compressed ? 0x10000 : 512;
+    layout.size = (bytes + layout.alignment - 1) & ~std::uint64_t(layout.alignment - 1);
 }
 uint64_t dkImageLayoutGetSize(DkImageLayout const *obj) {
     return data<LayoutData>(obj).size;
 }
-uint32_t dkImageLayoutGetAlignment(DkImageLayout const *) {
-    return 0x1000;
+uint32_t dkImageLayoutGetAlignment(DkImageLayout const *obj) {
+    return data<LayoutData>(obj).alignment;
 }
 void dkImageInitialize(DkImage *obj, DkImageLayout const *layout, DkMemBlock memBlock,
                        uint32_t offset) {
