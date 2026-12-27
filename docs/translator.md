@@ -69,6 +69,9 @@ and drops the main-only options. The translator also reads:
   bounds feed discovery and global analysis, and effects replace the
   conservative contract at their sites.
 - `[translate] discovery_evidence`, a TSV of extra discovery seeds.
+- `[translate] branch_profile`, measured branch directions. Each line has the address of
+  a conditional branch and how many of 1000 runs take it. It only changes the
+  compiler's block layout, never the result.
 - `[translate.native] header` and its includes, scanned for `FN_<addr>`
   replacements. Those functions are treated as opaque.
 

@@ -81,6 +81,8 @@ pub struct Translate {
     pub analysis_facts: Option<String>,
     pub indirect_targets: Option<String>,
     pub discovery_evidence: Option<String>,
+    #[serde(default)]
+    pub branch_profile: Option<String>,
     pub call_effects: Vec<CallEffect>,
     pub x87_entry_contracts: Vec<de::IgnoredAny>,
     pub allocators: Vec<de::IgnoredAny>,
@@ -322,6 +324,8 @@ pub struct Settings {
     pub analysis_facts: Option<PathBuf>,
     pub indirect_targets: Option<PathBuf>,
     pub discovery_evidence: Option<PathBuf>,
+    /// How many of 1000 runs of a conditional branch take it.
+    pub branch_profile: BTreeMap<Addr, u16>,
     pub native_header: Option<PathBuf>,
     pub call_effects: CallEffects,
     pub import_pops: BTreeMap<String, i32>,
@@ -356,6 +360,29 @@ pub struct Settings {
     pub msvc_x87_convention: bool,
     pub x87_cw_clone: bool,
     pub reloc: Option<PathBuf>,
+}
+
+fn load_branch_profile(path: &Path) -> Result<BTreeMap<Addr, u16>> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    let mut profile = BTreeMap::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let row = line.split_once(' ').and_then(|(site, permille)| {
+            let permille = permille.parse::<u16>().ok().filter(|&p| p <= 1000)?;
+            Some((parse_hex(site)?, permille))
+        });
+        let Some((site, permille)) = row else {
+            return Err(Error::input(format!(
+                "{}:{}: expected an address and a value from 0 to 1000",
+                path.display(),
+                index + 1
+            )));
+        };
+        profile.insert(site, permille);
+    }
+    Ok(profile)
 }
 
 impl Settings {
@@ -509,6 +536,10 @@ impl Settings {
                 BTreeSet::new()
             }
         };
+        let branch_profile = match resolve(&t.branch_profile) {
+            Some(path) => load_branch_profile(&path)?,
+            None => BTreeMap::new(),
+        };
         let assume_private_stack = t.assume.contains(&Assumption::PrivateStack);
         let lazy_stack_writes = t.lazy_stack_writes.unwrap_or(true)
             && assume_private_stack
@@ -534,6 +565,7 @@ impl Settings {
             analysis_facts: resolve(&t.analysis_facts),
             indirect_targets: resolve(&t.indirect_targets),
             discovery_evidence: resolve(&t.discovery_evidence),
+            branch_profile,
             native_header: resolve(&t.native.header),
             call_effects: CallEffects { sites, imports },
             import_pops: input.import_pops,

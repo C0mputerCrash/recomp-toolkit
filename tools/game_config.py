@@ -604,6 +604,8 @@ def load(game_dir, build_root=None, platform=None):
         raise ValueError("%s: analysis_facts cannot be combined with indirect_targets or call_effects" % source)
     if translate.get("discovery_evidence") is not None and (not isinstance(translate["discovery_evidence"], str) or not translate["discovery_evidence"]):
         raise ValueError("%s: discovery_evidence must name a RECOMP_DISCOVERY file" % source)
+    if translate.get("branch_profile") is not None and (not isinstance(translate["branch_profile"], str) or not translate["branch_profile"]):
+        raise ValueError("%s: branch_profile must name a branch profile file" % source)
     effects = translate.setdefault("call_effects", [])
     if not isinstance(effects, list):
         raise ValueError("%s: call_effects must be an array of tables" % source)

@@ -72,6 +72,7 @@ pub struct EmitContext<'a> {
     pub region_entries: &'a BTreeMap<Addr, Addr>,
     pub setjmp_targets: &'a BTreeSet<Addr>,
     pub guest_calls: &'a BTreeSet<Addr>,
+    pub branch_profile: &'a BTreeMap<Addr, u16>,
     pub host_calls: &'a HostCalls,
     pub direct: Option<&'a DirectEmit>,
     pub reloc: Option<RelocEmit>,
@@ -2406,6 +2407,11 @@ impl<'a> Emitter<'a> {
                 .first()
                 .ok_or_else(|| self.error(0, "branch without condition"))?,
         )?;
+        let site = self.s.value_addr[value as usize];
+        let condition = match self.ctx.branch_profile.get(&site) {
+            Some(permille) => format!("RECOMP_BRANCH({condition}, {permille})"),
+            None => format!("(uint32_t)({condition})"),
+        };
         let taken = self.successor(current, Some(target))?;
         if let Some(taken) = taken {
             let end_addr = self.block_end_addr(current);
@@ -2414,7 +2420,7 @@ impl<'a> Emitter<'a> {
                 .iter()
                 .copied()
                 .find(|block| Some(self.plan.block_addrs[*block]) == end_addr);
-            let _ = writeln!(self.out, "if ((uint32_t)({condition}))");
+            let _ = writeln!(self.out, "if ({condition})");
             self.edge(Some(current), taken)?;
             if let Some(fallthrough) = fallthrough {
                 if fallthrough != taken && self.can_inline(current, fallthrough) {
@@ -2429,11 +2435,11 @@ impl<'a> Emitter<'a> {
             self.declare_raw(target);
             let _ = writeln!(
                 self.out,
-                "if ((uint32_t)({condition})) {{ CALL_RAW({target:08x}); return; }}"
+                "if ({condition}) {{ CALL_RAW({target:08x}); return; }}"
             );
         } else {
             let jump = self.static_jump(self.s.value_addr[value as usize], target);
-            let _ = writeln!(self.out, "if ((uint32_t)({condition})) {{ {jump} }}");
+            let _ = writeln!(self.out, "if ({condition}) {{ {jump} }}");
         }
         let end_addr = self.block_end_addr(current);
         let fallthrough = self

@@ -37,10 +37,13 @@ extern "C" {
 #define RECOMP_HOT_INLINE static inline __attribute__((always_inline))
 #define RECOMP_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define RECOMP_COLD static __attribute__((noinline, cold))
+#define RECOMP_BRANCH(x, permille)                                                                 \
+    __builtin_expect_with_probability((uint32_t)(x) != 0, 1, (permille) / 1000.0)
 #else
 #define RECOMP_HOT_INLINE static inline
 #define RECOMP_UNLIKELY(x) (x)
 #define RECOMP_COLD static
+#define RECOMP_BRANCH(x, permille) ((uint32_t)(x))
 #endif
 
 /* ---------------------------------------------------------------- memory */
