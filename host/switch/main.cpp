@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -915,8 +916,8 @@ bool ensure_fallback_gl() {
 
 bool g_main_core = false;
 bool g_compare_main_core = false; // take turns, so that one run shows the difference
-bool g_frame_threads = false;
-bool g_compare_frame_threads = false;
+OsSwitchFrameThreads g_frame_threads = OS_SWITCH_FRAME_EQUAL;
+OsSwitchFrameThreads g_other_frame_threads = OS_SWITCH_FRAME_EQUAL;
 
 // One line per 10 s of presenting marks load phases without the profiler.
 void note_timeline() {
@@ -930,9 +931,9 @@ void note_timeline() {
              g_present_count, fps, int(g_main_core), int(g_frame_threads));
     if (g_compare_main_core)
         g_main_core = os_switch_reserve_main_core(!g_main_core);
-    if (g_compare_frame_threads) {
-        g_frame_threads = !g_frame_threads;
-        os_switch_prefer_frame_threads(g_frame_threads);
+    if (g_other_frame_threads != g_frame_threads) {
+        std::swap(g_frame_threads, g_other_frame_threads);
+        os_switch_place_frame_threads(g_frame_threads);
     }
     if (g_sample_timeline_clocks && last_presents)
         switch_system_profile_status();
@@ -1114,12 +1115,16 @@ static int switch_app_main(int argc, char **argv) {
                      int(g_compare_main_core));
         }
         const char *frame = os_getenv("RECOMP_SWITCH_FRAME_THREADS");
-        if (frame && (!std::strcmp(frame, "1") || !std::strcmp(frame, "2"))) {
-            g_frame_threads = true;
-            g_compare_frame_threads = frame[0] == '2';
-            os_switch_prefer_frame_threads(true);
-            log_line("[switch] threads the frame waits for go first (compare=%d)",
-                     int(g_compare_frame_threads));
+        if (frame && frame[0] >= '1' && frame[0] <= '4' && !frame[1]) {
+            // 2 and 4 take turns, so that one run shows the difference.
+            g_frame_threads = frame[0] < '3' ? OS_SWITCH_FRAME_FIRST : OS_SWITCH_FRAME_CORES;
+            g_other_frame_threads = frame[0] == '2'   ? OS_SWITCH_FRAME_EQUAL
+                                    : frame[0] == '4' ? OS_SWITCH_FRAME_FIRST
+                                                      : g_frame_threads;
+            os_switch_place_frame_threads(g_frame_threads);
+            log_line("[switch] threads the frame waits for go first (cores=%d compare=%d)",
+                     int(g_frame_threads == OS_SWITCH_FRAME_CORES),
+                     int(g_other_frame_threads != g_frame_threads));
         }
     }
     if (setting_enabled("RECOMP_FRAME_TIMING", "frame-timing.flag"))

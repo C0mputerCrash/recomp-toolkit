@@ -185,8 +185,10 @@ bool os_switch_sampler_start(const char *path, uint32_t period_ms) {
     const uint32_t header[4] = {0x504d5352u, 1, period, (uint32_t)(__rodata_start - _start)};
     written = fwrite(header, 1, sizeof header, output);
     atomic_store(&stopping, false);
-    // Guest threads share the default core. Sample from another one.
-    Result rc = threadCreate(&worker, sampler_main, NULL, NULL, 0x8000, 0x2c, 2);
+    // The busiest threads keep to the first three cores.
+    Result rc = threadCreate(&worker, sampler_main, NULL, NULL, 0x8000, 0x2c, 3);
+    if (R_FAILED(rc))
+        rc = threadCreate(&worker, sampler_main, NULL, NULL, 0x8000, 0x2c, 2);
     if (R_FAILED(rc))
         rc = threadCreate(&worker, sampler_main, NULL, NULL, 0x8000, 0x2c, -2);
     if (R_SUCCEEDED(rc) && R_FAILED(rc = threadStart(&worker)))
