@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <set>
 #include <malloc.h>
 #include <cstdlib>
 #include <tuple>
@@ -516,7 +517,12 @@ struct Image {
     DkImageType type = DkImageType_2D;
     std::size_t allocation_size = 0;
     std::uint64_t generation = 0;
-    std::vector<std::weak_ptr<const std::vector<std::uint8_t>>> uploaded;
+    struct Upload {
+        std::weak_ptr<const std::vector<std::uint8_t>> bytes;
+        d3d9_gl::NativeSubresourceDescriptor shape;
+    };
+    std::vector<Upload> uploaded;
+    std::uint32_t source_format = 0;
     std::array<std::uint32_t, 2> descriptor{};
     bool rendered = false;
     // The CPU shadow can restore the contents, so the image may be dropped.
@@ -868,6 +874,24 @@ struct Renderer::Impl {
     std::array<std::size_t, 2> retired_image_bytes{};
     std::uint64_t frame_ns = 0, heap_checked_ns = 0;
     std::size_t heap_free = 0, evicted_images = 0;
+    // Reads uploaded images back and compares them with the CPU shadow. An image
+    // that differs is dropped, so its next use uploads it again.
+    struct TextureCheck {
+        static constexpr std::uint32_t capacity = 4u * 1024u * 1024u;
+        struct Level {
+            std::shared_ptr<const std::vector<std::uint8_t>> bytes;
+            std::uint32_t id = 0, index = 0, offset = 0, depth = 0;
+            std::size_t rows = 0, row_bytes = 0, row_pitch = 0, slice_pitch = 0;
+        };
+        DkMemBlock memory{};
+        DkFence fence{};
+        std::vector<Level> levels;
+        std::map<std::uint32_t, unsigned> repairs;
+        std::uint32_t next = 0;
+        std::uint64_t serial = 0, started_ns = 0, reported_ns = 0;
+        std::size_t images = 0, bytes = 0, rounds = 0, wrong = 0;
+        bool enabled = false;
+    } texture_check;
     bool heap_pressure_seen = false;
     struct TextureBindingCache {
         std::uint32_t resource = 0, lod = 0, handle = 0, flags = 0;
@@ -1477,6 +1501,8 @@ struct Renderer::Impl {
             dkMemBlockDestroy(samplers);
         if (timing_memory)
             dkMemBlockDestroy(timing_memory);
+        if (texture_check.memory)
+            dkMemBlockDestroy(texture_check.memory);
         if (pushed_memory)
             dkMemBlockDestroy(pushed_memory);
         if (queue)
@@ -2352,6 +2378,147 @@ struct Renderer::Impl {
                          "heap_free_before=%zu MiB pressure=%d\n",
                          count, dropped >> 20, heap_free >> 20, pressure ? 1 : 0);
     }
+    void start_texture_check() {
+        using namespace d3d9_gl;
+        auto &check = texture_check;
+        if (!check.enabled || !check.levels.empty() || images.empty() ||
+            frame_ns - check.started_ns < 50000000ull)
+            return;
+        if (!check.memory) {
+            check.memory = block(device, TextureCheck::capacity,
+                                 DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached);
+            if (!check.memory) {
+                check.enabled = false;
+                return;
+            }
+        }
+        check.started_ns = frame_ns;
+        auto it = images.upper_bound(check.next);
+        if (it == images.end()) {
+            it = images.begin();
+            ++check.rounds;
+        }
+        std::uint32_t used = 0;
+        for (unsigned visited = 0; it != images.end() && visited < 64; ++it, ++visited) {
+            const auto &image = *it->second;
+            const auto format = image.source_format;
+            const auto first = check.levels.size();
+            const auto start = used;
+            const bool cube = image.type == DkImageType_Cubemap;
+            const auto mips = std::uint32_t(image.uploaded.size() / (cube ? 6 : 1));
+            bool full = false;
+            for (std::uint32_t n = 0; image.restorable && !full && n < image.uploaded.size(); ++n) {
+                const auto &upload = image.uploaded[n];
+                const auto &shape = upload.shape;
+                TextureUpload plan;
+                auto bytes = upload.bytes.lock();
+                if (!bytes || format == 61 || format == 62 || packed_color_upload(format) ||
+                    !describe_deko_upload(format, shape.width, shape.height, shape.row_pitch, plan))
+                    continue;
+                const auto size = plan.row_bytes * plan.rows * shape.depth;
+                if (size > TextureCheck::capacity)
+                    continue;
+                const auto offset = aligned(used, 256);
+                full = offset > TextureCheck::capacity || size > TextureCheck::capacity - offset;
+                if (full)
+                    break;
+                used = offset + std::uint32_t(size);
+                check.levels.push_back({std::move(bytes), it->first, n, offset, shape.depth,
+                                        plan.rows, plan.row_bytes, shape.row_pitch,
+                                        shape.slice_pitch});
+            }
+            if (full && start) {
+                check.levels.resize(first);
+                break;
+            }
+            check.next = it->first;
+            if (first == check.levels.size())
+                continue;
+            if (!first)
+                image_barrier();
+            for (auto n = first; n < check.levels.size(); ++n) {
+                const auto &level = check.levels[n];
+                const auto &shape = image.uploaded[level.index].shape;
+                DkImageView view = image.view;
+                view.mipLevelOffset = std::uint8_t(level.index % mips);
+                view.mipLevelCount = 1;
+                if (cube) {
+                    view.type = DkImageType_2DArray;
+                    view.layerOffset = std::uint16_t(level.index / mips);
+                    view.layerCount = 1;
+                }
+                DkImageRect rect{0, 0, 0, shape.width, shape.height, shape.depth};
+                DkCopyBuf target{dkMemBlockGetGpuAddr(check.memory) + level.offset, 0, 0};
+                dkCmdBufCopyImageToBuffer(commands, &view, &rect, &target, 0);
+            }
+            if (full)
+                break;
+        }
+        if (check.levels.empty())
+            return;
+        dkCmdBufBarrier(commands, DkBarrier_Full, DkInvalidateFlags_L2Cache);
+        dkCmdBufSignalFence(commands, &check.fence, true);
+        check.serial = submission_serial;
+        pending = true;
+    }
+    void finish_texture_check() {
+        auto &check = texture_check;
+        if (check.levels.empty() || check.serial >= submission_serial ||
+            dkFenceWait(&check.fence, 0) != DkResult_Success)
+            return;
+        auto *data = static_cast<std::uint8_t *>(dkMemBlockGetCpuAddr(check.memory));
+        armDCacheFlush(data, TextureCheck::capacity);
+        std::uint32_t last = 0;
+        std::set<std::uint32_t> broken;
+        for (const auto &level : check.levels) {
+            check.images += level.id != last;
+            last = level.id;
+            std::size_t wrong = 0, first = 0, blank = 0;
+            for (std::uint32_t z = 0; z < level.depth; ++z)
+                for (std::size_t y = 0; y < level.rows; ++y) {
+                    const auto row = z * level.rows + y;
+                    const auto *want =
+                        level.bytes->data() + z * level.slice_pitch + y * level.row_pitch;
+                    const auto *got = data + level.offset + row * level.row_bytes;
+                    if (!std::memcmp(want, got, level.row_bytes))
+                        continue;
+                    if (!wrong++)
+                        first = row;
+                    blank += std::all_of(got, got + level.row_bytes, [](auto v) { return !v; });
+                }
+            check.bytes += level.rows * level.row_bytes * level.depth;
+            if (!wrong)
+                continue;
+            broken.insert(level.id);
+            if (++check.wrong > 64)
+                continue;
+            const auto found = images.find(level.id);
+            std::fprintf(stderr,
+                         "[deko3d-check] image %u differs: level=%u format=%u rows=%zu/%zu "
+                         "first=%zu blank=%zu row_bytes=%zu gpu=%llx\n",
+                         level.id, level.index,
+                         found != images.end() ? found->second->source_format : 0u, wrong,
+                         level.rows * level.depth, first, blank, level.row_bytes,
+                         found != images.end()
+                             ? (unsigned long long)dkImageGetGpuAddr(&found->second->image)
+                             : 0ull);
+        }
+        check.levels.clear();
+        for (const auto id : broken) {
+            const auto it = images.find(id);
+            if (it == images.end() || ++check.repairs[id] > 3)
+                continue;
+            for (auto &binding : texture_bindings)
+                if (binding.resource == id)
+                    binding = {};
+            discard_image(it);
+        }
+        if (frame_ns - check.reported_ns >= 30000000000ull) {
+            check.reported_ns = frame_ns;
+            std::fprintf(stderr, "[deko3d-check] rounds=%zu images=%zu mib=%zu wrong_levels=%zu\n",
+                         check.rounds, check.images, check.bytes >> 20, check.wrong);
+        }
+    }
     void mark_image_rendered(Image *image) {
         if (image && !image->rendered) {
             image->rendered = true;
@@ -2911,6 +3078,8 @@ struct Renderer::Impl {
               std::string &error) {
         const char *metric_flag = os_getenv("RECOMP_DEKO3D_METRICS");
         metrics = metric_flag && metric_flag[0] == '1';
+        const char *check_flag = os_getenv("RECOMP_DEKO3D_TEXTURE_CHECK");
+        texture_check.enabled = check_flag && check_flag[0] == '1';
         const char *cached_flag = os_getenv("RECOMP_DEKO3D_CACHED_UPLOAD");
         cached_uploads = !cached_flag || cached_flag[0] != '0';
         const char *arena_cache_flag = os_getenv("RECOMP_DEKO3D_ARENA_CONSTANT_CACHE");
@@ -3420,13 +3589,14 @@ struct Renderer::Impl {
         std::uint32_t bisect_last_w = desc.width, bisect_last_h = desc.height,
                       bisect_last_d = desc.depth;
         result->uploaded.resize(std::size_t(faces) * desc.levels);
+        result->source_format = desc.format;
         for (std::uint32_t face = 0; face < faces; ++face) {
             for (std::uint32_t level = 0; level < desc.levels; ++level) {
                 auto snap = resources.texture_snapshot(id, face, level);
                 if (!snap)
                     continue;
                 auto &uploaded = result->uploaded[std::size_t(face) * desc.levels + level];
-                if (uploaded.lock() == snap.bytes)
+                if (uploaded.bytes.lock() == snap.bytes)
                     continue;
                 if (!owned && !updating_existing) {
                     image_barrier();
@@ -3527,7 +3697,7 @@ struct Renderer::Impl {
                                 return nullptr;
                             }
                 }
-                uploaded = snap.bytes;
+                uploaded = {snap.bytes, sub};
             }
         }
         result->generation = generation;
@@ -6140,6 +6310,8 @@ bool Renderer::present(std::string &error) {
     if (i.batch_submissions >= 128)
         i.rotate_batch();
     i.trim_images();
+    i.finish_texture_check();
+    i.start_texture_check();
     if (dkQueueIsInErrorState(i.queue)) {
         error = "deko3d queue entered an error state";
         return false;

@@ -107,6 +107,44 @@ std::uint32_t format_bytes(DkImageFormat format) {
         return 2;
     return 4;
 }
+// Images hold their levels one after the other, layer by layer, without padding.
+// Copies run when they are recorded.
+void copy_image(const DkImageView *view, const DkImageRect *rect, const DkCopyBuf *buffer,
+                bool to_image) {
+    const auto &image = data<ImageData>(view->pImage);
+    const auto &maker = image.layout.maker;
+    const auto unit = format_bytes(maker.format);
+    const std::uint32_t block = block_format(maker.format) ? 4 : 1;
+    const bool volume = maker.type == DkImageType_3D;
+    std::uint64_t offset = 0, layer = 0;
+    std::uint32_t width = 0, height = 0;
+    for (std::uint32_t level = 0; level < std::max(maker.mipLevels, 1u); ++level) {
+        const auto w = (std::max(maker.dimensions[0] >> level, 1u) + block - 1) / block;
+        const auto h = (std::max(maker.dimensions[1] >> level, 1u) + block - 1) / block;
+        const auto d = volume ? std::max(maker.dimensions[2] >> level, 1u) : 1u;
+        if (level == view->mipLevelOffset) {
+            offset = layer;
+            width = w;
+            height = h;
+        }
+        layer += std::uint64_t(w) * h * d * unit;
+    }
+    offset += layer * view->layerOffset;
+    const auto columns = (rect->width + block - 1) / block,
+               rows = (rect->height + block - 1) / block;
+    for (std::uint32_t z = 0; z < rect->depth; ++z)
+        for (std::uint32_t y = 0; y < rows; ++y) {
+            auto *in_image = reinterpret_cast<std::uint8_t *>(std::uintptr_t(
+                image.address + offset +
+                ((std::uint64_t(rect->z + z) * height + rect->y / block + y) * width +
+                 rect->x / block) *
+                    unit));
+            auto *in_buffer = reinterpret_cast<std::uint8_t *>(
+                std::uintptr_t(buffer->addr + (std::uint64_t(z) * rows + y) * columns * unit));
+            std::memcpy(to_image ? in_image : in_buffer, to_image ? in_buffer : in_image,
+                        std::size_t(columns) * unit);
+        }
+}
 } // namespace
 
 #define DK_NULL_COMMAND(...)                                                                       \
@@ -285,13 +323,15 @@ void dkCmdBufBlitImage(DkCmdBuf obj, DkImageView const *srcView, DkImageRect con
     command(obj, srcView, sizeof *srcView);
     command(obj, srcRect, sizeof *srcRect);
 }
-void dkCmdBufCopyBufferToImage(DkCmdBuf obj, DkCopyBuf const *src, DkImageView const *,
+void dkCmdBufCopyBufferToImage(DkCmdBuf obj, DkCopyBuf const *src, DkImageView const *dstView,
                                DkImageRect const *dstRect, uint32_t) {
+    copy_image(dstView, dstRect, src, true);
     command(obj, src, sizeof *src);
     command(obj, dstRect, sizeof *dstRect);
 }
-void dkCmdBufCopyImageToBuffer(DkCmdBuf obj, DkImageView const *, DkImageRect const *srcRect,
+void dkCmdBufCopyImageToBuffer(DkCmdBuf obj, DkImageView const *srcView, DkImageRect const *srcRect,
                                DkCopyBuf const *dst, uint32_t) {
+    copy_image(srcView, srcRect, dst, false);
     command(obj, srcRect, sizeof *srcRect);
     command(obj, dst, sizeof *dst);
 }
