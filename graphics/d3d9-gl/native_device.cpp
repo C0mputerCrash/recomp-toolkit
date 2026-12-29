@@ -224,19 +224,25 @@ void put_word_changes(std::uint8_t *&at, bool known, T &sent, const T &value) {
     static_assert(std::is_trivially_copyable_v<T> && sizeof(T) % sizeof(std::uint32_t) == 0);
     constexpr std::size_t words = sizeof(T) / sizeof(std::uint32_t), block = 16;
     constexpr std::size_t most = words / 4;
-    std::array<std::uint32_t, words> now, old;
-    std::memcpy(now.data(), &value, sizeof value);
-    std::memcpy(old.data(), &sent, sizeof sent);
+    const auto *now = reinterpret_cast<const std::uint8_t *>(&value);
+    const auto *old = reinterpret_cast<const std::uint8_t *>(&sent);
+    if (known && std::memcmp(now, old, sizeof(T)) == 0) {
+        put(at, std::uint32_t(0));
+        return;
+    }
     std::array<std::uint32_t, most + block> changed;
     std::size_t count = 0;
     for (std::size_t first = 0; known && first < words && count <= most; first += block) {
         const std::size_t end = std::min(first + block, words);
-        std::uint32_t differs = 0;
-        for (std::size_t n = first; n < end; ++n)
-            differs |= now[n] ^ old[n];
-        for (std::size_t n = first; differs && n < end; ++n)
-            if (now[n] != old[n])
-                changed[count++] = std::uint32_t(n);
+        const auto offset = first * sizeof(std::uint32_t);
+        const auto bytes = (end - first) * sizeof(std::uint32_t);
+        if (std::memcmp(now + offset, old + offset, bytes) != 0) {
+            for (std::size_t n = first; n < end; ++n) {
+                const auto word_offset = n * sizeof(std::uint32_t);
+                if (std::memcmp(now + word_offset, old + word_offset, sizeof(std::uint32_t)) != 0)
+                    changed[count++] = std::uint32_t(n);
+            }
+        }
     }
     if (!known || count > most) {
         put(at, all_words);
@@ -248,10 +254,11 @@ void put_word_changes(std::uint8_t *&at, bool known, T &sent, const T &value) {
         auto *sent_bytes = reinterpret_cast<std::uint8_t *>(&sent);
         for (std::size_t n = 0; n < count; ++n) {
             const auto word = changed[n];
+            const auto offset = std::size_t(word) * sizeof(std::uint32_t);
             put(at, word);
-            put(at, now[word]);
-            std::memcpy(sent_bytes + word * sizeof(std::uint32_t), &now[word],
-                        sizeof(std::uint32_t));
+            std::memcpy(at, now + offset, sizeof(std::uint32_t));
+            at += sizeof(std::uint32_t);
+            std::memcpy(sent_bytes + offset, now + offset, sizeof(std::uint32_t));
         }
     }
 }
