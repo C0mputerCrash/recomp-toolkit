@@ -241,15 +241,19 @@ void put_word_changes(std::uint8_t *&at, bool known, T &sent, const T &value) {
     if (!known || count > most) {
         put(at, all_words);
         put(at, value);
+        sent = value;
     } else {
         put(at, std::uint32_t(count));
+        // Sparse records only advance the matching words in the sent mirror.
+        auto *sent_bytes = reinterpret_cast<std::uint8_t *>(&sent);
         for (std::size_t n = 0; n < count; ++n) {
-            put(at, changed[n]);
-            put(at, now[changed[n]]);
+            const auto word = changed[n];
+            put(at, word);
+            put(at, now[word]);
+            std::memcpy(sent_bytes + word * sizeof(std::uint32_t), &now[word],
+                        sizeof(std::uint32_t));
         }
     }
-    if (!known || count)
-        sent = value;
 }
 
 template <typename T> bool take_word_changes(const std::uint8_t *&at, T &value) {

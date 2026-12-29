@@ -626,6 +626,37 @@ void native_device_state_feeds_uniform_capture() {
     assert(snapshot.ps_params[12 + 3] == 0x3f800000u);
 }
 
+void native_state_writer_round_trips_repeated_partial_word_changes() {
+    NativeDeviceState source, remote;
+    NativeStateWriter writer;
+    std::array<std::uint8_t, NativeStateWriter::max_bytes> record{};
+    const auto synchronize = [&] {
+        const auto *end = writer.write(source, source, record.data());
+        assert(end <= record.data() + record.size());
+        assert(remote.read_changes(record.data()) == end);
+    };
+    const auto check_state = [&](std::uint32_t index, std::uint32_t expected) {
+        std::uint32_t source_value = 0, remote_value = 0;
+        assert(source.get_render_state(index, source_value) && source_value == expected);
+        assert(remote.get_render_state(index, remote_value) && remote_value == expected);
+    };
+
+    synchronize();
+    assert(source.set_render_state(15, 2));
+    synchronize();
+    check_state(15, 2);
+
+    assert(source.set_render_state(24, 0x40));
+    synchronize();
+    check_state(15, 2);
+    check_state(24, 0x40);
+
+    assert(source.set_render_state(15, 3));
+    synchronize();
+    check_state(15, 3);
+    check_state(24, 0x40);
+}
+
 void native_resource_descriptors_follow_d3d9_create_requests() {
     const auto buffer =
         make_native_buffer_descriptor(NativeResourceKind::index_buffer, 4096, 101, 0x200u, 1);
@@ -672,6 +703,7 @@ int main() {
     native_render_target_bindings_make_backend_views();
     native_device_views_feed_live_sampler_planner();
     native_device_state_feeds_uniform_capture();
+    native_state_writer_round_trips_repeated_partial_word_changes();
     native_resource_descriptors_follow_d3d9_create_requests();
     std::cout << "native_device_test: CPU shadows and D3D9 state PASS\n";
 }
